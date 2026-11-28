@@ -8,7 +8,7 @@ import { pluginRest, setPluginRestOwner } from './plugins'
 // on solara only. Plugin REST that follows the socket home asks darkeyes and
 // the pane shows 404 Plugin not found.
 describe('plugin REST follows the focused chat, not the socket home', () => {
-  const api = vi.fn(async () => ({ looks: [] }))
+  const api = vi.fn(async (_req: { path?: string; profile?: string }) => ({ looks: [] }))
 
   afterEach(() => {
     api.mockClear()

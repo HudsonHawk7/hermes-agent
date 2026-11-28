@@ -100,6 +100,7 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 03269443358 | sweep privacy pictures only in the image cache folders | Boot no longer walks the whole home. A leftover is deleted only from cache/images or profiles/<name>/cache/images, and only when it is a regular privacy_ image the stager writes. gateway/privacy_images.py stays. A sweep error logs at warning. Card t_93ea8f35. Upstream not opened. Never upstream (fork-specific). Not installed. |
 | 6a48a491e95 | stop stamping clarify_batch on session.resume | A closed clarify card is not a new batch. session.resume no longer mints a submission_id or sets clarify_batch. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
 | a65a35ac1c2 | let the desktop lint job run from a Windows worktree | lefthook 2.2.1 wraps the script in double quotes, so a quoted template died before eslint. The unquoted form runs. A path with a space still fails, as it already would. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
+| 3b721462c09 | send plugin REST to the focused chat | A solara pane on the darkeyes socket asks solara, not the socket home. Card t_9e8a7a47. PR 85. Upstream not opened. Not installed. |
 
 Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
 
