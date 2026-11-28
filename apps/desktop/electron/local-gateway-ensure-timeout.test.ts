@@ -36,10 +36,11 @@ test('isolated backend ensure uses the 210s deadline when timeoutMs is omitted',
   await vi.advanceTimersByTimeAsync(76_000)
   expect(child.kill).not.toHaveBeenCalled()
 
-  await vi.advanceTimersByTimeAsync(211_000 - 76_000)
+  // Isolated deadline is exactly 210s — stop there so only SIGTERM has fired.
+  await vi.advanceTimersByTimeAsync(210_000 - 76_000)
   expect(child.kill.mock.calls).toEqual([[]])
 
-  // Force-kill path after the grace second; promise settles with the deadline message.
+  // Client obeys SIGTERM: close settles as code 7 with the deadline message (not reject).
   child.emit('close', null)
   await expect(pending).resolves.toMatchObject({
     code: 7,
