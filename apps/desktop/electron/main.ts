@@ -600,6 +600,13 @@ import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
 import { managedSshConfig, resolveSharedSshProfileBackend, sharedSshProfiles } from './ssh-shared-profile-backend'
 import { createSshTeardownTracker } from './ssh-teardown'
 import {
+  decideFromPreferences,
+  eligibleStartupProfiles,
+  listStartupProfileNames,
+  profileYamlOptsOut,
+  savedStartupChoice
+} from './start-profile'
+import {
   enterRuntimeProbe,
   refuseFirstRunWhenCheckoutPresent,
   takeLastProbeFailure
@@ -8522,6 +8529,15 @@ function readActiveDesktopProfile() {
   return desktopProfilePreferences.readActive()
 }
 
+function desktopProfileOptsOut(name: string): boolean {
+  return profileYamlOptsOut(HERMES_HOME, name, filePath => fs.readFileSync(filePath, 'utf8'))
+}
+
+/** Bare boot: fixed local default, else the last local chat, else the launch pin. */
+function readDesktopStartProfile() {
+  return decideFromPreferences(desktopProfilePreferences, desktopProfileOptsOut)
+}
+
 function writeActiveDesktopProfile(name: string | null): string | null {
   return desktopProfilePreferences.remember(name)
 }
@@ -11434,7 +11450,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
   // argument. An explicit profile-scoped caller names both.
   const launch = requestedProfile
     ? { argvProfile: requestedProfile, routingProfile: requestedProfile }
-    : resolveLaunchProfile(readActiveDesktopProfile)
+    : resolveLaunchProfile(readDesktopStartProfile)
 
   const activeProfile = launch.argvProfile
   let primaryProfile = launch.routingProfile
@@ -15169,6 +15185,19 @@ registerDesktopProfilePreferenceIpc(ipcMain, desktopProfilePreferences, connecti
   readDesktopConnectionsRegistry().connections.some(connection => connection.id === connectionId)
 )
 ipcMain.handle('hermes:profile:get', async () => ({ profile: readActiveDesktopProfile() }))
+ipcMain.handle('hermes:profile:startup-choices', async () => {
+  const names = listStartupProfileNames(HERMES_HOME, dir => fs.readdirSync(dir, { withFileTypes: true }))
+
+  return {
+    choices: eligibleStartupProfiles(names, desktopProfileOptsOut),
+    saved: savedStartupChoice(desktopProfilePreferences.getDefault(), desktopProfileOptsOut)
+  }
+})
+ipcMain.handle('hermes:profile:default:clear', async () => {
+  desktopProfilePreferences.clearDefault()
+
+  return null
+})
 // Persistence-only sibling of hermes:profile:set: records the profile the
 // Desktop last used WITHOUT tearing down the backend or reloading the window.
 // An explicit default route wins at launch and is never replaced here.
@@ -17458,6 +17487,7 @@ app.on('open-url', (event, url) => {
 app.whenReady().then(() => {
   // Agent e2e: freeze every window hidden + unthrottled (see e2e-hidden.ts).
   installE2eHiddenWindowGuard(app)
+
   if (NVIDIA_DRIVER_MAJOR !== null) {
     rememberLog(nvidiaEglRecovery.startupMessage)
   }

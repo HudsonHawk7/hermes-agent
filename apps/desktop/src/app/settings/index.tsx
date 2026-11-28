@@ -54,6 +54,7 @@ import { deriveBillingView, useBillingState, useSubscriptionState } from './bill
 import { ConfigSettings } from './config-settings'
 import { SECTIONS } from './constants'
 import { GatewaySettings } from './gateway-settings'
+import { GeneralSettings } from './general-settings'
 import { KeybindSettings } from './keybind-settings'
 import { KEYS_VIEWS, KeysSettings, type KeysView } from './keys-settings'
 import { movedSettingsTabRedirect } from './moved-tabs'
@@ -77,6 +78,7 @@ import { useWebAccessAvailable, WebAccessSettings } from './web-access-settings'
 const SETTINGS_VIEWS: readonly SettingsViewId[] = [
   ...SECTIONS.map(s => `config:${s.id}` as SettingsViewId),
   'providers',
+  'general',
   'gateway',
   'web-access',
   // Legacy alias: the Connections page merged into Gateways. Kept in the enum
@@ -101,6 +103,7 @@ const SUBPAGE_VIEWS: Partial<Record<SettingsViewId, ComponentType<{ subpage?: st
   // redirect lands doesn't flash the fallback view.
   connections: GatewaySettings,
   gateway: GatewaySettings,
+  general: GeneralSettings,
   keybinds: KeybindSettings,
   notifications: NotificationsSettings
 }
@@ -261,6 +264,13 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
     () =>
       (
         [
+          {
+            active: activeView === 'general',
+            icon: Settings2,
+            id: 'general',
+            label: t.settings.nav.general,
+            onSelect: () => setActiveView('general')
+          },
           ...SECTIONS.flatMap(s => {
             const view = `config:${s.id}` as SettingsViewId
 

@@ -290,6 +290,8 @@ declare global {
       profile: {
         getDefault: () => Promise<DesktopProfileRoute | null>
         setDefault: (route: DesktopProfileRoute) => Promise<DesktopProfileRoute>
+        clearDefault: () => Promise<null>
+        startupChoices: () => Promise<{ choices: string[]; saved: string | null }>
         onDefaultChanged: (callback: (route: DesktopProfileRoute | null) => void) => () => void
         get: () => Promise<DesktopActiveProfile>
         // Remembers last use without interrupting a live workspace switch or
