@@ -259,15 +259,21 @@ def backfill_scheduled(conn, notes: Optional[dict[str, str]] = None) -> list[str
     """Backfill scheduled cards from the human park note.
 
     A stored wake=none is not final. When that note has a real wait, replace
-    the none row. A real stored wait is left alone.
+    the none row. A real stored wait is left alone — except when the note
+    carries ``SCHEDULED_UNTIL`` and the stored wakes have no time row (a
+    free-text task id was latched as wait-on while the clock never was).
     """
     ensure_schema(conn)
     done: list[str] = []
     for card in _scheduled(conn):
         kinds = wake_kinds(conn, card["id"])
         note = _backfill_note(conn, card["id"], notes)
+        parsed = parse_park_note(note or "", own_id=card["id"])
         replace_none = kinds == ["none"] and _note_has_wait(card["id"], note)
-        if kinds and not replace_none:
+        # Heal wrong parent-only wakes when the park note named a clock.
+        note_has_until = parsed["until_ts"] is not None
+        replace_missing_until = note_has_until and "time" not in kinds
+        if kinds and not replace_none and not replace_missing_until:
             continue
         summary = backfill_task(conn, card["id"], note)
         done.append(f"{card['id']} {summary}")

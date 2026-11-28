@@ -948,7 +948,13 @@ def _handle_block(args: dict, **kw) -> str:
 
 @_kanban_handler("kanban_schedule")
 def _handle_schedule(args: dict, **kw) -> str:
-    """Park the current task until an orchestrator re-gates it."""
+    """Park the current task until an orchestrator re-gates it.
+
+    When ``reason`` carries ``SCHEDULED_UNTIL=<ISO8601>``, record a machine
+    time wake (same as ``hermes kanban schedule --until``). Without that, the
+    park used to leave ``task_wakes`` empty so park-wake backfill could latch
+    onto a free-text task id (often a done parent) and re-promote every tick.
+    """
     tid = _worker_guard("kanban_schedule", args)
     raw_reason = args.get("reason")
     _check(raw_reason is None or isinstance(raw_reason, str), "reason must be a string")
@@ -964,7 +970,23 @@ def _handle_schedule(args: dict, **kw) -> str:
         ok = kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
-        return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
+        # Match CLI schedule: always write task_wakes. Prefer SCHEDULED_UNTIL
+        # over free-text task ids so incidental mentions cannot become wait-on.
+        from hermes_cli import kanban_wake as kwake
+        until_ts = None
+        if reason:
+            match = kwake.UNTIL_RE.search(reason)
+            if match:
+                try:
+                    until_ts = kwake.parse_until(match.group(1))
+                except ValueError as exc:
+                    raise _Reject(f"kanban_schedule: bad SCHEDULED_UNTIL: {exc}") from exc
+        wake_kinds = kwake.record_wakes(
+            conn, tid, wait_on=(), until_prs=(), until_ts=until_ts, link_parents=False,
+        )
+        return _ok_landed(
+            kb, conn, tid, "scheduled", reason=reason, wake_kinds=wake_kinds,
+        )
 
 
 @_kanban_handler("kanban_request_review")
