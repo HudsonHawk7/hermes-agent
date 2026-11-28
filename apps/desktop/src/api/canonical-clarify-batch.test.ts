@@ -70,3 +70,47 @@ test('an older owner (no field, or no client.capabilities at all) never sees the
     expect(submits.some(params => 'clarify_batch' in params)).toBe(false)
   }
 })
+
+test('session.resume keeps the resume contract and does not mint a submit id', async () => {
+  const wsPackage = 'ws'
+  const { WebSocketServer } = await import(wsPackage)
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise<void>(resolve => server.once('listening', resolve))
+  const resumes: Record<string, unknown>[] = []
+
+  server.on('connection', (socket: any) => {
+    socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: {} } }))
+    socket.on('message', (bytes: Buffer) => {
+      const frame = JSON.parse(bytes.toString())
+
+      if (frame.method === 'client.capabilities') {
+        socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { canonical_clarify_batch: true } }))
+
+        return
+      }
+
+      if (frame.method === 'session.resume') { resumes.push(frame.params) }
+
+      socket.send(JSON.stringify({
+        jsonrpc: '2.0', id: frame.id,
+        result: { session_id: 's', revision: 1, execution_generation: 1, replay_epoch: 'e', last_sequence: 0, prompts: [] }
+      }))
+    })
+  })
+  const client = new HermesGateway()
+
+  try {
+    await client.connect(`ws://127.0.0.1:${(server.address() as { port: number }).port}/api/ws?native_dial=fixture&ticket=t`)
+    await client.request('session.resume', { session_id: 's', cols: 80, omit_messages: false, profile: 'solara' })
+    expect(resumes).toHaveLength(1)
+    expect(resumes[0]).toEqual({ session_id: 's', cols: 80, omit_messages: false, profile: 'solara' })
+    expect('clarify_batch' in resumes[0]).toBe(false)
+    expect('submission_id' in resumes[0]).toBe(false)
+  } finally {
+    client.close()
+
+    for (const socket of server.clients) { socket.terminate() }
+
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
