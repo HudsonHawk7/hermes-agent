@@ -1,6 +1,7 @@
 """Vault helper CLIs (``bws`` / ``op``) get an allowlisted env, never the post-dotenv
 provider credentials. Each test drives the real spawn site and inspects the env the
 child would receive."""
+from tests.absent_path import absent
 
 from pathlib import Path
 from unittest import mock
@@ -97,7 +98,7 @@ def test_bws_project_list_probe_gets_only_allowlisted_env(monkeypatch):
     monkeypatch.setenv("BWS_CONFIG_FILE", "/etc/bws/config")
     monkeypatch.setenv("BWS_PROFILE", "selfhosted")
     seen = _capture(monkeypatch, bw_cli)
-    assert bw_cli._list_projects(Path("/fake/bws"), "0.probe", bw_cli.Console()) == []
+    assert bw_cli._list_projects(absent("bws"), "0.probe", bw_cli.Console()) == []
     _assert_no_provider_keys(seen[-1])
     assert seen[-1]["BWS_ACCESS_TOKEN"] == "0.probe"
     assert seen[-1]["BWS_SERVER_URL"] == "https://vault.bitwarden.eu"
@@ -111,8 +112,8 @@ def test_op_whoami_probe_gets_only_allowlisted_env(monkeypatch):
     monkeypatch.setenv("OP_SESSION_demo", "session")
     monkeypatch.setenv("SSL_CERT_FILE", "/etc/corp-ca.pem")
     seen = _capture(monkeypatch, op_cli, stdout="me@example")
-    assert op_cli._op_whoami(Path("/fake/op"), "") == "me@example"
-    assert op_cli._op_whoami(Path("/fake/op"), "", token_value="ops.candidate") == "me@example"
+    assert op_cli._op_whoami(absent("op"), "") == "me@example"
+    assert op_cli._op_whoami(absent("op"), "", token_value="ops.candidate") == "me@example"
     ambient, candidate = seen
     for env in seen:
         _assert_no_provider_keys(env)
@@ -131,8 +132,8 @@ def test_version_probes_get_no_credentials(monkeypatch):
     from hermes_cli import _secrets_common
 
     seen = _capture(monkeypatch, _secrets_common, stdout="tool 1.0")
-    bw_cli._bws_version(Path("/fake/bws"))
-    op_cli._op_version(Path("/fake/op"))
+    bw_cli._bws_version(absent("bws"))
+    op_cli._op_version(absent("op"))
     for env in seen:
         _assert_no_provider_keys(env)
         assert "BWS_ACCESS_TOKEN" not in env and "OP_SERVICE_ACCOUNT_TOKEN" not in env

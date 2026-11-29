@@ -121,11 +121,18 @@ def test_empty_response_exhaustion_has_one_text_everywhere():
     assert EMPTY_RESPONSE_EXPLANATION.format(model="llama3") in text
 
 
-def test_persistence_failure_default_copy_is_actionable_and_profile_aware(monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", "/srv/hermes-profile")
+def test_persistence_failure_default_copy_is_actionable_and_profile_aware(monkeypatch, tmp_path):
+    # /srv/hermes-profile is \srv\hermes-profile on Windows and the explainer's
+    # config load scaffolds a real profile there. A temp home stays off the drive root.
+    home = tmp_path / "hermes-profile"
+    monkeypatch.setenv("HERMES_HOME", str(home))
     text = TurnExplainersMixin._format_turn_completion_explanation("session_persistence_failed", "replaced")
+    from hermes_constants import display_hermes_home
+    shown = display_hermes_home()
     assert "hermes gateway stop" in text and "hermes doctor" in text
-    assert "~/.hermes" not in text and "/srv/hermes-profile" in text
+    assert shown in text
+    assert shown != "~/.hermes"
+    assert "hermes-profile" in shown
     assert "manifest" not in text  # the runbook stays in logger.error at hermes_state
 
 

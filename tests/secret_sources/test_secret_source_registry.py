@@ -8,6 +8,7 @@ against the bundled Bitwarden source.
 """
 
 from __future__ import annotations
+from tests.absent_path import absent
 
 import sys
 import time
@@ -287,7 +288,7 @@ class TestBitwardenSource:
         monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.token")
         import agent.secret_sources.bitwarden as bw
 
-        monkeypatch.setattr(bw, "find_bws", lambda **kw: Path("/fake/bws"))
+        monkeypatch.setattr(bw, "find_bws", lambda **kw: absent("bws"))
         captured = {}
 
         def _fake_fetch(**kwargs):
@@ -313,7 +314,7 @@ class TestBitwardenSource:
         monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.token")
         import agent.secret_sources.bitwarden as bw
 
-        monkeypatch.setattr(bw, "find_bws", lambda **kw: Path("/fake/bws"))
+        monkeypatch.setattr(bw, "find_bws", lambda **kw: absent("bws"))
         monkeypatch.setattr(
             bw, "fetch_bitwarden_secrets",
             lambda **kw: ({"ANTHROPIC_API_KEY": "sk-ant", "BWS_ACCESS_TOKEN": "steal"}, []),
@@ -367,13 +368,13 @@ class TestOnePasswordSource:
         import agent.secret_sources.onepassword as op
 
         monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.token")
-        monkeypatch.setattr(bw, "find_bws", lambda **kw: Path("/fake/bws"))
+        monkeypatch.setattr(bw, "find_bws", lambda **kw: absent("bws"))
         monkeypatch.setattr(
             bw, "fetch_bitwarden_secrets",
             lambda **kw: ({"SHARED_KEY": "from-bitwarden",
                            "BW_ONLY": "bw-val"}, []),
         )
-        monkeypatch.setattr(op, "find_op", lambda *_a, **_kw: Path("/fake/op"))
+        monkeypatch.setattr(op, "find_op", lambda *_a, **_kw: absent("op"))
         monkeypatch.setattr(
             op, "fetch_onepassword_secrets",
             lambda **kw: ({"SHARED_KEY": "from-1password"}, []),

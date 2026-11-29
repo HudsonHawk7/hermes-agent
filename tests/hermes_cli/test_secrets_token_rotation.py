@@ -5,6 +5,7 @@ never touch .env on a rejected token, store + clear caches on success,
 and fail cleanly without a TTY.
 """
 from __future__ import annotations
+from tests.absent_path import absent
 
 import argparse
 from pathlib import Path
@@ -46,7 +47,7 @@ def bw_env(monkeypatch, tmp_path):
     monkeypatch.setattr(bw_cli, "get_env_path", lambda: tmp_path / ".env")
     monkeypatch.setattr(
         bw_cli.bw, "find_bws",
-        lambda install_if_missing=True: Path("/fake/bws"),
+        lambda install_if_missing=True: absent("bws"),
     )
     return saved
 
@@ -90,7 +91,7 @@ def op_env(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(op_cli, "get_env_path", lambda: tmp_path / ".env")
     monkeypatch.setattr(
-        op_cli.op_src, "find_op", lambda binary_path="": Path("/fake/op")
+        op_cli.op_src, "find_op", lambda binary_path="": absent("op")
     )
     return saved
 

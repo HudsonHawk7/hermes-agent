@@ -6,6 +6,7 @@ don't see an unexplained "credentials ✓" line when their .env is empty.
 """
 
 from __future__ import annotations
+from tests.absent_path import absent
 
 import os
 import sys
@@ -93,7 +94,7 @@ def test_apply_external_secret_sources_records_bitwarden_origin(tmp_path, monkey
     # Stub the fetch layer under the SecretSource adapter.
     import agent.secret_sources.bitwarden as bw_module
 
-    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: absent("bws"))
     monkeypatch.setattr(
         bw_module,
         "fetch_bitwarden_secrets",
@@ -135,7 +136,7 @@ def test_cold_profile_bitwarden_uses_profile_bootstrap_without_global_env(
     from agent.secret_sources import registry as reg_module
 
     captured = {}
-    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: absent("bws"))
 
     def _fake_fetch(**kwargs):
         captured.update(kwargs)
@@ -207,7 +208,7 @@ def test_multiplex_dotenv_load_hydrates_sources_without_global_env(
         "    access_token_env: BWS_ACCESS_TOKEN\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: absent("bws"))
     monkeypatch.setattr(
         bw_module,
         "fetch_bitwarden_secrets",
@@ -451,7 +452,7 @@ def test_apply_external_secret_sources_dedupes_within_process(tmp_path, monkeypa
         return {"ANTHROPIC_API_KEY": "sk-ant-test"}, []
 
     import agent.secret_sources.bitwarden as bw_module
-    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: absent("bws"))
     monkeypatch.setattr(bw_module, "fetch_bitwarden_secrets", _fake_fetch)
 
     from agent.secret_sources import registry as reg_module
@@ -499,7 +500,7 @@ def test_apply_external_secret_sources_status_line_suppresses_secret_names(
 
     import agent.secret_sources.bitwarden as bw_module
 
-    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: absent("bws"))
     monkeypatch.setattr(
         bw_module,
         "fetch_bitwarden_secrets",
@@ -611,7 +612,7 @@ def test_apply_external_secret_sources_records_onepassword_origin(tmp_path, monk
 
     import agent.secret_sources.onepassword as op_module
 
-    monkeypatch.setattr(op_module, "find_op", lambda *_a, **_kw: Path("/fake/op"))
+    monkeypatch.setattr(op_module, "find_op", lambda *_a, **_kw: absent("op"))
     monkeypatch.setattr(
         op_module,
         "fetch_onepassword_secrets",
@@ -673,7 +674,7 @@ def test_apply_external_secret_sources_bad_ttl_does_not_crash(tmp_path, monkeypa
         return {}, []
 
     import agent.secret_sources.onepassword as op_module
-    monkeypatch.setattr(op_module, "find_op", lambda *_a, **_kw: Path("/fake/op"))
+    monkeypatch.setattr(op_module, "find_op", lambda *_a, **_kw: absent("op"))
     monkeypatch.setattr(op_module, "fetch_onepassword_secrets", _fake_fetch)
 
     from agent.secret_sources import registry as reg_module

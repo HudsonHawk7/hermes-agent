@@ -6,6 +6,7 @@ marker gate are proven by execution rather than by string shape.
 """
 
 from __future__ import annotations
+from tests.absent_path import absent
 
 import json
 import os
@@ -193,8 +194,9 @@ class socket_port:
 
 
 def test_control_dir_stays_under_the_root_when_sun_path_fits():
-    # Pure path arithmetic: nothing is created, so a short literal root is safe here.
-    assert default_control_dir(Path("/srv/h")) == Path("/srv/h/gateway-ssh")
+    # Pure path arithmetic. The root is under the temp dir so it is not a drive-root path.
+    root = absent("h")
+    assert default_control_dir(root) == root / "gateway-ssh"
 
 
 def test_control_dir_falls_back_to_the_short_dir_for_a_deep_root(tmp_path):

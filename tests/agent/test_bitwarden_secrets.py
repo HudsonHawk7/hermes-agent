@@ -5,6 +5,7 @@ are exercised by tests/pm/test_security_consumers.py.
 """
 
 from __future__ import annotations
+from tests.absent_path import absent
 
 import json
 import os
@@ -155,7 +156,7 @@ def test_env_loader_calls_bsm_when_enabled(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
         "agent.secret_sources.bitwarden.find_bws",
-        lambda **_kw: Path("/fake/bws"),
+        lambda **_kw: absent("bws"),
     )
     monkeypatch.setattr(
         "agent.secret_sources.bitwarden.fetch_bitwarden_secrets",

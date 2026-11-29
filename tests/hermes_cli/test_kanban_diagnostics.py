@@ -350,7 +350,7 @@ def test_at_cap_queue_still_surfaces_a_stale_owner_as_error():
     assert owner_diags[0].severity in ("error", "critical")
 
 
-def test_lane_cap_falls_back_to_the_root_config(kanban_home, monkeypatch):
+def test_lane_cap_falls_back_to_the_root_config(kanban_home, monkeypatch, tmp_path):
     """The cap is host-level: it lives in the root (pre-profile) config.yaml. A
     CLI running under a named profile sees no ``kanban`` block in its own config,
     so the reader returns None — the lane block must still carry the real cap,
@@ -364,7 +364,7 @@ def test_lane_cap_falls_back_to_the_root_config(kanban_home, monkeypatch):
         config_effective, "load_user_config_effective",
         lambda *a, **kw: {"kanban": {"max_in_progress_per_profile": 1}},
     )
-    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: Path("/nope"))
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path / "nope")
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="solo", assignee="hera")
         assert kb.task_graph_contexts(conn, [tid])[tid]["lane"]["cap"] == 1
