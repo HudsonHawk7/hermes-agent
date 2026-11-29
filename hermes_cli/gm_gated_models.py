@@ -77,6 +77,11 @@ class GateListUnreadable(Exception):
 
 _inside_config_load = 0
 _unreadable_logged = False
+#: The root gate list last read, keyed by the root file's signature. Every config read applies this
+#: gate (``config_effective._yes_restores``), so an uncached read opened and parsed the root
+#: config.yaml on each one -- tens of opens a second from the gateway's change watcher, which is
+#: what made an atomic rename onto that file fail with WinError 5 while a publish was running.
+_ROOT_GATE_CACHE: tuple[tuple[str, tuple[int, int, int, int]], dict] | None = None
 
 
 def _config_names_gate(config: Any) -> bool:
@@ -95,25 +100,29 @@ def _home_is_profile() -> bool:
 
 
 def _install_root_gate_config() -> dict:
-    """The root Hermes home ``config.yaml``. A missing file is an empty dict.
+    """The root Hermes home ``config.yaml``, re-read only when the file changes.
 
-    A present file that cannot be read or parsed raises ``GateListUnreadable``
-    after logging. Does not call ``load_config``: that re-enters this gate, and
-    a worker snapshot ignores the path. Uses ``get_default_hermes_root``.
+    A missing file is an empty dict. A present file that cannot be read or parsed raises
+    ``GateListUnreadable`` after logging. Does not call ``load_config``: that re-enters
+    this gate, and a worker snapshot ignores the path. Uses ``get_default_hermes_root``.
+    The returned dict is the cached parse: callers read it, never mutate it.
     """
+    global _ROOT_GATE_CACHE
     from hermes_constants import get_default_hermes_root
+    from utils import fast_safe_load, file_signature
 
     path = Path(get_default_hermes_root()) / "config.yaml"
     try:
-        exists = path.is_file()
+        signature = (str(path), file_signature(path.stat())) if path.is_file() else None
     except OSError as exc:
         _warn_unreadable()
         raise GateListUnreadable("could not read root models.gm_gated") from exc
-    if not exists:
+    if signature is None:
         return {}
+    cached = _ROOT_GATE_CACHE
+    if cached is not None and cached[0] == signature:
+        return cached[1]
     try:
-        from utils import fast_safe_load
-
         with open(path, encoding="utf-8-sig") as handle:
             loaded = fast_safe_load(handle)
     except Exception as exc:
@@ -124,6 +133,7 @@ def _install_root_gate_config() -> dict:
     if not isinstance(loaded, dict):
         _warn_unreadable()
         raise GateListUnreadable("could not read root models.gm_gated")
+    _ROOT_GATE_CACHE = (signature, loaded)
     return loaded
 
 
