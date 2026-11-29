@@ -189,6 +189,43 @@ def cmd_check(root: Path) -> int:
     return 0
 
 
+def _row_sha(row: dict[str, object]) -> str:
+    return str(row["line"]).split("|")[1].strip()
+
+
+def cmd_check_pr(root: Path) -> int:
+    """Pass when the table is a lagging subset of the fragments.
+
+    A pull request adds a fragment and leaves the generated table alone.
+    Extra fragments are expected. A table SHA missing from every fragment,
+    or a table whose rows are out of rebuild order, fails.
+    """
+    rows = load_rows(root)
+    text = read_carry(root).replace("\r\n", "\n")
+    if BEGIN not in text or END not in text:
+        print("CARRY.md has no ledger markers", file=sys.stderr)
+        return 1
+    found: list[str] = []
+    for line in between(text).splitlines():
+        match = ROW_RE.match(line.strip())
+        if match:
+            found.append(match.group(1))
+    present = set(found)
+    expected = [
+        _row_sha(row)
+        for row in sorted(rows, key=sort_key)
+        if _row_sha(row) in present
+    ]
+    if found != expected:
+        print(
+            "CARRY.md table is not a lagging subset of carry.d",
+            file=sys.stderr,
+        )
+        return 1
+    print("ledger table may lag new fragments")
+    return 0
+
+
 def table_rows(text: str) -> list[str]:
     lines = text.splitlines()
     start = None
@@ -294,10 +331,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=None)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--check-pr", action="store_true")
     parser.add_argument("--migrate", action="store_true")
     parser.add_argument("--reject-hand-edit", metavar="BASE")
     args = parser.parse_args(argv)
-    modes = [args.write, args.check, args.migrate, bool(args.reject_hand_edit)]
+    modes = [
+        args.write,
+        args.check,
+        args.check_pr,
+        args.migrate,
+        bool(args.reject_hand_edit),
+    ]
     if sum(bool(mode) for mode in modes) > 1:
         parser.error("pick one mode")
     root = repo_root(args.root)
@@ -307,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_migrate(root)
     if args.reject_hand_edit:
         return cmd_reject(root, args.reject_hand_edit)
+    if args.check_pr:
+        return cmd_check_pr(root)
     return cmd_check(root)
 
 

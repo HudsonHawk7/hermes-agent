@@ -7,6 +7,7 @@ those files back into the readable table.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -197,7 +198,8 @@ def test_migrate_splits_the_table_once(tmp_path: Path) -> None:
 
 
 def test_checked_in_ledger_matches_fragments() -> None:
-    checked = _script("--check", "--root", str(ROOT))
+    """The checked-in table may lag new fragments. It must not invent rows."""
+    checked = _script("--check-pr", "--root", str(ROOT))
     assert checked.returncode == 0, checked.stdout + checked.stderr
     ledger = (ROOT / "CARRY.md").read_text(encoding="utf-8")
     assert "force/carry" in ledger
@@ -210,16 +212,172 @@ def test_checked_in_ledger_matches_fragments() -> None:
         and not line.startswith("| Commit")
         and "---" not in line
     ]
-    shas: list[str] = []
+    fragment_shas: set[str] = set()
     for path in sorted((ROOT / "carry.d").glob("*.md")):
         if path.name.lower() == "readme.md":
             continue
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.startswith("| ") or "---" in line:
                 continue
-            sha = line.split("|")[1].strip()
-            shas.append(sha)
-            assert sha in inside
-    assert shas
-    assert len(rows) == len(shas)
+            fragment_shas.add(line.split("|")[1].strip())
+    assert fragment_shas
+    for row in rows:
+        assert row.split("|")[1].strip() in fragment_shas
     assert rows[0].startswith("| 8027813a14c |")
+
+
+def _pr_job_commands(root: Path) -> list[list[str]]:
+    """Script lines the Carry ledger pull-request job actually runs."""
+    workflow = root / ".github" / "workflows" / "carry-ledger.yml"
+    text = workflow.read_text(encoding="utf-8")
+    check_job = text.split("  check:", 1)[1].split("  rebuild:", 1)[0]
+    assert "--reject-hand-edit" in check_job
+    folded = check_job.replace("\\\n", " ")
+    commands: list[list[str]] = []
+    for line in folded.splitlines():
+        if "rebuild_carry_ledger.py" not in line:
+            continue
+        body = line.split("rebuild_carry_ledger.py", 1)[1]
+        quoted = '"origin/${{ github.base_ref }}"'
+        body = body.replace(quoted, "main")
+        body = body.replace("origin/${{ github.base_ref }}", "main")
+        args = body.split()
+        strict = " ".join(args).replace("--check-pr", "")
+        assert "--check" not in strict, args
+        assert "--write" not in args
+        commands.append(
+            [sys.executable, "scripts/rebuild_carry_ledger.py", *args]
+        )
+    assert commands, "pull-request job does not run the ledger script"
+    return commands
+
+
+def _assert_push_job_checks_after_write(root: Path) -> None:
+    workflow = root / ".github" / "workflows" / "carry-ledger.yml"
+    text = workflow.read_text(encoding="utf-8")
+    rebuild = text.split("  rebuild:", 1)[1]
+    write_at = rebuild.find("--write")
+    assert write_at != -1
+    strict_at = -1
+    for line in rebuild.splitlines():
+        if "rebuild_carry_ledger.py" not in line or "--check" not in line:
+            continue
+        if "--check-pr" in line:
+            continue
+        strict_at = rebuild.find(line.strip())
+        break
+    assert strict_at > write_at, "push job must --check after --write"
+
+
+def test_fragment_only_branch_passes_the_pr_job(tmp_path: Path) -> None:
+    """A new fragment with the table left untouched passes the PR job.
+
+    The job is this file's pytest plus the script lines in the pull-request
+    job. A hand-edited table still fails that job. Strict --check may fail
+    on the lag; the job must not require a rebuilt table.
+    """
+    if os.environ.get("CARRY_LEDGER_NESTED") == "1":
+        return
+    root = tmp_path / "pr-job"
+    _init(root)
+    (root / "CARRY.md").write_text(
+        (ROOT / "CARRY.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    folder = root / "carry.d"
+    folder.mkdir()
+    for path in (ROOT / "carry.d").glob("*.md"):
+        (folder / path.name).write_text(
+            path.read_text(encoding="utf-8"),
+            encoding="utf-8",
+            newline="\n",
+        )
+    scripts = root / "scripts"
+    scripts.mkdir()
+    (scripts / "rebuild_carry_ledger.py").write_text(
+        SCRIPT.read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    tests = root / "tests" / "hermes_cli"
+    tests.mkdir(parents=True)
+    (tests / "test_carry_ledger.py").write_text(
+        Path(__file__).read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    workflow = root / ".github" / "workflows"
+    workflow.mkdir(parents=True)
+    source = ROOT / ".github" / "workflows" / "carry-ledger.yml"
+    (workflow / "carry-ledger.yml").write_text(
+        source.read_text(encoding="utf-8"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    _run(root, "git", "add", "CARRY.md", "carry.d", "scripts", "tests", ".github")
+    _run(root, "git", "commit", "-m", "base ledger")
+    base_table = (root / "CARRY.md").read_bytes()
+
+    _run(root, "git", "checkout", "-b", "fragment-only")
+    (folder / "t_new.md").write_text(
+        "| ddddddddddd | a new fragment | card t_new |\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    _run(root, "git", "add", "carry.d/t_new.md")
+    _run(root, "git", "commit", "-m", "add fragment only")
+    assert (root / "CARRY.md").read_bytes() == base_table
+
+    env = os.environ.copy()
+    env["CARRY_LEDGER_NESTED"] = "1"
+    nested = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/hermes_cli/test_carry_ledger.py",
+            "-q",
+            "--noconftest",
+            "-k",
+            "not fragment_only_branch_passes_the_pr_job",
+        ],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert nested.returncode == 0, nested.stdout + nested.stderr
+    _assert_push_job_checks_after_write(root)
+
+    for command in _pr_job_commands(root):
+        ran = subprocess.run(
+            command,
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert ran.returncode == 0, ran.stdout + ran.stderr
+
+    strict = _script("--check", "--root", str(root))
+    assert strict.returncode == 1
+
+    text = (root / "CARRY.md").read_text(encoding="utf-8")
+    text = text.replace("| 8027813a14c |", "| ccccccccccc |", 1)
+    (root / "CARRY.md").write_text(text, encoding="utf-8", newline="\n")
+    _run(root, "git", "add", "CARRY.md")
+    _run(root, "git", "commit", "-m", "hand edit the table")
+    failed = False
+    for command in _pr_job_commands(root):
+        ran = subprocess.run(
+            command,
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if ran.returncode != 0:
+            failed = True
+    assert failed

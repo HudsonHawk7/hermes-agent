@@ -43,6 +43,9 @@ jobs:
           /tmp/ledger-venv/bin/python -m pytest \
             tests/hermes_cli/test_carry_ledger.py -q --noconftest
 
+      - name: Ledger may lag new fragments
+        run: python3 scripts/rebuild_carry_ledger.py --check-pr
+
       - name: Refuse a hand-edited ledger table
         run: |
           python3 scripts/rebuild_carry_ledger.py \
@@ -64,6 +67,9 @@ jobs:
       - name: Rebuild the ledger
         run: python3 scripts/rebuild_carry_ledger.py --write
 
+      - name: Rebuilt table matches fragments
+        run: python3 scripts/rebuild_carry_ledger.py --check
+
       - name: Commit the rebuilt ledger
         run: |
           git config user.name "github-actions[bot]"
@@ -77,6 +83,7 @@ jobs:
           if ! git push origin HEAD:force/carry; then
             git pull --ff-only origin force/carry
             python3 scripts/rebuild_carry_ledger.py --write
+            python3 scripts/rebuild_carry_ledger.py --check
             if git diff --quiet -- CARRY.md; then
               exit 0
             fi

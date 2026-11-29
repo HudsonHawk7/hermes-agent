@@ -123,7 +123,7 @@ The table above is generated from `carry.d/`. Add one new file per PR. Do not ed
 
 - Name it `carry.d/t_<card>.md`. If that name is taken, use `carry.d/t_<card>-<11-char-sha>.md`. A branch name is fine: replace each `/` with `__`.
 - One row per line, same three columns. Leave the `order` comment out. Those comments only keep the migrated rows in their old order. CI sorts a new fragment after them.
-- `scripts/rebuild_carry_ledger.py --check` fails if the table was hand-edited. Do not commit a `--write`. CI commits the rebuild on `force/carry` after the fragment merges.
+- A pull request adds the fragment and leaves the table as it is. That job fails if the generated table is edited. Do not commit a `--write`. After the fragment merges, CI runs `--write` on `force/carry`, then `--check`.
 
 ## Automation
 
