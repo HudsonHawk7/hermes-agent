@@ -12,9 +12,10 @@ import json
 import logging
 import os
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
 
+from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
@@ -230,7 +231,7 @@ def _require_task_id(args: dict) -> str:
 
 def _own_task_env(task_id: str, var: str) -> Optional[str]:
     """``$var`` only when this worker is scoped to ``task_id``; else None."""
-    return os.environ.get(var) if os.environ.get("HERMES_KANBAN_TASK") == task_id else None
+    return os.environ.get(var) if task_id and owned_kanban_task() == task_id else None
 
 def _worker_run_id(task_id: str) -> Optional[int]:
     """This worker's dispatcher run id when it is scoped to task_id."""
@@ -247,6 +248,17 @@ def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Op
     return {**(metadata or {}), "worker_session_id": session_id} if session_id else metadata
 
 
+def _reject_inherited_task_mutation(tid: str, env_tid: Optional[str] = None) -> None:
+    """Refuse a mutation of the card whose ``HERMES_KANBAN_TASK`` this execution inherited
+    without owning it; naming it explicitly must not stand in for the dispatcher's grant."""
+    env_tid = env_tid if env_tid is not None else (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if env_tid and tid == env_tid and not owned_kanban_task():
+        raise _Reject(
+            f"refusing to mutate task {tid}: this run inherited it from the Kanban worker that "
+            "fired it and does not own it. Report findings in this run's output or file a new "
+            "card with kanban_create; only the card's own worker may change it.")
+
+
 def _enforce_worker_task_ownership(tid: str) -> None:
     """A dispatcher-spawned worker may only mutate its own HERMES_KANBAN_TASK; a
     prompt-injected ``task_id`` must not corrupt sibling/cross-tenant runs.
@@ -256,7 +268,12 @@ def _enforce_worker_task_ownership(tid: str) -> None:
     a buggy or prompt-injected worker that passed an explicit ``task_id`` for some other task could corrupt
     sibling or cross-tenant runs (see #19534).
     """
-    env_tid = os.environ.get("HERMES_KANBAN_TASK")
+    env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if env_tid and not owned_kanban_task():
+        # Inherited, not owned (cron run fired from the worker): the worker's card is
+        # read-only here, while other cards keep the orchestrator path.
+        _reject_inherited_task_mutation(tid, env_tid)
+        return
     if env_tid and tid != env_tid:
         raise _Reject(
             f"worker is scoped to task {env_tid}; refusing to mutate {tid}. Use kanban_comment "
@@ -284,7 +301,7 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     _enforce_worker_task_ownership(tid)
     if (
         tool_name in _RUN_LIFECYCLE_TOOLS
-        and os.environ.get("HERMES_KANBAN_TASK")
+        and owned_kanban_task()
         and _worker_run_id(tid) is None
     ):
         raise _Reject(
@@ -353,12 +370,10 @@ def _redact_opt(value: Any) -> Any:
     return _redact(value) if value else value
 
 
-def _redact_metadata(metadata: dict) -> Optional[dict]:
-    """Redact via a JSON round-trip; None if the result can't be re-parsed."""
-    try:
-        return json.loads(redact_sensitive_text(json.dumps(metadata), force=True))
-    except json.JSONDecodeError:
-        return None
+def _redact_metadata(metadata: dict) -> dict:
+    """Redact leaf-by-leaf: a whole-JSON pass can eat a string's closing quote and fail to re-parse."""
+    from agent.redact_structured import redact_structured
+    return redact_structured(metadata)
 
 
 def _coerce_str_list(value: Any, name: str, what: str, *, strip: bool = False):
@@ -572,6 +587,10 @@ def heartbeat_current_worker_from_env() -> bool:
         # An in-process delegate child's activity is not the worker's liveness; checked before
         # stamping the window so a chatty child cannot starve the worker's own heartbeat.
         return False
+    if not _is_dispatcher_owned_worker() and not _delegation_ctx(
+            "is_delegated_child_process_context", False):
+        # A cron run fired in-process from the worker is not the worker's liveness either.
+        return False
     _auto_heartbeat_last_attempt = now
     try:
         from hermes_cli import kanban_db_dispatch as kbd
@@ -657,6 +676,62 @@ def inject_new_comments_from_env(agent: Any) -> bool:
         return False
 
 
+def inject_stall_unstick_from_env(agent) -> bool:
+    """If the stall rule queued a critical-thinking-unstick pointer, steer it now.
+
+    Named card event already recorded the skill at warn time; this is the
+    mid-run / next-turn delivery so the worker actually loads the skill. Marks
+    ``stall_unstick_delivered`` after a successful steer so it fires once.
+    """
+    tid = os.environ.get("HERMES_KANBAN_TASK") if _is_dispatcher_owned_worker() else None
+    if not tid or agent is None or not hasattr(agent, "steer"):
+        return False
+    run_id_raw = os.environ.get("HERMES_KANBAN_RUN_ID")
+    try:
+        run_id = int(run_id_raw) if run_id_raw not in (None, "") else None
+    except (TypeError, ValueError):
+        run_id = None
+    try:
+        with _board(None, quiet_close=True) as (kb, conn):
+            from hermes_cli.kanban_db_dispatch import (
+                STALL_UNSTICK_POINTER_TEXT,
+                STALL_UNSTICK_SKILL_NAME,
+                mark_stall_unstick_delivered,
+                pending_stall_unstick_pointer,
+            )
+            pending = pending_stall_unstick_pointer(conn, tid, run_id=run_id)
+            if pending is None and run_id is not None:
+                # Fall back to task-scoped undelivered pointer (respawn after kill).
+                pending = pending_stall_unstick_pointer(conn, tid, run_id=None)
+            if not pending:
+                return False
+            message = (pending.get("message") or STALL_UNSTICK_POINTER_TEXT).strip()
+            skill = (pending.get("skill") or STALL_UNSTICK_SKILL_NAME).strip()
+            note = (
+                f"[Kanban stall unstick — skill `{skill}`]\n"
+                f"{message}"
+            )
+            ok = bool(agent.steer(note))
+            if not ok:
+                return False
+            deliver_run = run_id if run_id is not None else pending.get("_run_id")
+            try:
+                deliver_run = int(deliver_run) if deliver_run is not None else None
+            except (TypeError, ValueError):
+                deliver_run = None
+            with kb.write_txn(conn):
+                mark_stall_unstick_delivered(
+                    conn, tid,
+                    run_id=deliver_run,
+                    pointer_event_id=pending.get("_event_id"),
+                    via="inject",
+                )
+            return True
+    except Exception:
+        logger.debug("stall-unstick-inject: failed", exc_info=True)
+        return False
+
+
 # --- Handlers ---
 
 @_kanban_handler("kanban_show")
@@ -730,8 +805,7 @@ def _handle_complete(args: dict, **kw) -> str:
     result = _redact_opt(args.get("result"))
     metadata = args.get("metadata")
     if isinstance(metadata, dict):
-        # Keep the unredacted dict if the redacted JSON cannot be re-parsed.
-        metadata = _redact_metadata(metadata) or metadata
+        metadata = _redact_metadata(metadata)
     created_cards = _coerce_str_list(
         args.get("created_cards"), "created_cards", "task ids", strip=True)
     artifacts = _coerce_str_list(args.get("artifacts"), "artifacts", "file paths", strip=True)
@@ -904,7 +978,6 @@ def _handle_request_review(args: dict, **kw) -> str:
     _require_dict_metadata(metadata)
     if metadata is not None:
         metadata = _redact_metadata(metadata)
-        _check(metadata is not None, "metadata could not be safely serialized")
     artifacts = _coerce_str_list(args.get("artifacts"), "artifacts", "file paths", strip=True)
     if artifacts:
         metadata = _merge_artifacts(metadata, artifacts)
@@ -981,6 +1054,7 @@ def _handle_comment(args: dict, **kw) -> str:
             "task_id is required: comments are per-task and this session has no "
             "dispatcher-assigned task to default to. Discover task ids with "
             "kanban_list, or pass the task id you mean.")
+    _reject_inherited_task_mutation(str(tid))
     body = _redact(_require_text(args, "body"))
     # Author comes from the worker's runtime identity (``_persisted_identity``), never
     # caller args: comments are injected into future workers' system prompts, so an
@@ -1100,18 +1174,17 @@ def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """Return a session id only when it is present in this profile's state.db."""
     if not session_id:
         return None
-    try:
-        from hermes_state import SessionDB
-        from hermes_constants import get_hermes_home
+    with ExitStack() as handles:
+        try:
+            from hermes_constants import get_hermes_home
+            from persistence_assembly import open_persistence_reader
 
-        state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except Exception:  # state.db may not exist for a CLI/dashboard invocation
-        logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
-        return None
-    try:
-        return session_id if state.get_session(session_id) else None
-    finally:
-        state.close()
+            state = handles.enter_context(open_persistence_reader(get_hermes_home()))
+            state.ready()
+        except Exception:  # state.db may not exist for a CLI/dashboard invocation
+            logger.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
+            return None
+        return session_id if state.sessions.get(session_id) else None
 
 
 @_kanban_handler("kanban_create")
@@ -1154,7 +1227,8 @@ def _handle_create(args: dict, **kw) -> str:
             if self_task is not None and self_task.project_id:
                 project_id, project_source_task_id = self_task.project_id, self_task.id
         new_tid = kb.create_task(
-            conn, title=str(title).strip(), body=args.get("body"), assignee=str(assignee),
+            conn, title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),
+            assignee=str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
             workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
@@ -1183,22 +1257,22 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
     the dead key silently drops every later completion notification (#110068). Maps the key
     to its continuation tip via the session store's lineage walk. Best-effort, fail-open:
     any error (or an unresolvable key) returns *session_key* unchanged."""
-    db_path = None
+    home = None
     if profile and profile != "default":
         try:
             from pathlib import Path
             from hermes_cli.profiles import get_profile_dir, profile_exists
             if profile_exists(profile):
-                db_path = Path(get_profile_dir(profile)) / "state.db"
+                home = Path(get_profile_dir(profile))
         except Exception:
-            db_path = None
+            home = None
     try:
-        from hermes_state_registry import acquire, release_or_close
-        db = acquire(db_path)
+        from persistence_assembly import open_persistence, profile_scope
+        persistence = open_persistence(profile_scope(home=home))
         try:
-            return db.resolve_resume_session_id(session_key) or session_key
+            return persistence.lineage.resolve_resume_target(session_key) or session_key
         finally:
-            release_or_close(db)
+            persistence.close()
     except Exception:
         return session_key
 
@@ -1335,4 +1409,7 @@ _TOOLS = (
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
-                      check_fn=_gate)
+                      check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
+                      # _kanban_handler rejects unknown keys before anything else and each handler
+                      # words its own missing-field errors, so required arguments stay with it.
+                      self_checked_args=_sch["parameters"].get("required", ()))

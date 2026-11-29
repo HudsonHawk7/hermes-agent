@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -155,6 +156,25 @@ _SEND_COLUMNS = (
 
 logger = logging.getLogger(__name__)
 
+# Every store in this process that ever deferred a write, the per-profile runtimes' stores and the
+# ones no runtime owns alike (the root profile's host-level active-profiles accumulator, the Desktop
+# store). ``os._exit`` skips each store's atexit drain, so a hard exit drains this set instead.
+_DEFERRING_STORES: list[SharedMetricsStore] = []
+_DEFERRING_STORES_LOCK = threading.Lock()
+
+
+def drain_deferring_stores(deadline: float) -> None:
+    """Write every store's deferred rows before an ``os._exit``, waiting on a busy store no later
+    than ``deadline`` (``time.monotonic``). Each deferred write runs against the store that deferred
+    it, so one profile's rows never land in another's database."""
+    with _DEFERRING_STORES_LOCK:
+        stores = list(_DEFERRING_STORES)
+    for store in stores:
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return
+        store.drain_deferred(busy_timeout_ms=remaining_ms)
+
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
@@ -276,10 +296,10 @@ class SharedMetricsStore:
 
     def update_rollup_state(
         self, state_key: str,
-        update: Callable[[dict[str, Any] | None], tuple[dict[str, Any], list[tuple[str, dict, dict, str]]]],
+        update: Callable[[dict[str, Any] | None], tuple[dict[str, Any], list[tuple[str, dict, dict, str] | tuple[str, dict, dict, str, int]]]],
     ) -> None:
         """Read-modify-write one JSON rollup state and record the ``(metric, dimensions, resource,
-        period_start)`` rows ``update`` closes, in one write transaction: every process of the profile
+        period_start[, amount])`` rows (an amount only for ``SUM_METRICS``) ``update`` closes, in one write transaction: every process of the profile
         serializes here, so a closed period is emitted exactly once. Rows the contract rejects are
         dropped (never retried) so one bad row cannot wedge the rollup. A busy store defers the update
         to the next write (it then runs with that write's clock)."""
@@ -287,7 +307,7 @@ class SharedMetricsStore:
 
     def _update_rollup_state(
         self, connection: sqlite3.Connection, state_key: str,
-        update: Callable[[dict[str, Any] | None], tuple[dict[str, Any], list[tuple[str, dict, dict, str]]]],
+        update: Callable[[dict[str, Any] | None], tuple[dict[str, Any], list[tuple[str, dict, dict, str] | tuple[str, dict, dict, str, int]]]],
     ) -> None:
         row = connection.execute(
             "SELECT value FROM telemetry_state WHERE key = ?", (state_key,)
@@ -300,11 +320,12 @@ class SharedMetricsStore:
         valid = [
             r for r in rows
             if counter_dimensions_are_valid(r[0], r[1]) and client_resource_is_valid(r[2])
+            and (len(r) == 4 or r[4] == 1 or (r[0] in SUM_METRICS and type(r[4]) is int and r[4] > 1))
         ]
         if valid:
             self._install_id(connection)
-        for metric_name, dimensions, resource, period_start in valid:
-            self._record_counter_in_transaction(connection, metric_name, dimensions, resource, period_start)
+        for metric_name, dimensions, resource, period_start, *amount in valid:
+            self._record_counter_in_transaction(connection, metric_name, dimensions, resource, period_start, *amount)
         connection.execute(
             "INSERT INTO telemetry_state(key, value) VALUES (?, ?)"
             " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -429,6 +450,8 @@ class SharedMetricsStore:
                 register, self._drain_at_exit = not self._drain_at_exit, True
             if register:
                 atexit.register(self.drain_deferred)
+                with _DEFERRING_STORES_LOCK:
+                    _DEFERRING_STORES.append(self)
             if not busy:
                 raise
 
@@ -442,7 +465,11 @@ class SharedMetricsStore:
             with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
                 for item in pending:
                     item(connection)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, sqlite3.OperationalError) and ("locked" in str(exc) or "busy" in str(exc)):
+                with self._deferred_lock:  # still contended: keep them for the next write or exit drain
+                    self._deferred = [*pending, *self._deferred][-_DEFERRED_WRITES_MAX:]
+                return
             logger.warning("Unable to write %d deferred shared-metrics updates", len(pending), exc_info=True)
 
     def create_and_export_package_if_due(self) -> list[Path]:
@@ -654,10 +681,16 @@ class SharedMetricsStore:
 
     @classmethod
     def _package_metrics(cls, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
-        """Package rows, merging rows a re-bucket folded onto the same dimensions into one metric."""
+        """Package rows, merging rows a re-bucket folded onto the same dimensions into one metric.
+
+        A row whose field set the contract does not know is left out and logged once by metric
+        name. The caller settles every selected row, so that row is not exported and is not
+        retried. One stale shape must not abort the rest of the period.
+        """
         merged: dict[tuple[str, str], dict[str, Any]] = {}
+        quarantined: set[str] = set()
         for row in rows:
-            metric = cls._package_metric(row)
+            metric = cls._package_metric(row, quarantined)
             if metric is None:
                 continue
             key = (metric["name"], _compact_json(metric["dimensions"]))
@@ -668,15 +701,27 @@ class SharedMetricsStore:
         return list(merged.values())
 
     @staticmethod
-    def _package_metric(row: sqlite3.Row) -> dict[str, Any] | None:
+    def _package_metric(row: sqlite3.Row, quarantined: set[str] | None = None) -> dict[str, Any] | None:
         metric_name = str(row["metric_name"])
-        dimensions = json.loads(row["dimensions_json"])
-        # An unknown field set is tamper evidence and fails closed (must-not-be-exported). A known
+        try:
+            dimensions = json.loads(row["dimensions_json"])
+        except (TypeError, ValueError):
+            # The decode error can quote the payload. Do not log it.
+            dimensions = None
+        # An unknown field set is tamper or a field an earlier build recorded. Fail closed on
+        # that row (never export it, never log its values) but do not abort the period. A known
         # shape whose values fell out of the contract was recorded by an earlier build or catalog
         # (#133017): re-bucket it inside the closed enum, or leave the row out when its field has no
-        # bucket, rather than abort the whole period's package. Either way no stale value leaves.
+        # bucket. Either way no stale value leaves.
         if not isinstance(dimensions, dict) or not counter_dimensions_shape_is_known(metric_name, dimensions):
-            raise ValueError(f"Unsupported dimensions for shared metric: {metric_name}")
+            if quarantined is None or metric_name not in quarantined:
+                if quarantined is not None:
+                    quarantined.add(metric_name)
+                logger.warning(
+                    "Shared-metric %s row has an unknown dimension shape; quarantined and not exported",
+                    metric_name,
+                )
+            return None
         if not counter_dimensions_are_valid(metric_name, dimensions):
             conformed = conform_counter_dimensions(metric_name, dimensions)
             if conformed is None:

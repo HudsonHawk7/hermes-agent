@@ -5,14 +5,18 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   type ActionResponse,
+  type CarryMergePlan,
   type CuratorStatusResponse,
   type DebugShareResponse,
   getActionStatus,
+  getCarryMergePlan,
   getCuratorStatus,
   getMemoryStatus,
   type MemoryStatusResponse,
   resetMemory,
+  resolveOwnerNow,
   runBackup,
+  runCarryMerge,
   runCurator,
   runDebugShare,
   runDoctor,
@@ -26,6 +30,8 @@ import { upsertDesktopActionTask } from '@/store/activity'
 import { confirm } from '@/store/confirm'
 import { notify, notifyError } from '@/store/notifications'
 import type { ActionStatusResponse } from '@/types/hermes'
+
+import { MemoryLayersSummary } from '../settings/memory/memory-layers'
 
 const ACTION_POLL_MS = 1200
 const ACTION_POLL_LIMIT = 240 // ~5 minutes of polling before giving up.
@@ -88,6 +94,7 @@ export function MaintenancePanel() {
     const { name } = tailTarget
     let cancelled = false
     let polls = 0
+    let reportedPid: null | number = null
     let timer: null | number = null
 
     const poll = async () => {
@@ -101,6 +108,28 @@ export function MaintenancePanel() {
         setActionStatus(status)
         upsertDesktopActionTask(status)
         polls += 1
+
+        if (
+          name === 'carry-merge' &&
+          !status.running &&
+          status.exit_code !== null &&
+          reportedPid !== status.pid
+        ) {
+          reportedPid = status.pid
+
+          if (status.exit_code === 0) {
+            notify({
+              kind: 'success',
+              message: 'Every step exited 0.',
+              title: 'Force carry merge finished'
+            })
+          } else {
+            const tail = status.lines.filter(Boolean).slice(-8).join('\n')
+            const message = tail || `Force carry merge failed (exit ${status.exit_code}).`
+            setError(message)
+            notifyError(new Error(message), 'Force carry merge failed')
+          }
+        }
 
         if (status.running && polls < ACTION_POLL_LIMIT) {
           timer = window.setTimeout(() => void poll(), ACTION_POLL_MS)
@@ -138,13 +167,79 @@ export function MaintenancePanel() {
     [mm]
   )
 
+  const mergeCarry = useCallback(async () => {
+    setError('')
+
+    let planned: CarryMergePlan
+
+    try {
+      planned = await getCarryMergePlan()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      notifyError(err, 'Force carry merge refused')
+
+      return
+    }
+
+    if (planned.checks_out_another_branch || planned.commands.length < 3) {
+      const message = 'Force carry merge plan is not safe to run.'
+
+      setError(message)
+      notifyError(new Error(message), 'Force carry merge refused')
+
+      return
+    }
+
+    const accepted = await confirm({
+      confirmLabel: 'Merge and rebuild',
+      description:
+        'This fetches HudsonHawk7/hermes-agent force/carry into this install and rebuilds. It does not switch branch. A failed step is shown here and in the log.',
+      details: [
+        { label: 'Install', value: planned.repo },
+        { label: 'Fetch', value: planned.commands[0] },
+        { label: 'Merge', value: planned.commands[1] },
+        { label: 'Rebuild', value: `${planned.commands[2]} (cwd ${planned.repo})` }
+      ],
+      title: 'Merge the fork and rebuild?'
+    })
+
+    if (!accepted) {
+      return
+    }
+
+    try {
+      const started = await runCarryMerge()
+
+      setActionStatus(null)
+      setTailTarget({ name: started.name })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      notifyError(err, 'Force carry merge failed')
+    }
+  }, [])
+
   const shareDebug = useCallback(async () => {
+    // The backend refuses an unconfirmed upload; ask before anything leaves the machine.
+    // The consent covers the profile shown when it was asked, not one switched to behind the dialog.
+    const owner = resolveOwnerNow()
+
+    if (
+      !(await confirm({
+        confirmLabel: mm.debugShare,
+        description: mm.debugShareConfirmDesc,
+        destructive: true,
+        title: mm.debugShareConfirm
+      }))
+    ) {
+      return
+    }
+
     setSharing(true)
     setShare(null)
     setError('')
 
     try {
-      setShare(await runDebugShare())
+      setShare(await runDebugShare(owner))
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       notifyError(err, mm.debugShareFailed)
@@ -226,6 +321,13 @@ export function MaintenancePanel() {
           disabled={sharing}
           label={sharing ? mm.debugShareRunning : mm.debugShare}
           onRun={() => void shareDebug()}
+        />
+
+        <OpRow
+          description="Fetches HudsonHawk7/hermes-agent force/carry into this install and rebuilds. Does not switch branch. Asks before it runs, and a failed step stays on screen."
+          disabled={actionStatus?.running === true}
+          label="Merge fork force/carry"
+          onRun={() => void mergeCarry()}
         />
 
         {share && Object.keys(share.urls).length > 0 && (
@@ -321,11 +423,7 @@ export function MaintenancePanel() {
           <PageLoader className="min-h-16" label={mm.memoryData} />
         ) : (
           <div>
-            <div className="py-1 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-              {mm.memoryDataDesc}
-              {' · '}
-              {mm.memoryProvider(memory.active || mm.builtinMemory)}
-            </div>
+            <MemoryLayersSummary status={memory} />
             <MemoryFileRow
               busy={memoryBusy}
               label={mm.memoryFile}

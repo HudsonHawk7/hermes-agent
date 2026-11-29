@@ -166,6 +166,22 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
         image_url, reference_image_urls, task_id)
     if confine_error is not None:
         return confine_error
+    # No video API reads our disk, so local paths become data: URLs (guarded read) for every
+    # backend; only a provider declaring an inline body budget gets its sources downscaled.
+    sources = ([image_url] if image_url else []) + (reference_image_urls or [])
+    provider = _resolve_active_provider()
+    if sources:
+        from tools.image_generation_tool import _fit_inline_budget, _inline_local_sources
+        try:
+            inlined = _inline_local_sources(sources)
+        except ValueError as exc:
+            return tool_error(str(exc))
+        budget = _provider_call(provider, "capabilities", {}).get("max_inline_image_chars")
+        if budget:
+            inlined = _fit_inline_budget(inlined, int(budget))
+        if image_url:
+            image_url, inlined = inlined[0], inlined[1:]
+        reference_image_urls = inlined or None
     # Coerced BEFORE validation (ordering parity: a bad value raises before a missing prompt).
     optional = {
         "duration": _coerce_int(args.get("duration")),
@@ -184,7 +200,6 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
             "video_generate only supports text-to-video, image-to-video, and "
             "reference-to-video; use a provider-specific tool for video edit/extend")
     configured = _read_configured_video_provider()
-    provider = _resolve_active_provider()
     if provider is None:
         return _missing_provider_error(configured)
 
@@ -194,6 +209,7 @@ def _handle_video_generate(args: dict[str, Any], **_kw: Any) -> str:
         "model": model, "image_url": image_url, "reference_image_urls": reference_image_urls, **optional}
     # Drop None entries so providers see clean defaults.
     kwargs = {k: v for k, v in kwargs.items() if v is not None}
+    kwargs.update(_declared_extra_args(provider, args))
     pname = getattr(provider, "name", "?")
 
     def _err(error: str, error_type: str) -> str:
@@ -244,8 +260,7 @@ _CAPABILITY_PARAMS = (
 )
 
 _GENERIC_DESCRIPTION = (
-    "Generate a video from a text prompt (text-to-video), animate a "
-    "still image (image-to-video), or guide generation with reference images. "
+    "Generate video from text, a still image or reference images (configured model). "
     "Pass `image_url` to animate an image or `reference_image_urls` for "
     "reference-to-video. Video edit/extend workflows are not part of this "
     "unified surface; use a dedicated provider-specific tool when one is "
@@ -253,17 +268,61 @@ _GENERIC_DESCRIPTION = (
     "`hermes tools` → Video Generation; the agent does not pick them. "
     "Long-running generations may take 30 seconds to several minutes — "
     "the call blocks until the video is ready. Returns the result in the "
-    "`video` field — either an HTTP URL or an absolute file path. To show "
-    "it to the user, reference that path/URL in your response using the "
-    "file-delivery convention for the current platform (your platform "
-    "guidance describes how files are delivered here)."
+    "`video` field — either an HTTP URL or an absolute file path; reference "
+    "it in your response using the current platform's file-delivery convention."
 )
 
 
-def _schema(description: str, properties: dict[str, Any]) -> dict[str, Any]:
+def _schema(description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
     return {
         "description": description,
-        "parameters": {"type": "object", "properties": properties, "required": ["prompt"]}}
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": list(required) if required is not None else ["prompt"],
+        }}
+
+
+_RESERVED_SCHEMA_PARAMS = frozenset({
+    "prompt", "duration", "aspect_ratio", "resolution",
+    "image_url", "reference_image_urls", "negative_prompt", "audio", "seed", "upscale",
+})
+
+
+def _split_extra_parameters(raw) -> tuple[dict[str, tuple[dict[str, Any], bool]], list[str]]:
+    """Return ``(name -> (schema, required), refused names)``.
+
+    A non-dict map has no named spec to refuse. A named spec that is not a
+    JSON-schema object is refused by name. Built-in names are never overridden.
+    """
+    if not isinstance(raw, dict):
+        return {}, []
+    accepted: dict[str, tuple[dict[str, Any], bool]] = {}
+    refused: list[str] = []
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not name.strip() or name.strip() in _RESERVED_SCHEMA_PARAMS:
+            continue
+        key = name.strip()
+        if not isinstance(spec, dict):
+            refused.append(key)
+            continue
+        prop = {field: value for field, value in spec.items() if field != "required"}
+        if not prop:
+            continue
+        accepted[key] = (prop, bool(spec.get("required")))
+    return accepted, refused
+
+
+def _declared_extra_args(provider, args: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Only extra parameters this provider declared, and only when the caller sent them."""
+    if provider is None or not isinstance(args, dict):
+        return {}
+    try:
+        raw = (provider.capabilities() or {}).get("extra_parameters")
+    except Exception:
+        return {}
+    accepted, _refused = _split_extra_parameters(raw)
+    return {name: args[name] for name in accepted if name in args}
 
 
 def _provider_call(provider: Any, method: str, default: Any) -> Any:
@@ -328,8 +387,8 @@ def _build_dynamic_video_schema() -> dict[str, Any]:
         properties["image_url"] = {
             "type": "string",
             "description": (
-                "Public HTTPS URL of a still image to animate "
-                "(image-to-video). Omit for text-to-video.")}
+                "Still image to animate (image-to-video): a public HTTPS URL "
+                "or a local file path. Omit for text-to-video.")}
         max_refs = int(caps.get("max_reference_images") or 0)
         if max_refs > 0:
             properties["reference_image_urls"] = {
@@ -337,8 +396,8 @@ def _build_dynamic_video_schema() -> dict[str, Any]:
                 "items": {"type": "string"},
                 "maxItems": max_refs,
                 "description": (
-                    f"Up to {max_refs} public HTTPS reference image URLs "
-                    "(style or character refs).")}
+                    f"Up to {max_refs} reference images, as public HTTPS URLs "
+                    "or local file paths (style or character refs).")}
     min_duration = model_meta.get("min_duration", caps.get("min_duration"))
     max_duration = model_meta.get("max_duration", caps.get("max_duration"))
     duration_param = dict(static_props["duration"])
@@ -364,7 +423,18 @@ def _build_dynamic_video_schema() -> dict[str, Any]:
             "- audio: native stereo audio is generated with every video "
             "(always on; no toggle) — describe the desired sound in the "
             "prompt")
-    return _schema("\n".join(parts), properties)
+    accepted, refused = _split_extra_parameters(caps.get("extra_parameters"))
+    required = ["prompt"]
+    for name, (prop, is_required) in accepted.items():
+        properties[name] = prop
+        if is_required:
+            required.append(name)
+    if refused:
+        parts.append(
+            "Refused extra parameter(s) "
+            + ", ".join(refused)
+            + ": each spec must be a JSON-schema object.")
+    return _schema("\n".join(parts), properties, required)
 
 
 registry.register(
@@ -376,4 +446,8 @@ registry.register(
     requires_env=[],
     is_async=False,
     emoji="🎬",
-    dynamic_schema_overrides=_build_dynamic_video_schema)
+    dynamic_schema_overrides=_build_dynamic_video_schema,
+    # ``operation``/``video_url`` are refused by the handler (edit/extend unsupported); the
+    # rest are advertised only for backends that support them.
+    compat_args=("operation", "video_url", "image_url", "reference_image_urls", "negative_prompt",
+                 "audio", "seed", "upscale"))

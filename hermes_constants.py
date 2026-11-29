@@ -4,43 +4,62 @@ Import-safe, stdlib-only — importable from anywhere without circular-import ri
 """
 
 import contextlib
+import errno
 import os
 import re
 import shutil
 import stat
 import sys
 from collections.abc import Callable, Mapping, MutableMapping
-from contextvars import ContextVar, Token
 from pathlib import Path
 
 _profile_fallback_warned: bool = False
-_UNSET = object()
-_HERMES_HOME_OVERRIDE: ContextVar[str | object] = ContextVar("_HERMES_HOME_OVERRIDE", default=_UNSET)
 
 # TUI busy-indicator styles (CLI /indicator, TUI gateway config, /help registry).
 # Keep in sync with INDICATOR_STYLES / DEFAULT_INDICATOR_STYLE in ui-tui/src/app/interfaces.ts.
 INDICATOR_STYLES: tuple[str, ...] = ("ascii", "emoji", "kaomoji", "unicode")
 DEFAULT_INDICATOR_STYLE: str = "kaomoji"
 
+# Browser-hosted attachments are staged on the Hermes host and then read back
+# as a base64 data URL for the normal remote attachment RPC. Keep the upload
+# and read-back boundaries identical so a successful picker/drop can always be
+# attached afterward.
+WEBAPP_ATTACHMENT_MAX_BYTES: int = 16 * 1024 * 1024
 
-def set_hermes_home_override(path: str | Path | None) -> Token:
-    """Set a context-local Hermes home override and return its reset token.
 
-    Deliberately does not mutate ``os.environ`` (shared by every thread in the process).
+def set_hermes_home_override(path: str | Path | None):
+    """Set a context-local Hermes home override (``None``: the process home); returns a token for
+    :func:`reset_hermes_home_override`.
+
+    Deliberately does not mutate ``os.environ`` (shared by every thread in the process). The
+    override is one field of the runtime scope state (``hermes_scope``), so with a scope bound a
+    call naming another profile moves the whole scope (local) or raises ``ScopeSwitchRefused``
+    (hosted); see ``agent.runtime_scope.legacy_switch``. New code binds a scope instead
+    (``agent.runtime_scope.bind_profile_scope``).
     """
-    value: str | object = _UNSET if path is None else str(path)
-    return _HERMES_HOME_OVERRIDE.set(value)
+    from hermes_scope import current_scope, push_state
+    if current_scope() is not None:
+        from agent.runtime_scope import legacy_switch
+        switched = legacy_switch(path)
+        if switched is not None:
+            return switched
+    return push_state(home=None if path is None else str(path))
 
 
-def reset_hermes_home_override(token: Token) -> None:
-    """Restore the previous context-local Hermes home override."""
-    _HERMES_HOME_OVERRIDE.reset(token)
+def reset_hermes_home_override(token) -> None:
+    """Undo the ``set_hermes_home_override`` that returned *token*."""
+    token.reset()
 
 
 def get_hermes_home_override() -> str | None:
-    """Return the active context-local Hermes home override, if any."""
-    override = _HERMES_HOME_OVERRIDE.get()
-    return str(override) if override is not _UNSET and override else None
+    """Return the active context-local Hermes home override, if any.
+
+    Read through ``sys.modules``, not an import: this module is on the boot path (launchers,
+    ``hermes_bootstrap``, ``pm``) and must work alone, including in a checkout an update left
+    half-written. Nothing can be bound before ``hermes_scope`` has finished importing, so while
+    it is absent or still initialising (another thread's first import) there is no override."""
+    current_state = getattr(sys.modules.get("hermes_scope"), "current_state", None)
+    return (current_state().home or None) if current_state is not None else None
 
 
 def _expand_hermes_home(path: str) -> Path:
@@ -432,36 +451,85 @@ def named_profile_is_live(profile_home: str | Path) -> bool:
     return home.is_dir() and named_profile_has_identity(home) and not named_profile_is_deleted(home)
 
 
-def mark_named_profile_deleted(profile_home: str | Path) -> None:
+# A tombstone's record: a delete still under way (or interrupted), or one whose rmtree finished.
+TOMBSTONE_INCOMPLETE = b"incomplete\n"
+TOMBSTONE_DELETED = b"deleted\n"
+
+
+def named_profile_delete_incomplete(profile_home: str | Path) -> bool:
+    """A tombstoned home left by a delete, even if rmtree already removed its identity files."""
+    home = Path(profile_home)
+    if not home.is_dir() or not named_profile_is_deleted(home):
+        return False
+    if named_profile_has_identity(home):  # legacy tombstones from before delete recorded its state
+        return True
+    try:  # only a record that reads as a finished delete may be replaced as a shell
+        return profile_tombstone_path(home).read_bytes().strip() != TOMBSTONE_DELETED.strip()
+    except OSError:
+        return True
+
+
+def mark_named_profile_deleted(profile_home: str | Path, *, incomplete: bool = False) -> None:
     marker = profile_tombstone_path(Path(profile_home))
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text("deleted\n", encoding="utf-8")
+    marker.write_bytes(TOMBSTONE_INCOMPLETE if incomplete else TOMBSTONE_DELETED)
 
 
 def clear_named_profile_deleted(profile_home: str | Path) -> None:
     profile_tombstone_path(Path(profile_home)).unlink(missing_ok=True)
 
 
-def assert_named_profile_home_live(path: str | Path) -> None:
-    """Refuse missing or tombstoned named profile homes."""
+def assert_named_profile_home_live(path: str | Path) -> Path | None:
+    """Refuse missing or tombstoned named profile homes; return the named home owning *path*
+    (``None`` for a default or custom home), so a caller acting on it never classifies twice."""
     home = named_profile_home(path)
     if home is not None and (named_profile_is_deleted(home) or not home.exists()):
         raise FileNotFoundError(
             f"Named profile home does not exist: {home}. "
             "Create the profile explicitly before using it."
         )
+    return home
 
 
 def mkdir_under_hermes_home(path: str | Path) -> Path:
-    """Create *path*, but never materialize a deleted/missing named profile."""
+    """Create *path*, but never materialize a deleted/missing named profile.
+
+    A named home is never created, even when a delete or rename lands after the liveness check:
+    a descendant then raises ``FileNotFoundError``, and the home as *path* is left missing for the
+    caller's write to fail. Default and custom homes keep ``parents=True``.
+    """
     target = Path(path)
-    assert_named_profile_home_live(target)
+    home = assert_named_profile_home_live(target)
     # Lazy so this module still imports alone; hermes_dir_acl (stdlib only) ships beside it in every
     # closure that creates home dirs, and a missing copy fails loudly instead of silently skipping the
     # elevated grant (tests/pm/test_bootstrap_import_closure.py).
-    from hermes_dir_acl import make_user_dir
-    make_user_dir(target, parents=True, exist_ok=True)
+    from hermes_dir_acl import make_user_dir, repair_user_dir
+    if home is None:
+        make_user_dir(target, parents=True, exist_ok=True)
+    elif target != home:
+        _mkdir_below_home(home, target)
+    else:
+        try:
+            is_dir = stat.S_ISDIR(home.stat().st_mode)
+        except FileNotFoundError:
+            return target
+        if not is_dir:
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(home))
+        repair_user_dir(home)
     return target
+
+
+def _mkdir_below_home(home: Path, path: Path) -> None:
+    """Create *path* leaf first, its missing parents likewise, never *home* itself."""
+    from hermes_dir_acl import make_user_dir
+    try:
+        make_user_dir(path, exist_ok=True)
+    except FileNotFoundError:
+        if path.parent == home:
+            raise
+        _mkdir_below_home(home, path.parent)
+        if path.name != "..":  # ``missing/..`` is the dir this walk just reached, already handled
+            make_user_dir(path, exist_ok=True)
 
 
 def _packaged_dir(env_var: str, default: Path | None, subdir: str) -> Path:
@@ -614,22 +682,6 @@ def with_hermes_node_path(env: dict[str, str] | None = None) -> dict[str, str]:
     return env_for("npm", base_env=env)
 
 
-def agent_browser_runnable(path: str | None) -> bool:
-    """True when *path* is an agent-browser CLI that runs (``--version`` exits 0).
-
-    Dead/wrong-arch/hung binaries are rejected so callers try the next candidate.
-
-    A bare presence check (``shutil.which`` / ``Path.exists``) is not enough: agent-browser's npm
-    ``postinstall`` re-points a *global* install symlink (e.g. ``/opt/homebrew/bin/agent-browser``) at our
-    local ``node_modules/agent-browser/bin/...`` binary, which then disappears on the next ``hermes update``
-    — leaving a **dangling symlink** that ``which`` still reports but exec fails on with exit 127 (issue
-    #48521). Callers that trust such a path silently break every browser tool.
-    """
-    if not path:
-        return False
-    return _is_executable_file(path) and _version_probe_ok(path)
-
-
 def _legacy_path_has_content(path: Path) -> bool:
     """True iff *path* is a non-directory file or a populated directory.
 
@@ -772,6 +824,18 @@ _HOME_MODE_ALIASES = {"isolated": "profile", "profile_home": "profile", "profile
                       "host": "real", "user": "real", "real_home": "real", "real-home": "real"}
 
 
+def _bound_terminal_home_mode() -> str | None:
+    """The bound profile's ``TERMINAL_HOME_MODE``, or ``None`` with no terminal scope bound or a policy
+    without the key: a session policy frozen before ``home_mode`` was projected keeps the process value
+    it ran with, not ``auto``. A served profile's turn must not read the LAUNCH profile's bridged value
+    from ``os.environ`` (#146103). Read through ``sys.modules`` for the same boot-path reason as
+    ``get_hermes_home_override``: no scope can be bound before ``tools.terminal_scope`` is imported."""
+    get_terminal_scope = getattr(sys.modules.get("tools.terminal_scope"), "get_terminal_scope", None)
+    policy = get_terminal_scope() if get_terminal_scope is not None else None
+    mode = None if policy is None else policy.get("TERMINAL_HOME_MODE")
+    return None if mode is None else str(mode).strip() or "auto"
+
+
 def get_subprocess_home(env: dict[str, str] | None = None) -> str | None:
     """Subprocess ``HOME`` override, or ``None``.
 
@@ -780,7 +844,7 @@ def get_subprocess_home(env: dict[str, str] | None = None) -> str | None:
     """
     env = env or {}
     profile_home = _profile_home_path(env)
-    mode = _env_get(env, "TERMINAL_HOME_MODE", "auto").lower() or "auto"
+    mode = (_bound_terminal_home_mode() or _env_get(env, "TERMINAL_HOME_MODE", "auto")).lower() or "auto"
     mode = _HOME_MODE_ALIASES.get(mode, mode)
 
     if mode == "profile":
@@ -813,9 +877,13 @@ def apply_subprocess_home_env(env: MutableMapping[str, str]) -> None:
 # --- Scratch dir: Hermes' own temp space, never the system /tmp ---
 # System temp is tmpfs on most Linux distros and containers, so browser profiles, PTY probes,
 # download spools and every ``tempfile.mkdtemp()`` a Hermes-launched script performs eat RAM
-# and vanish on reboot. ``HERMES_HOME/cache/scratch`` is real storage with an IDLE retention:
-# an entry lives while anything inside it is still being written and goes 24h after the last
-# write anywhere in its subtree. A fixed age was wrong both ways — a directory's own mtime only
+# and vanish on reboot. The scratch dir is real storage with an IDLE retention: an entry lives
+# while anything inside it is still being written and goes 24h after the last write anywhere
+# in its subtree. For the active home it is ``HERMES_SCRATCH_DIR`` if set, else
+# ``<first HERMES_WRITE_SAFE_ROOT>/scratch`` when that env is set, else
+# ``HERMES_HOME/cache/scratch``. A caller that names some other home keeps that home's
+# ``cache/scratch``. Existing ``cache/scratch`` content is left in place; the first boot just
+# starts using the new dir. A fixed age was wrong both ways — a directory's own mtime only
 # moves when a direct child is added or removed, so a lane writing deep inside a tree looked
 # untouched and lost its worktree at the deadline, while finished trees (a 7 GB clone with its
 # own venv per campaign lane) sat for three days and filled the disk.
@@ -844,6 +912,30 @@ def socket_safe_tmpdir() -> str:
     if len(candidate) <= SOCKET_TMPDIR_MAX_LEN or not os.path.isdir("/tmp"):  # no-tmp: ok — probe, not a write target
         return candidate
     return "/tmp"  # no-tmp: ok — AF_UNIX 108-byte socket path limit on Linux
+
+
+# ---- Launch-only env vars ----
+# Only the real launch environment (service unit ``Environment=``, container image, operator
+# export) may set these. Every Hermes user-writable layer skips them, so a user ``.env`` or a
+# user-configured secret source cannot repoint a deployment bootstrap value. ``HERMES_MANAGED_DIR``
+# would void administrator policy at a directory the user controls (#135200); ``HERMES_HOME``
+# moves identity, policy and plugin scope wholesale — one write to ``~/.hermes/.env`` would
+# otherwise relocate SOUL.md, config.yaml, plugins, skills and cron on the next start (#144685).
+# ``GATEWAY_STATUS_REPORT_URL`` turns on gateway status reports to a URL the hosting deployment
+# chose (``gateway/status_report``): the launch stamp is its opt-in, so no user-writable layer may
+# turn reports on or point them somewhere else.
+# Skipped by ``hermes_cli.env_loader._load_dotenv_with_fallback``,
+# ``hermes_cli.config.reload_env``, ``agent.secret_sources.registry.apply_all`` (reported as
+# ``skipped_protected``) and ``onepassword.apply_onepassword_secrets``; refused by the ``.env``
+# writers (``validate_env_var_name_for_write``) and never mirrored by ``_publish_env_value``.
+LAUNCH_ONLY_ENV_KEYS = frozenset({"HERMES_MANAGED_DIR", "HERMES_HOME", "GATEWAY_STATUS_REPORT_URL"})
+
+
+def is_launch_only_env_key(name: str) -> bool:
+    """True when ``name`` is a launch-only key in any letter case. Windows env names are
+    case-insensitive, so ``hermes_managed_dir=`` in a ``.env`` would set ``HERMES_MANAGED_DIR``;
+    folding on POSIX too is harmless (a lowercase name there is a distinct var nothing reads)."""
+    return name.upper() in LAUNCH_ONLY_ENV_KEYS
 
 
 # ---- Managed mode (NixOS declarative config) ----
@@ -969,19 +1061,172 @@ def apply_secure_dir_policy(path, *, home: str | Path | None = None) -> None:
     _chown_to_hermes_uid(path)
 
 
-def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Path:
-    """``<home>/cache/scratch`` (created, owner-only); *home* defaults to the active Hermes home.
+def _paths_same(left: Path, right: Path) -> bool:
+    """Case-insensitive absolute compare that does not require either path to exist."""
+    try:
+        return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+    except (OSError, ValueError):
+        return False
+
+
+def _expanded_path(raw: str) -> Path:
+    return Path(os.path.expanduser(os.path.expandvars(raw)))
+
+
+def _first_write_safe_root(source: Mapping[str, str]) -> Path | None:
+    """First non-empty entry of ``HERMES_WRITE_SAFE_ROOT``, or None."""
+    for part in source.get("HERMES_WRITE_SAFE_ROOT", "").split(os.pathsep):
+        part = part.strip()
+        if part:
+            return _expanded_path(part)
+    return None
+
+
+def _marker_is_prior_export(marker: str) -> bool:
+    """True when *marker* is a Hermes-exported ``<home>/cache/scratch``.
+
+    The boot export writes that shape before a write-safe root or a routed
+    home is known, so a later resolve re-derives it. Any other
+    ``HERMES_SCRATCH_DIR`` is an explicit pin and must survive.
+    """
+    if not marker or not str(marker).strip():
+        return False
+    try:
+        path = _expanded_path(str(marker).strip())
+    except (OSError, ValueError):
+        return False
+    return (
+        os.path.normcase(path.name) == "scratch"
+        and os.path.normcase(path.parent.name) == "cache"
+    )
+
+
+def _scratch_for_home(
+    home: Path,
+    source: Mapping[str, str] | None,
+    *,
+    honor_override: bool,
+) -> Path:
+    """Pick the scratch dir for *home*.
+
+    *source* is the env being configured (a child env, or this process). None
+    means this process, and the override / write-safe relocation apply only
+    when *home* is the active Hermes home — a caller that names some other
+    home keeps ``<home>/cache/scratch``. Nothing under an old ``cache/scratch``
+    is moved or deleted; the next boot just starts using the new dir.
+    """
+    classic = home / "cache" / "scratch"
+    if source is None:
+        try:
+            active = get_hermes_home()
+        except Exception:
+            return classic
+        if not _paths_same(home, active):
+            return classic
+        source = os.environ
+    if honor_override:
+        pinned = source.get(SCRATCH_DIR_MARKER_ENV, "").strip()
+        # A custom pin wins. The boot export's <home>/cache/scratch does not
+        # beat a write-safe root that arrived after that export.
+        if pinned and not (
+            _marker_is_prior_export(pinned) and _first_write_safe_root(source) is not None
+        ):
+            return _expanded_path(pinned)
+    safe = _first_write_safe_root(source)
+    if safe is not None:
+        return safe / "scratch"
+    return classic
+
+
+def _scratch_prune_log(root: Path) -> Path:
+    """Hermes-home log for a scratch prune.
+
+    ``<home>/cache/scratch`` still logs at ``<home>/logs``. A relocated scratch
+    must not walk two parents up into the safe root's parent (``S:\\ForceAgents\\logs``).
+    """
+    if root.name == "scratch" and root.parent.name == "cache":
+        return root.parent.parent / "logs" / "scratch-prune.log"
+    return get_hermes_home() / "logs" / "scratch-prune.log"
+
+
+def _scratch_may_prune(root: Path) -> bool:
+    """False when *root* is a filesystem root or a write-safe root itself.
+
+    The prune only deletes top-level children of the scratch folder. Pointing
+    it at the safe root (a bad pin, or a caller passing the wrong path) must
+    not wipe the agent folder.
+    """
+    try:
+        resolved = Path(os.path.abspath(root))
+    except (OSError, ValueError):
+        return False
+    if resolved == resolved.parent:
+        return False
+    for part in os.environ.get("HERMES_WRITE_SAFE_ROOT", "").split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            safe = Path(os.path.abspath(_expanded_path(part)))
+        except (OSError, ValueError):
+            continue
+        if os.path.normcase(str(resolved)) == os.path.normcase(str(safe)):
+            return False
+    return True
+
+def ensure_private_store(path: str | Path, *, home: str | Path | None = None) -> int:
+    """Create *path* (parents too) as an owner-only ``0700`` credential store and return the
+    ``subprocess`` ``umask`` for a child that writes secrets into it: ``0o077``, so files the child
+    creates land ``0600`` (a child's own ``writeFile`` takes the process umask, which this caller
+    cannot otherwise reach). An existing store is tightened too: files written before this policy
+    keep their mode, so the directory is what closes them off.
+
+    Managed installs (group-share by design, #77579) and containers / ``HERMES_SKIP_CHMOD``
+    (mounts shared across UIDs) keep the inherited modes and get ``-1`` (inherit the umask): the
+    carve-outs ``hermes_cli.config._secure_file`` makes. ``HERMES_HOME_MODE`` is not applied: it
+    opens the home for traversal to a served subdirectory, never to a credential store.
+    """
+    from hermes_dir_acl import make_user_dir
+
+    private = get_managed_system(home) is None and not _container_or_chmod_skipped()
+    target = make_user_dir(path, mode=0o700 if private else 0o777, parents=True, exist_ok=True)
+    if not private:
+        return -1
+    with contextlib.suppress(OSError, NotImplementedError):
+        os.chmod(target, 0o700)
+    return 0o077
+
+def get_scratch_dir(
+    home: str | Path | None = None,
+    *,
+    prune: bool = True,
+    env: Mapping[str, str] | None = None,
+    honor_override: bool = True,
+) -> Path:
+    """Scratch dir for *home* (created, owner-only). *home* defaults to the active Hermes home.
+
+    Resolution, for the active home or for an *env* being configured: a custom
+    ``HERMES_SCRATCH_DIR`` if set, else ``<first HERMES_WRITE_SAFE_ROOT>/scratch``, else
+    ``<home>/cache/scratch``. A marker shaped like ``<home>/cache/scratch`` does not beat
+    a write-safe root: that shape is the boot export, written before the profile env loaded.
+    A caller that names some other home keeps that home's ``cache/scratch``, so a host-level
+    write-safe root does not redirect tests or a routed profile.
 
     Every Hermes process and child gets ``TMPDIR``/``TMP``/``TEMP`` pointed here at boot (see
     :func:`export_scratch_tmp_env`), so ``tempfile`` defaults land here without call sites
     knowing. Entries idle for ``SCRATCH_MAX_IDLE_HOURS`` are pruned at most once per process
     and once per hour across processes (stamp file), so a fan-out of children stays cheap.
+    The pass itself runs in a detached child process (``hermes_constants_scratch_detach``): the
+    directory is created and permissioned before this returns, no caller (the boot hook
+    included) waits on the idle scan or the ``rmtree`` of a multi-GB entry, and the pass still
+    finishes when the caller is a ``hermes`` command that exits a moment later.
 
     Permissions follow :func:`apply_secure_dir_policy`, so an explicit ``HERMES_HOME_MODE`` or
-    a managed/shared home is honored instead of a blanket ``0700`` (#117347).
+    a managed/shared home is honored instead of a blanket ``0700`` (#117347). Existing
+    ``cache/scratch`` content is left where it is.
     """
     base = Path(home) if home is not None else get_hermes_home()
-    scratch = base / "cache" / "scratch"
+    scratch = _scratch_for_home(base, env, honor_override=honor_override)
     try:
         scratch.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
@@ -999,13 +1244,16 @@ def prune_scratch_dir(scratch: Path | None = None, max_idle_hours: float = SCRAT
     """Delete top-level scratch entries with no write anywhere in their subtree for
     *max_idle_hours*, reaping processes and git worktree registrations rooted in them
     first (``hermes_constants_scratch``); return the count removed. Each removal, each
-    kill and each entry rescued mid-prune is recorded in ``<home>/logs/scratch-prune.log``
-    (*scratch* is ``<home>/cache/scratch``)."""
+    kill and each entry rescued mid-prune is recorded in the Hermes home's
+    ``logs/scratch-prune.log``. Refuses to prune a write-safe root or a filesystem root.
+    """
     from hermes_constants_scratch import prune_idle_entries
 
     root = scratch if scratch is not None else get_scratch_dir(prune=False)
-    log_file = root.parent.parent / "logs" / "scratch-prune.log"
-    return prune_idle_entries(root, max_idle_hours, frozenset({_SCRATCH_PRUNE_STAMP}), log_file)
+    if not _scratch_may_prune(root):
+        return 0
+    return prune_idle_entries(
+        root, max_idle_hours, frozenset({_SCRATCH_PRUNE_STAMP}), _scratch_prune_log(root))
 
 
 def _prune_scratch_dir_once(scratch: Path) -> None:
@@ -1022,7 +1270,9 @@ def _prune_scratch_dir_once(scratch: Path) -> None:
         pass
     with contextlib.suppress(Exception):
         stamp.touch()
-        prune_scratch_dir(scratch)
+        from hermes_constants_scratch_detach import spawn_prune
+
+        spawn_prune(scratch)
 
 
 def scratch_dir_usage_bytes(scratch: Path | None = None) -> int:
@@ -1036,42 +1286,76 @@ def scratch_dir_usage_bytes(scratch: Path | None = None) -> int:
     return total
 
 
-def apply_scratch_tmp_env(env: MutableMapping[str, str]) -> bool:
+# Path the last process export wrote. A profile .env can replace
+# HERMES_SCRATCH_DIR after the boot export; temps still equal this path, and
+# that must not be treated as a user-chosen temp dir.
+_last_exported_tmp: str = ""
+
+
+def apply_scratch_tmp_env(env: MutableMapping[str, str], *, prune: bool = True) -> bool:
     """Point ``TMPDIR``/``TMP``/``TEMP`` in *env* at the scratch dir of ``env["HERMES_HOME"]``.
 
     A temp var the user (or the OS: macOS ``/var/folders``, Windows ``%TEMP%``) set is
-    respected and nothing changes. A value Hermes itself exported earlier — recognisable
-    because it equals ``HERMES_SCRATCH_DIR`` — is re-derived, so a child running under another
-    profile's home gets that home's scratch dir rather than its parent's. Returns True when
-    the vars were (re)written.
+    respected and nothing changes. A value this process exported earlier is recognised
+    when it equals ``HERMES_SCRATCH_DIR`` or the path the last process export wrote (a
+    profile ``.env`` can replace the marker after the boot export). A marker shaped like
+    ``<home>/cache/scratch`` is that boot export, so it is re-derived through
+    ``get_scratch_dir`` once the home or write-safe root is known. Any other
+    ``HERMES_SCRATCH_DIR`` is an explicit pin: temps follow it, and a second export does
+    not wipe it. Returns True when the vars were (re)written.
     """
+    global _last_exported_tmp
     ours = env.get(SCRATCH_DIR_MARKER_ENV, "")
+    recognized = {ours} if ours else set()
+    if env is os.environ and _last_exported_tmp:
+        recognized.add(_last_exported_tmp)
+    rederive = False
     for key in SCRATCH_TMP_ENV_VARS:
         value = env.get(key, "").strip()
-        if value and value != ours:
+        if value and value not in recognized:
             return False
+        if value and value == ours:
+            rederive = True
     home = env.get("HERMES_HOME", "").strip()
     try:
-        scratch = str(get_scratch_dir(_expand_hermes_home(home) if home else get_process_hermes_home()))
+        home_path = _expand_hermes_home(home) if home else get_process_hermes_home()
+        # A custom pin wins. A cache/scratch-shaped marker is the previous export,
+        # not a pin, so a routed home or a write-safe root can move it.
+        honor_pin = not (rederive and _marker_is_prior_export(ours))
+        scratch = str(get_scratch_dir(
+            home_path, env=env, honor_override=honor_pin, prune=prune))
     except (RuntimeError, OSError):
         # No HERMES_HOME and no resolvable user home (a child env built from nothing on
         # Windows): there is no scratch dir to point at; the child keeps the OS default.
         return False
+    before = os.environ.get("TMPDIR", "") if env is os.environ else ""
     for key in SCRATCH_TMP_ENV_VARS:
         env[key] = scratch
     env[SCRATCH_DIR_MARKER_ENV] = scratch
+    if env is os.environ:
+        _last_exported_tmp = scratch
+        if scratch != before:
+            import tempfile
+            tempfile.tempdir = None
     return True
 
 
-def export_scratch_tmp_env() -> bool:
+def export_scratch_tmp_env(*, prune: bool = True) -> bool:
     """Boot hook: apply :func:`apply_scratch_tmp_env` to this process and reset ``tempfile``'s
     cached default so ``tempfile.gettempdir()`` follows. Call again after anything that
-    re-homes the process (``--profile`` resolution); a user-set temp var is never overridden."""
-    changed = apply_scratch_tmp_env(os.environ)
-    if changed:
-        import tempfile
-        tempfile.tempdir = None
-    return changed
+    re-homes the process (``--profile`` resolution); a user-set temp var is never overridden.
+    """
+    return apply_scratch_tmp_env(os.environ, prune=prune)
+
+
+def sync_scratch_tmp_after_profile_env() -> bool:
+    """Re-point temps once the profile's safe root and scratch pin are loaded.
+
+    The boot export runs before ``load_hermes_dotenv``, so it can pin temps at
+    ``<home>/cache/scratch``. Call this after that load. Does not prune: a later
+    call must not delete scratch entries.
+    """
+    return export_scratch_tmp_env(prune=False)
 
 
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -1437,7 +1721,7 @@ def venv_python_path(venv_dir, *, windows: bool | None = None) -> Path:
 # update post-probe shares this set so the guard that BLOCKS and the hint that EXPLAINS agree.
 FIRST_PARTY_MODULE_ROOTS = frozenset({
     "agent", "acp_adapter", "cli", "cron", "gateway", "model_tools", "plugins",
-    "providers", "tools", "toolsets", "run_agent", "tui_gateway", "utils",
+    "providers", "tools", "toolsets", "run_agent", "tui_gateway", "utils", "hermes_agent",
 })
 
 

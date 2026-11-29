@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 from copy import deepcopy
 from typing import Any
@@ -238,6 +239,29 @@ _FLAT_PRESET_KEYS = (
     "fanout", "enabled")
 
 
+# Aggregator slot fields ``_clean_slot`` reads, accepted under any preset name (the schema walk only
+# knows the seeded ``default`` preset's provider/model). As there, a slot left without provider or model
+# is dropped by the normalizer and the default aggregator applies. The ``fanout`` mapping keys keep the
+# notice: ``n`` only takes effect beside ``mode: every_n`` (either one alone normalizes to ``user_turn``),
+# and ``fanout every_n:N`` sets the cadence in one write.
+_AGGREGATOR_SLOT_FIELDS = frozenset({"provider", "model", "reasoning_effort"})
+
+
+def is_preset_field_path(parts: list[str]) -> bool:
+    """True for a split ``moa.presets.<name>.<field>`` path whose field ``_normalize_preset`` reads, or
+    ``moa.presets.<name>.aggregator.<slot field>``.
+
+    ``<name>`` may be anything except blank or whitespace-padded: :func:`normalize_moa_config` strips
+    names, so a ``" review "`` entry would silently replace the ``review`` preset. Such a path is
+    not a field path and keeps the unknown-key notice.
+    """
+    if len(parts) not in (4, 5) or parts[:2] != ["moa", "presets"] or parts[3] not in _FLAT_PRESET_KEYS:
+        return False
+    if not parts[2] or parts[2] != parts[2].strip():
+        return False
+    return len(parts) == 4 or (parts[3] == "aggregator" and parts[4] in _AGGREGATOR_SLOT_FIELDS)
+
+
 # When the reference fan-out runs. "user_turn" (default) runs the advisors ONCE per user turn (the original
 # MoA shape, and the cheapest cadence — #67199): the aggregator gets their upfront plan-level advice, then
 # acts alone for the rest of the tool loop. "per_iteration" re-runs the advisors whenever the advisory view
@@ -288,7 +312,27 @@ def resolve_moa_preset(config: Any, name: str | None = None) -> dict[str, Any]:
         raise MoAPresetNotFoundError(
             f"MoA preset '{preset_name}' was not found. Available presets: "
             f"{available}. Run `hermes moa list`.")
-    return deepcopy(preset)
+    resolved = deepcopy(preset)
+    try:
+        from hermes_cli.gm_gated_models import filter_moa_preset
+
+        return filter_moa_preset(resolved)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "models.gm_gated: moa skip failed; not keeping the preset models",
+            exc_info=True,
+        )
+        failed = deepcopy(resolved)
+        failed["reference_models"] = []
+        aggregator = failed.get("aggregator")
+        if isinstance(aggregator, dict):
+            aggregator = dict(aggregator)
+            aggregator["model"] = ""
+            aggregator["provider"] = ""
+            failed["aggregator"] = aggregator
+        else:
+            failed["aggregator"] = {}
+        return failed
 
 
 def skip_deep_merge(prefix: str, key: str) -> bool:

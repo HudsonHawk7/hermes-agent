@@ -15,6 +15,7 @@ const { host } = vi.hoisted(() => ({ host: {} as Record<string, unknown> }))
 vi.mock('@hermes/plugin-sdk', async () => {
   const { pluginSdkMock } = await import('./group-test-utils')
   const base = await pluginSdkMock(host)
+  const { en } = await import('@/i18n/en')
 
   return {
     ...base,
@@ -24,7 +25,7 @@ vi.mock('@hermes/plugin-sdk', async () => {
     Input: (props: React.ComponentProps<'input'>) => <input {...props} />,
     RowButton: (props: React.ComponentProps<'button'>) => <button type="button" {...props} />,
     Textarea: (props: React.ComponentProps<'textarea'>) => <textarea {...props} />,
-    useI18n: () => ({ t: (_key: string, fallback: string) => fallback }),
+    useI18n: () => ({ t: en }),
     // The plugin bundle normally lands via `ctx.i18n.register` at load, so
     // without this every localized label renders empty.
     usePluginI18n: () => translateBots
@@ -38,7 +39,7 @@ const MEMBERS: GroupMember[] = [
 
 /** Render the composer the way a room does: value owned by the caller (the
  *  draft atom in production), popover scoped to the seated members. */
-async function mount(initial = '') {
+async function mount(initial = '', members: GroupMember[] = MEMBERS) {
   const { GroupMentionInput } = await import('./group-chat-parts')
   const onChange = vi.fn()
   const onSubmitDraft = vi.fn()
@@ -49,7 +50,7 @@ async function mount(initial = '') {
     return (
       <GroupMentionInput
         aria-label="Message Core"
-        members={MEMBERS}
+        members={members}
         onChange={next => {
           onChange(next)
           setValue(next)
@@ -173,7 +174,7 @@ describe('insertion', () => {
   })
 })
 
-describe('keyboard (#89884)', () => {
+describe('keyboard (#89884 + t_53595138)', () => {
   it('submits on Enter and leaves Shift+Enter to the textarea', async () => {
     const { input, onSubmitDraft } = await mount('a room prompt')
 
@@ -186,7 +187,7 @@ describe('keyboard (#89884)', () => {
     expect(onSubmitDraft).toHaveBeenCalledTimes(1)
   })
 
-  it('inserts the highlighted mention on Enter while the popover is open', async () => {
+  it('inserts the highlighted mention on Enter while the query is still a prefix', async () => {
     const { input, onChange, onSubmitDraft } = await mount()
 
     typeInto(input, 'hey @alp')
@@ -194,6 +195,44 @@ describe('keyboard (#89884)', () => {
 
     expect(onChange).toHaveBeenLastCalledWith('hey @alpha ')
     expect(onSubmitDraft).not.toHaveBeenCalled()
+  })
+
+  it('sends on Enter after the full member name is already typed (menu open)', async () => {
+    const { input, onChange, onSubmitDraft } = await mount()
+
+    typeInto(input, 'hey @alpha')
+    // Menu still open with @alpha highlighted, but the handle is complete.
+    expect(options().some(label => label.startsWith('@alpha'))).toBe(true)
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(onSubmitDraft).toHaveBeenCalledTimes(1)
+    // Must not re-insert / rewrite the draft.
+    expect(onChange).not.toHaveBeenCalledWith('hey @alpha ')
+  })
+
+  it('sends on Enter when a unique full handle is typed even if a prefix sibling is first', async () => {
+    const { input, onChange, onSubmitDraft } = await mount('', [
+      { handle: 'second-bot', name: 'second-bot', title: '' },
+      { handle: 'second', name: 'second', title: '' }
+    ])
+
+    typeInto(input, '@second')
+    expect(options().some(label => label.startsWith('@second-bot'))).toBe(true)
+    expect(options().some(label => label.startsWith('@second'))).toBe(true)
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(onSubmitDraft).toHaveBeenCalledTimes(1)
+    expect(onChange).not.toHaveBeenCalledWith('@second-bot ')
+  })
+
+  it('lets Shift+Enter make a newline even while the mention menu is open', async () => {
+    const { input, onChange, onSubmitDraft } = await mount()
+
+    typeInto(input, 'hey @alp')
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })
+
+    expect(onSubmitDraft).not.toHaveBeenCalled()
+    expect(onChange).not.toHaveBeenCalledWith('hey @alpha ')
   })
 
   // #93528: Enter here confirms composed Chinese/Japanese/Korean text. It must
@@ -238,9 +277,9 @@ describe('approval card (#91706)', () => {
     render(<GroupClarifyCard entry={entry} members={MEMBERS} />)
 
     expect(screen.queryByRole('button', { name: 'Respond' })).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: 'once' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }))
     // A second click while the first is in flight must not double-submit.
-    fireEvent.click(screen.getByRole('button', { name: 'session' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Allow this session' }))
 
     await vi.waitFor(() => expect(answer).toHaveBeenCalledTimes(1))
     expect(answer).toHaveBeenCalledWith(entry, MEMBERS[0], 'once')

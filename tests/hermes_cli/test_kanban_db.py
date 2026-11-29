@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-import hermes_state_wal
+import sqlite_support
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -277,7 +277,7 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
     kanban_home, monkeypatch,
 ):
     """The live-worker extend path must NOT increment ``consecutive_failures``
-    (#111306): extending a still-alive worker's claim is not a failure."""
+    (#111306): extending a still-alive *heartbeating* worker's claim is not a failure."""
     import hermes_cli.kanban_db as _kb
 
     with kbc.connect() as conn:
@@ -286,9 +286,15 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
         kb.claim_task(conn, t, claimer=f"{host}:worker")
         kbd._set_worker_pid(conn, t, 12345)
         old_expires = int(time.time()) - 3600
+        now = int(time.time())
         conn.execute(
-            "UPDATE tasks SET claim_expires = ? WHERE id = ?",
-            (old_expires, t),
+            "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? WHERE id = ?",
+            (old_expires, now, t),
+        )
+        conn.execute(
+            "UPDATE task_runs SET last_heartbeat_at = ? WHERE id = "
+            "(SELECT current_run_id FROM tasks WHERE id = ?)",
+            (now, t),
         )
         monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: True)
         # Nothing reclaimed — the live claim is extended instead.
@@ -299,6 +305,7 @@ def test_stale_claim_extend_live_worker_does_not_count_failure(
         ).fetchone()
         assert row["status"] == "running"
         assert row["consecutive_failures"] == 0
+        assert any(e.kind == "claim_extended" for e in kb.list_events(conn, t))
 
 
 
@@ -985,6 +992,55 @@ def test_is_managed_scratch_path_rejects_kanban_metadata_subtrees(kanban_home):
     assert kb._is_managed_scratch_path(task_dir)
 
 
+def test_scratch_cleanup_reads_install_dotenv_when_profile_lacks_the_key(
+    kanban_home, tmp_path, monkeypatch
+):
+    """A profile worker must accept the install-home ``.env`` root.
+
+    Cleanup runs in the worker. ``HERMES_HOME`` is the profile, and that
+    profile ``.env`` does not set ``HERMES_KANBAN_WORKSPACES_ROOT``. The
+    spawn pin, an emptied pin, and an unset pin must not hide the value in
+    the install-home ``.env``. A path under neither root is still refused.
+    The check calls the real reader. Do not mock it.
+    """
+    import hermes_constants as hc
+
+    install = hc._get_platform_default_hermes_home()
+    assert install.resolve().is_relative_to(tmp_path.resolve()), (
+        f"install home escaped the sandbox: {install}"
+    )
+    profile = install / "profiles" / "worker"
+    profile.mkdir(parents=True)
+    configured = tmp_path / "configured-workspaces"
+    task_dir = configured / "t_example"
+    task_dir.mkdir(parents=True)
+    outsider = tmp_path / "user-data" / "project"
+    outsider.mkdir(parents=True)
+    board_root = kanban_home / "kanban" / "boards" / "chat-rescue" / "workspaces"
+    board_root.mkdir(parents=True)
+    (install / ".env").write_text(
+        "HERMES_KANBAN_WORKSPACES_ROOT='" + configured.as_posix() + "'\n",
+        encoding="utf-8",
+    )
+    (profile / ".env").write_text("OTHER_KEY=present\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+
+    def _assert_roots() -> None:
+        found = kbw._dotenv_workspaces_root()
+        assert found is not None
+        assert found.resolve() == configured.resolve()
+        assert kb._is_managed_scratch_path(task_dir)
+        assert not kb._is_managed_scratch_path(configured)
+        assert not kb._is_managed_scratch_path(outsider)
+
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(board_root))
+    _assert_roots()
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", "")
+    _assert_roots()
+    monkeypatch.delenv("HERMES_KANBAN_WORKSPACES_ROOT", raising=False)
+    _assert_roots()
+
+
 @pytest.mark.require_symlinks
 def test_symlinked_workspaces_root_does_not_widen_scratch_cleanup(kanban_home, tmp_path):
     """A workspaces root that is a symlink to a broad directory must not make
@@ -1191,7 +1247,7 @@ class TestSharedBoardPaths:
 
 
 # ---------------------------------------------------------------------------
-# NFS / network-filesystem fallback (see hermes_state_wal.apply_wal_with_fallback)
+# NFS / network-filesystem fallback (see sqlite_support.apply_wal_with_fallback)
 # ---------------------------------------------------------------------------
 
 def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch, caplog):
@@ -1221,16 +1277,15 @@ def test_connect_falls_back_to_delete_on_locking_protocol(tmp_path, monkeypatch,
 
     # These tests exercise the WAL-attempt path; assume a fixed SQLite so the
     # WAL-reset vulnerability gate doesn't short-circuit before the pragma.
-    import hermes_state_wal as _hermes_state_wal
     monkeypatch.setattr(
-        _hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
-    _hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     # Clear module cache so a fresh connect() is attempted
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
 
     real_connect = _sqlite3.connect
 
@@ -1281,10 +1336,10 @@ def test_connect_works_when_wal_is_silently_refused(tmp_path, monkeypatch, caplo
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
     kb._INITIALIZED_PATHS.clear()
-    hermes_state_wal._wal_fallback_warned_paths.clear()
+    sqlite_support._wal_fallback_warned_paths.clear()
     # Assume a fixed SQLite so the WAL-reset gate doesn't short-circuit.
     monkeypatch.setattr(
-        hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        sqlite_support, "is_sqlite_wal_reset_vulnerable",
         lambda version_info=None: False,
     )
 

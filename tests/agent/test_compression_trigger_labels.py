@@ -16,6 +16,7 @@ import pytest
 
 from agent.turn_context_compaction import (
     CompactionOutcome, _engine_preflight_maintenance, _idle_compaction, _run_preflight_passes,
+    run_deferred_idle_compaction,
 )
 from agent.turn_preflight import (
     PreflightGateVerdict, compress_after_tool_results, run_preflight_compression,
@@ -63,7 +64,9 @@ def _outcome(messages: list) -> CompactionOutcome:
 def _drive_idle(agent: SimpleNamespace) -> None:
     agent.compression_idle_compact_after_seconds = 60
     agent._last_activity_ts = time.time() - 3_600
-    _idle_compaction(agent, _outcome(_messages()), "sys", "current ask", "task")
+    out = _outcome(_messages())
+    _idle_compaction(agent, out, "sys", "current ask", "task")
+    run_deferred_idle_compaction(agent, out.messages)
 
 
 def _drive_turn_start_threshold(agent: SimpleNamespace) -> None:
@@ -121,3 +124,19 @@ def test_automatic_caller_passes_its_trigger_label(drive, expected_label):
         drive(_agent(labels))
 
     assert labels == [expected_label]
+
+
+def test_preflight_reads_the_cooldown_after_a_moved_route_clears_it(monkeypatch):
+    """Preflight checks the compression route before it reads the failure cooldown: a route move clears
+    the previous summariser's cooldown, so the same pass compresses with the replacement."""
+    import agent.turn_preflight as tp
+    labels: list = []
+    agent = _agent(labels)
+    cooldown = {"active": True}
+    agent.context_compressor.get_active_compression_failure_cooldown = (
+        lambda: {"remaining_seconds": 290.0} if cooldown["active"] else None)
+    monkeypatch.setattr(tp, "ensure_compression_feasibility_checked",
+                        lambda _agent, _tokens: cooldown.update(active=False))
+    with pytest.raises(_CompressionReached):
+        _drive_pre_api(agent)
+    assert labels == ["pre_api"]

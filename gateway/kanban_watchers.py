@@ -294,6 +294,7 @@ class GatewayKanbanWatchersMixin:
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
+                from hermes_cli import kanban_db_dispatch as _kbd
                 # Emergency stop (`hermes pause`): no auto-decompose or
                 # dispatch while paused; running workers finish naturally.
                 if not _kanban_dispatch_allowed():
@@ -308,7 +309,10 @@ class GatewayKanbanWatchersMixin:
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
                     ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
+                    bad_ticks = bad_ticks + 1 if _kbd.tick_is_stuck(
+                        spawned=1 if any_spawned else 0,
+                        spawnable_uncapped=ready_pending,
+                    ) else 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))
@@ -344,26 +348,22 @@ class GatewayKanbanWatchersMixin:
         while self._running:
             interval_minutes = 60
             try:
-                from hermes_cli.config import load_config as _load_config
                 from hermes_cli.kanban_worker_temp import (
                     format_sweep_counts,
                     load_worker_temp_settings,
                     sweep_worker_temp,
                 )
 
-                cfg = _load_config() or {}
-                kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
-                settings = load_worker_temp_settings(kanban_cfg if isinstance(kanban_cfg, dict) else {})
+                # No profile snapshot: boards are root-scoped, and a default-filled
+                # load_config() dict would hide the root's worker_temp_* values.
+                settings = load_worker_temp_settings()
                 interval_minutes = max(1, int(settings.janitor_minutes or 60))
                 if not settings.root:
                     logger.debug(
                         "kanban worker-temp janitor: kanban.worker_temp_root unset; pass skipped"
                     )
                 else:
-                    cfg_snapshot = dict(kanban_cfg) if isinstance(kanban_cfg, dict) else {}
-                    result = await _to_thread_process_service(
-                        lambda: sweep_worker_temp(kanban_cfg=cfg_snapshot)
-                    )
+                    result = await _to_thread_process_service(lambda: sweep_worker_temp())
                     logger.info("kanban %s", format_sweep_counts(result))
             except asyncio.CancelledError:
                 raise
@@ -371,3 +371,27 @@ class GatewayKanbanWatchersMixin:
                 logger.exception("kanban worker-temp janitor: pass failed")
 
             await self._sleep_between_ticks(float(interval_minutes) * 60.0)
+
+    async def _timecaps_watch_watcher(self) -> None:
+        """Re-map T: when the Time Capsule share returns.
+
+        One pass every five minutes. First pass a minute after boot. No window
+        and no scheduled task: this is a gateway loop, same as the janitor.
+        """
+        import sys
+
+        if sys.platform != "win32":
+            return
+        await asyncio.sleep(60)
+        while self._running:
+            try:
+                from hermes_cli.timecaps_watch import run_timecaps_watch_once
+
+                result = await _to_thread_process_service(run_timecaps_watch_once)
+                if result and result != "ok":
+                    logger.info("timecaps watch: %s", result)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("timecaps watch: pass failed")
+            await self._sleep_between_ticks(300)

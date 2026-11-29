@@ -1,0 +1,120 @@
+# Force fork branch policy
+
+**`force/carry` is canonical.** Evidence as of 2026-11-05 (card t_d259821d):
+
+- The live install (`%LOCALAPPDATA%\hermes\hermes-agent`) is on `force/carry`.
+- PRs 15, 17, 19, 20, 21, and 22 targeted `force/carry`.
+- The landing plan uses `force/carry`. Architect fast-forwards this branch into the install at a quiet moment. This card does not touch the live install.
+
+Future HudsonHawk7/hermes-agent PRs target **`force/carry`**.
+
+## `force/live` is retired
+
+`force/live` diverged both ways (32 commits not in carry, 78 not in live), so it cannot fast-forward to carry. Do not open or merge new PRs against `force/live`. Leave the branch as historical snapshot. Retarget leftover open PRs (including #23) to `force/carry`.
+
+## Live-only PRs brought onto `force/carry` (this card)
+
+Cherry-picks of each original merge's first-parent diff:
+
+| Original PR | Carry SHA | What |
+|---|---|---|
+| #9 `a48ba3e725b` | `62a257c2a94` | native Local media send + cron MEDIA auto-append |
+| #7 `413d7bd9dab` | `1303736579c` | group-chat image drop + vision saw/miss receipts |
+| #6 `0ba37c12457` | `ec58f9df0f6` | group chat follow-latest + Enter sends |
+| #5 `18a1013144d` | `0235ac72aa3` | cuBLAS 12 so local whisper transcribes on GPU |
+| #4 `2f319e5041a` | `bdcff002ce2` | kanban pre-heartbeat stall rule 5/15 |
+| #13 `7a296075ef4` | `94c7c442c48` | inherited apps-desktop gate noise |
+| leftover unique live commit `318d6935545` | `ea70ba44229` | bound version_info git probes (not in the six PRs; brought so nothing is lost) |
+
+After these land, `git diff force/live force/carry` is carry-ahead work only (the 78 commits live never received).
+
+## Ongoing Force plugin carries (scene_builder, image_gen, etc.)
+
+`force/carry` is the long-lived development branch for the local install.
+
+**Preferred update model (GM direction 2026-11-06):** stay on `force/carry` permanently. When upstream advances, merge latest `origin/main` into `force/carry` (exactly as a normal feature branch). Build and run from the merged branch.
+
+Set in the relevant `config.yaml` (profile or install):
+
+```yaml
+updates:
+  parked_branch_strategy: update_in_place
+  auto_switch_parked_branch: false
+```
+
+`hermes update` (when safe) will then automatically merge `origin/main` **into** `force/carry` instead of switching away or stashing. Your carry commits (including config preservation for Force plugins) travel forward automatically on every update. On divergence it creates a merge commit behind a safety tag. Conflicts stop cleanly for resolution — the "hard cherry-pick" work happens at merge time, once.
+
+After merge + update, full desktop/gateway restart to pick up source + plugin changes. Verify with:
+
+`HERMES_PROFILE=darkeyes python -c "
+from hermes_cli.config import load_config_readonly
+cfg = load_config_readonly()
+print('scene_builder present:', 'scene_builder' in cfg)
+print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
+"`
+
+## Current carries on force/carry (in addition to historical live ports)
+
+| Commit | What | Notes |
+|--------|------|-------|
+| 8027813a14c | preserve unknown top-level config sections (scene_builder etc) in load_config_readonly() | Hermes core fix so Force plugins always see their sections after merge/canonicalize. Paired with Force_2.1 side patch in Tools/hermes-force-media. |
+| 7eb0c0cbf09 | sample video frames when the model cannot take a video part | video_analyze and vision_analyze fall back to ffmpeg frames on a local OpenAI-compatible route or a 400 invalid message format. Card t_56bef84c. |
+| 77d2ec30694 | reload a swapped desktop plugin on the next disk poll | The visible-tab poll stays up after folder watches succeed, and a known plugin.js whose mtime or size changed reloads without Reload desktop plugins. Card t_28520a5d. |
+| f5c6f1efcd3 | record a stuck worker-temp path once; ACL tests leave a liftable deny | A killed test no longer leaves Everyone (F) on a 0o700 folder. The janitor logs an unremovable path once. Card t_eaf8020a. Upstream not opened. |
+| f60589632df | record a desktop plugin fingerprint after a watch reload | A file-watch save and a linked-source resync now store the new mtime and size, so the next poll does not register the pane a second time. Card t_28520a5d. |
+| 9eff2de7d72 | pin worker temp from the root config when a profile has no kanban section | A profile-scoped spawn reads the root kanban.worker_temp_* values unless that profile set its own. Card t_b11af14f. Upstream not opened. |
+| ac2a1fcb19c | profile-scoped kanban gc self-resolves worker temp settings | `_cmd_gc` no longer passes a load_config snapshot into the sweep. Card t_2f029367. Upstream not opened. |
+| 4c7e2f8d05e | refuse a gated model unless the GM answered Yes | models.gm_gated is named and never defaulted. A matching card is not dispatched, and a matching profile model is skipped, unless the GM answered Yes on a hermes kanban ask. An agent cannot approve its own card. Card t_76f52a9c. |
+| fb3f882c14b | a later Yes and a thrown check do not unlock a gated model | The Yes must be on that ask and name that model. The profile Yes is filed and looked up on one key. A thrown check does not launch the model and does not keep the gated chain. Card t_76f52a9c. |
+| 0c3b3953a6b | an unreadable gate list does not launch a gated model | A thrown config load is not an empty list. The dispatch is refused, and the gated fallback, moa, aux, and profile chain are not kept. Card t_76f52a9c. |
+| c5a50c47e85 | a broken settings file does not launch a gated model | A returned FailedConfigRead with no last-known-good list is not an empty list. The dispatch is refused, and the gated fallback, moa, aux, and profile chain are not kept. Card t_76f52a9c. |
+| e2b5496fb58 | a good backup does not serve a gated model | A broken settings file is filtered before the backup is returned or cached. A backup with no list does not keep the profile, fallback, moa, or aux chain. Card t_76f52a9c. |
+| 560c5b7e361 | report code skew only when runtime files changed | A desktop-only or docs-only fast-forward no longer locks the model picker. Git errors still report skew. Card t_60621b61. Upstream not opened. |
+| 673f13534dd | a plugin save does not put a gated model back in memory | save_config stored the merged dict before the gate. A broken file is filtered before that copy is stored, returned, or cached. Card t_76f52a9c. |
+| 277f5b0ae3d | skip a gated model on the profile start load | The gateway loader and the CLI start path skip model.default unless the GM answered Yes. A backup or last-known-good on that loader does not put the gated model back. Card t_76f52a9c. |
+| 9a32014c4c7 | say so in chat when a reply names a file that was never made | A missing MEDIA file is replaced with the plain notice, and the next turn is told. Card t_4b0bc393. Not installed live. |
+| 23d5d4a529e | do not strand Desktop on first-run setup when Hermes is only slow | A timed-out probe no longer starts first-run setup when the checkout is present. The installer URL comes from the checkout remote. The startup launcher lookup stays off the main thread. Card t_713e0080. Upstream not opened. |
+| 417f9c66f92 | adopt root xAI pair on stale 403; never burn shared refresh | Empty 10/19 profile stubs no longer shadow root; force recovery adopts the newer pair without POSTing the single-use refresh. Card t_99a52155. Upstream not opened. |
+| 7394973f315 | a met park wait can wake, and a landed PR is not a wait | A park note that says still parked is not a hold. A PR already in live HEAD is not a wait. A list of PRs is kept whole. The daily list reads the human note. An assignee the dispatcher will not run stays parked. Card t_8e458816. Not installed. |
+| 6348ea86626 | a landed phrase does not cancel the next PR wait | Cancellation stays in the same sentence. "PR 19 is already in live HEAD. Waiting on PR 20." keeps Force_2.1#20. A landed-only sentence still records nothing. Card t_8e458816. Not installed. |
+| d29216e1b30 | a stored wake=none does not hide the park note | Backfill and the dry-run read the human note. A stored none is replaced when that note has a real wait. The daily list is the first pass at or after 7 AM Central. hermes kanban wake-pass uses the dispatch allowlist. Card t_8e458816. Not installed. |
+| c1c5845acc7 | the daily list names a wait that a stored none hid | A parked card whose human note names a card or a PR shows that wait, not wake=none. Card t_8e458816. Not installed. |
+| ad11f7217a0 | the park note is the newest human comment | A task id in an older comment is not a wait. A hold in the newest comment still blocks when a backfill line sits on top. The dry-run walks the same order as promote. Card t_8e458816. Not installed. |
+| 31c896e3f06 | the dispatcher tick calls the wake pass | The gateway tick and the standalone daemon both call the version-controlled wake pass. A failure is logged and does not stop dispatch. Card t_8e458816. Not installed. |
+| 709b922ed32 | a hidden e2e window stays unthrottled after idle | Stream-throttle no longer turns background throttling back on at register or 5s after a turn when hidden e2e is on. Visible runs are unchanged. Card t_5257eea6. Not installed. |
+| 50385ceae94 | only the install owner changes the live HermesForce install | A worker is refused for a desktop stop, a pack move, a live-root package install, a gateway lifecycle command, or a write under the live install. The install owner is not. The refusal names hermesforce-build-protocol. Card t_1ce4e426. Not installed. |
+| 0b906a1128c | a config-enabled agent half shows its desktop pane | A marker'd desktop half whose agent half is enabled in any local profile (config.yaml plugins.enabled, not just the install dialog or the Agent switch) turns on with keepUserChoice, so its pane and composer button register; an explicit OFF decision still wins and a remote backend is untouched. The Plugins card shows a "Desktop off" pill when the halves disagree. Card t_2c5afefa. Not installed. |
+| 7ab10820be8 | raise a compression cap that sits under the fixed prompt | A cap at or below the unreclaimable prompt no longer compacts every turn. The session trigger sits above that floor, the chat notice shows once per session, and the prune trigger has the same guard. Card t_7bd9b9ce. Upstream not opened. Not installed. |
+| 59aeea37023 | a remembered desktop profile survives a bare boot | remember() and the default setters drop _migrated, and a well-formed active-profile.json is not re-scored. A profile.yaml desktop_startup false is never auto-picked. Windows process checks use CIM. Card t_5efef963. Not installed. |
+| 7ba601de7c4 | a broken memory operations string returns an error | A JSON-array string that cannot be parsed is no longer wrapped into a list and crashed with AttributeError. The tool returns an error naming operations as a list of objects with action, content, and old_text, before formatting or gating. Card t_d29ffc77. Upstream not opened. Not installed. |
+| 54787ed5597 | withhold a reply that names a picture which is not on this host | A final MEDIA path that is not a file is not delivered. One correction, then the honest line. Card t_747e0799. Upstream not opened. Not installed. |
+| 6e85c1ce737 | stop a killed oneshot client from leaving its turn running | A oneshot client that disconnects while it is the last viewer interrupts that turn. A desktop session keeps running so it can reattach. Card t_ef50b22c. Upstream not opened. Not installed. |
+| 6d81a9c6230 | add hermes sessions interrupt for a running turn | hermes sessions interrupt <session-id> resumes, then sends session.interrupt with that generation. It does not start a new turn. Card t_ef50b22c. Upstream not opened. Not installed. |
+| 1809e4d5dd7 | lift active_pr when a blocked author is promoted back to ready | A run that ended blocked, then a later promoted or promoted_manual event, is a resume of the named PR, not a duplicate. A crash or reclaim stays guarded. Card t_508ee6d7. Upstream not opened. Not installed. |
+| 93547304423 | desktop update never hands the checkout upstream main or master | A missing source probe, a detached HEAD and an explicit main or master land on force/carry; a real non-upstream branch is kept. The desktop-update scripts fall back to force/carry too. A set source channel is not rewritten. Card t_e909e0f1. Upstream not opened. Never upstream (fork-specific). Not installed. |
+| f94b5a0ab3e | refuse a carry checkout whose origin is not the fork | A checkout with CARRY.md stops before fetch unless origin is HudsonHawk7/hermes-agent. The Nous remote is named nous, never upstream. Card t_63f48d71. Upstream not opened. Never upstream (fork-specific). Not installed. |
+| fecc3d65396 | regenerate the gateway contract on this catch-up | ProfileCreateReceipt had an extra additionalProperties line the generator does not emit. Ran scripts/gen_gateway_contracts.py. A gateway group picture stays in settings, not New group chat. Member previews mount in the read-only chip. Earlier messages wait until the gate settles. Card t_ab8c4eee. Upstream not opened. Not installed. |
+| 12e393fa219 | preview-signins uses the machine lock dir | Carry imported gateway.status._get_lock_dir after upstream renamed it to machine_lock_dir. Desktop preview-signins died at boot. Card t_3a59eb71. Upstream not opened. Not installed. |
+| 262bac30b0e | never delete a tracked file during checkout cleanup | An added-list from a detached upstream checkout includes carry files HEAD already tracks. drop_added_files and the interrupted-pull restore leave those paths alone, and a successful move restores a tracked file the worktree is missing. Card t_3a59eb71. Upstream not opened. Never upstream (fork-specific). Not installed. |
+| 4a70132c49c | a profile with no gate list uses the root models.gm_gated | A profile process reads the root Hermes home list unless that profile set the key. An unreadable or malformed root list fails closed and is logged. The list is not copied into profile files. Card t_3800ce1f. Upstream not opened. Not installed. |
+| 03269443358 | sweep privacy pictures only in the image cache folders | Boot no longer walks the whole home. A leftover is deleted only from cache/images or profiles/<name>/cache/images, and only when it is a regular privacy_ image the stager writes. gateway/privacy_images.py stays. A sweep error logs at warning. Card t_93ea8f35. Upstream not opened. Never upstream (fork-specific). Not installed. |
+| 6a48a491e95 | stop stamping clarify_batch on session.resume | A closed clarify card is not a new batch. session.resume no longer mints a submission_id or sets clarify_batch. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
+| a65a35ac1c2 | let the desktop lint job run from a Windows worktree | lefthook 2.2.1 wraps the script in double quotes, so a quoted template died before eslint. The unquoted form runs. A path with a space still fails, as it already would. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
+| 3b721462c09 | send plugin REST to the focused chat | A solara pane on the darkeyes socket asks solara, not the socket home. Card t_9e8a7a47. PR 85. Upstream not opened. Not installed. |
+
+Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
+
+## Automation
+
+Two helper scripts live in `scripts/`:
+
+- `carry-merge-upstream.ps1` (Windows, primary for this machine)
+- `carry-merge-upstream.sh` (bash)
+
+Run either when you want to bring upstream forward while keeping the branch + all carries.
+
+They do the merge (carries come along), then the pm install / rebuild step, and print the exact verify command + restart instructions.
+
+You can also just run `hermes update` (after the config setting above) — the `update_in_place` strategy makes Hermes itself perform the merge into `force/carry`.
+
+Either way, the result is the same fluent model: your branch is the source of truth for the local install, upstream is merged in on demand, carries persist without manual cherry-picks after every release.

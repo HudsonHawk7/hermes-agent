@@ -281,6 +281,7 @@ def record_gm_ask(
     reason: Optional[str] = None,
     expected_run_id: Optional[int] = None,
     force_park: bool = False,
+    payload_extra: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Validate *ask*, ensure the card is ``blocked``/``needs_input``, write
     ``gm_ask``. Returns ``{ask_event_id, ask, status}``.
@@ -290,6 +291,8 @@ def record_gm_ask(
     so only the normal ``block_task`` transition is used.
     """
     payload = validate_gm_ask(ask)
+    if payload_extra:
+        payload.update(payload_extra)
     payload["asked_by"] = (asked_by or payload.get("asked_by") or "worker").strip() or "worker"
     if get_open_gm_ask(conn, task_id) is not None:
         raise GmAskError(f"{task_id} already has an open GM ask — answer or undo it first")
@@ -438,6 +441,14 @@ def answer_gm_ask(
             }
 
         ask_event_id, ask_payload, _ask_at = open_ask
+        if isinstance(ask_payload, dict) and ask_payload.get("purpose") == "gm_gated_model":
+            from hermes_cli.gm_gated_models import (
+                reject_non_gm_gate_answer,
+                stamp_answering_identity,
+            )
+
+            by = stamp_answering_identity(by, via=via, gate=True)
+            reject_non_gm_gate_answer(conn, task_id, by)
         options = {o["key"]: o for o in ask_payload.get("options") or [] if isinstance(o, dict)}
 
         if sent_back:
@@ -462,6 +473,7 @@ def answer_gm_ask(
                 "key": key,
                 "note": note_text,
                 "by": by,
+                "model": ask_payload.get("model") if isinstance(ask_payload, dict) else None,
                 "via": via,
                 "ask_event_id": ask_event_id,
                 "label": opt.get("label"),
@@ -718,3 +730,47 @@ def resolve_attachment_image_url(
         if stored_leaf == leaf:
             return f"/api/plugins/kanban/attachments/{att.id}?board={board}"
     return None
+
+
+def withdraw_gm_ask(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    by: str = "timecaps-watch",
+    reason: str = "Withdrawn. The thing being asked about has recovered.",
+) -> bool:
+    """Close an open one-tap without treating it as a GM answer that unblocks work.
+
+    The card leaves Needs you (status ``scheduled``, block kind cleared) so the
+    same card can be parked again on a later drop. A ``gm_decision`` is written
+    so :func:`get_open_gm_ask` reports the ask closed. Does not spawn a worker.
+    """
+    task = _kb.get_task(conn, task_id)
+    if task is None:
+        return False
+    note = (reason or "").strip() or "Withdrawn. The thing being asked about has recovered."
+    with _kbc.write_txn(conn):
+        open_ask = get_open_gm_ask(conn, task_id)
+        if open_ask is not None:
+            ask_id, _payload, _asked_at = open_ask
+            _append_event_id(conn, task_id, GM_DECISION_KIND, {
+                "ask_event_id": ask_id,
+                "key": "withdrawn",
+                "by": by,
+                "via": "timecaps_watch",
+                "withdrawn": True,
+                "note": note,
+            })
+        if task.status not in ("done", "archived"):
+            conn.execute(
+                "UPDATE tasks SET status = 'scheduled', block_kind = NULL, claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, current_run_id = NULL "
+                "WHERE id = ? AND status NOT IN ('done', 'archived')",
+                (task_id,),
+            )
+            _kb._append_event(conn, task_id, "scheduled", {"via": "timecaps_watch", "reason": note})
+        _kb.add_comment(conn, task_id, by, note)
+    landed = _kb.get_task(conn, task_id)
+    if landed is None:
+        return False
+    return not (landed.status == "blocked" and landed.block_kind == "needs_input")
