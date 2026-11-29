@@ -18,12 +18,15 @@ import { profileOptsOutOfDesktopStartup } from './profile-migration'
  * - Gateways `launchMode` picks a gateway, not a profile. Appearance ▸
  *   General is theme and layout, not a start profile.
  *
- * A fixed local defaultRoute wins over last-used. Otherwise the last local
- * chat wins over the launch pin. A profile whose yaml sets desktop_startup
- * false is never chosen. A remote defaultRoute stays a window route; it does
- * not replace this machine's launch profile.
+ * A fixed local defaultRoute wins over last-used. A cold `--profile` wins over
+ * the last local chat. Otherwise the last local chat wins over the launch pin.
+ * A profile whose yaml sets desktop_startup false is never chosen. A remote
+ * defaultRoute stays a window route; it does not replace this machine's launch
+ * profile.
  */
 export interface DesktopStartFacts {
+  /** Cold `Hermes.exe --profile`. Wins over the last local chat, not over a fixed local pin. */
+  argvProfile?: string | null
   fixed: DesktopProfileRoute | null
   launchProfile: string | null
   localLastChat: string | null
@@ -60,7 +63,10 @@ export function decideDesktopStartProfile(facts: DesktopStartFacts): string | nu
     return fixed
   }
 
-  return eligible(facts.localLastChat, facts.optsOut) ?? eligible(facts.launchProfile, facts.optsOut) ?? null
+  return eligible(facts.argvProfile, facts.optsOut)
+    ?? eligible(facts.localLastChat, facts.optsOut)
+    ?? eligible(facts.launchProfile, facts.optsOut)
+    ?? null
 }
 
 export function decideFromPreferences(

@@ -51,6 +51,39 @@ test('the fixed-profile setting wins over last-used', () => {
   )
 })
 
+test('a cold --profile wins over the last local chat, and a fixed pin still wins over the flag', () => {
+  assert.equal(
+    decideDesktopStartProfile({
+      argvProfile: 'writer',
+      fixed: null,
+      launchProfile: 'darkeyes',
+      localLastChat: 'solara',
+      optsOut: neverOptsOut
+    }),
+    'writer'
+  )
+  assert.equal(
+    decideDesktopStartProfile({
+      argvProfile: 'writer',
+      fixed: { connectionId: null, profile: 'solara' },
+      launchProfile: 'darkeyes',
+      localLastChat: 'darkeyes',
+      optsOut: neverOptsOut
+    }),
+    'solara'
+  )
+  assert.equal(
+    decideDesktopStartProfile({
+      argvProfile: 'probe',
+      fixed: null,
+      launchProfile: 'darkeyes',
+      localLastChat: 'solara',
+      optsOut: probeOptsOut
+    }),
+    'solara'
+  )
+})
+
 test('a desktop_startup false profile is never chosen', () => {
   assert.notEqual(
     decideDesktopStartProfile({

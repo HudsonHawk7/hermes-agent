@@ -229,6 +229,7 @@ import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { adoptServedDashboardToken } from './dashboard-token'
 import { resolveDesktopUserData } from './data-paths'
 import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
+import { desktopBootAction, desktopBootFactsFrom, runDesktopBootStartup } from './desktop-boot'
 import { loadOrCreateInstallationId, sshOwnershipId } from './desktop-installation'
 import { formatDesktopLogLine, formatLogStamp } from './desktop-log-line'
 import {
@@ -600,7 +601,7 @@ import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
 import { managedSshConfig, resolveSharedSshProfileBackend, sharedSshProfiles } from './ssh-shared-profile-backend'
 import { createSshTeardownTracker } from './ssh-teardown'
 import {
-  decideFromPreferences,
+  decideDesktopStartProfile,
   eligibleStartupProfiles,
   listStartupProfileNames,
   profileYamlOptsOut,
@@ -8533,9 +8534,13 @@ function desktopProfileOptsOut(name: string): boolean {
   return profileYamlOptsOut(HERMES_HOME, name, filePath => fs.readFileSync(filePath, 'utf8'))
 }
 
-/** Bare boot: fixed local default, else the last local chat, else the launch pin. */
+function currentDesktopBootFacts() {
+  return desktopBootFactsFrom(desktopProfilePreferences, process.argv, desktopProfileOptsOut)
+}
+
+/** Bare boot: fixed local pin, else a cold --profile, else the last local chat, else the launch pin. */
 function readDesktopStartProfile() {
-  return decideFromPreferences(desktopProfilePreferences, desktopProfileOptsOut)
+  return decideDesktopStartProfile(currentDesktopBootFacts())
 }
 
 function writeActiveDesktopProfile(name: string | null): string | null {
@@ -13247,11 +13252,19 @@ function createWindow() {
   minimizeToTray.registerWindow(createdMainWindow, { closeToTray: true })
   registerChatWindow(createdMainWindow)
   const defaultRoute = desktopProfilePreferences.getDefault()
+  const bootFacts = currentDesktopBootFacts()
+  const boot = desktopBootAction(defaultRoute, bootFacts)
 
-  if (defaultRoute) {
+  if (boot.action === 'connect') {
     recordWindowConnectionRoute(mainWindow.webContents, {
-      ...defaultRoute,
-      registryScoped: defaultRoute.connectionId !== null
+      ...boot.route,
+      registryScoped: boot.route.connectionId !== null
+    })
+  } else if (defaultRoute && boot.profile) {
+    recordWindowConnectionRoute(mainWindow.webContents, {
+      connectionId: null,
+      profile: boot.profile,
+      registryScoped: false
     })
   }
 
@@ -13646,7 +13659,13 @@ function createWindow() {
   // shared (backendConnectionState), so the renderer's getConnection() joins
   // this in-flight boot instead of duplicating it; early boot-progress events
   // the renderer misses are recovered by its getBootProgress() pull on mount.
-  const startup = defaultRoute ? connectDesktopProfileRoute(defaultRoute) : startHermes()
+  const startup = runDesktopBootStartup(
+    defaultRoute,
+    bootFacts,
+    route => connectDesktopProfileRoute(route),
+    profile => (profile ? startHermes(profile) : startHermes())
+  )
+
   startup.catch(error => rememberLog(error.stack || error.message))
 
   mainWindow.webContents.once('did-finish-load', () => {
@@ -17435,10 +17454,11 @@ if (!isPrimaryInstance) {
   // routes into the running window and never touches backend machinery.
   app.exit(0)
 } else {
-  // Cold-start --profile must win over the stored preference before
-  // startHermes() reads active-profile.json. Only the instance that will
-  // boot writes: a second launch must not retarget the running app. A missing
-  // or invalid flag is a no-op, so the stored profile stays.
+  // Cold-start --profile must win over the last local chat. Persist it into
+  // the launch pin, and the boot reader also reads the flag itself so a stored
+  // last chat cannot hide it. Only the instance that will boot writes: a
+  // second launch must not retarget the running app. A missing or invalid
+  // flag is a no-op, so the stored profile stays.
   try {
     applyLaunchProfileOverride(process.argv, name => {
       writeActiveDesktopProfile(name)
