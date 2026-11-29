@@ -1,5 +1,5 @@
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
-import { type ChatMessage, chatMessageText, sameAttachmentTurn } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, sameAttachmentTurn, unwrapCompactionSteerText } from '@/lib/chat-messages'
 import { isLiveTailReplyId } from '@/lib/spoken-reply'
 
 import { conflictingTranscriptIdentity } from './pending-turn-identity'
@@ -104,7 +104,8 @@ export function optimisticUserMatchesCommitted(message: ChatMessage, candidate: 
   return (
     !conflictingTranscriptIdentity(message, candidate) &&
     ((candidate.submissionId !== undefined && message.id === `user-${candidate.submissionId}`) ||
-      textWithoutReferenceLines(chatMessageText(candidate)) === textWithoutReferenceLines(chatMessageText(message)) ||
+      textWithoutReferenceLines(unwrapCompactionSteerText(chatMessageText(candidate))) ===
+        textWithoutReferenceLines(unwrapCompactionSteerText(chatMessageText(message))) ||
       sameAttachmentTurn(candidate, message))
   )
 }
