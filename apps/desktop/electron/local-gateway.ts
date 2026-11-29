@@ -8,20 +8,38 @@ import { hiddenWindowsChildOptions, windowsShellCommand } from './windows-child-
 
 // `hermes gateway ensure` answers with a protocol verdict (ready, or `starting: deadline`) within
 // its own startup deadline: `--timeout` defaults to 60 s (hermes_cli/gateway_runtime.py
-// DEFAULT_ENSURE_TIMEOUT). The client is killed only after that deadline plus interpreter start
-// and verdict output, so a slow-but-valid cold start is never reported as "produced no result".
+// DEFAULT_ENSURE_TIMEOUT), or to HERMES_GATEWAY_ENSURE_TIMEOUT when the caller set one. The client
+// is killed only after that deadline plus interpreter start and verdict output, so a slow-but-valid
+// cold start is never reported as "produced no result".
 const GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS = 60_000
 const GATEWAY_ENSURE_CLIENT_GRACE_MS = 15_000
 // Isolated e2e sandboxes spawn python from Electron with CREATE_NO_WINDOW; cold interpreter
 // start has been measured at ~117s before hermes_cli logs, so 75s kills a still-valid client.
 const GATEWAY_ENSURE_ISOLATED_TIMEOUT_MS = 210_000
 
-function defaultEnsureTimeoutMs(env: NodeJS.ProcessEnv): number {
-  if (env.HERMES_DESKTOP_ISOLATED_BACKEND === '1' || process.env.HERMES_DESKTOP_ISOLATED_BACKEND === '1') {
-    return GATEWAY_ENSURE_ISOLATED_TIMEOUT_MS
+/** The deadline the caller asked the Python verdict for (`HERMES_GATEWAY_ENSURE_TIMEOUT`, seconds). */
+function requestedEnsureTimeoutMs(env: NodeJS.ProcessEnv): number | null {
+  const raw = env.HERMES_GATEWAY_ENSURE_TIMEOUT ?? process.env.HERMES_GATEWAY_ENSURE_TIMEOUT
+
+  if (!raw) {
+    return null
   }
 
-  return GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS + GATEWAY_ENSURE_CLIENT_GRACE_MS
+  const seconds = Number(raw)
+
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null
+}
+
+function defaultEnsureTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const protocolDeadlineMs = requestedEnsureTimeoutMs(env) ?? GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS
+  // Outwait the child's own verdict, never kill it first.
+  const clientDeadlineMs = protocolDeadlineMs + GATEWAY_ENSURE_CLIENT_GRACE_MS
+
+  if (env.HERMES_DESKTOP_ISOLATED_BACKEND === '1' || process.env.HERMES_DESKTOP_ISOLATED_BACKEND === '1') {
+    return Math.max(clientDeadlineMs, GATEWAY_ENSURE_ISOLATED_TIMEOUT_MS)
+  }
+
+  return clientDeadlineMs
 }
 
 /** Run one bounded `hermes ... gateway <verb>` client (`ensure` by default; `restart` for a stale owner). */
