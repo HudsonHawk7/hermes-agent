@@ -106,6 +106,7 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 8154f844223 | live-update waits source+plugins, stages Desktop only | Drops restore_privacy_images (PR 82 on carry). Never swap_release or launch_desktop; stage pack and wait for GM Restart now. Waits source-completion-pending clear + install-stamp, default_plugins settled, and C: free floor before restart. Card t_8e41ace5. Not run against the live install. |
 | 0a4e7660647 | name the kanban run when a managed worker is lost | The lost-worker line carries task id, run id, profile, and ended or running. An ended run logs INFO. Card t_63abdada. Upstream not opened (origin/main has no common history). |
 | 578685c7f04 | never start a tui-fanout thread on the event loop | write() no longer calls Thread.start. One drain thread per peer is started off the loop by a process spawner. A busy drain is woken, not joined. Card t_61d8e184. Upstream not opened. Not installed. |
+| dda9aa468e5 | Restart now waits for the Windows helper, and the landing stages the banner | Quit only after the cmd start wrapper exits, so the apply helper is not killed with the window. A desktop live-update copies the pack into apps/desktop/staged-build after the gateway is healthy and returns. Enter is not consent. Card t_c0472a35. Upstream not opened. Not installed. |
 
 Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
 
