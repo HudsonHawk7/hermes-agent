@@ -1,15 +1,22 @@
 """One command for the HermesForce live-update protocol (steps 2-9).
 
 ``hermes force-live-update --to <merged sha> [--desktop]`` is the only door
-that fast-forwards, packs, swaps, or restarts the live install. Builders do
-not run it against that install. Architect_ClaudeCode runs it after a
-JocastaNu PASS.
+that fast-forwards, packs, or restarts the live install. Builders do not run
+it against that install. Architect_ClaudeCode runs it after a JocastaNu PASS.
 
 It opens the quiet window with ``hermes pause`` (in-flight work is left
 alone), then checks the board and the solara and aura logs. It lifts the
-pause on every exit. After the gateway is back it restores
-``gateway/privacy_images.py`` from HEAD when PR 82's cache-only sweep is not
-in this tree, because the older whole-home sweep deletes that file.
+pause on every exit.
+
+After a fast-forward it runs one CLI launch, waits for any
+``source-completion-pending`` marker to clear, and checks root
+``install-stamp.json`` (commit == HEAD, dirty false) when completion was
+owed. It waits for ``default_plugins`` generation to settle and checks free
+space on C: before any restart. A Desktop pack is staged only — it never
+deletes or swaps ``apps/desktop/release/win-unpacked`` and never auto-launches
+Desktop; it asks in chat and waits for the GM to restart Desktop (Restart now
+once t_c0472a35 lands). Privacy image restore is gone: PR 82's cache-only
+sweep is on force/carry and no longer deletes ``gateway/privacy_images.py``.
 
 Every side effect sits behind the io object. Tests pass a fake. The real
 adapter uses ``CREATE_NO_WINDOW`` and never opens a console. A kanban worker
@@ -37,9 +44,10 @@ GIRLS = ("solara", "aura")
 QUIET_SECONDS = 60
 BOOT_BUDGET_SECONDS = 300
 HEALTH_BUDGET_SECONDS = 90
-# PR 82 fix. Until this commit is in the running tree, gateway boot walks the
-# whole home and deletes gateway/privacy_images.py. Restore it after each restart.
-PRIVACY_FIX = "03269443358df651b22af6caf48eceb86676d9b6"
+SOURCE_BUDGET_SECONDS = 1800
+PLUGINS_BUDGET_SECONDS = 1800
+# Floor free space on C: before restart (default_plugins ate ~22 GB on 11/28).
+MIN_FREE_C_BYTES = 10 * 1024 * 1024 * 1024
 PAUSE_REASON = "force-live-update quiet window"
 DNS_NAME = "sql-prod.corp.mymeter.ai"
 SQL_PORT = 1433
@@ -368,49 +376,86 @@ def run_protocol(io, *, target_sha: str, desktop: bool) -> LiveUpdateOutcome:
             target_sha=target_sha, desktop=desktop, prev=prev,
         )
     landed = ff.sha or target_sha
-    swapped = False
+    notes: list[str] = []
+
+    # Source-update completion can be owed after a fast-forward.
+    source = io.wait_source_completion(landed)
+    notes.append(source.line)
+    if not source.ok:
+        return _rollback(io, prev, source.line, stamp, target_sha, desktop, False, notes)
+
+    # default_plugins generation + free space on C: before any restart.
+    plugins = io.wait_default_plugins()
+    notes.append(plugins.line)
+    if not plugins.ok:
+        return _rollback(io, prev, plugins.line, stamp, target_sha, desktop, False, notes)
+    disk = io.check_disk_c()
+    notes.append(disk.line)
+    if not disk.ok:
+        return _rollback(io, prev, disk.line, stamp, target_sha, desktop, False, notes)
+
+    # Desktop: stage pack only. Never swap_release (that deletes live unpack).
     if desktop:
         pack = io.pack_desktop(landed)
         if not pack.ok:
-            return _rollback(io, prev, pack.line, stamp, target_sha, desktop, swapped)
+            return _rollback(io, prev, pack.line, stamp, target_sha, desktop, False, notes)
+        notes.append(pack.line)
         match = stamp_matches(io.stamp_commit(), landed)
         if not match.ok:
-            return _rollback(io, prev, match.line, stamp, target_sha, desktop, swapped)
-        io.swap_release()
-        swapped = True
+            return _rollback(io, prev, match.line, stamp, target_sha, desktop, False, notes)
+        notes.append(match.line)
+        notes.append(
+            "desktop pack staged only; live win-unpacked left alone "
+            "(Restart now / GM go required)"
+        )
 
     old_pid = io.gateway_pid()
     restart = io.restart_gateway()
     if not restart.ok:
-        return _rollback(io, prev, restart.line, stamp, target_sha, desktop, swapped)
+        return _rollback(io, prev, restart.line, stamp, target_sha, desktop, False, notes)
+    notes.append(restart.line)
     health = io.wait_gateway(old_pid)
     if not health.ok:
-        return _rollback(io, prev, health.line, stamp, target_sha, desktop, swapped)
-    restored = io.restore_privacy_images()
-    if not restored.ok:
-        return _rollback(io, prev, restored.line, stamp, target_sha, desktop, swapped)
-    launch, launched = io.launch_desktop()
-    if not launched.ok:
-        return _rollback(io, prev, launched.line, stamp, target_sha, desktop, swapped)
+        return _rollback(io, prev, health.line, stamp, target_sha, desktop, False, notes)
+    notes.append(health.line)
+
+    # Never auto-launch Desktop. Ask in chat and wait for the GM.
+    launch, go = io.wait_gm_desktop_restart(desktop=desktop)
+    notes.append(go.line)
+    if not go.ok:
+        return _rollback(io, prev, go.line, stamp, target_sha, desktop, False, notes)
     boot = io.wait_boot(launch)
     if not boot.ok:
-        return _rollback(io, prev, boot.line, stamp, target_sha, desktop, swapped)
+        return _rollback(io, prev, boot.line, stamp, target_sha, desktop, False, notes)
+    notes.append(boot.line)
     meter = io.mymeter()
     if not meter.ok:
-        return _rollback(io, prev, meter.line, stamp, target_sha, desktop, swapped)
+        return _rollback(io, prev, meter.line, stamp, target_sha, desktop, False, notes)
+    notes.append(meter.line)
 
     summary = f"live-update ok sha={landed} desktop={'yes' if desktop else 'no'}"
     return _finish(
         io, stamp, exit_code=0, failed_line=None, rolled_back=False,
         target_sha=landed, desktop=desktop, prev=prev, summary=summary,
-        notes=[restored.line],
+        notes=notes,
     )
 
 
-def _rollback(io, prev: str, failed_line: str, stamp: str, target_sha: str, desktop: bool, swapped: bool) -> LiveUpdateOutcome:
-    notes = [failed_line]
+def _rollback(
+    io,
+    prev: str,
+    failed_line: str,
+    stamp: str,
+    target_sha: str,
+    desktop: bool,
+    swapped: bool,
+    prior_notes: list[str] | None = None,
+) -> LiveUpdateOutcome:
+    notes = list(prior_notes or [])
+    notes.append(failed_line)
     try:
-        if swapped or desktop:
+        # Happy path never swaps; only restore prev if a swap actually happened.
+        if swapped:
             io.restore_release_prev()
     except Exception as exc:
         notes.append(f"rollback restore failed: {exc}")
@@ -427,15 +472,8 @@ def _rollback(io, prev: str, failed_line: str, stamp: str, target_sha: str, desk
             health = io.wait_gateway(old_pid)
             if not health.ok:
                 notes.append(f"re-prove gateway failed: {health.line}")
-        restored = io.restore_privacy_images()
-        notes.append(restored.line)
-        launch, launched = io.launch_desktop()
-        if not launched.ok:
-            notes.append(f"re-prove launch failed: {launched.line}")
-        else:
-            reprove = io.wait_boot(launch)
-            if not reprove.ok:
-                notes.append(f"re-prove failed: {reprove.line}")
+        # Never auto-launch Desktop on rollback — GM restarts when ready.
+        notes.append("rollback left Desktop alone; GM must restart it if needed")
     except Exception as exc:
         notes.append(f"rollback restart failed: {exc}")
     return _finish(
@@ -618,14 +656,15 @@ class RealLiveUpdateIO:
         return resolved.stdout.strip()
 
     def swap_release(self) -> None:
-        if self._staging is None:
-            raise RuntimeError("no staged desktop to swap")
-        staged = self._staging / "win-unpacked"
-        live = self.repo / "apps" / "desktop" / "release" / "win-unpacked"
-        if live.exists():
-            shutil.rmtree(live)
-        live.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(staged, live)
+        """Deprecated for the happy path: never delete live win-unpacked.
+
+        Kept only so older call sites fail loudly if reintroduced; run_protocol
+        stages the pack and waits for GM Restart now instead.
+        """
+        raise RuntimeError(
+            "swap_release is refused: stage the pack and wait for GM Restart now "
+            "(never delete apps/desktop/release/win-unpacked)"
+        )
 
     def restore_release_prev(self) -> None:
         prev = self.repo / "apps" / "desktop" / "release-prev" / "win-unpacked"
@@ -659,16 +698,139 @@ class RealLiveUpdateIO:
             return StepResult(False, f"hermes resume failed ({detail})")
         return StepResult(True, "hermes resumed")
 
-    def restore_privacy_images(self) -> StepResult:
-        ancestor = self._git("merge-base", "--is-ancestor", PRIVACY_FIX, "HEAD")
-        if ancestor.returncode == 0:
-            return StepResult(True, "privacy_images restore skipped (PR 82 is in this tree)")
-        path = self.repo / "gateway" / "privacy_images.py"
-        proc = self._git("checkout", "HEAD", "--", "gateway/privacy_images.py")
-        if proc.returncode != 0 or not path.is_file():
-            detail = (proc.stderr or proc.stdout or "file still missing").strip()
-            return StepResult(False, f"privacy_images restore failed: {detail}")
-        return StepResult(True, "privacy_images.py restored from HEAD")
+    def wait_source_completion(self, landed: str) -> StepResult:
+        """One CLI launch, wait pending clear, check root install-stamp when owed."""
+        from pm.environments import install_state_dir
+
+        pending = install_state_dir(self.repo) / "source-completion-pending"
+        # Read-only gateway status skips prepare_launch; skills list enters it.
+        self.run(["hermes", "skills", "list"], **self._hidden())
+        pending_seen = pending.is_file()
+
+        def ready():
+            nonlocal pending_seen
+            if pending.is_file():
+                pending_seen = True
+                return (False, f"source-completion-pending still at {pending}")
+            stamp_path = self.repo / "install-stamp.json"
+            if not pending_seen:
+                # Desktop-only / no arm: pack in place without requiring stamp rewrite.
+                return (
+                    True,
+                    "source completion not owed (no pending marker after CLI launch); "
+                    "pack in place",
+                )
+            if not stamp_path.is_file():
+                return (False, "install-stamp.json missing after source completion")
+            try:
+                data = json.loads(stamp_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                return (False, f"install-stamp.json unreadable: {exc}")
+            commit = str(data.get("commit") or "")
+            dirty = data.get("dirty")
+            if dirty is not False:
+                return (False, f"install-stamp.json dirty is {dirty!r}, want false")
+            if not commit:
+                return (False, "install-stamp.json commit missing after source completion")
+            resolved = self._git("rev-parse", "--verify", commit)
+            head = self._git("rev-parse", "HEAD")
+            if resolved.returncode != 0 or head.returncode != 0:
+                return (False, f"could not resolve stamp commit {commit}")
+            full = resolved.stdout.strip()
+            head_sha = head.stdout.strip()
+            if full != head_sha and not (
+                head_sha.startswith(commit) or commit.startswith(head_sha[:12])
+            ):
+                return (
+                    False,
+                    f"install-stamp.json commit is {commit}, HEAD is {head_sha} "
+                    f"(landed {landed})",
+                )
+            return (True, f"source completion clear commit={head_sha[:12]} dirty=false")
+
+        if pending_seen:
+            ok, line = poll_until(ready, SOURCE_BUDGET_SECONDS, self.sleep, self.now)
+            return StepResult(ok, line if ok else f"timed out: {line}")
+        ok, line = ready()
+        if not ok:
+            ok, line = poll_until(ready, SOURCE_BUDGET_SECONDS, self.sleep, self.now)
+            return StepResult(ok, line if ok else f"timed out: {line}")
+        return StepResult(True, line)
+
+    def wait_default_plugins(self) -> StepResult:
+        """Wait until default_plugins settled identity matches this install."""
+        from hermes_cli.default_plugins import _identity, _state, spawn_install
+        from pm.environments import dependency_home_root
+
+        identity = _identity()
+        if not identity:
+            # Fall back to boot identity for this repo when install_root differs.
+            from hermes_cli.boot_bootstrap import current_install_identity
+
+            identity = current_install_identity(self.repo) or ""
+        if not identity:
+            return StepResult(True, "default_plugins: no install identity yet; skip wait")
+        # Settled marker lives under dependency_home_root (not profile home).
+        path = _state(Path(dependency_home_root()), "settled")
+        try:
+            already = path.is_file() and path.read_text(encoding="utf-8-sig").strip() == identity
+        except OSError:
+            already = False
+        if not already:
+            # Kick the per-revision installer if a CLI launch has not started it yet.
+            spawn_install()
+
+        def ready():
+            try:
+                if path.is_file() and path.read_text(encoding="utf-8-sig").strip() == identity:
+                    return (True, f"default_plugins settled for {identity[:12]}")
+            except OSError as exc:
+                return (False, f"default_plugins settled unreadable: {exc}")
+            return (False, f"default_plugins not settled yet (want {identity[:12]})")
+
+        ok, line = poll_until(ready, PLUGINS_BUDGET_SECONDS, self.sleep, self.now)
+        return StepResult(ok, line if ok else f"timed out: {line}")
+
+    def check_disk_c(self) -> StepResult:
+        target = Path("C:/") if os.name == "nt" else Path("/")
+        try:
+            usage = shutil.disk_usage(target)
+        except OSError as exc:
+            return StepResult(False, f"disk check failed on {target}: {exc}")
+        free_gb = usage.free / (1024**3)
+        if usage.free < MIN_FREE_C_BYTES:
+            return StepResult(
+                False,
+                f"C: free space {free_gb:.1f} GB below floor "
+                f"{MIN_FREE_C_BYTES / (1024**3):.0f} GB; refuse restart",
+            )
+        return StepResult(True, f"C: free {free_gb:.1f} GB")
+
+    def wait_gm_desktop_restart(self, *, desktop: bool) -> tuple[datetime, StepResult]:
+        """Ask in chat and wait for the GM before treating Desktop as restarted.
+
+        Until t_c0472a35 (Restart now) lands, this is stdin confirmation.
+        Never kills or auto-launches Desktop.
+        """
+        staged = str(self._staging) if self._staging is not None else "(none)"
+        print(
+            "force-live-update: Desktop was NOT swapped or launched.\n"
+            f"  staged pack: {staged}\n"
+            "  live apps/desktop/release/win-unpacked was left alone.\n"
+            "  Restart Desktop yourself (Restart now when that button exists),\n"
+            "  then press Enter here to continue boot + MyMeter proof.",
+            flush=True,
+        )
+        try:
+            input()
+        except EOFError:
+            return self.now(), StepResult(
+                False,
+                "GM desktop restart wait got EOF (no TTY); refuse to auto-launch",
+            )
+        launch = self.now()
+        kind = "after staged pack" if desktop else "gateway-only land"
+        return launch, StepResult(True, f"GM confirmed Desktop restart ({kind})")
 
     def restart_gateway(self) -> StepResult:
         vbs = self.home / "restart-gateway.vbs"
@@ -691,26 +853,11 @@ class RealLiveUpdateIO:
         return StepResult(ok, line)
 
     def launch_desktop(self) -> tuple[datetime, StepResult]:
-        appdata = os.environ.get("APPDATA", "")
-        lnk = Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / SHORTCUT_NAME
-        if not lnk.is_file():
-            return self.now(), StepResult(False, f"shortcut missing: {SHORTCUT_NAME}")
-        proc = self.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", shortcut_script(lnk)],
-            **self._hidden(),
+        """Deprecated: never auto-launch. Use wait_gm_desktop_restart."""
+        return self.now(), StepResult(
+            False,
+            "launch_desktop is refused: wait for GM Restart now (never auto-launch)",
         )
-        if proc.returncode != 0:
-            return self.now(), StepResult(False, "could not read the Hermes - MyMeter SQL shortcut")
-        parts = (proc.stdout or "").split("---")
-        target = parts[0].strip() if parts else ""
-        arguments = parts[1].strip() if len(parts) > 1 else ""
-        workdir = parts[2].strip() if len(parts) > 2 else ""
-        if not target:
-            return self.now(), StepResult(False, "Hermes - MyMeter SQL shortcut has no target")
-        argv = [target, *arguments.split()] if arguments else [target]
-        launch = self.now()
-        self.popen(argv, cwd=workdir or None, **self._hidden())
-        return launch, StepResult(True, f"launched {target}")
 
     def wait_boot(self, launch: datetime) -> StepResult:
         log_path = self.home / "logs" / "desktop.log"

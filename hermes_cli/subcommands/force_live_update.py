@@ -17,7 +17,7 @@ def build_force_live_update_parser(subparsers, *, cmd_force_live_update, **_igno
     parser.add_argument(
         "--desktop",
         action="store_true",
-        help="Pack Desktop into a staging folder, check install-stamp.json, and swap",
+        help="Pack Desktop into a staging folder and check install-stamp.json (no live swap; GM Restart now)",
     )
     parser.add_argument(
         "--allow-live",

@@ -33,13 +33,15 @@ class FakeIO:
         self.stamp = TARGET
         self.restart = flu.StepResult(True, "gateway restart launched")
         self.health = flu.StepResult(True, "gateway health 200 pid 2")
-        self.launch = flu.StepResult(True, "launched desktop")
         self.boot = flu.StepResult(True, "boot proof ok")
         self.boot_after = flu.StepResult(True, "boot proof ok")
         self.meter = flu.StepResult(True, "MyMeter proof ok")
         self.pause_result = flu.StepResult(True, "hermes paused")
         self.resume_result = flu.StepResult(True, "hermes resumed")
-        self.privacy = flu.StepResult(True, "privacy_images.py restored from HEAD")
+        self.source = flu.StepResult(True, "source completion not owed; pack in place")
+        self.plugins = flu.StepResult(True, "default_plugins settled for abc")
+        self.disk = flu.StepResult(True, "C: free 100.0 GB")
+        self.gm_go = flu.StepResult(True, "GM confirmed Desktop restart (gateway-only land)")
         self.calls = []
         self.reset_sha = None
         self.receipts = []
@@ -56,9 +58,24 @@ class FakeIO:
         self.calls.append("resume")
         return self.resume_result
 
-    def restore_privacy_images(self):
-        self.calls.append("restore_privacy_images")
-        return self.privacy
+    def wait_source_completion(self, landed):
+        self.calls.append("wait_source_completion")
+        return self.source
+
+    def wait_default_plugins(self):
+        self.calls.append("wait_default_plugins")
+        return self.plugins
+
+    def check_disk_c(self):
+        self.calls.append("check_disk_c")
+        return self.disk
+
+    def wait_gm_desktop_restart(self, *, desktop):
+        self.calls.append("wait_gm_desktop_restart")
+        if not self.gm_go.ok:
+            return NOW, self.gm_go
+        kind = "after staged pack" if desktop else "gateway-only land"
+        return NOW, flu.StepResult(True, f"GM confirmed Desktop restart ({kind})")
 
     def running_cards(self):
         self.calls.append("running_cards")
@@ -114,10 +131,6 @@ class FakeIO:
         self.calls.append("wait_gateway")
         return self.health
 
-    def launch_desktop(self):
-        self.calls.append("launch_desktop")
-        return NOW, self.launch
-
     def wait_boot(self, launch):
         self.calls.append("wait_boot")
         if self._rolled:
@@ -133,16 +146,8 @@ class FakeIO:
         self.receipts.append((summary, receipt))
         return f"live-update-{stamp}.log"
 
-    def fail_and_rollback(self):
-        self._rolled = False
-
-    def mark_rolled(self):
-        self._rolled = True
-
 
 def _run(io, desktop=True):
-    # wait_boot after rollback should see the after-state. Flip the flag
-    # when rollback starts by wrapping restore.
     original = io.restore_release_prev
 
     def _restore():
@@ -185,11 +190,29 @@ def test_gate_passes_when_quiet_and_writes_ok_receipt():
     assert outcome.rolled_back is False
     assert "git_reset_keep" not in io.calls
     assert "pack_desktop" not in io.calls
+    assert "swap_release" not in io.calls
+    assert "restore_privacy_images" not in io.calls
     assert io.receipts[-1][1]["ok"] is True
     assert io.calls[0] == "pause"
-    assert io.calls.index("restore_privacy_images") > io.calls.index("wait_gateway")
-    assert io.calls.index("restore_privacy_images") < io.calls.index("launch_desktop")
+    assert io.calls.index("wait_source_completion") > io.calls.index("ff_only")
+    assert io.calls.index("wait_default_plugins") > io.calls.index("wait_source_completion")
+    assert io.calls.index("check_disk_c") > io.calls.index("wait_default_plugins")
+    assert io.calls.index("restart_gateway") > io.calls.index("check_disk_c")
+    assert io.calls.index("wait_gm_desktop_restart") > io.calls.index("wait_gateway")
+    assert io.calls.index("wait_boot") > io.calls.index("wait_gm_desktop_restart")
     assert io.calls.index("resume") < io.calls.index("write_receipt")
+
+
+def test_desktop_stages_pack_without_swap_or_launch():
+    io = FakeIO()
+    outcome = _run(io, desktop=True)
+    assert outcome.exit_code == 0
+    assert "pack_desktop" in io.calls
+    assert "stamp_commit" in io.calls
+    assert "swap_release" not in io.calls
+    assert "wait_gm_desktop_restart" in io.calls
+    assert any("staged only" in n for n in outcome.notes)
+    assert any("GM confirmed" in n for n in outcome.notes)
 
 
 def test_refuses_when_not_a_fast_forward():
@@ -202,6 +225,7 @@ def test_refuses_when_not_a_fast_forward():
     assert "swap_release" not in io.calls
     assert "resume" in io.calls
     assert "restart_gateway" not in io.calls
+    assert "wait_source_completion" not in io.calls
 
 
 def test_refuses_when_sha_is_not_on_branch():
@@ -221,7 +245,45 @@ def test_stamp_mismatch_rolls_back_without_swap():
     assert "install-stamp.json commit is" in outcome.failed_line
     assert "swap_release" not in io.calls
     assert io.reset_sha == PREV
-    assert "restore_release_prev" in io.calls
+    assert "restore_release_prev" not in io.calls
+
+
+def test_source_completion_failure_rolls_back_before_pack():
+    io = FakeIO()
+    io.source = flu.StepResult(False, "source-completion-pending still at /x")
+    outcome = _run(io, desktop=False)
+    assert outcome.exit_code == 4
+    assert "source-completion-pending" in outcome.failed_line
+    assert "pack_desktop" not in io.calls
+    assert io.reset_sha == PREV
+
+
+def test_default_plugins_failure_rolls_back():
+    io = FakeIO()
+    io.plugins = flu.StepResult(False, "timed out: default_plugins not settled yet")
+    outcome = _run(io, desktop=False)
+    assert outcome.exit_code == 4
+    assert "default_plugins" in outcome.failed_line
+    assert io.reset_sha == PREV
+
+
+def test_disk_floor_refuses_and_rolls_back():
+    io = FakeIO()
+    io.disk = flu.StepResult(False, "C: free space 2.0 GB below floor 10 GB; refuse restart")
+    outcome = _run(io, desktop=False)
+    assert outcome.exit_code == 4
+    assert "free space" in outcome.failed_line
+    assert io.reset_sha == PREV
+
+
+def test_gm_desktop_wait_failure_rolls_back():
+    io = FakeIO()
+    io.gm_go = flu.StepResult(False, "GM desktop restart wait got EOF (no TTY); refuse to auto-launch")
+    outcome = _run(io, desktop=False)
+    assert outcome.exit_code == 4
+    assert "refuse to auto-launch" in outcome.failed_line
+    assert "wait_boot" not in io.calls
+    assert io.reset_sha == PREV
 
 
 def test_health_failure_rolls_back():
@@ -251,13 +313,13 @@ def test_failed_boot_proof_triggers_rollback():
     assert outcome.exit_code != 0
     assert "boot proof failed" in outcome.failed_line
     assert "[bootstrap]" in outcome.failed_line
-    assert "restore_release_prev" in io.calls
+    assert "restore_release_prev" not in io.calls
     assert "git_reset_keep" in io.calls
     assert io.reset_sha == PREV
     assert io.calls.count("restart_gateway") >= 2
     assert io.receipts[-1][1]["rolled_back"] is True
     assert "live-update FAILED" in outcome.summary
-
+    assert any("Desktop alone" in note for note in outcome.notes)
 
 def test_boot_proof_rejects_each_bad_marker():
     since = NOW
@@ -494,14 +556,14 @@ def test_real_boot_wait_uses_the_parser_and_does_not_sleep_past_budget(tmp_path)
     assert "couldn't start" in result.line
 
 
-def test_reprove_failure_is_named_and_exit_stays_nonzero():
+def test_rollback_leaves_desktop_alone_without_reprove_launch():
     io = FakeIO()
     io.boot = flu.StepResult(False, "boot proof failed: missing [boot] Hermes gateway is ready")
-    io.boot_after = flu.StepResult(False, "boot proof failed: missing bot-roster snapshot")
     outcome = _run(io)
     assert outcome.exit_code == 4
     assert "missing [boot] Hermes gateway is ready" in outcome.failed_line
-    assert any("re-prove failed" in note for note in outcome.notes)
+    assert any("Desktop alone" in note for note in outcome.notes)
+    assert not any("re-prove failed" in note for note in outcome.notes)
 
 
 def test_pause_failure_does_not_touch_git_or_resume():
@@ -512,18 +574,6 @@ def test_pause_failure_does_not_touch_git_or_resume():
     assert "hermes pause failed" in outcome.failed_line
     assert io.calls == ["pause", "write_receipt"]
     assert outcome.rolled_back is False
-
-
-def test_privacy_restore_failure_rolls_back_and_lifts_pause():
-    io = FakeIO()
-    io.privacy = flu.StepResult(False, "privacy_images restore failed: file still missing")
-    outcome = _run(io, desktop=False)
-    assert outcome.exit_code == 4
-    assert outcome.rolled_back is True
-    assert "privacy_images restore failed" in outcome.failed_line
-    assert io.calls.count("restart_gateway") >= 2
-    assert "resume" in io.calls
-    assert io.reset_sha == PREV
 
 
 def test_resume_failure_after_a_good_update_is_exit_5():
@@ -556,36 +606,87 @@ def test_real_pause_and_resume_are_hidden(tmp_path):
     assert seen["flags"] == flu.CREATE_NO_WINDOW
 
 
-def test_real_restore_skips_when_the_fix_is_in_head(tmp_path, monkeypatch):
+def test_real_swap_release_is_refused(tmp_path):
     io = flu.RealLiveUpdateIO(tmp_path, tmp_path / "home")
-    calls = []
-
-    def git(*args):
-        calls.append(args)
-        return subprocess.CompletedProcess(args, 0, "", "")
-
-    monkeypatch.setattr(io, "_git", git)
-    result = io.restore_privacy_images()
-    assert result.ok
-    assert "skipped" in result.line
-    assert calls == [("merge-base", "--is-ancestor", flu.PRIVACY_FIX, "HEAD")]
+    with pytest.raises(RuntimeError, match="swap_release is refused"):
+        io.swap_release()
 
 
-def test_real_restore_checkouts_when_the_fix_is_absent(tmp_path, monkeypatch):
+def test_real_launch_desktop_is_refused(tmp_path):
+    io = flu.RealLiveUpdateIO(tmp_path, tmp_path / "home")
+    _launch, result = io.launch_desktop()
+    assert result.ok is False
+    assert "never auto-launch" in result.line
+
+
+def test_real_check_disk_c_reports_free(tmp_path):
+    io = flu.RealLiveUpdateIO(tmp_path, tmp_path / "home")
+    result = io.check_disk_c()
+    assert result.ok is True
+    assert "free" in result.line
+
+
+def test_real_wait_source_completion_not_owed_when_no_pending(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
-    (repo / "gateway").mkdir(parents=True)
-    target = repo / "gateway" / "privacy_images.py"
-    io = flu.RealLiveUpdateIO(repo, tmp_path / "home")
+    home = tmp_path / "home"
+    repo.mkdir()
+    home.mkdir()
+    state = home / "installs" / "key"
+    state.mkdir(parents=True)
 
-    def git(*args):
-        if args[:2] == ("merge-base", "--is-ancestor"):
-            return subprocess.CompletedProcess(args, 1, "", "not an ancestor")
-        if args[:3] == ("checkout", "HEAD", "--"):
-            target.write_text("restored", encoding="utf-8")
-            return subprocess.CompletedProcess(args, 0, "", "")
-        raise AssertionError(args)
+    def fake_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(io, "_git", git)
-    result = io.restore_privacy_images()
-    assert result.ok
-    assert target.read_text(encoding="utf-8") == "restored"
+    io = flu.RealLiveUpdateIO(repo, home, run=fake_run, sleep=lambda _s: None, now=lambda: NOW)
+    monkeypatch.setattr("pm.environments.install_state_dir", lambda _root: state)
+    result = io.wait_source_completion(TARGET)
+    assert result.ok is True
+    assert "not owed" in result.line or "pack in place" in result.line
+
+
+def test_real_wait_source_completion_requires_stamp_after_pending(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    repo.mkdir()
+    home.mkdir()
+    state = home / "installs" / "key"
+    state.mkdir(parents=True)
+    pending = state / "source-completion-pending"
+    pending.write_text("1", encoding="utf-8")
+    (repo / "install-stamp.json").write_text(
+        json.dumps({"commit": TARGET, "dirty": False}),
+        encoding="utf-8",
+    )
+    polls = {"n": 0}
+
+    def fake_run(args, **kwargs):
+        cmd = list(args)
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(args, 0, stdout=TARGET + "\n", stderr="")
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    clock = {"now": NOW}
+
+    def now():
+        return clock["now"]
+
+    def sleep(_seconds):
+        # After the first poll sleep, clear the pending marker (completion finished).
+        polls["n"] += 1
+        if polls["n"] >= 1 and pending.is_file():
+            pending.unlink()
+        clock["now"] = clock["now"] + timedelta(seconds=2)
+
+    io = flu.RealLiveUpdateIO(repo, home, run=fake_run, sleep=sleep, now=now)
+    monkeypatch.setattr("pm.environments.install_state_dir", lambda _root: state)
+    result = io.wait_source_completion(TARGET)
+    assert result.ok is True
+    assert "dirty=false" in result.line
+
+
+def test_privacy_fix_constant_is_gone():
+    assert not hasattr(flu, "PRIVACY_FIX")
+    assert "restore_privacy_images" not in dir(flu.RealLiveUpdateIO)
+    source = Path(flu.__file__).read_text(encoding="utf-8")
+    assert "restore_privacy_images" not in source
+    assert "PRIVACY_FIX" not in source
