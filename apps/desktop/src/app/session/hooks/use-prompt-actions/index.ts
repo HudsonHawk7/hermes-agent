@@ -14,6 +14,7 @@ import { triggerHaptic } from '@/lib/haptics'
 import { setMutableRef } from '@/lib/mutable-ref'
 import { normalize } from '@/lib/text'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
+import { flushPrivacyFrames } from '@/sdk/prompt'
 import { clearClarifyRequest } from '@/store/clarify'
 import { setSessionCompacting } from '@/store/compaction'
 import {
@@ -428,6 +429,10 @@ export function usePromptActions({
       const onSessionRecovered = (recoveredId: string) => {
         liveSessionId = recoveredId
       }
+
+      // Camera frames the call pane held for this chat. Memory only; the
+      // gateway privacy path stages them for this turn and does not keep them.
+      await flushPrivacyFrames(storedSessionId || liveSessionId, uploadRequest)
 
       for (const original of attachments) {
         let attachment = original

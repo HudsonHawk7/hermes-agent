@@ -1,0 +1,93 @@
+# Rebuilds the readable carry ledger from per-PR fragments.
+# The bot commit touches only CARRY.md, which is not a push path below,
+# so the rebuild does not trigger itself.
+
+name: Carry ledger
+
+on:
+  push:
+    branches: [force/carry]
+    paths:
+      - "carry.d/**"
+      - "scripts/rebuild_carry_ledger.py"
+      - ".github/workflows/carry-ledger.yml"
+  pull_request:
+    paths:
+      - "carry.d/**"
+      - "scripts/rebuild_carry_ledger.py"
+      - "tests/hermes_cli/test_carry_ledger.py"
+      - "CARRY.md"
+      - ".github/workflows/carry-ledger.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: carry-ledger-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Ledger tests
+        run: |
+          python3 -m venv /tmp/ledger-venv
+          /tmp/ledger-venv/bin/pip install pytest
+          /tmp/ledger-venv/bin/python -m pytest \
+            tests/hermes_cli/test_carry_ledger.py -q --noconftest
+
+      - name: Ledger may lag new fragments
+        run: python3 scripts/rebuild_carry_ledger.py --check-pr
+
+      - name: Refuse a hand-edited ledger table
+        run: |
+          python3 scripts/rebuild_carry_ledger.py \
+            --reject-hand-edit "origin/${{ github.base_ref }}"
+
+  rebuild:
+    if: github.event_name == 'push' && github.repository == 'HudsonHawk7/hermes-agent'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout force/carry
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: force/carry
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Rebuild the ledger
+        run: python3 scripts/rebuild_carry_ledger.py --write
+
+      - name: Rebuilt table matches fragments
+        run: python3 scripts/rebuild_carry_ledger.py --check
+
+      - name: Commit the rebuilt ledger
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- CARRY.md; then
+            echo "ledger matches fragments"
+            exit 0
+          fi
+          git add CARRY.md
+          git commit -m "docs: rebuild CARRY.md from carry.d fragments"
+          if ! git push origin HEAD:force/carry; then
+            git pull --ff-only origin force/carry
+            python3 scripts/rebuild_carry_ledger.py --write
+            python3 scripts/rebuild_carry_ledger.py --check
+            if git diff --quiet -- CARRY.md; then
+              exit 0
+            fi
+            git add CARRY.md
+            git commit -m "docs: rebuild CARRY.md from carry.d fragments"
+            git push origin HEAD:force/carry
+          fi

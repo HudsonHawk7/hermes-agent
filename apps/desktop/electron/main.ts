@@ -229,6 +229,7 @@ import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { adoptServedDashboardToken } from './dashboard-token'
 import { resolveDesktopUserData } from './data-paths'
 import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
+import { desktopBootAction, desktopBootFactsFrom, isWindowBootDial, runDesktopBootStartup, windowBootEnsureProfile } from './desktop-boot'
 import { loadOrCreateInstallationId, sshOwnershipId } from './desktop-installation'
 import { formatDesktopLogLine, formatLogStamp } from './desktop-log-line'
 import {
@@ -599,6 +600,13 @@ import { createSshProbeConnection, pickLocalPort, redactSecrets, SshConnection }
 import { createSshIsolatedKeepaliveRegistry } from './ssh-isolated-keepalive'
 import { managedSshConfig, resolveSharedSshProfileBackend, sharedSshProfiles } from './ssh-shared-profile-backend'
 import { createSshTeardownTracker } from './ssh-teardown'
+import {
+  decideDesktopStartProfile,
+  eligibleStartupProfiles,
+  listStartupProfileNames,
+  profileYamlOptsOut,
+  savedStartupChoice
+} from './start-profile'
 import {
   enterRuntimeProbe,
   refuseFirstRunWhenCheckoutPresent,
@@ -8522,6 +8530,19 @@ function readActiveDesktopProfile() {
   return desktopProfilePreferences.readActive()
 }
 
+function desktopProfileOptsOut(name: string): boolean {
+  return profileYamlOptsOut(HERMES_HOME, name, filePath => fs.readFileSync(filePath, 'utf8'))
+}
+
+function currentDesktopBootFacts() {
+  return desktopBootFactsFrom(desktopProfilePreferences, process.argv, desktopProfileOptsOut)
+}
+
+/** Bare boot: fixed local pin, else a cold --profile, else the last local chat, else the launch pin. */
+function readDesktopStartProfile() {
+  return decideDesktopStartProfile(currentDesktopBootFacts())
+}
+
 function writeActiveDesktopProfile(name: string | null): string | null {
   return desktopProfilePreferences.remember(name)
 }
@@ -11434,7 +11455,7 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
   // argument. An explicit profile-scoped caller names both.
   const launch = requestedProfile
     ? { argvProfile: requestedProfile, routingProfile: requestedProfile }
-    : resolveLaunchProfile(readActiveDesktopProfile)
+    : resolveLaunchProfile(readDesktopStartProfile)
 
   const activeProfile = launch.argvProfile
   let primaryProfile = launch.routingProfile
@@ -13231,11 +13252,19 @@ function createWindow() {
   minimizeToTray.registerWindow(createdMainWindow, { closeToTray: true })
   registerChatWindow(createdMainWindow)
   const defaultRoute = desktopProfilePreferences.getDefault()
+  const bootFacts = currentDesktopBootFacts()
+  const boot = desktopBootAction(defaultRoute, bootFacts)
 
-  if (defaultRoute) {
+  if (boot.action === 'connect') {
     recordWindowConnectionRoute(mainWindow.webContents, {
-      ...defaultRoute,
-      registryScoped: defaultRoute.connectionId !== null
+      ...boot.route,
+      registryScoped: boot.route.connectionId !== null
+    })
+  } else if (defaultRoute && boot.profile) {
+    recordWindowConnectionRoute(mainWindow.webContents, {
+      connectionId: null,
+      profile: boot.profile,
+      registryScoped: false
     })
   }
 
@@ -13630,7 +13659,13 @@ function createWindow() {
   // shared (backendConnectionState), so the renderer's getConnection() joins
   // this in-flight boot instead of duplicating it; early boot-progress events
   // the renderer misses are recovered by its getBootProgress() pull on mount.
-  const startup = defaultRoute ? connectDesktopProfileRoute(defaultRoute) : startHermes()
+  const startup = runDesktopBootStartup(
+    defaultRoute,
+    bootFacts,
+    route => connectDesktopProfileRoute(route),
+    profile => (profile ? startHermes(profile) : startHermes())
+  )
+
   startup.catch(error => rememberLog(error.stack || error.message))
 
   mainWindow.webContents.once('did-finish-load', () => {
@@ -13641,12 +13676,16 @@ function createWindow() {
   })
 }
 
-ipcMain.handle('hermes:connection', async (event, profile) => {
+ipcMain.handle('hermes:connection', async (event, profile, opts) => {
   const source = windowConnectionRoutes.get(event.sender.id) ?? null
-  const route = resolveDesktopConnectionRequest(profile, source, primaryProfileKey())
+  const requested = typeof profile === 'string' ? profile : null
+  // The window boot sends the raw saved pin. Apply the start decision before
+  // ensureBackend: an opted-out pin is refused, and a cold --profile wins.
+  const name = windowBootEnsureProfile(requested, isWindowBootDial(opts), currentDesktopBootFacts())
+  const route = resolveDesktopConnectionRequest(name, source, primaryProfileKey())
 
   // A profile-less request follows the primary even though the route carries its name.
-  return connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(profile, source))
+  return connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(name, source))
 })
 
 async function connectDesktopProfileRoute(route: DesktopProfileRoute, sender?: Electron.WebContents, inherits = false) {
@@ -15169,6 +15208,19 @@ registerDesktopProfilePreferenceIpc(ipcMain, desktopProfilePreferences, connecti
   readDesktopConnectionsRegistry().connections.some(connection => connection.id === connectionId)
 )
 ipcMain.handle('hermes:profile:get', async () => ({ profile: readActiveDesktopProfile() }))
+ipcMain.handle('hermes:profile:startup-choices', async () => {
+  const names = listStartupProfileNames(HERMES_HOME, dir => fs.readdirSync(dir, { withFileTypes: true }))
+
+  return {
+    choices: eligibleStartupProfiles(names, desktopProfileOptsOut),
+    saved: savedStartupChoice(desktopProfilePreferences.getDefault(), desktopProfileOptsOut)
+  }
+})
+ipcMain.handle('hermes:profile:default:clear', async () => {
+  desktopProfilePreferences.clearDefault()
+
+  return null
+})
 // Persistence-only sibling of hermes:profile:set: records the profile the
 // Desktop last used WITHOUT tearing down the backend or reloading the window.
 // An explicit default route wins at launch and is never replaced here.
@@ -17406,10 +17458,11 @@ if (!isPrimaryInstance) {
   // routes into the running window and never touches backend machinery.
   app.exit(0)
 } else {
-  // Cold-start --profile must win over the stored preference before
-  // startHermes() reads active-profile.json. Only the instance that will
-  // boot writes: a second launch must not retarget the running app. A missing
-  // or invalid flag is a no-op, so the stored profile stays.
+  // Cold-start --profile must win over the last local chat. Persist it into
+  // the launch pin, and the boot reader also reads the flag itself so a stored
+  // last chat cannot hide it. Only the instance that will boot writes: a
+  // second launch must not retarget the running app. A missing or invalid
+  // flag is a no-op, so the stored profile stays.
   try {
     applyLaunchProfileOverride(process.argv, name => {
       writeActiveDesktopProfile(name)
@@ -17458,6 +17511,7 @@ app.on('open-url', (event, url) => {
 app.whenReady().then(() => {
   // Agent e2e: freeze every window hidden + unthrottled (see e2e-hidden.ts).
   installE2eHiddenWindowGuard(app)
+
   if (NVIDIA_DRIVER_MAJOR !== null) {
     rememberLog(nvidiaEglRecovery.startupMessage)
   }

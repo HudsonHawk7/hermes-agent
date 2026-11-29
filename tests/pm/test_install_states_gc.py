@@ -97,6 +97,7 @@ def test_partly_removed_orphan_keeps_its_record_until_retried(tmp_path):
     assert collect_orphan_install_states(installs) == [state] and not state.exists()
 
 
+<<<<<<< HEAD
 def test_retention_keeps_live_and_newest_only(tmp_path, monkeypatch):
     """After prune, live install survives even when older than others; only newest other kept."""
     import time
@@ -247,6 +248,21 @@ def test_retention_ignores_lock_argv_when_lock_not_held(tmp_path, monkeypatch):
     names = live_install_state_names(installs)
     assert run_key not in names
     assert names == {sib_key}
+=======
+def _utime(path, times):
+    """Stamp atime/mtime. Prefer not following links where the platform allows it (posix);
+    CPython on Windows raises NotImplementedError for ``follow_symlinks=False`` on utime."""
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(path, times, follow_symlinks=False)
+    else:
+        os.utime(path, times)
+
+
+def _age(state, days):
+    then = time.time() - days * 86400
+    for path in sorted(state.rglob("*"), reverse=True) + [state]:
+        _utime(path, (then, then))
+>>>>>>> origin/force/carry
 
 
 def test_unprovable_missing_checkout_is_reclaimed_once_unused_past_retention(tmp_path):
@@ -261,10 +277,8 @@ def test_unprovable_missing_checkout_is_reclaimed_once_unused_past_retention(tmp
     lease_dir.mkdir()
     fd = os.open(lease_dir / "reader", os.O_CREAT | os.O_RDWR, 0o600)
     assert lock_fd(fd, wait=False)
-    month_ago = time.time() - 30 * 86400
     for state in (idle, leased, present):
-        for path in sorted(state.rglob("*"), reverse=True) + [state]:
-            os.utime(path, (month_ago, month_ago), follow_symlinks=False)
+        _age(state, 30)
     try:
         assert collect_orphan_install_states(installs) == [idle]
     finally:
@@ -282,17 +296,9 @@ def test_retention_days_from_config_yaml_decides_reclaim(tmp_path, days, reclaim
             f"worktrees:\n  install_state_retention_days: {days}\n", encoding="utf-8")
     installs = tmp_path / "home" / "installs"
     state = _state(installs, "aaaa", tmp_path / "review" / "gone")
-    two_days_ago = time.time() - 2 * 86400
-    for path in sorted(state.rglob("*"), reverse=True) + [state]:
-        os.utime(path, (two_days_ago, two_days_ago), follow_symlinks=False)
+    _age(state, 2)
     assert (collect_orphan_install_states(installs) == [state]) is reclaimed
     assert state.exists() is not reclaimed
-
-
-def _age(state, days):
-    then = time.time() - days * 86400
-    for path in sorted(state.rglob("*"), reverse=True) + [state]:
-        os.utime(path, (then, then), follow_symlinks=False)
 
 
 @pytest.mark.parametrize(("root_days", "profile_days", "reclaimed"), [(0, None, False), (None, 0, True)])
