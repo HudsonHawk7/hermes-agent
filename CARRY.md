@@ -108,6 +108,7 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 0a4e7660647 | name the kanban run when a managed worker is lost | The lost-worker line carries task id, run id, profile, and ended or running. An ended run logs INFO. Card t_63abdada. Upstream not opened (origin/main has no common history). |
 | 578685c7f04 | never start a tui-fanout thread on the event loop | write() no longer calls Thread.start. One drain thread per peer is started off the loop by a process spawner. A busy drain is woken, not joined. Card t_61d8e184. Upstream not opened. Not installed. |
 | 656acf4e39e | refuse an opted-out pin on the window boot dial | The window startup dial asks main to apply the start decision before ensureBackend. An opted-out pin is not the dial, and a cold --profile wins over that pin. A later switch is unchanged. Card t_ff191801. PR 88. Upstream not opened. Not installed. |
+| 7978a98c144 | age install-state trees without follow_symlinks on Windows | os.utime follow_symlinks=False is NotImplemented on CPython Windows. One helper keeps the no-follow path on posix and drops the arg elsewhere. Card t_eb7832c7. Upstream not opened. Not installed. |
 
 Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
 
