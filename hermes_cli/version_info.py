@@ -58,7 +58,16 @@ def _derived_version(
     return base_version
 
 
+def _git_unusable(cwd: Path | None = None) -> bool:
+    """Missing git, or macOS's uninstalled CLT stub (any launch opens Apple's install dialog)."""
+    from hermes_cli._subprocess_compat import _git_argv0_unusable
+
+    return _git_argv0_unusable(["git"], cwd=cwd)
+
+
 def _run_git(repo_dir: Path, *args: str) -> str | None:
+    if _git_unusable(repo_dir):
+        return None
     # Agent construction asks for the version (xAI's User-Agent), so a hung git must cost only its
     # timeout: run()'s post-timeout communicate() is unbounded on Windows (bounded_probe_run).
     from hermes_cli._subprocess_compat import bounded_probe_run
