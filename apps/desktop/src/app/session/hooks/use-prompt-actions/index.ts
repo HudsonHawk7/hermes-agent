@@ -430,9 +430,21 @@ export function usePromptActions({
         liveSessionId = recoveredId
       }
 
-      // Camera frames the call pane held for this chat. Memory only; the
-      // gateway privacy path stages them for this turn and does not keep them.
-      await flushPrivacyFrames(storedSessionId || liveSessionId, uploadRequest)
+      // Camera frames the call pane held for this chat. Memory only: the gateway
+      // privacy path stages each frame in the owner cache and keeps no copy past
+      // the turn. A staged frame reaches the model only when its path rides this
+      // submit as an image attachment, so push it onto `synced` here — an attach
+      // with no matching attachment is a frame the turn never carries.
+      for (const framePath of await flushPrivacyFrames(storedSessionId || liveSessionId, uploadRequest)) {
+        synced.push({
+          id: `privacy:${framePath}`,
+          kind: 'image',
+          label: 'camera.jpg',
+          path: framePath,
+          mime: 'image/jpeg',
+          attachedSessionId: liveSessionId
+        })
+      }
 
       for (const original of attachments) {
         let attachment = original
