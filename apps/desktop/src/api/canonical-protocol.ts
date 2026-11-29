@@ -217,13 +217,10 @@ function canonicalProducerFrame(method: string, params: Record<string, unknown>)
 
   // The owner admits identified input only. An identityless producer (session tile, quick entry,
   // bot chats) is a fresh send on every call, which is what the legacy wire did with it.
-    const withBatch: Record<string, unknown> = { ...params, clarify_batch: true }
-
-    if (!withBatch.submission_id && !withBatch.input_id) {
-      return { ...withBatch, submission_id: randomUuid() }
-    }
-
-    return withBatch
+  // clarify_batch is declared in the client, and only for prompt.submit when the owner advertised
+  // it. Stamping it here sent session.resume (and every other verb) a key the closed contract
+  // refuses, which the pane logged as invalid_params.
+  if (method === 'prompt.submit' && !params.submission_id && !params.input_id) { return { ...params, submission_id: randomUuid() } }
 
   return method === 'bot_relay.deliver' ? canonicalBotDelivery(params) : params
 }

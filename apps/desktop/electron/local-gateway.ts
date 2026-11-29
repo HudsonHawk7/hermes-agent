@@ -2,8 +2,8 @@ import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 
 import { profileCollectionRoute, profileRouteSuffix } from './profile-routes'
-import { quietStaleGatewayLog, runtimeProbeInFlight } from './startup-resilience'
 import { mountFreeEnv } from './relaunch-target'
+import { quietStaleGatewayLog, runtimeProbeInFlight } from './startup-resilience'
 import { hiddenWindowsChildOptions, windowsShellCommand } from './windows-child-options'
 
 // `hermes gateway ensure` answers with a protocol verdict (ready, or `starting: deadline`) within
@@ -27,7 +27,7 @@ function defaultEnsureTimeoutMs(env: NodeJS.ProcessEnv): number {
 /** Run one bounded `hermes ... gateway <verb>` client (`ensure` by default; `restart` for a stale owner). */
 export function runGatewayEnsure(
   backend, cwd: string, home: string, parentEnv: NodeJS.ProcessEnv = process.env,
-  { timeoutMs = GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS + GATEWAY_ENSURE_CLIENT_GRACE_MS, label = 'hermes gateway ensure', execPath = process.execPath }: { timeoutMs?: number; label?: string; execPath?: string } = {}
+  { timeoutMs, label = 'hermes gateway ensure', execPath = process.execPath }: { timeoutMs?: number; label?: string; execPath?: string } = {}
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   timeoutMs = timeoutMs ?? defaultEnsureTimeoutMs(parentEnv)
 

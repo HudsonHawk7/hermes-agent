@@ -619,11 +619,23 @@ def test_real_launch_desktop_is_refused(tmp_path):
     assert "never auto-launch" in result.line
 
 
-def test_real_check_disk_c_reports_free(tmp_path):
+def test_real_check_disk_c_reports_free(tmp_path, monkeypatch):
+    # Do not hit the real C: volume — workers often sit under the 10 GB floor.
+    fake = type("U", (), {"total": 200 * 1024**3, "used": 50 * 1024**3, "free": 150 * 1024**3})()
+    monkeypatch.setattr(flu.shutil, "disk_usage", lambda _p: fake)
     io = flu.RealLiveUpdateIO(tmp_path, tmp_path / "home")
     result = io.check_disk_c()
     assert result.ok is True
     assert "free" in result.line
+
+
+def test_real_check_disk_c_refuses_below_floor(tmp_path, monkeypatch):
+    fake = type("U", (), {"total": 20 * 1024**3, "used": 19 * 1024**3, "free": 1 * 1024**3})()
+    monkeypatch.setattr(flu.shutil, "disk_usage", lambda _p: fake)
+    io = flu.RealLiveUpdateIO(tmp_path, tmp_path / "home")
+    result = io.check_disk_c()
+    assert result.ok is False
+    assert "below floor" in result.line
 
 
 def test_real_wait_source_completion_not_owed_when_no_pending(tmp_path, monkeypatch):
