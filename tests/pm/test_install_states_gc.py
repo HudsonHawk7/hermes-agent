@@ -3,6 +3,7 @@ whose checkout this process merely cannot see, is kept (``pm/install_states.py``
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -11,7 +12,17 @@ import pm.environments
 import pytest
 from hermes_cli.worktree_ops import _prune_stale_worktrees
 from pm.filesystem import lock_fd
-from pm.install_states import collect_orphan_install_states, orphan_install_states
+from pathlib import Path
+
+import pm.install_states
+from pm.environments import install_key
+from pm.install_states import (
+    collect_orphan_install_states,
+    live_install_state_names,
+    orphan_install_states,
+    prune_install_states,
+    retain_install_state_names,
+)
 
 
 def _state(installs, key, project_root):
@@ -86,6 +97,157 @@ def test_partly_removed_orphan_keeps_its_record_until_retried(tmp_path):
     assert collect_orphan_install_states(installs) == [state] and not state.exists()
 
 
+def test_retention_keeps_live_and_newest_only(tmp_path, monkeypatch):
+    """After prune, live install survives even when older than others; only newest other kept."""
+    import time
+
+    home = tmp_path / "home"
+    installs = home / "installs"
+    live_root = home / "hermes-agent"
+    live_root.mkdir(parents=True)
+    (live_root / "hermes_cli").mkdir()
+    # Live install is intentionally oldest so retention must protect it by identity, not mtime.
+    live = _state(installs, "livekey00000001", live_root)
+    old = _state(installs, "oldkey000000002", tmp_path / "wt-old")
+    mid = _state(installs, "midkey000000003", tmp_path / "wt-mid")
+    new = _state(installs, "newkey000000004", tmp_path / "wt-new")
+    base = time.time() - 400
+    for state, offset in ((live, 0), (old, 100), (mid, 200), (new, 300)):
+        _utime(state, (base + offset, base + offset))
+
+    keep = retain_install_state_names(installs, keep_newest=1, live_names={"livekey00000001"})
+    assert keep == {"livekey00000001", "newkey000000004"}
+
+    # live_install_state_names uses install_key(live_root); pin it to our live key.
+    monkeypatch.setattr(
+        pm.environments,
+        "install_key",
+        lambda root: "livekey00000001" if Path(root).resolve() == live_root.resolve() else "x",
+    )
+    removed = prune_install_states(installs, keep_newest=1)
+    assert live.is_dir(), "prune must never delete the live install"
+    assert new.is_dir(), "newest non-live must be kept"
+    assert not old.exists() and not mid.exists()
+    assert sorted(p.name for p in removed) == ["midkey000000003", "oldkey000000002"]
+
+
+def test_retention_never_deletes_held_non_live(tmp_path, monkeypatch):
+    installs = tmp_path / "home" / "installs"
+    live = _state(installs, "livekey00000001", tmp_path / "home" / "hermes-agent")
+    (tmp_path / "home" / "hermes-agent" / "hermes_cli").mkdir(parents=True, exist_ok=True)
+    held = _state(installs, "heldkey00000002", tmp_path / "held-checkout")
+    spare = _state(installs, "sparekey0000003", tmp_path / "spare-checkout")
+    monkeypatch.setattr(pm.install_states, "live_install_state_names", lambda installs: {"livekey00000001"})
+    fd = os.open(held / ".install.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    assert lock_fd(fd, wait=False)
+    try:
+        removed = prune_install_states(installs, keep_newest=0)
+        assert live.is_dir() and held.is_dir()
+        assert not spare.exists()
+        assert [p.name for p in removed] == ["sparekey0000003"]
+    finally:
+        os.close(fd)
+
+
+def test_retention_fail_closed_when_live_unknown(tmp_path, monkeypatch):
+    """Empty live detection must not mtime-prune; all non-orphan dirs survive (AC3)."""
+    import time
+
+    home = tmp_path / "home"
+    installs = home / "installs"
+    # No gateway.lock, no home/hermes-agent — live_install_state_names would be empty.
+    # Checkouts still exist so they are not orphans.
+    a = _state(installs, "aaaold000000001", tmp_path / "checkout-a")
+    b = _state(installs, "bbbmid000000002", tmp_path / "checkout-b")
+    c = _state(installs, "cccnew000000003", tmp_path / "checkout-c")
+    base = time.time() - 300
+    for state, offset in ((a, 0), (b, 100), (c, 200)):
+        _utime(state, (base + offset, base + offset))
+
+    monkeypatch.setattr(pm.install_states, "live_install_state_names", lambda installs: set())
+    keep = retain_install_state_names(installs, keep_newest=1, live_names=set())
+    assert keep == {"aaaold000000001", "bbbmid000000002", "cccnew000000003"}
+
+    removed = prune_install_states(installs, keep_newest=1)
+    assert a.is_dir() and b.is_dir() and c.is_dir(), "fail-closed: non-orphans must all survive empty live"
+    assert removed == []
+
+
+def test_retention_protects_worktree_when_lock_argv_is_main_py(tmp_path, monkeypatch):
+    """Published launcher argv[0] is hermes_cli/main.py; sibling alone must not drop the worktree.
+
+    gateway/status._record_argv rewrites ``-c`` to ``…/hermes_cli/main.py``. Taking only that
+    path's parent looks for hermes_cli/hermes_cli and misses the running checkout. A different
+    sibling hermes-agent still makes live non-empty, so prune would delete the worktree state.
+    """
+    home = tmp_path / "home"
+    installs = home / "installs"
+    running = home / "wt" / "gateway-checkout"
+    (running / "hermes_cli").mkdir(parents=True)
+    main_py = running / "hermes_cli" / "main.py"
+    main_py.write_text("# entry\n", encoding="utf-8")
+    sibling = home / "hermes-agent"
+    (sibling / "hermes_cli").mkdir(parents=True)
+
+    run_key = install_key(running)
+    sib_key = install_key(sibling)
+    assert run_key != sib_key
+    run_state = _state(installs, run_key, running)
+    sib_state = _state(installs, sib_key, sibling)
+    old_state = _state(installs, "oldkey0000000003", tmp_path / "wt-old")
+    base = time.time() - 300
+    for state, offset in ((run_state, 0), (sib_state, 100), (old_state, 200)):
+        _utime(state, (base + offset, base + offset))
+
+    (home / "gateway.lock").write_text(
+        json.dumps({"pid": 1, "argv": [str(main_py), "gateway", "run"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "gateway.status.is_gateway_runtime_lock_active",
+        lambda path=None: True,
+    )
+
+    names = live_install_state_names(installs)
+    assert run_key in names, "walk-up from hermes_cli/main.py must find the checkout root"
+    assert sib_key in names
+
+    removed = prune_install_states(installs, keep_newest=0)
+    assert run_state.is_dir(), "running worktree state must survive prune"
+    assert sib_state.is_dir()
+    assert not old_state.exists()
+    assert sorted(p.name for p in removed) == ["oldkey0000000003"]
+
+
+def test_retention_ignores_lock_argv_when_lock_not_held(tmp_path, monkeypatch):
+    """A lock file on disk with no holder must not shape the live set from its argv."""
+    home = tmp_path / "home"
+    installs = home / "installs"
+    running = home / "wt" / "stale-checkout"
+    (running / "hermes_cli").mkdir(parents=True)
+    main_py = running / "hermes_cli" / "main.py"
+    main_py.write_text("# entry\n", encoding="utf-8")
+    sibling = home / "hermes-agent"
+    (sibling / "hermes_cli").mkdir(parents=True)
+
+    run_key = install_key(running)
+    sib_key = install_key(sibling)
+    _state(installs, run_key, running)
+    _state(installs, sib_key, sibling)
+
+    (home / "gateway.lock").write_text(
+        json.dumps({"pid": 1, "argv": [str(main_py), "gateway", "run"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "gateway.status.is_gateway_runtime_lock_active",
+        lambda path=None: False,
+    )
+
+    names = live_install_state_names(installs)
+    assert run_key not in names
+    assert names == {sib_key}
+
 def _utime(path, times):
     """Stamp atime/mtime. Prefer not following links where the platform allows it (posix);
     CPython on Windows raises NotImplementedError for ``follow_symlinks=False`` on utime."""
@@ -99,7 +261,6 @@ def _age(state, days):
     then = time.time() - days * 86400
     for path in sorted(state.rglob("*"), reverse=True) + [state]:
         _utime(path, (then, then))
-
 
 def test_unprovable_missing_checkout_is_reclaimed_once_unused_past_retention(tmp_path):
     installs = tmp_path / "home" / "installs"

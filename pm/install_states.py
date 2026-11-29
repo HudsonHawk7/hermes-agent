@@ -1,5 +1,7 @@
 """Reclaim per-checkout dependency state whose checkout is gone.
 
+After a successful install, a second path bounds ``installs/`` to the checkout the running gateway uses plus the newest other state dir. Worktrees rebuild on next use. A held lock or a live lease still fails closed, and an undetected live install skips that bound so mtime alone cannot delete it.
+
 Dependency state lives under ``<home>/installs/<install_key>`` where the key hashes the
 checkout path (:func:`pm.environments.install_key`). Every ``hermes -w`` worktree, review tree
 or scratch clone that boots the agent therefore commits a full environment (venv, test venv,
@@ -26,6 +28,7 @@ keeps its state. One unused for longer is rebuilt by ``hermes pm repair`` / the 
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import shutil
@@ -187,3 +190,152 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
         if not state.exists():
             removed.append(state)
     return removed
+
+
+DEFAULT_KEEP_NEWEST = 1
+
+
+def _checkout_root_from_entry(entry: Path) -> Path | None:
+    """Walk up from a launcher or module path to the checkout that contains ``hermes_cli``.
+
+    The published launcher records ``argv[0]`` as ``…/hermes_cli/main.py`` (see
+    ``gateway.status._record_argv``), so the immediate parent is the package dir, not the
+    checkout root. Taking only ``.parent`` would look for ``hermes_cli/hermes_cli`` and miss.
+    """
+    try:
+        path = entry.resolve()
+    except OSError:
+        return None
+    start = path if path.is_dir() else path.parent
+    for candidate in (start, *start.parents):
+        if (candidate / "hermes_cli").is_dir():
+            return candidate
+    return None
+
+
+def live_install_state_names(installs: Path) -> set[str]:
+    """State-dir names the running gateway's checkout still needs.
+
+    Reads the gateway lock when one is held, plus the install next to this
+    ``installs/`` tree (the live checkout). Empty means detection failed.
+    Callers must not mtime-prune on an empty set.
+    """
+    from pm.environments import install_key
+
+    names: set[str] = set()
+    data_root = installs.resolve().parent
+    lock = data_root / "gateway.lock"
+    if lock.is_file():
+        # Stale lock files still on disk must not shape retention; only a held flock counts.
+        from gateway.status import is_gateway_runtime_lock_active
+
+        try:
+            held = is_gateway_runtime_lock_active(lock)
+        except OSError:
+            held = True  # unknown ownership: keep argv rather than drop a live checkout
+        if held:
+            try:
+                payload = json.loads(lock.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                payload = None
+            argv = payload.get("argv") if isinstance(payload, dict) else None
+            if isinstance(argv, list) and argv and argv[0]:
+                root = _checkout_root_from_entry(Path(str(argv[0])))
+                if root is not None:
+                    names.add(install_key(root))
+    sibling = data_root / "hermes-agent"
+    if (sibling / "hermes_cli").is_dir():
+        names.add(install_key(sibling))
+    return names
+
+
+def _state_mtime(state: Path) -> float:
+    try:
+        return state.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def retain_install_state_names(
+    installs: Path,
+    *,
+    keep_newest: int = DEFAULT_KEEP_NEWEST,
+    live_names: set[str] | None = None,
+) -> set[str]:
+    """Names to keep: every detected live install, plus the newest *keep_newest* others.
+
+    When *live_names* is empty, keep every non-orphan dir. Mtime keep-newest
+    alone must not delete a live install detection missed.
+    """
+    if not installs.is_dir():
+        return set()
+    dirs = [p for p in installs.iterdir() if p.is_dir()]
+    if live_names is None:
+        live_names = live_install_state_names(installs)
+    if not live_names:
+        return {p.name for p in dirs}
+    others = [p for p in dirs if p.name not in live_names]
+    others.sort(key=_state_mtime, reverse=True)
+    kept = set(live_names)
+    kept.update(p.name for p in others[: max(0, keep_newest)])
+    return kept
+
+
+def _remove_unheld(state: Path) -> bool:
+    """Remove one state dir with carry's lock protocol. False when held or partial."""
+    emptied = False
+    with _install_lock(state) as locked:
+        if not locked or _leased(state):
+            logger.debug("install state %s is held or leased; retention skipped", state.name)
+            return False
+        emptied = _remove_contents(state)
+        if emptied:
+            shutil.rmtree(state / "inputs", ignore_errors=True)
+            if os.name != "nt":
+                _unlink_locks(state)
+    if not emptied:
+        logger.debug("install state %s only partly removed; retried next pass", state.name)
+        return False
+    if os.name == "nt":
+        _unlink_locks(state)
+    with contextlib.suppress(OSError):
+        state.rmdir()
+    return not state.exists()
+
+
+def prune_install_states(
+    installs: Path,
+    *,
+    keep_newest: int = DEFAULT_KEEP_NEWEST,
+) -> list[Path]:
+    """Reclaim orphans, then drop unheld state dirs outside live + newest.
+
+    Never deletes a held or leased dir. Never runs mtime retention when live
+    cannot be detected. A worktree rebuilds its state on next use.
+    """
+    removed = collect_orphan_install_states(installs)
+    if not installs.is_dir():
+        return removed
+    live = live_install_state_names(installs)
+    if not live:
+        logger.warning(
+            "install retention skipped: live install not detected under %s", installs
+        )
+        return removed
+    keep = retain_install_state_names(installs, keep_newest=keep_newest, live_names=live)
+    for state in sorted(installs.iterdir(), key=lambda path: path.name):
+        if not state.is_dir() or state.name in keep:
+            continue
+        if _remove_unheld(state):
+            removed.append(state)
+            logger.info("reclaimed non-retained install state %s", state.name)
+    return removed
+
+
+def reclaim_install_states(installs: Path | None = None) -> list[Path]:
+    """Orphan reclaim plus live+newest retention. Startup passes call the orphan path only."""
+    if installs is None:
+        from pm.environments import installs_root
+
+        installs = installs_root()
+    return prune_install_states(installs)
