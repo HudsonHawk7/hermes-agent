@@ -265,6 +265,43 @@ def test_stored_none_does_not_hide_a_met_human_wait(kanban_home):
         assert _status(conn, child) == "ready"
 
 
+def test_backfill_heals_parent_only_when_note_has_until(kanban_home):
+    """Stale wait-on a done parent must yield to SCHEDULED_UNTIL in the park note.
+
+    Repro for t_5d918cb6: worker schedule left no time wake; backfill latched the
+    done parent; park-wake re-promoted every tick even though the clock gate was
+    still open. Once the note names SCHEDULED_UNTIL, backfill must replace.
+    """
+    with kbc.connect() as conn:
+        parent = _done_parent(conn)
+        child = _park(conn, "night window", assignee="architect")
+        # Wrong machine wake: parent only (already done).
+        kw.record_wakes(conn, child, wait_on=[parent])
+        assert kw.wake_kinds(conn, child) == ["parent"]
+        future = int(time.time()) + 3600
+        iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(future))
+        kb.add_comment(
+            conn,
+            child,
+            "architect",
+            f"SCHEDULED_UNTIL={iso} still before the window; also mention {parent}",
+        )
+        kw.backfill_scheduled(conn)
+        kinds = kw.wake_kinds(conn, child)
+        assert "time" in kinds
+        # Must not promote before until_ts even though parent is done.
+        result = kw.promote_ready(
+            conn, now=time.time(), pr_status=lambda repo, number: "open"
+        )
+        assert child not in result["promoted"]
+        assert _status(conn, child) == "scheduled"
+        # After the until, promote is allowed (parent + time both met if both stored).
+        result2 = kw.promote_ready(
+            conn, now=float(future + 1), pr_status=lambda repo, number: "open"
+        )
+        assert child in result2["promoted"]
+
+
 def test_stored_none_with_a_hold_stays_parked(kanban_home):
     with kbc.connect() as conn:
         parent = _done_parent(conn)
