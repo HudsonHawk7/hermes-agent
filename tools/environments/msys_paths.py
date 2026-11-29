@@ -37,6 +37,7 @@ SLASH_SWITCH_TOOLS = frozenset(
         "findstr",
         "forfiles",
         "icacls",
+        "net",
         "netsh",
         "netstat",
         "openfiles",
@@ -115,7 +116,7 @@ def tool_needs_guard(segment: str) -> bool:
     word = _first_word(segment)
     if not word:
         return False
-    base = word.replace("\\", "/").rsplit("/", 1)[-1]
+    base = word.replace("\\", "/").lstrip("(").rsplit("/", 1)[-1].removesuffix(".exe")
     return base in SLASH_SWITCH_TOOLS
 
 
@@ -135,22 +136,149 @@ def _guarded(segment: str) -> str:
     return f"{lead}{_GUARD}{stripped}"
 
 
-def guard_slash_switch_commands(command: str) -> str:
+def _already_guarded(segment: str) -> bool:
+    return segment.lstrip().startswith("MSYS_NO_PATHCONV=")
+
+
+def _match_close(text: str, open_idx: int, open_ch: str, close_ch: str) -> int | None:
+    """Index of the closer matching ``text[open_idx]``, or None."""
+    depth = 0
+    quote = ""
+    escaped = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in _QUOTE_CHARS:
+            quote = ch
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _match_backtick(text: str, start: int) -> int | None:
+    i = start
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            i += 2
+            continue
+        if text[i] == "`":
+            return i
+        i += 1
+    return None
+
+
+def _rewrite_substitutions(command: str, depth: int) -> str:
+    """Guard a slash-switch tool inside an unquoted or double-quoted ``$(...)`` or backtick.
+
+    An env prefix outside the substitution does not apply to the command inside
+    it, so the opt-out has to ride the inner command line. Single quotes stay
+    literal (``grep -rn '$(tasklist /FO)'`` must not change).
+    """
+    if depth > 8 or ("$(" not in command and "`" not in command):
+        return command
+    out: list[str] = []
+    i = 0
+    n = len(command)
+    quote = ""
+    escaped = False
+    while i < n:
+        ch = command[i]
+        if escaped:
+            out.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            out.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = ""
+            i += 1
+            continue
+        if quote == '"':
+            if ch == '"':
+                out.append(ch)
+                quote = ""
+                i += 1
+                continue
+        elif ch in _QUOTE_CHARS:
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(" and not (
+            i + 2 < n and command[i + 2] == "("
+        ):
+            end = _match_close(command, i + 1, "(", ")")
+            if end is None:
+                out.append(ch)
+                i += 1
+                continue
+            inner = guard_slash_switch_commands(command[i + 2:end], _depth=depth + 1)
+            out.append("$(")
+            out.append(inner)
+            out.append(")")
+            i = end + 1
+            continue
+        if ch == "`":
+            end = _match_backtick(command, i + 1)
+            if end is None:
+                out.append(ch)
+                i += 1
+                continue
+            inner = guard_slash_switch_commands(command[i + 1:end], _depth=depth + 1)
+            out.append("`")
+            out.append(inner)
+            out.append("`")
+            i = end + 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def guard_slash_switch_commands(command: str, *, _depth: int = 0) -> str:
     """Prefix each slash-switch command line with its conversion opt-out.
 
     A plain command is returned unchanged, so its POSIX arguments still convert
     the way Git Bash means them to. A command that invokes ``tasklist /FO``,
-    ``schtasks /Query`` or ``cmd /c`` is returned with the opt-out on that
-    segment only, which is what keeps #56700 / #56147 fixed.
+    ``tasklist.exe /FO``, ``net stop /y`` or ``cmd /c`` is returned with the
+    opt-out on that segment only, which is what keeps #56700 / #56147 fixed.
+    An unquoted or double-quoted ``$(...)`` or backtick is rewritten the same
+    way, because an assignment outside the substitution does not reach the
+    command inside it.
     """
-    if not command or "MSYS_NO_PATHCONV=" in command:
+    if not command or _depth > 8:
         return command
+    command = _rewrite_substitutions(command, _depth)
     spans = _split_segments(command)
     pieces: list[str] = []
     changed = False
     for start, end in spans:
         segment = command[start:end]
-        if tool_needs_guard(segment) and _segment_has_slash_flag(segment):
+        if (
+            tool_needs_guard(segment)
+            and _segment_has_slash_flag(segment)
+            and not _already_guarded(segment)
+        ):
             pieces.append(_guarded(segment))
             changed = True
         else:

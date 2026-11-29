@@ -610,6 +610,10 @@ class ProcessSession:
     _reader_selectable: bool = field(default=False, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
     _owned_pgid: Optional[int] = field(default=None, repr=False)  # see ProcessOwnershipMixin
+    # Drive-root folders present before this command started, and any it created.
+    # Not checkpointed: a crash recovery has no before-snapshot to compare.
+    _mangled_roots_before: Optional[set] = field(default=None, repr=False)
+    mangled_paths: list = field(default_factory=list, repr=False)
 
     def __post_init__(self):
         # A session built without an explicit owner is owned by its own task, so ownership checks compare
@@ -1200,6 +1204,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         safe_command = guard_slash_switch_commands(safe_command)
         session = self._new_session(command, task_id, owner_task_id, session_key, _resolve_safe_cwd(cwd or os.getcwd()),
                                     persist_on_release=persist_on_release)
+        self._stamp_mangled_before(session)
         pty_scope_attempted = False
         # A worker's pipe or PTY dies with the worker (the child's next write is SIGPIPE): write to a log.
         log = worker_output_log(session.id)
@@ -1262,6 +1267,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         the pipe's current position and ``output_so_far`` seeds the buffer so nothing
         already captured is lost."""
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd)
+        self._stamp_mangled_before(session)
         session.process = proc
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
@@ -1544,11 +1550,44 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._move_to_finished(session)
         return recorded
 
+    @staticmethod
+    def _stamp_mangled_before(session: ProcessSession) -> None:
+        """Record drive-root folders before this background command can create one."""
+        if not _IS_WINDOWS:
+            return
+        try:
+            from tools.environments.mangled_paths import snapshot_mangled_roots
+            session._mangled_roots_before = snapshot_mangled_roots()
+        except Exception:
+            session._mangled_roots_before = None
+
+    @staticmethod
+    def _attach_mangled_paths(session: ProcessSession) -> None:
+        """Name this session's command for any folder it created. Idempotent."""
+        if getattr(session, "mangled_paths", None):
+            return
+        before = getattr(session, "_mangled_roots_before", None)
+        if before is None:
+            return
+        try:
+            from tools.environments.mangled_paths import report_new_mangled_roots
+            found = report_new_mangled_roots(session.command, before)
+        except Exception:
+            return
+        if found:
+            session.mangled_paths = found
+
+    @staticmethod
+    def _mangled_completion_fields(session: ProcessSession) -> dict:
+        paths = getattr(session, "mangled_paths", None)
+        return {"mangled_paths": list(paths)} if paths else {}
+
     def _move_to_finished(self, session: ProcessSession) -> bool:
         """Move a session from running to finished.
         Idempotent: kill_process() and the reader thread can both call this; only
         the FIRST move enqueues the completion notification, so no duplicates.
         Returns True when this call is the one that persisted the session."""
+        self._attach_mangled_paths(session)
         with self._lock:
             was_running = session.id in self._running
             if was_running:
@@ -1594,6 +1633,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 **self._exit_fields(session),
                 # A consumer that relays the output (a bot DM's reply) must know it is not whole.
                 **_completion_output(session),
+                **self._mangled_completion_fields(session),
                 # Stable producer identity across checkpoint recovery (unlike a
                 # consumer-observed completion timestamp).
                 "started_at": session.started_at,
@@ -2125,7 +2165,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Result dict for an exited session: exit metadata + the completion-sized output tail."""
         return {
             "status": status, "command": session.command,
-            **ProcessRegistry._exit_fields(session), **_completion_output(session)}
+            **ProcessRegistry._exit_fields(session), **_completion_output(session),
+            **ProcessRegistry._mangled_completion_fields(session)}
 
     def kill_process(
         self, session_id: str, *, source: str = "process.kill", consume_output: bool = True,

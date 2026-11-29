@@ -5,10 +5,10 @@ it relative to the drive it started on, so a command meant for ``S:`` can leave
 ``C:\\s`` (and ``/c/...`` leaves ``S:\\c``, ``/tmp`` leaves ``S:\\tmp``). Those
 folders are small and easy to miss until they hold gigabytes.
 
-This module names them instead of letting them accumulate silently: a scan of
-the fixed drives' top level compares against a baseline and returns only folders
-that look like a swallowed path. It reads directory names only, never contents,
-and never deletes anything.
+This module names them instead of letting them accumulate silently. Snapshot
+the fixed drives' top level before a terminal command and scan again after it,
+so the warning names the command that created the folder, not the one that
+followed. It reads directory names only, never contents, and never deletes.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import logging
 import os
 import string
 import threading
-import time
 
 # Folders a mangled POSIX path leaves at a drive root.
 _POSIX_ROOTS = frozenset(
@@ -90,49 +89,55 @@ def find_new_mangled_roots(roots: list[str], baseline: set[str]) -> list[str]:
 # --- Terminal integration ---------------------------------------------------
 
 _LOGGER = logging.getLogger("hermes.terminal.mangled_paths")
-_SCAN_INTERVAL_S = 10.0
-_BASELINE: set[str] | None = None
-_LAST_SCAN = 0.0
+_REPORTED: set[str] = set()
 _LOCK = threading.Lock()
 
 
 def reset_for_tests() -> None:
-    global _BASELINE, _LAST_SCAN
+    """Clear the once-per-folder set so a test starts from a clean report."""
     with _LOCK:
-        _BASELINE = None
-        _LAST_SCAN = 0.0
+        _REPORTED.clear()
 
 
-def note_terminal_command(command: str, roots: list[str] | None = None) -> list[str]:
-    """Flag folders a POSIX path just created on the wrong drive.
+def snapshot_mangled_roots(roots: list[str] | None = None) -> set[str]:
+    """Suspicious drive-root folders present right now. Call this before the command."""
+    if os.name != "nt":
+        return set()
+    try:
+        return list_mangled_roots(roots if roots is not None else fixed_drive_roots())
+    except Exception:
+        return set()
 
-    Call after a terminal command. The first call records a baseline; later calls
-    report only folders that appeared since, naming the command that followed
-    them, so a swallowed path shows up in the log instead of growing to
-    gigabytes unnoticed. Throttled, and it never raises or deletes anything.
+
+def report_new_mangled_roots(
+    command: str, before: set[str], roots: list[str] | None = None,
+) -> list[str]:
+    """Folders that appeared since ``before``. The warning names ``command``.
+
+    Call this after the command that ``before`` was snapped for. A folder is
+    reported once. Never raises, never deletes.
     """
-    global _BASELINE, _LAST_SCAN
     if os.name != "nt":
         return []
-    now = time.monotonic()
-    with _LOCK:
-        if _BASELINE is None:
-            _BASELINE = list_mangled_roots(roots if roots is not None else fixed_drive_roots())
-            _LAST_SCAN = now
-            return []
-        if now - _LAST_SCAN < _SCAN_INTERVAL_S:
-            return []
-        _LAST_SCAN = now
+    try:
         found_roots = roots if roots is not None else fixed_drive_roots()
-        new = find_new_mangled_roots(found_roots, _BASELINE)
-        _BASELINE.update(new)
-    if new:
-        _LOGGER.warning(
-            "mangled path folders appeared on a drive root after this terminal command: %s; "
-            "command: %s. A native program read a POSIX path (/s/..., /c/..., /tmp) relative to "
-            "the current drive. Pass drive paths (S:/..., C:/...) or `cygpath -m` paths to native "
-            "tools, not MSYS paths.",
-            ", ".join(new),
-            command.strip().replace("\n", " ")[:300],
-        )
-    return new
+        new = find_new_mangled_roots(found_roots, before)
+    except Exception:
+        return []
+    with _LOCK:
+        fresh = [path for path in new if path not in _REPORTED]
+        _REPORTED.update(fresh)
+    if not fresh:
+        return []
+    shown = command.strip().replace("\n", " ")
+    if len(shown) > 300:
+        shown = shown[:300]
+    _LOGGER.warning(
+        "mangled path folders appeared on a drive root after this terminal command: %s; "
+        "command: %s. A native program read a POSIX path (/s/..., /c/..., /tmp) relative to "
+        "the current drive. Pass drive paths (S:/..., C:/...) or `cygpath -m` paths to native "
+        "tools, not MSYS paths.",
+        ", ".join(fresh),
+        shown,
+    )
+    return fresh

@@ -451,6 +451,22 @@ class TestSlashSwitchToolsStillProtected:
         assert result.get("returncode") == 0, result.get("output")
         assert "hermes-cmd-ok" in (result.get("output") or "")
 
+    def test_tasklist_exe_fo_is_not_mangled_by_conversion(self, tmp_path):
+        """#56700 also hits the .exe form. A bare-name guard is not enough."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("tasklist.exe /FO CSV /NH", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_tasklist_inside_command_substitution_is_not_mangled(self, tmp_path):
+        """An env prefix outside $(...) does not apply to the command inside it."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("echo $(tasklist.exe /FO CSV /NH)", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
 
 class TestMangledFolderDetection:
     def test_suspicious_names(self):
@@ -500,16 +516,74 @@ class TestMangledFolderDetection:
         cmd = "grep -rn 'cmd /c' docs/"
         assert guard_slash_switch_commands(cmd) == cmd
 
+    def test_command_guard_covers_exe_path_net_and_substitutions(self):
+        """Probe's holes: .exe, a path ending in .exe, net, $(...), and backticks."""
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        prefix = "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* "
+        cases = {
+            "tasklist.exe /FO CSV": prefix + "tasklist.exe /FO CSV",
+            "TASKLIST.EXE /FO CSV": prefix + "TASKLIST.EXE /FO CSV",
+            "C:/Windows/System32/tasklist.exe /FO CSV": (
+                prefix + "C:/Windows/System32/tasklist.exe /FO CSV"
+            ),
+            "net stop spooler /y": prefix + "net stop spooler /y",
+            "$(tasklist /FO CSV)": "$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV)",
+            "echo $(tasklist /FO CSV)": (
+                "echo $(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV)"
+            ),
+            "`tasklist /FO CSV`": "`MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV`",
+            'echo "$(tasklist /FO CSV)"': (
+                'echo "$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV)"'
+            ),
+        }
+        for raw, expected in cases.items():
+            assert guard_slash_switch_commands(raw) == expected, raw
+        # net must not swallow netsh/netstat, and a later convertible command stays open.
+        chained = guard_slash_switch_commands(
+            "tasklist.exe /FO CSV && git status /s/ForceAgents/x"
+        )
+        assert chained.count("MSYS_NO_PATHCONV=1") == 1, chained
+        assert chained.endswith("git status /s/ForceAgents/x"), chained
+        assert guard_slash_switch_commands("netstat -an") == "netstat -an"
+        quoted = "grep -rn '$(tasklist /FO)' docs/"
+        assert guard_slash_switch_commands(quoted) == quoted
+        quoted_bt = "grep -rn '`tasklist /FO`' docs/"
+        assert guard_slash_switch_commands(quoted_bt) == quoted_bt
+        assert guard_slash_switch_commands("netsh interface show") == "netsh interface show"
+
+    def test_terminal_tool_json_carries_mangled_paths(self):
+        import json
+
+        from tools.terminal_tool_result import finalize_foreground_result
+
+        common: dict = dict(
+            env=None, env_type="local", effective_task_id="t", task_id="t",
+            session_id="s", session_key="k", workdir=None, command_cwd=None,
+            approval_note=None,
+        )
+        flagged = json.loads(finalize_foreground_result(
+            command="git worktree add /s/ForceAgents/x",
+            result={"output": "", "returncode": 0, "mangled_paths": [r"S:\s"]},
+            **common,
+        ))
+        assert flagged["mangled_paths"] == [r"S:\s"]
+        clean = json.loads(finalize_foreground_result(
+            command="echo hi",
+            result={"output": "hi", "returncode": 0},
+            **common,
+        ))
+        assert "mangled_paths" not in clean
+
     @pytest.mark.platforms("windows")
     def test_a_command_that_leaves_a_mangled_folder_is_flagged(self, tmp_path, monkeypatch):
-        """The detection the card asks for: a terminal call that leaves a drive-root
-        folder like ``S:\\s`` names the folder and the command in the result/log."""
+        """A folder that already exists is not blamed on the next command. A folder
+        this command creates is named on it, and the same folder is not reported twice."""
         import tools.environments.mangled_paths as mp
 
         root = tmp_path / "drive"
         root.mkdir()
         monkeypatch.setattr(mp, "fixed_drive_roots", lambda: [str(root)])
-        monkeypatch.setattr(mp, "_SCAN_INTERVAL_S", 0.0)
 
         env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
         mp.reset_for_tests()
@@ -518,8 +592,72 @@ class TestMangledFolderDetection:
 
         (root / "s").mkdir()
         second = env.execute("echo after", allow_cwd_fallback=True)
-        assert second.get("mangled_paths") == [str(root / "s")], second
+        assert not second.get("mangled_paths"), (
+            "a folder that already existed is not this command's"
+        )
 
-        third = env.execute("echo again", allow_cwd_fallback=True)
-        assert not third.get("mangled_paths"), "the same folder must not be reported twice"
+        made = root / "tmp"
+        third = env.execute(f'mkdir "{made.as_posix()}"', allow_cwd_fallback=True)
+        assert third.get("mangled_paths") == [str(made)], third
+
+        fourth = env.execute("echo again", allow_cwd_fallback=True)
+        assert not fourth.get("mangled_paths"), "the same folder must not be reported twice"
+
+    @pytest.mark.platforms("windows")
+    def test_the_creating_command_is_named_on_the_first_call_and_inside_the_window(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """Snapshot before, scan after. The first command is named, and a second
+        command inside the old 10s window is named too — not the one that follows."""
+        import logging
+
+        import tools.environments.mangled_paths as mp
+
+        root = tmp_path / "drive"
+        root.mkdir()
+        monkeypatch.setattr(mp, "fixed_drive_roots", lambda: [str(root)])
+        mp.reset_for_tests()
+        caplog.set_level(logging.WARNING, logger="hermes.terminal.mangled_paths")
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+
+        first_dir = root / "s"
+        first_cmd = f'mkdir "{first_dir.as_posix()}"'
+        first = env.execute(first_cmd, allow_cwd_fallback=True)
+        assert first.get("returncode") == 0, first.get("output")
+        assert first.get("mangled_paths") == [str(first_dir)], first
+        assert first_cmd in caplog.text
+
+        caplog.clear()
+        second_dir = root / "tmp"
+        second_cmd = f'mkdir "{second_dir.as_posix()}"'
+        second = env.execute(second_cmd, allow_cwd_fallback=True)
+        assert second.get("mangled_paths") == [str(second_dir)], second
+        assert second_cmd in caplog.text
+        assert first_cmd not in caplog.text
+
+        third = env.execute("echo innocent", allow_cwd_fallback=True)
+        assert not third.get("mangled_paths"), third
+
+    @pytest.mark.platforms("windows")
+    def test_background_completion_names_the_command_that_created_the_folder(
+        self, tmp_path, monkeypatch,
+    ):
+        """A background session snapped before it starts names itself when it exits."""
+        import tools.environments.mangled_paths as mp
+        from tools.process_registry import ProcessRegistry, ProcessSession
+
+        root = tmp_path / "drive"
+        root.mkdir()
+        monkeypatch.setattr(mp, "fixed_drive_roots", lambda: [str(root)])
+        mp.reset_for_tests()
+        session = ProcessSession(id="proc_test", command="mkdir /tmp/x")
+        ProcessRegistry._stamp_mangled_before(session)
+        made = root / "tmp"
+        made.mkdir()
+        ProcessRegistry._attach_mangled_paths(session)
+        assert ProcessRegistry._mangled_completion_fields(session) == {
+            "mangled_paths": [str(made)],
+        }
+        ProcessRegistry._attach_mangled_paths(session)
+        assert session.mangled_paths == [str(made)]
 

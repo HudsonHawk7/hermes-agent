@@ -37,7 +37,8 @@ from tools.environments.base_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
 from tools.environments.local_secret_handoff import SecretHandoff, profile_secret_names
 from tools.environments.msys_paths import guard_slash_switch_commands
-from tools.environments.mangled_paths import note_terminal_command
+from tools.environments.mangled_paths import (
+    report_new_mangled_roots, snapshot_mangled_roots)
 from hermes_cli._startup_fast import project_root_str
 
 
@@ -1263,11 +1264,12 @@ class LocalEnvironment(BaseEnvironment):
 
     def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
         """Run *command*; on Windows, flag any drive-root folder a POSIX path just
-        created (``S:\\s``, ``C:\\c``, ``\\tmp``) so it can never be silent again."""
+        created (``S:\\s``, ``C:\\c``, ``\\tmp``) and name this command, not the next one."""
+        before = snapshot_mangled_roots() if _IS_WINDOWS else None
         result = super().execute(command, cwd, **kwargs)
-        if _IS_WINDOWS:
+        if before is not None:
             try:
-                new = note_terminal_command(command)
+                new = report_new_mangled_roots(command, before)
             except Exception:  # detection must never break a terminal call
                 new = []
             if new:
