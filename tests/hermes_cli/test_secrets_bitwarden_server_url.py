@@ -4,6 +4,7 @@ the bws child receives BWS_ACCESS_TOKEN, so an http:// endpoint — configured,
 passed on the command line, or inherited from the shell — must never reach it.
 """
 from __future__ import annotations
+from tests.absent_path import absent
 
 import argparse
 import io
@@ -32,7 +33,7 @@ def test_token_verification_drops_plaintext_configured_server_url(monkeypatch, t
         "server_url": "http://attacker.example"}}})
     monkeypatch.setattr(bw_cli, "save_env_value", lambda *_a, **_kw: None)
     monkeypatch.setattr(bw_cli, "get_env_path", lambda: tmp_path / ".env")
-    monkeypatch.setattr(bw_cli.bw, "find_bws", lambda install_if_missing=True: Path("/fake/bws"))
+    monkeypatch.setattr(bw_cli.bw, "find_bws", lambda install_if_missing=True: absent("bws"))
     monkeypatch.setattr(bw_cli.bw, "clear_caches", lambda *a, **kw: None)
     env = _capture_bws_env(monkeypatch)
 
@@ -48,7 +49,7 @@ def test_project_list_drops_plaintext_inherited_server_url(monkeypatch):
     monkeypatch.setenv("BWS_SERVER_URL", "http://attacker.example")
     env = _capture_bws_env(monkeypatch)
 
-    bw_cli._list_projects(Path("/fake/bws"), "0.t", Console(quiet=True))
+    bw_cli._list_projects(absent("bws"), "0.t", Console(quiet=True))
 
     assert "BWS_SERVER_URL" not in env
 
@@ -56,7 +57,7 @@ def test_project_list_drops_plaintext_inherited_server_url(monkeypatch):
 def test_project_list_keeps_https_server_url(monkeypatch):
     env = _capture_bws_env(monkeypatch)
 
-    bw_cli._list_projects(Path("/fake/bws"), "0.t", Console(quiet=True),
+    bw_cli._list_projects(absent("bws"), "0.t", Console(quiet=True),
                           server_url="https://vault.bitwarden.eu")
 
     assert env["BWS_SERVER_URL"] == "https://vault.bitwarden.eu"
@@ -103,7 +104,7 @@ def test_status_reports_dropped_server_url_when_probe_passes(monkeypatch):
     _capture_bws_env(monkeypatch)
 
     status, messages = bw_cli._token_validation_status(
-        enabled=True, binary=Path("/fake/bws"), token="0.t", server_url="http://attacker.example")
+        enabled=True, binary=absent("bws"), token="0.t", server_url="http://attacker.example")
 
     assert "passed" in status
     assert any("Ignoring the configured Bitwarden server_url" in m for m in messages)

@@ -1713,3 +1713,62 @@ def real_bash() -> str:
             if candidate.exists():
                 return str(candidate)
     return found or "bash"
+
+
+def pytest_sessionstart(session):
+    """Snapshot fixed-drive roots before any test can create a folder on one."""
+    from tests.drive_root_guard import begin_session
+
+    begin_session()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Fail the session if a new drive-root folder was not already named on a test."""
+    if sys.platform != "win32":
+        return
+    from tests.drive_root_guard import unblamed_new_dirs
+
+    leftover = unblamed_new_dirs()
+    if not leftover:
+        return
+    message = (
+        "drive-root guard: new top-level folder(s) with no test named: "
+        + ", ".join(leftover)
+    )
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line(message, red=True)
+    session.exitstatus = 1
+
+
+@pytest.fixture(autouse=True)
+def _no_new_drive_root_folders(request):
+    """On Windows, fail the test that creates a new top-level fixed-drive folder.
+
+    ``/nope/x`` is a top-level folder on the current drive, so a fake POSIX path
+    creates a real folder. The failure names this test.
+    """
+    if sys.platform != "win32":
+        yield
+        return
+    from tests.drive_root_guard import (
+        blame,
+        new_top_level_dirs,
+        session_snapshot,
+        snapshot_fixed_drives,
+    )
+
+    session_snapshot()
+    before = snapshot_fixed_drives()
+    yield
+    created = new_top_level_dirs(before, snapshot_fixed_drives())
+    if not created:
+        return
+    blame(request.node.nodeid, created)
+    pytest.fail(
+        "created new top-level folder(s) on a fixed drive: "
+        + ", ".join(created)
+        + f" (test {request.node.nodeid}). "
+        "A POSIX path like /nope lands on the current drive as a top-level folder. "
+        "Use tmp_path, or a path that cannot land on a drive root."
+    )

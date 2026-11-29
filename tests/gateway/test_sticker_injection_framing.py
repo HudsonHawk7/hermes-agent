@@ -4,6 +4,7 @@ Both strings come from the sender: a custom sticker can carry text the vision mo
 verbatim, and the pack name is free text. Neither may close the bracketed note or start a new line
 that reads like a system/user turn.
 """
+from tests.absent_path import absent
 import asyncio
 import json
 import re
@@ -41,7 +42,7 @@ def test_handle_sticker_frames_a_fresh_vision_transcript(monkeypatch):
         return None, b"webp"
 
     async def cache_image(_data, ext):
-        return "/fake/sticker.webp"
+        return str(absent("sticker.webp"))
 
     async def vision(image_url, user_prompt):
         return json.dumps({"success": True, "analysis": HOSTILE})

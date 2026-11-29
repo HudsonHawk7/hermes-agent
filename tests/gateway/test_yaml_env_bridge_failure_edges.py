@@ -1,4 +1,5 @@
 """Regression edges: unresolved lazy plugins and blank dotenv provenance are not deletions/overrides."""
+from tests.absent_path import absent
 import os
 
 import pytest
@@ -235,7 +236,7 @@ def test_a_vault_value_equal_to_an_earlier_bridged_one_reaches_child_programs(tm
     env_loader.reset_secret_source_cache()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("BWS_ACCESS_TOKEN", "0.test-token")
-    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: absent("bws"))
     monkeypatch.setattr(bw_module, "fetch_bitwarden_secrets", lambda **_kw: ({"TELEGRAM_REACTIONS": "false"}, []))
     reg_module._reset_registry_for_tests()
     (tmp_path / "config.yaml").write_text("telegram:\n  reactions: false\n", encoding="utf-8")

@@ -34,7 +34,7 @@ from tests.hermes_cli.test_gateway_migrate_backends_apply import (
 
 def test_a_run_from_inside_the_old_unit_is_blocked_and_pointed_at_detach(home, capsys, monkeypatch):
     monkeypatch.setattr("hermes_cli.update_cmd_posix_pause._pid_cgroup",
-                        lambda pid="self": "/fake/hermes-dashboard.service/shell")
+                        lambda pid="self": "cgroup/hermes-dashboard.service/shell")
 
     code, out = _plan(FakeHost(home), capsys)
 

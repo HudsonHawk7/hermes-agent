@@ -18,6 +18,7 @@ shape.
 """
 
 from __future__ import annotations
+from tests.absent_path import absent
 
 import json
 from io import StringIO
@@ -112,7 +113,7 @@ class TestDoctorExitCodes:
             {"jsonrpc": "2.0", "id": 1, "result": {}},
             {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": _ok_report()}},
         )
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc), \
              patch("sys.stdout", new_callable=StringIO):
             code = doctor.run_doctor()
@@ -125,7 +126,7 @@ class TestDoctorExitCodes:
             {"jsonrpc": "2.0", "id": 1, "result": {}},
             {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": _degraded_report()}},
         )
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc), \
              patch("sys.stdout", new_callable=StringIO):
             code = doctor.run_doctor()
@@ -142,7 +143,7 @@ class TestDoctorExitCodes:
             {"jsonrpc": "2.0", "id": 1, "result": {}},
             {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": report}},
         )
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc), \
              patch("sys.stdout", new_callable=StringIO):
             code = doctor.run_doctor()
@@ -174,7 +175,7 @@ class TestDoctorExitCodes:
         proc.wait = MagicMock(return_value=0)
         proc.kill = MagicMock()
 
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc):
             code = doctor.run_doctor()
         assert code == 2
@@ -196,7 +197,7 @@ class TestResponseShapeParsing:
             {"jsonrpc": "2.0", "id": 1, "result": {}},
             {"jsonrpc": "2.0", "id": 2, "error": {"code": -32601, "message": "method not found"}},
         )
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc):
             code = doctor.run_doctor()
         assert code == 2
@@ -214,7 +215,7 @@ class TestArgPassthrough:
             {"jsonrpc": "2.0", "id": 1, "result": {}},
             {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": _ok_report()}},
         )
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc), \
              patch("sys.stdout", new_callable=StringIO):
             doctor.run_doctor(include=["binary_version", "tcc_accessibility"])
@@ -238,7 +239,7 @@ class TestJsonOutput:
             {"jsonrpc": "2.0", "id": 1, "result": {}},
             {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": _ok_report()}},
         )
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc), \
              patch("sys.stdout", new_callable=StringIO) as out:
             doctor.run_doctor(json_output=True)
@@ -365,7 +366,7 @@ class TestDoctorVersionIdentity:
             {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": _ok_report()}},
         )
         # _ok_report claims 0.5.8; CLI says 0.12.6
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc), \
              patch.object(doctor, "_read_cli_version", return_value="cua-driver 0.12.6"), \
              patch("sys.stdout", new_callable=StringIO) as out:
@@ -384,7 +385,7 @@ class TestDoctorVersionIdentity:
             {"jsonrpc": "2.0", "id": 1, "result": {}},
             {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": _ok_report()}},
         )
-        with _pm_driver("/fake/cua-driver"), \
+        with _pm_driver(str(absent("cua-driver"))), \
              patch("subprocess.Popen", return_value=proc), \
              patch.object(doctor, "_read_cli_version", return_value="cua-driver 0.5.8"), \
              patch("sys.stdout", new_callable=StringIO) as out:
@@ -408,7 +409,7 @@ def test_failed_tcc_row_from_health_report_names_the_stale_row_reset_for_that_se
         {"jsonrpc": "2.0", "id": 1, "result": {}},
         {"jsonrpc": "2.0", "id": 2, "result": {"structuredContent": report}},
     )
-    with _pm_driver("/fake/cua-driver"), patch("subprocess.Popen", return_value=proc), \
+    with _pm_driver(str(absent("cua-driver"))), patch("subprocess.Popen", return_value=proc), \
          patch("sys.stdout", new_callable=StringIO) as out:
         doctor.run_doctor(json_output=True)
     checks = {c["name"]: c for c in json.loads(out.getvalue())["checks"]}
