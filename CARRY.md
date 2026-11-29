@@ -103,6 +103,7 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 3b721462c09 | send plugin REST to the focused chat | A solara pane on the darkeyes socket asks solara, not the socket home. Card t_9e8a7a47. PR 85. Upstream not opened. Not installed. |
 | 66c17a3154f | a call pane can start the focused chat's mic and hold a private frame | voice.start and voice.stop use the composer mic. Her reply audio start and end are events. prompt.attachImage holds the frame in memory and sends it as a privacy image on the next turn. A pane in another profile cannot drive this chat. Card t_f370b38b. Upstream not opened. Not installed. |
 | a2b6d05fe6b | refuse a call pane whose profile tab is unknown | An unset pane profile cannot start or stop the focused chat, hear her reply audio, or attach a frame. The host arms the guard from this window's profile tab. Card t_f370b38b. PR 87. Upstream not opened. Not installed. |
+| b7805089b58 | arm the call pane from the chat it renders | A darkeyes window serving a solara chat no longer refuses the doors. The pane follows that chat's owner, not the window gateway profile. An unknown owner stays refused. A pane on another profile tab still cannot drive the chat. Card t_b58c118e. PR 87. Upstream not opened. Not installed. |
 
 Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
 
