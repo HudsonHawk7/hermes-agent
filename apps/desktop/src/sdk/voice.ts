@@ -51,7 +51,7 @@ import {
 } from '@/store/voice-playback'
 
 import { resolveComposerAddress } from './composer'
-import { assertPaneMayDrive, callPaneProfile } from './pane-profile'
+import { assertPaneMayDrive, paneMayDrive } from './pane-profile'
 
 export type { VoiceConversationChange, VoiceConversationSnapshot, VoiceConversationStatus } from '@/store/voice-conversation'
 export type { VoicePlaybackEnvelope } from '@/store/voice-playback'
@@ -166,6 +166,10 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
 
   /** The focused chat's conversation, or null when no composer owns it. */
   state: (): null | VoiceConversationSnapshot => {
+    const owner = getPluginRestOwner()
+
+    assertPaneMayDrive(owner?.profile ?? null, 'voice.state')
+
     const { ids, target } = resolveComposerAddress(null)
 
     return voiceConversationFor(ids) ?? voiceConversationForTarget(target === 'active' ? activeComposerTarget() : target)
@@ -214,17 +218,16 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
     return reply
   },
 
-  /** Her reply audio started or ended. A pane in another profile's tab hears nothing. */
+  /** Her reply audio started or ended. An unknown or other profile tab hears nothing. */
   subscribeReplyAudio: (
     listener: (event: { envelope: null | VoicePlaybackEnvelope; phase: 'end' | 'start' }) => void
   ): (() => void) => {
     let open = false
 
     return subscribePlaybackEnvelope(next => {
-      const pane = callPaneProfile()
       const owner = getPluginRestOwner()?.profile ?? null
 
-      if (pane && pane !== owner) {
+      if (!paneMayDrive(owner)) {
         open = next != null
 
         return

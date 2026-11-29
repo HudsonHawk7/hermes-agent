@@ -112,6 +112,7 @@ import { logBotWake } from './bot-wake-log'
 import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
 import { i18nHost } from './i18n'
+import { bindCallPaneTab } from './pane-profile'
 import { planPluginOpenSession } from './plugin-open-session-plan'
 import { profileBackendHost } from './profile-backend'
 import { dropLeftoverProfilePrefs, warmProfile } from './profile-local'
@@ -1577,6 +1578,9 @@ export const host = {
   prompt: createPromptHost(),
   voice: createVoiceHost(hostBase.request)
 }
+
+/** This window's profile tab is the call pane. A blank tab stays refused. */
+bindCallPaneTab($activeGatewayProfile)
 
 // -- react bridge -------------------------------------------------------------
 
