@@ -208,3 +208,22 @@ def test_the_owner_still_owes_and_runs_its_tail(tmp_path, monkeypatch, completio
     assert venv_sync.prepare_launch(root, []) == Path(sys.executable)
     assert len(completion_tail) == 1
     assert published == [root]
+
+
+def test_an_e2e_sandbox_does_not_sync_before_gateway_ensure(tmp_path, monkeypatch):
+    """A hidden Desktop proof home borrows the checkout. Syncing that home before
+    ``gateway ensure`` writes an update marker and outlasts the isolated deadline,
+    so the sandbox never gets a gateway. The harness flag skips that rebuild.
+    """
+    import pm
+
+    root = _checkout(tmp_path, monkeypatch)
+    _state(tmp_path / ".hermes", root)
+    sandbox = _home(monkeypatch, tmp_path / "sandbox" / "home")
+    assert owning_home_root(root) == tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_E2E_SANDBOX", "1")
+    monkeypatch.setattr(pm, "sync_venv", lambda *a, **kw: pytest.fail("sandbox rebuilt dependencies"))
+
+    assert venv_sync.prepare_launch(root, ["gateway", "ensure"]) is None
+    assert not (install_state_dir(root) / "facts.json").exists()
+    assert not list(sandbox.glob(".hermes-update-in-progress*"))
