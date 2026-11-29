@@ -1,6 +1,6 @@
 import { useAui, useAuiState, useComposerRuntime } from '@assistant-ui/react'
 import { SLASH_COMMAND_RE } from '@hermes/shared'
-import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 
 import { isElementInHiddenPane } from '@/components/pane-shell/pane-visibility'
 import { translateNow } from '@/i18n'
@@ -36,7 +36,8 @@ import { $composerPopout } from '@/store/composer-popout'
 import { migrateQueuedPrompts } from '@/store/composer-queue'
 import { notify } from '@/store/notifications'
 
-import { type ComposerStoreWriter, createComposerStoreWriter } from '../composer-store-writer'
+import { createComposerStoreWriter, type ComposerStoreWriter } from '../composer-store-writer'
+import { FLUSH_COMPOSER_DRAFTS_EVENT, registerComposerWriter, unregisterComposerWriter } from '../composer-draft-registry'
 import {
   cloneAttachments,
   DRAFT_PERSIST_DEBOUNCE_MS,
@@ -163,6 +164,15 @@ export function useComposerDraft({
   })
 
   const storeWriter = storeWriterRef.current
+  const writerId = useId()
+
+  useEffect(() => {
+    registerComposerWriter(writerId, storeWriter)
+    return () => {
+      storeWriter.flush()
+      unregisterComposerWriter(writerId, storeWriter)
+    }
+  }, [storeWriter, writerId])
 
   const setComposerText = useCallback((value: string) => storeWriter.now(value), [storeWriter])
 
@@ -938,10 +948,12 @@ export function useComposerDraft({
 
     window.addEventListener('beforeunload', flushPendingDraftPersist)
     window.addEventListener('pagehide', flushPendingDraftPersist)
+    window.addEventListener(FLUSH_COMPOSER_DRAFTS_EVENT, flushPendingDraftPersist)
 
     return () => {
       window.removeEventListener('beforeunload', flushPendingDraftPersist)
       window.removeEventListener('pagehide', flushPendingDraftPersist)
+      window.removeEventListener(FLUSH_COMPOSER_DRAFTS_EVENT, flushPendingDraftPersist)
       flushPendingDraftPersist()
     }
   }, [syncDraftFromEditor])

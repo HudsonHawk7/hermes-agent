@@ -41,6 +41,8 @@ export interface BundleSwapStamp {
 }
 
 /** Read the current installed artifact only to detect replacement by an update.
+ * A staged-build folder beside release/ is not a swap. This reads only the
+ * running resources path, never apps/desktop/staged-build.
  * This never chooses a runtime, normalizes a schema, or reads dev build output.
  */
 export function readBundleSwapStamp(resourcesPath: string): BundleSwapStamp | null {

@@ -135,6 +135,7 @@ import {
   readBundleSwapStamp,
   relaunchIntoSwappedBundle
 } from './bundle-swap'
+import { registerStagedBuildIpc } from './staged-build-host'
 import { CHALLENGE_PARTITION } from './challenge-window'
 import { registerChallengeWindowIpc } from './challenge-window-ipc'
 import { provisionCliLinks } from './cli-provision'
@@ -16916,6 +16917,15 @@ ipcMain.handle('hermes:app:relaunch', async () => {
   rememberLog('[updates] renderer requested an app relaunch (swapped bundle pending)')
   relaunchApp(relauncher, { args: buildNoSandboxRelaunchArgs(process.argv.slice(1)) })
   void exitAfterBackendShutdown(0)
+})
+
+registerStagedBuildIpc(ipcMain, {
+  resourcesPath: process.resourcesPath,
+  appPath: APP_ROOT,
+  pid: process.pid,
+  env: process.env,
+  spawn: (command, args, options) => spawn(command, args, options),
+  quit: () => app.quit()
 })
 
 /** The latest pm/venv/plugin-operation receipt — the machine-readable

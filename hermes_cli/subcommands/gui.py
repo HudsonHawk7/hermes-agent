@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from typing import Callable
 
 
@@ -64,4 +65,18 @@ def build_gui_parser(subparsers, *, cmd_gui: Callable) -> None:
         action="store_true",
         help="Close the preview pane and exit its fullscreen (out-of-band escape hatch when the pane captured all input)",
     )
+    gui_parser.add_argument(
+        "desktop_action",
+        nargs="?",
+        choices=("stage", "apply-staged"),
+        help="stage <dir> copies a packed build beside the running app and leaves the window open",
+    )
+    gui_parser.add_argument(
+        "stage_dir",
+        nargs="?",
+        help="Packed build directory for `hermes desktop stage <dir>`",
+    )
+    gui_parser.add_argument("--wait-pid", type=int, default=None, help=argparse.SUPPRESS)
+    gui_parser.add_argument("--profile", default=None, help=argparse.SUPPRESS)
+    gui_parser.add_argument("--session-id", default=None, help=argparse.SUPPRESS)
     gui_parser.set_defaults(func=cmd_gui)

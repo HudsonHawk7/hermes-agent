@@ -784,6 +784,19 @@ declare global {
       getSyncStatus: () => Promise<DesktopSyncReceipt | null>
       /** Restart the app in place — loads the swapped bundle when bundleSwapPending. */
       relaunchApp?: () => Promise<void>
+      /** A packed build waiting beside release/. Restart now is the only way it swaps. */
+      stagedUpdate?: {
+        status: () => Promise<{
+          ready: boolean
+          updated: boolean
+          sessionId: string | null
+          profile: string | null
+          stagedCommit: string | null
+          error?: string
+        }>
+        ack: () => Promise<{ ok: boolean }>
+        restart: (payload: { profile: string | null; sessionId: string | null }) => Promise<{ ok: boolean; error?: string }>
+      }
       getRemoteDisplayReason?: () => Promise<string | null>
       updates: {
         check: (opts?: { force?: boolean }) => Promise<DesktopUpdateStatus>

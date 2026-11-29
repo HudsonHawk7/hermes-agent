@@ -1724,6 +1724,12 @@ def cmd_gui(args: argparse.Namespace):
             )
         sys.exit(1)
 
+    stage_action = getattr(args, "desktop_action", None)
+    if stage_action in {"stage", "apply-staged"}:
+        from hermes_cli.desktop_stage import handle_desktop_stage_action
+
+        sys.exit(handle_desktop_stage_action(args, desktop_dir))
+
     with contextlib.suppress(Exception):
         from hermes_logging import setup_logging as _setup_logging_gui
         _setup_logging_gui(mode="gui")

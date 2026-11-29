@@ -5,6 +5,7 @@ import { clearSessionDraft, mainComposerScope, stashSessionDraft, takeSessionDra
 import { DRAFT_STASH_STORAGE_KEY } from '@/store/composer-draft-stash'
 
 import { TYPING_STORE_IDLE_MS } from '../composer-store-writer'
+import { FLUSH_COMPOSER_DRAFTS_EVENT } from '../composer-draft-registry'
 import { DRAFT_PERSIST_DEBOUNCE_MS, type QueueEditState } from '../composer-utils'
 import { RICH_INPUT_SLOT } from '../rich-editor'
 
@@ -124,6 +125,17 @@ describe('useComposerDraft — the draft stash window starts at the keystroke', 
     window.dispatchEvent(new Event('beforeunload'))
 
     expect(takeSessionDraft(SCOPE).text).toBe('hello closing')
+  })
+
+  it('stashes the latest keystroke when Restart now asks every open chat to save', () => {
+    stashSessionDraft(SCOPE, 'hello', [])
+    const { getByTestId } = render(<Harness />)
+    const typed = editorText(getByTestId('editor'))
+
+    typed.appendData(' restart')
+    window.dispatchEvent(new Event(FLUSH_COMPOSER_DRAFTS_EVENT))
+
+    expect(takeSessionDraft(SCOPE).text).toBe('hello restart')
   })
 
   it('does not write a draft another window sent back when this untouched window closes', () => {

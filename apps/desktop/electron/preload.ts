@@ -725,6 +725,12 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   },
   getVersion: (scope?: { connectionId?: string; profile?: string }) => ipcRenderer.invoke('hermes:version', scope),
   relaunchApp: () => ipcRenderer.invoke('hermes:app:relaunch'),
+  stagedUpdate: {
+    status: () => ipcRenderer.invoke('hermes:staged-update:status'),
+    ack: () => ipcRenderer.invoke('hermes:staged-update:ack'),
+    restart: (payload: { profile: string | null; sessionId: string | null }) =>
+      ipcRenderer.invoke('hermes:staged-update:restart', payload)
+  },
   getMachineProfile: () => ipcRenderer.invoke('hermes:machine:profile'),
   getRemoteDisplayReason: () => ipcRenderer.invoke('hermes:get-remote-display-reason'),
   uninstall: {
