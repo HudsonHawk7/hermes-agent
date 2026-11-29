@@ -111,7 +111,7 @@ describe('restart IPC', () => {
 
   afterEach(() => handlers.clear())
 
-  test('status is ready and restart is not called until the handler runs', () => {
+  test('status is ready and restart is not called until the handler runs', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'staged-ipc-'))
     const desktop = path.join(root, 'apps', 'desktop')
     const resources = path.join(desktop, 'release', 'win-unpacked', 'resources')
@@ -130,7 +130,7 @@ describe('restart IPC', () => {
       env: {},
       spawn: (command, args, options) => {
         spawned.push({ command, args, detached: options.detached })
-        return { unref() {} } as never
+        return { unref() {}, once(event: string, listener: (code: number | null) => void) { if (event === 'exit') listener(0) }, off() {} } as never
       },
       quit: () => { quit += 1 }
     })
@@ -140,12 +140,12 @@ describe('restart IPC', () => {
     expect(spawned).toEqual([])
     expect(quit).toBe(0)
 
-    const held = handlers.get('hermes:staged-update:restart')?.({}, { profile: 'hera', sessionId: 'chat-1' }) as { ok: boolean }
+    const held = await handlers.get('hermes:staged-update:restart')?.({}, { profile: 'hera', sessionId: 'chat-1' }) as { ok: boolean }
     expect(held.ok).toBe(false)
     expect(quit).toBe(0)
 
     fs.writeFileSync(path.join(desktop, 'staged-build', 'Hermes.exe'), 'exe')
-    const result = handlers.get('hermes:staged-update:restart')?.({}, { profile: 'hera', sessionId: 'chat-1' }) as { ok: boolean }
+    const result = await handlers.get('hermes:staged-update:restart')?.({}, { profile: 'hera', sessionId: 'chat-1' }) as { ok: boolean }
     expect(result.ok).toBe(true)
     expect(quit).toBe(1)
     const launch = spawned[0]
@@ -161,6 +161,56 @@ describe('restart IPC', () => {
     } else {
       expect(launch?.detached).toBe(true)
     }
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  test('windows does not quit until the start wrapper has exited', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'staged-quit-order-'))
+    const desktop = path.join(root, 'apps', 'desktop')
+    const resources = path.join(desktop, 'release', 'win-unpacked', 'resources')
+    fs.mkdirSync(path.join(root, 'hermes_cli'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'hermes_cli', 'desktop_stage.py'), '# test\n')
+    fs.mkdirSync(path.join(desktop, 'staged-build'), { recursive: true })
+    fs.mkdirSync(resources, { recursive: true })
+    fs.writeFileSync(path.join(resources, 'install-stamp.json'), JSON.stringify(stamp('running', '2026-11-28T00:00:00.000Z')))
+    fs.writeFileSync(path.join(desktop, 'staged-build', 'install-stamp.json'), JSON.stringify(stamp('staged', '2026-11-28T03:00:00.000Z')))
+    fs.writeFileSync(path.join(desktop, 'staged-build', 'Hermes.exe'), 'exe')
+
+    let exitListener: ((code: number | null) => void) | null = null
+    let quit = 0
+    const order: string[] = []
+    registerStagedBuildIpc(ipc, {
+      resourcesPath: resources,
+      appPath: path.join(desktop, 'dist'),
+      pid: 99,
+      env: {},
+      platform: 'win32',
+      spawn: () => {
+        order.push('spawn')
+        return {
+          unref() {},
+          exitCode: null,
+          once(event: string, listener: (code: number | null) => void) {
+            if (event === 'exit') exitListener = listener
+          },
+          off() {}
+        } as never
+      },
+      quit: () => {
+        order.push('quit')
+        quit += 1
+      }
+    })
+
+    const pending = handlers.get('hermes:staged-update:restart')?.({}, { profile: 'hera', sessionId: 'chat-1' })
+    expect(quit).toBe(0)
+    expect(order).toEqual(['spawn'])
+    expect(exitListener).toBeTypeOf('function')
+    exitListener?.(0)
+    const result = await pending as { ok: boolean }
+    expect(result.ok).toBe(true)
+    expect(quit).toBe(1)
+    expect(order).toEqual(['spawn', 'quit'])
     fs.rmSync(root, { recursive: true, force: true })
   })
 })

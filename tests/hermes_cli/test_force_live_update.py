@@ -42,6 +42,7 @@ class FakeIO:
         self.plugins = flu.StepResult(True, "default_plugins settled for abc")
         self.disk = flu.StepResult(True, "C: free 100.0 GB")
         self.gm_go = flu.StepResult(True, "GM confirmed Desktop restart (gateway-only land)")
+        self.stage = flu.StepResult(True, "staged: apps/desktop/staged-build (Desktop left running; click Restart now)")
         self.calls = []
         self.reset_sha = None
         self.receipts = []
@@ -141,6 +142,10 @@ class FakeIO:
         self.calls.append("mymeter")
         return self.meter
 
+    def stage_for_banner(self):
+        self.calls.append("stage_for_banner")
+        return self.stage
+
     def write_receipt(self, stamp, summary, receipt):
         self.calls.append("write_receipt")
         self.receipts.append((summary, receipt))
@@ -209,10 +214,29 @@ def test_desktop_stages_pack_without_swap_or_launch():
     assert outcome.exit_code == 0
     assert "pack_desktop" in io.calls
     assert "stamp_commit" in io.calls
+    assert "stage_for_banner" in io.calls
+    assert io.calls.index("stage_for_banner") > io.calls.index("wait_gateway")
     assert "swap_release" not in io.calls
-    assert "wait_gm_desktop_restart" in io.calls
-    assert any("staged only" in n for n in outcome.notes)
-    assert any("GM confirmed" in n for n in outcome.notes)
+    assert "wait_gm_desktop_restart" not in io.calls
+    assert "wait_boot" not in io.calls
+    assert "mymeter" not in io.calls
+    assert any("staged-build" in n for n in outcome.notes)
+    assert any("Restart now" in n for n in outcome.notes)
+    assert not any("GM confirmed" in n for n in outcome.notes)
+    assert "staged for Restart now" in outcome.summary
+
+
+def test_stage_failure_rolls_back_without_enter():
+    io = FakeIO()
+    io.stage = flu.StepResult(False, "no Hermes executable in pack")
+    outcome = _run(io, desktop=True)
+    assert outcome.exit_code == 4
+    assert "stage_for_banner" in io.calls
+    assert "wait_gm_desktop_restart" not in io.calls
+    assert "wait_boot" not in io.calls
+    assert io.reset_sha == PREV
+    assert outcome.failed_line is not None
+    assert "no Hermes executable" in outcome.failed_line
 
 
 def test_refuses_when_not_a_fast_forward():
@@ -308,7 +332,7 @@ def test_failed_boot_proof_triggers_rollback():
     log = "2026-11-09 21:00:01,000 [hermes] [bootstrap] first-run setup\n"
     io = FakeIO()
     io.boot = flu.boot_proof(log, NOW)
-    outcome = _run(io)
+    outcome = _run(io, desktop=False)
     assert outcome.exit_code == 4
     assert outcome.exit_code != 0
     assert "boot proof failed" in outcome.failed_line
@@ -361,7 +385,7 @@ def test_mymeter_failures_roll_back():
     for proof in cases:
         io = FakeIO()
         io.meter = proof
-        outcome = _run(io)
+        outcome = _run(io, desktop=False)
         assert outcome.exit_code == 4
         assert "MyMeter proof failed" in outcome.failed_line
         assert io.reset_sha == PREV
@@ -559,7 +583,7 @@ def test_real_boot_wait_uses_the_parser_and_does_not_sleep_past_budget(tmp_path)
 def test_rollback_leaves_desktop_alone_without_reprove_launch():
     io = FakeIO()
     io.boot = flu.StepResult(False, "boot proof failed: missing [boot] Hermes gateway is ready")
-    outcome = _run(io)
+    outcome = _run(io, desktop=False)
     assert outcome.exit_code == 4
     assert "missing [boot] Hermes gateway is ready" in outcome.failed_line
     assert any("Desktop alone" in note for note in outcome.notes)
@@ -702,3 +726,54 @@ def test_privacy_fix_constant_is_gone():
     source = Path(flu.__file__).read_text(encoding="utf-8")
     assert "restore_privacy_images" not in source
     assert "PRIVACY_FIX" not in source
+
+
+def test_real_stage_for_banner_copies_into_staged_build(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    packed = repo / "apps" / "desktop" / "release-live-update-stamp" / "win-unpacked"
+    (packed / "resources").mkdir(parents=True)
+    (packed / "Hermes.exe").write_bytes(b"exe")
+    (packed / "resources" / "install-stamp.json").write_text(
+        '{"commit":"abc123def4567890abc123def4567890abc123de"}',
+        encoding="utf-8",
+    )
+    live = repo / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe"
+    live.parent.mkdir(parents=True)
+    live.write_bytes(b"live")
+    killed = []
+
+    def _refuse_subprocess(*args, **kwargs):
+        killed.append(args)
+        raise AssertionError("stage_for_banner must not spawn a process")
+
+    monkeypatch.setattr(flu.subprocess, "run", _refuse_subprocess)
+    monkeypatch.setattr(flu.subprocess, "Popen", _refuse_subprocess)
+    io = flu.RealLiveUpdateIO(repo, tmp_path / "home")
+    io._staging = packed.parent
+    result = io.stage_for_banner()
+    assert result.ok is True
+    staged = repo / "apps" / "desktop" / "staged-build"
+    assert (staged / "install-stamp.json").is_file()
+    assert (staged / "win-unpacked" / "Hermes.exe").read_bytes() == b"exe"
+    assert live.read_bytes() == b"live"
+    assert killed == []
+    assert "taskkill" not in result.line
+    assert "staged-build" in result.line
+
+
+def test_real_desktop_wait_does_not_read_enter(tmp_path, monkeypatch):
+    io = flu.RealLiveUpdateIO(tmp_path, tmp_path / "home")
+    called = []
+    monkeypatch.setattr("builtins.input", lambda *args, **kwargs: called.append("enter") or "")
+    _when, result = io.wait_gm_desktop_restart(desktop=True)
+    assert result.ok is False
+    assert "Enter is not consent" in result.line
+    assert called == []
+
+
+def test_real_gateway_only_wait_still_asks(tmp_path, monkeypatch):
+    io = flu.RealLiveUpdateIO(tmp_path, tmp_path / "home")
+    monkeypatch.setattr("builtins.input", lambda *args, **kwargs: "")
+    _when, result = io.wait_gm_desktop_restart(desktop=False)
+    assert result.ok is True
+    assert "GM confirmed" in result.line

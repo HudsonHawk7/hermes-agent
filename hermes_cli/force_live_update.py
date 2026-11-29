@@ -405,8 +405,8 @@ def run_protocol(io, *, target_sha: str, desktop: bool) -> LiveUpdateOutcome:
             return _rollback(io, prev, match.line, stamp, target_sha, desktop, False, notes)
         notes.append(match.line)
         notes.append(
-            "desktop pack staged only; live win-unpacked left alone "
-            "(Restart now / GM go required)"
+            "desktop pack left live win-unpacked alone; "
+            "banner copy waits until the gateway is healthy"
         )
 
     old_pid = io.gateway_pid()
@@ -419,7 +419,25 @@ def run_protocol(io, *, target_sha: str, desktop: bool) -> LiveUpdateOutcome:
         return _rollback(io, prev, health.line, stamp, target_sha, desktop, False, notes)
     notes.append(health.line)
 
-    # Never auto-launch Desktop. Ask in chat and wait for the GM.
+    if desktop:
+        # Banner copy only after the gateway is healthy, so a failed land
+        # never offers Restart now for a pack we are about to roll back.
+        staged = io.stage_for_banner()
+        notes.append(staged.line)
+        if not staged.ok:
+            return _rollback(io, prev, staged.line, stamp, target_sha, desktop, False, notes)
+        notes.append(
+            "staged into apps/desktop/staged-build; Restart now is the consent; Enter is not"
+        )
+        summary = f"staged for Restart now sha={landed} desktop=yes"
+        return _finish(
+            io, stamp, exit_code=0, failed_line=None, rolled_back=False,
+            target_sha=landed, desktop=desktop, prev=prev, summary=summary,
+            notes=notes,
+        )
+
+    # Gateway-only has no staged pack and no Restart now button.
+    # Enter here is boot-proof timing, not consent to close Desktop.
     launch, go = io.wait_gm_desktop_restart(desktop=desktop)
     notes.append(go.line)
     if not go.ok:
@@ -640,6 +658,16 @@ class RealLiveUpdateIO:
         self._staging = staging
         return StepResult(True, f"packed {sha} to {staging}")
 
+    def stage_for_banner(self) -> StepResult:
+        """Copy the packed dir into apps/desktop/staged-build. Never kills Desktop."""
+        if self._staging is None:
+            return StepResult(False, "no packed dir to stage")
+        from hermes_cli.desktop_stage import stage_packed_build
+
+        desktop_dir = self.repo / "apps" / "desktop"
+        receipt = stage_packed_build(self._staging, desktop_dir)
+        return StepResult(receipt.ok, receipt.message)
+
     def stamp_commit(self) -> str:
         if self._staging is None:
             return ""
@@ -807,17 +835,22 @@ class RealLiveUpdateIO:
         return StepResult(True, f"C: free {free_gb:.1f} GB")
 
     def wait_gm_desktop_restart(self, *, desktop: bool) -> tuple[datetime, StepResult]:
-        """Ask in chat and wait for the GM before treating Desktop as restarted.
+        """Gateway-only lands still wait for Enter before boot proof.
 
-        Until t_c0472a35 (Restart now) lands, this is stdin confirmation.
-        Never kills or auto-launches Desktop.
+        A desktop land must not call this. Enter is not consent to close the
+        window. Restart now on the banner is.
         """
+        if desktop:
+            return self.now(), StepResult(
+                False,
+                "Enter is not consent; stage into staged-build and wait for Restart now",
+            )
         staged = str(self._staging) if self._staging is not None else "(none)"
         print(
             "force-live-update: Desktop was NOT swapped or launched.\n"
             f"  staged pack: {staged}\n"
             "  live apps/desktop/release/win-unpacked was left alone.\n"
-            "  Restart Desktop yourself (Restart now when that button exists),\n"
+            "  Restart Desktop yourself when you are ready,\n"
             "  then press Enter here to continue boot + MyMeter proof.",
             flush=True,
         )
