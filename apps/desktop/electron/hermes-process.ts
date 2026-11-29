@@ -6,6 +6,9 @@ const HERMES_PROCESS_TOKENS = new Set([
   'hermes.cmd',
 ])
 
+/** Shell operators that end one command and start the next. */
+const SHELL_SEPARATORS = new Set(['|', '||', '&&', ';', '&'])
+
 /**
  * Match Hermes by executable token, not by substring.
  *
@@ -19,10 +22,23 @@ const HERMES_PROCESS_TOKENS = new Set([
 export function commandLineIsHermesRuntime(commandLine: string): boolean {
   if (!commandLine) return false
   const tokens = commandLine.trim().split(/\s+/)
-  return tokens.some(token => {
+  // Only the command position names a runtime: an argument that happens to be
+  // called `hermes` (grep hermes, a log path) is not the process we run.
+  let inCommandPosition = true
+  for (const token of tokens) {
+    if (!inCommandPosition) {
+      if (SHELL_SEPARATORS.has(token)) inCommandPosition = true
+      continue
+    }
+
+    if (SHELL_SEPARATORS.has(token)) continue
+
     const base = token.split(/[/\\]/).pop()?.toLowerCase() ?? ''
+
     return HERMES_PROCESS_TOKENS.has(base)
-  })
+  }
+
+  return false
 }
 
 /**
