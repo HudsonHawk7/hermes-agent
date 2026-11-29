@@ -344,6 +344,8 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
   profile: {
     getDefault: () => ipcRenderer.invoke('hermes:profile:default:get'),
     setDefault: (route: DesktopProfileRoute) => ipcRenderer.invoke('hermes:profile:default:set', route),
+    clearDefault: () => ipcRenderer.invoke('hermes:profile:default:clear'),
+    startupChoices: () => ipcRenderer.invoke('hermes:profile:startup-choices'),
     onDefaultChanged: (callback: (route: DesktopProfileRoute | null) => void) => {
       const listener = (_event: Electron.IpcRendererEvent, route: DesktopProfileRoute | null) => callback(route)
       ipcRenderer.on('hermes:profile:default:changed', listener)

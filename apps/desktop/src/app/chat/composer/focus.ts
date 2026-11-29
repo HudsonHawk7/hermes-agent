@@ -802,6 +802,98 @@ export const onComposerVoiceMuteRequest = (target: ComposerTarget, handler: () =
     dispatchNow<VoiceMuteReplyDetail>(VOICE_MUTE_REPLY_EVENT, { muted, token: detail.token })
   })
 
+/** Start or stop ONE composer's voice conversation. Same recorder as the mic
+ *  button. `start` while that composer is already on answers `alreadyOn` and
+ *  the handler must not open a second stream. Fails closed: no mounted surface
+ *  inside the settle window yields null, never a broadcast. */
+export interface VoiceCallReply {
+  active: boolean
+  alreadyOn?: boolean
+}
+
+interface VoiceCallRequestDetail {
+  action: 'start' | 'stop'
+  target: ComposerTarget | 'active'
+  token: number
+}
+
+interface VoiceCallReplyDetail extends VoiceCallReply {
+  token: number
+}
+
+const VOICE_CALL_EVENT = 'hermes:composer-voice-call'
+const VOICE_CALL_REPLY_EVENT = 'hermes:composer-voice-call-reply'
+const VOICE_CALL_SETTLE_MS = 50
+
+let voiceCallToken = 0
+const voiceCallPending = typeof window === 'undefined' ? null : new Map<number, (reply: VoiceCallReply) => void>()
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(VOICE_CALL_REPLY_EVENT, event => {
+    const reply = (event as CustomEvent<VoiceCallReplyDetail>).detail
+    const settle = reply?.token ? voiceCallPending?.get(reply.token) : undefined
+
+    if (settle) {
+      voiceCallPending?.delete(reply.token)
+      settle({ active: reply.active, alreadyOn: reply.alreadyOn })
+    }
+  })
+}
+
+const requestComposerVoiceCall = (
+  action: 'start' | 'stop',
+  target: ComposerTarget | 'active'
+): Promise<null | VoiceCallReply> => {
+  const pending = voiceCallPending
+
+  if (!pending || typeof window === 'undefined') {
+    return Promise.resolve(null)
+  }
+
+  const token = ++voiceCallToken
+
+  return new Promise(resolve => {
+    pending.set(token, reply => resolve(reply))
+    window.dispatchEvent(
+      new CustomEvent<VoiceCallRequestDetail>(VOICE_CALL_EVENT, { detail: { action, target, token } })
+    )
+    window.setTimeout(() => {
+      if (pending.delete(token)) {
+        resolve(null)
+      }
+    }, VOICE_CALL_SETTLE_MS)
+  })
+}
+
+export const requestComposerVoiceStart = (target: ComposerTarget | 'active'): Promise<null | VoiceCallReply> =>
+  requestComposerVoiceCall('start', target)
+
+export const requestComposerVoiceStop = (target: ComposerTarget | 'active'): Promise<null | VoiceCallReply> =>
+  requestComposerVoiceCall('stop', target)
+
+const onComposerVoiceCallRequest = (
+  action: 'start' | 'stop',
+  target: ComposerTarget,
+  handler: () => VoiceCallReply
+): (() => void) =>
+  subscribe<VoiceCallRequestDetail>(VOICE_CALL_EVENT, detail => {
+    const addressed = detail.target === 'active' ? target === activeTarget : detail.target === target
+
+    if (!addressed || detail.action !== action) {
+      return
+    }
+
+    const reply = handler()
+
+    dispatchNow<VoiceCallReplyDetail>(VOICE_CALL_REPLY_EVENT, { ...reply, token: detail.token })
+  })
+
+export const onComposerVoiceStartRequest = (target: ComposerTarget, handler: () => VoiceCallReply): (() => void) =>
+  onComposerVoiceCallRequest('start', target, handler)
+
+export const onComposerVoiceStopRequest = (target: ComposerTarget, handler: () => VoiceCallReply): (() => void) =>
+  onComposerVoiceCallRequest('stop', target, handler)
+
 /** Start or stop dictation on one composer. Like voice conversation, the
  * rebindable action targets only the active visible composer. */
 export const requestComposerDictation = (target: ComposerTarget | 'active' = 'active') =>

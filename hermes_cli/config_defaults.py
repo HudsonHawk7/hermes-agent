@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- VH5 speaker ID: the voice.speaker defaults (enabled/enrolment_dir/threshold/trusted) have to sit in DEFAULT_CONFIG because that is the one place a documented default can live; nothing here is derived and the block is 15 lines of data plus its comment.
 """Default configuration data for Hermes Agent: DEFAULT_CONFIG and OPTIONAL_ENV_VARS.
 
 Pure-data leaf module — must not import from hermes_cli.config. Comments are the user-facing

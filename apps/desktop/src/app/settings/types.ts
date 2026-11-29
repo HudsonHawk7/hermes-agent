@@ -10,6 +10,7 @@ export type SettingsView =
   | 'billing'
   | 'connections'
   | 'gateway'
+  | 'general'
   | 'keybinds'
   | 'keys'
   | 'notifications'

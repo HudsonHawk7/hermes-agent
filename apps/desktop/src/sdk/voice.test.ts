@@ -28,7 +28,9 @@ import { createVoiceHost } from './voice'
 
 vi.mock('@/app/chat/composer/focus', () => ({
   activeComposerTarget: vi.fn(() => 'main'),
-  requestComposerVoiceMute: vi.fn()
+  requestComposerVoiceMute: vi.fn(),
+  requestComposerVoiceStart: vi.fn(),
+  requestComposerVoiceStop: vi.fn()
 }))
 vi.mock('@/store/session-states', () => ({
   $sessionTiles: { get: () => [] },
@@ -170,15 +172,21 @@ describe('host.voice.conversation — the call-status light', () => {
     off()
   })
 
-  it('exposes no setter and no writer for a read-only surface', () => {
+  it('exposes no setter and no writer for the conversation or playback lights', () => {
     expect(Object.keys(door).sort()).toEqual([
       'conversation',
       'note',
       'playback',
+      'start',
+      'state',
+      'stop',
       'subscribe',
       'subscribePlayback',
+      'subscribeReplyAudio',
       'toggleMic'
     ])
+    expect(door).not.toHaveProperty('setConversation')
+    expect(door).not.toHaveProperty('setPlayback')
   })
 })
 

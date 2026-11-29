@@ -1113,7 +1113,14 @@ function remembersProfilePick(target: string): Promise<boolean> {
     return Promise.resolve(true)
   }
 
-  return activeGatewayConnectionId() == null ? isLocalDesktopProfile(target) : Promise.resolve(false)
+  const connectionId = activeGatewayConnectionId()
+
+  // Another source's profiles are background, not the profile this window left on.
+  if (connectionId != null && connectionId !== LOCAL_CONNECTION_ID) {
+    return Promise.resolve(false)
+  }
+
+  return isLocalDesktopProfile(target)
 }
 
 // Resolve persistence from the saved per-profile Desktop route, rather than the
