@@ -21,8 +21,8 @@ import { resolveElectronBinary } from '../electron-binary'
 
 import { isSandboxProcess, procfsCensus, type ProcInfo, readProc, reapOrphanSandboxProcesses, sandboxProcessesOf, treeKill } from './process-census'
 import { pathUnder, windowsProcessHomes } from './process-environment'
-import { bindSandboxLifetime } from './sandbox-lifetime'
 import { type ScriptedProvider, startScriptedProvider } from './provider'
+import { bindSandboxLifetime } from './sandbox-lifetime'
 
 export type { ProcInfo } from './process-census'
 
@@ -91,11 +91,11 @@ export function createCoreSandbox(label: string): CoreSandbox {
       // though the sandbox is disposable. A kept sandbox is the failure's evidence, not a leak:
       // its gateway is still stopped and its path is printed below.
       const boot = sandboxBootReady(hermesHome)
-      // Keep when the caller saw a failed boot, when the sandbox never reached ready, or on the
-      // usual HERMES_E2E_CORE_KEEP opt-in. Everything else is still deleted.
-      const keep = options?.keep === true
-        || !boot.ready
-        || Boolean(process.env.HERMES_E2E_CORE_KEEP)
+      // Auto-keep only when Desktop was actually attempted and never reached ready (desktop.log
+      // exists without the ready line). No desktop.log means this spec never booted Desktop —
+      // delete the home, same as before the keep-on-failed-boot path. Caller keep:true and
+      // HERMES_E2E_CORE_KEEP still force a keep. keep:false cannot override a failed boot.
+      const keep = shouldKeepCoreSandbox(boot, options)
       const keptLogs = keep ? keepGatewayLogs(root, hermesHome) : null
 
       // Attach-mode Desktop never stops the gateway it dialled, so without this
@@ -105,10 +105,11 @@ export function createCoreSandbox(label: string): CoreSandbox {
       if (keep) {
         const why = boot.detail
           ?? (boot.ready ? 'caller asked to keep this sandbox' : 'boot never reached a ready gateway')
+
         const note = `${why}\n\ngateway logs: ${keptLogs ?? '(none written)'}\n`
 
         fs.writeFileSync(path.join(root, 'BOOT-FAILED.txt'), note)
-        // eslint-disable-next-line no-console
+         
         console.error(`[e2e] sandbox kept at ${root}\n${note}`)
 
         return
@@ -127,21 +128,29 @@ export function createCoreSandbox(label: string): CoreSandbox {
  * took. A boot that dies before ready writes "Desktop boot failed: ..." instead; that line is what
  * makes a kept sandbox worth reading.
  */
-export function sandboxBootReady(hermesHome: string): { ready: boolean; elapsedMs: number | null; detail: string | null } {
+export function sandboxBootReady(hermesHome: string): {
+  ready: boolean
+  elapsedMs: number | null
+  detail: string | null
+  /** True when Desktop wrote logs/desktop.log — a missing file means this sandbox never booted Desktop. */
+  logPresent: boolean
+} {
   let text: string
 
   try {
     text = fs.readFileSync(path.join(hermesHome, 'logs', 'desktop.log'), 'utf8')
   } catch {
-    return { ready: false, elapsedMs: null, detail: 'no desktop.log written' }
+    return { ready: false, elapsedMs: null, detail: 'no desktop.log written', logPresent: false }
   }
 
   const stamp = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),(\d{3})/
+
   const at = (line: string): number | null => {
     const match = stamp.exec(line)
 
     return match ? Date.parse(`${match[1]}T${match[2]}.${match[3]}`) : null
   }
+
   const lines = text.split('\n').filter(Boolean)
   const readyLine = lines.find(entry => entry.includes('Hermes gateway is ready'))
   const failureLine = lines.find(entry => entry.includes('Desktop boot failed'))
@@ -152,8 +161,27 @@ export function sandboxBootReady(hermesHome: string): { ready: boolean; elapsedM
   return {
     ready: Boolean(readyLine),
     elapsedMs: startAt !== null && readyAt !== null ? readyAt - startAt : null,
-    detail: failureLine ?? null
+    detail: failureLine ?? null,
+    logPresent: true
   }
+}
+
+/**
+ * Whether cleanup should keep the sandbox home.
+ *
+ * Auto-keep only when Desktop was attempted and did not reach ready (desktop.log
+ * exists without the ready line). No desktop.log means this spec never booted
+ * Desktop — delete it. Caller keep:true and HERMES_E2E_CORE_KEEP still force keep;
+ * keep:false cannot override a failed boot.
+ */
+export function shouldKeepCoreSandbox(
+  boot: { ready: boolean; logPresent: boolean },
+  options?: { keep?: boolean },
+  envKeep: string | undefined = process.env.HERMES_E2E_CORE_KEEP
+): boolean {
+  return options?.keep === true
+    || Boolean(envKeep)
+    || (boot.logPresent && !boot.ready)
 }
 
 /**
