@@ -845,8 +845,16 @@ export function useGatewayBoot({
 
       // Initial registry publication can precede boot. Resolve captured launch
       // intent explicitly rather than through that still-initializing mirror.
-      if (route?.connectionId && desktop.getConnectionFor) {
+      // A local pin (null or "local") is not a remote route. The startup dial
+      // marks itself so main applies the start decision before ensureBackend.
+      const remoteRoute = route?.connectionId && route.connectionId !== 'local'
+
+      if (remoteRoute && desktop.getConnectionFor) {
         return desktop.getConnectionFor(route)
+      }
+
+      if (startup && !profile && !peer) {
+        return desktop.getConnection(route?.profile ?? undefined, { boot: true })
       }
 
       return desktop.getConnection(route?.profile ?? undefined)
