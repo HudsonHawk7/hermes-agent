@@ -17,6 +17,8 @@ import sys
 from unittest.mock import patch
 
 from hermes_cli.main import (
+    _BUILTIN_SUBCOMMANDS,
+    _build_cli_parser,
     _resolve_deferred_platform_cli_command,
 )
 
@@ -100,3 +102,24 @@ def test_deferred_platform_loader_registers_cli_command_before_parser_table():
     assert command_name in choices
     parsed = parser.parse_args([command_name])
     assert parsed.command == command_name
+
+
+def test_every_built_in_top_level_choice_is_in_builtin_subcommands(monkeypatch):
+    """Every add_parser top-level name must sit in ``_BUILTIN_SUBCOMMANDS``.
+
+    A missing entry forces a 500–650 ms plugin discovery on every
+    ``hermes <name> …`` invocation (PR 73 catch-up dropped ``connectors``).
+    Plugin discovery is forced off so the choices set is the built-in table only.
+    """
+    monkeypatch.setattr(
+        "hermes_cli.main._plugin_cli_discovery_needed", lambda: False
+    )
+    _parser, subparsers = _build_cli_parser()
+    choices = set(getattr(subparsers, "choices", {}) or {})
+    missing = sorted(choices - set(_BUILTIN_SUBCOMMANDS))
+    assert missing == [], (
+        f"top-level argparse choices missing from _BUILTIN_SUBCOMMANDS: {missing}"
+    )
+    # Named drop from the PR 73 catch-up merge — keep the assertion byte explicit.
+    assert "connectors" in _BUILTIN_SUBCOMMANDS
+    assert "connectors" in choices

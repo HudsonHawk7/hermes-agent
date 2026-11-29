@@ -1,9 +1,50 @@
 import { isStableOpen, reconnectBackoffDelayMs } from '@hermes/shared'
 
 import type { HermesConnection } from '@/global'
+import { hostHas } from '@/lib/host-capabilities'
 import { RECONNECT_ATTEMPT_TIMEOUT_MS, withTimeout } from '@/lib/with-timeout'
 
 import { $apiRequestScope, getApiRequestConnection, getApiRequestProfile, hermesApi, profileScoped } from './client'
+
+export interface PluginRestOwner {
+  connectionId?: null | string
+  profile?: null | string
+}
+
+// The chat on screen. A primary-shared route serves that chat without moving
+// the socket, so plugin REST that follows the socket home hits a profile
+// where a user plugin is not enabled and the pane 404s "Plugin not found".
+let pluginRestOwner: PluginRestOwner | null = null
+
+export function setPluginRestOwner(owner: PluginRestOwner | null): void {
+  const profile = owner?.profile?.trim()
+  pluginRestOwner = profile ? { connectionId: owner?.connectionId ?? null, profile } : null
+}
+
+export function getPluginRestOwner(): PluginRestOwner | null {
+  return pluginRestOwner
+}
+
+function pluginRestScope(): { connectionId?: string; priority?: 'foreground'; profile?: string } {
+  const profile = pluginRestOwner?.profile?.trim()
+
+  if (!profile) {
+    return profileScoped()
+  }
+
+  const ambientConnection = getApiRequestConnection()
+  const ownerConnection = pluginRestOwner?.connectionId?.trim() || ''
+
+  const connectionOverride =
+    ownerConnection && ambientConnection && ownerConnection !== ambientConnection
+      ? { connectionId: ownerConnection }
+      : {}
+
+  return {
+    ...profileScoped(profile),
+    ...connectionOverride
+  }
+}
 
 /** Resolve the ACTIVE backend's connection descriptor, (connectionId,
  *  profile)-scoped — mirroring how store/profile resolves $connection: a
@@ -66,8 +107,10 @@ function pluginPathSuffix(caller: string, path: string): string {
 /** The plugin REST door. Every call is scoped BY CONSTRUCTION to the plugin's
  *  own backend namespace — `path` is relative to `/api/plugins/<pluginId>`
  *  ('/board' → `/api/plugins/kanban/board`), so a plugin can't address another
- *  plugin's API or a core route through it. Profile-aware like every desktop
- *  REST call. Broader reach (core endpoints, another namespace) is the future
+ *  plugin's API or a core route through it. When a chat is on screen, the
+ *  call follows that chat's profile, not the socket home: a primary-shared
+ *  route would otherwise ask a profile where a user plugin is not enabled.
+ *  Broader reach (core endpoints, another namespace) is the future
  *  declared-capability seam; today the namespace IS the boundary. */
 export async function pluginRest<T>(pluginId: string, path: string, opts: PluginRestOptions = {}): Promise<T> {
   if (!window.hermesDesktop?.api) {
@@ -82,7 +125,7 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
     body: opts.body,
     upload: opts.upload,
     timeoutMs: opts.timeoutMs,
-    ...profileScoped()
+    ...pluginRestScope()
   })
 }
 
@@ -188,9 +231,10 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
       return retry(dial, false)
     }
 
-    // OAuth cookie auth (WS tickets are single-use, core-managed): stay on the
-    // polling fallback rather than half-working.
-    if (stale() || connection.authMode === 'oauth') {
+    // OAuth cookie auth (WS tickets are single-use, core-managed) and the browser-hosted
+    // Desktop (its session token never rides a URL): stay on the polling fallback rather than
+    // half-working.
+    if (stale() || connection.authMode === 'oauth' || !hostHas('urlTokenAuth')) {
       return
     }
 
