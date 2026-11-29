@@ -101,8 +101,8 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 6a48a491e95 | stop stamping clarify_batch on session.resume | A closed clarify card is not a new batch. session.resume no longer mints a submission_id or sets clarify_batch. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
 | a65a35ac1c2 | let the desktop lint job run from a Windows worktree | lefthook 2.2.1 wraps the script in double quotes, so a quoted template died before eslint. The unquoted form runs. A path with a space still fails, as it already would. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
 | 3b721462c09 | send plugin REST to the focused chat | A solara pane on the darkeyes socket asks solara, not the socket home. Card t_9e8a7a47. PR 85. Upstream not opened. Not installed. |
+| 7e92a31c306 | one package that will not load does not keep the rest dark | A twin test seeds two marker'd packages, makes enablePackageDesktopHalf throw for one, and asserts the other still reaches loaded with the could-not-enable log line naming the failing package. The importActual calls and seed helpers are typed so renderer tsc stays green. Card t_f71da6f6. Not installed. |
 
-| 7e92a31c306 | one package that will not load does not keep the rest dark | A twin test seeds two marker'd packages, makes enablePackageDesktopHalf throw for one, and asserts the other still reaches loaded with the could-not-enable log line naming the failing package. Without the per-package catch the sweep aborts. Card t_f71da6f6. Not installed. |
 Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
 
 ## Automation
