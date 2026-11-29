@@ -46,7 +46,7 @@ import {
 import { onGatewayEvent } from '@/contrib/events'
 import { registry } from '@/contrib/registry'
 import type { WorkspaceMode } from '@/contrib/types'
-import { deleteProfile, getLogs, getStatus, hermesApi, type HermesGateway, pluginRest } from '@/hermes'
+import { deleteProfile, getLogs, getStatus, hermesApi, type HermesGateway, pluginRest, setPluginRestOwner } from '@/hermes'
 import { traceIdentityChange } from '@/lib/identity-trace'
 import { completeMcpDesktopOAuth } from '@/lib/mcp-dashboard-oauth'
 import {
@@ -123,9 +123,9 @@ import {
 } from './profile-request'
 import { sessionsHost } from './sessions'
 import { desktopSettings } from './settings'
-import { createVoiceHost } from './voice'
 import { spellcheckHost } from './spellcheck'
 import { $viewport, type ViewportRect } from './viewport'
+import { createVoiceHost } from './voice'
 
 /** Pane, status bar and titlebar slots; see `./areas` for the mount rules. */
 export * from './areas'
@@ -224,6 +224,10 @@ const $focusedSessionProfile = computed(
   (owner, focused, sessions, activeProfile) =>
     owner?.profile || rememberedSessionProfile(sessions, focused, activeProfile)
 )
+
+$focusedSessionOwner.subscribe(owner => {
+  setPluginRestOwner(owner)
+})
 
 /** Runtime session id → mid-turn. Not gateway socket state. */
 const $busyBySession = computed($sessionStates, states => {
@@ -1608,13 +1612,13 @@ export {
   type ComposerModelPillContext,
   type ComposerModelPillProvider
 } from '@/app/chat/composer/contrib'
+/** The main composer's surface pieces, so a plugin composer (Bot Mode rooms) reads as the
+ *  same input: the ring, the fill layer behind the editor, and the ghost / primary icon buttons. */
+export { GHOST_ICON_BTN, PRIMARY_ICON_BTN } from '@/app/chat/composer/control-classes'
 /** VH8 listening light — Hub-driven LISTENING indicator + one-click stop. One
  *  canonical component for 1:1 chat header and group-chat header; plugins must
  *  import it from here (never `@/app/chat/listening-light`). */
 export { ListeningLight } from '@/app/chat/listening-light'
-/** The main composer's surface pieces, so a plugin composer (Bot Mode rooms) reads as the
- *  same input: the ring, the fill layer behind the editor, and the ghost / primary icon buttons. */
-export { GHOST_ICON_BTN, PRIMARY_ICON_BTN } from '@/app/chat/composer/control-classes'
 /** THE session status dot — the one primitive the sidebar row, the pane tabs
  *  and the session switcher render, so a session's status can never disagree
  *  between surfaces. Pass the STORED session id and it resolves the rest
