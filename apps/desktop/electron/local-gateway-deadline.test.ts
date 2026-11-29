@@ -85,6 +85,27 @@ test('isolated-backend ensure waits the long sandbox deadline before killing the
   await expect(result).resolves.toEqual({ code: 0, stdout: '{"state":"ready"}', stderr: '' })
 })
 
+test('a sandbox that names HERMES_GATEWAY_ENSURE_TIMEOUT makes the client outwait that verdict', async () => {
+  vi.useFakeTimers()
+
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn(() => true)
+  })
+
+  vi.doMock('node:child_process', () => ({ spawn: () => child }))
+  const { runGatewayEnsure } = await import('./local-gateway')
+  const result = runGatewayEnsure({ command: 'owned-client', args: [], env: {}, shell: false }, '.', 'profile', { HERMES_GATEWAY_ENSURE_TIMEOUT: '180' })
+  const rejected = expect(result).rejects.toThrow('timed out')
+
+  // 180 s of protocol deadline plus the client's grace: one millisecond short, no kill.
+  await vi.advanceTimersByTimeAsync(195_000 - 1)
+  expect(child.kill).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(child.kill.mock.calls).toEqual([[]])
+  await vi.advanceTimersByTimeAsync(1000)
+  await rejected
+})
+
 test('the default ensure client outlives the protocol deadline and reads a late verdict', async () => {
   vi.useFakeTimers()
 

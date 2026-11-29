@@ -38,7 +38,7 @@ export interface CoreSandbox {
   home: string
   hermesHome: string
   userDataDir: string
-  cleanup: () => void
+  cleanup: (options?: { keep?: boolean }) => void
 }
 
 /**
@@ -85,16 +85,103 @@ export function createCoreSandbox(label: string): CoreSandbox {
     home,
     hermesHome,
     userDataDir,
-    cleanup: () => {
+    cleanup: (options?: { keep?: boolean }) => {
+      // Read the boot verdict and copy the gateway's OWN logs before anything signals the daemon,
+      // so a failed boot keeps the story (still importing, blocked on a lock/port, crashed) even
+      // though the sandbox is disposable. A kept sandbox is the failure's evidence, not a leak:
+      // its gateway is still stopped and its path is printed below.
+      const boot = sandboxBootReady(hermesHome)
+      // Keep when the caller saw a failed boot, when the sandbox never reached ready, or on the
+      // usual HERMES_E2E_CORE_KEEP opt-in. Everything else is still deleted.
+      const keep = options?.keep === true
+        || !boot.ready
+        || Boolean(process.env.HERMES_E2E_CORE_KEEP)
+      const keptLogs = keep ? keepGatewayLogs(root, hermesHome) : null
+
       // Attach-mode Desktop never stops the gateway it dialled, so without this
       // every spec left its sandbox `gateway run` behind (~20 per suite run).
       stopSandboxGatewayDaemons(root, hermesHome)
 
-      if (!process.env.HERMES_E2E_CORE_KEEP) {
-        fs.rmSync(root, { recursive: true, force: true })
+      if (keep) {
+        const why = boot.detail
+          ?? (boot.ready ? 'caller asked to keep this sandbox' : 'boot never reached a ready gateway')
+        const note = `${why}\n\ngateway logs: ${keptLogs ?? '(none written)'}\n`
+
+        fs.writeFileSync(path.join(root, 'BOOT-FAILED.txt'), note)
+        // eslint-disable-next-line no-console
+        console.error(`[e2e] sandbox kept at ${root}\n${note}`)
+
+        return
       }
+
+      fs.rmSync(root, { recursive: true, force: true })
     }
   }
+}
+
+/**
+ * This sandbox's own boot verdict, read from its `desktop.log`.
+ *
+ * Desktop writes "Resolving Hermes runtime" before it resolves a backend and "Hermes gateway is
+ * ready" once its gateway answers, so the file carries both the outcome and how long the boot
+ * took. A boot that dies before ready writes "Desktop boot failed: ..." instead; that line is what
+ * makes a kept sandbox worth reading.
+ */
+export function sandboxBootReady(hermesHome: string): { ready: boolean; elapsedMs: number | null; detail: string | null } {
+  let text: string
+
+  try {
+    text = fs.readFileSync(path.join(hermesHome, 'logs', 'desktop.log'), 'utf8')
+  } catch {
+    return { ready: false, elapsedMs: null, detail: 'no desktop.log written' }
+  }
+
+  const stamp = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),(\d{3})/
+  const at = (line: string): number | null => {
+    const match = stamp.exec(line)
+
+    return match ? Date.parse(`${match[1]}T${match[2]}.${match[3]}`) : null
+  }
+  const lines = text.split('\n').filter(Boolean)
+  const readyLine = lines.find(entry => entry.includes('Hermes gateway is ready'))
+  const failureLine = lines.find(entry => entry.includes('Desktop boot failed'))
+  const started = lines.find(entry => entry.includes('Resolving Hermes runtime'))
+  const startAt = started ? at(started) : null
+  const readyAt = readyLine ? at(readyLine) : null
+
+  return {
+    ready: Boolean(readyLine),
+    elapsedMs: startAt !== null && readyAt !== null ? readyAt - startAt : null,
+    detail: failureLine ?? null
+  }
+}
+
+/**
+ * Copy a sandbox home's `logs/` (the gateway's own `gateway.log` and `gateway-stdio.log`, the
+ * Desktop's `desktop.log`) and its `gateway.lock` into `root/kept-logs`, and return that path.
+ * Called before the daemon is signalled so a boot still writing its log is captured, not truncated.
+ */
+export function keepGatewayLogs(root: string, hermesHome: string): string | null {
+  const destination = path.join(root, 'kept-logs')
+  const logs = path.join(hermesHome, 'logs')
+
+  try {
+    fs.mkdirSync(destination, { recursive: true })
+
+    if (fs.existsSync(logs)) {
+      fs.cpSync(logs, destination, { recursive: true, force: true })
+    }
+
+    const lock = path.join(hermesHome, 'gateway.lock')
+
+    if (fs.existsSync(lock)) {
+      fs.copyFileSync(lock, path.join(destination, 'gateway.lock'))
+    }
+  } catch (error) {
+    return `copy failed: ${String(error)}`
+  }
+
+  return destination
 }
 
 const exitRoots: Array<{ root: string; hermesHome: string }> = []
@@ -289,6 +376,10 @@ export function coreAppEnv(sandbox: CoreSandbox, extra: Record<string, string> =
     // setup-pm exports an install-scoped interpreter, not a checkout .venv.
     // The Desktop override must be explicit because the sandbox strips HERMES_*.
     ...(process.env.HERMES_E2E_PYTHON ? { HERMES_DESKTOP_PYTHON: process.env.HERMES_E2E_PYTHON } : {}),
+    // A core sandbox always boots its own cold gateway next to whatever else this box is running
+    // (usually the GM's live one), which measured past the 60 s product default. The harness owns
+    // that sandbox, so it names its own deadline here; the product default stays a minute.
+    HERMES_GATEWAY_ENSURE_TIMEOUT: process.env.HERMES_GATEWAY_ENSURE_TIMEOUT || '180',
     HERMES_DESKTOP_APP_NAME: `HermesCoreE2E-${path.basename(sandbox.root)}`,
     HERMES_DESKTOP_SKIP_QUIT_CONFIRM: '1',
     // Never repoint the user's OS hermes:// handler (HKCU on Windows) at a test checkout.

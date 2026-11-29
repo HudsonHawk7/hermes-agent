@@ -36,12 +36,14 @@ def _emit(payload, code) -> None:
 
 def cmd_gateway_ensure(args) -> None:
     from hermes_constants import get_hermes_home
-    from hermes_cli.gateway_runtime import ensure_gateway_runtime
+    from hermes_cli.gateway_runtime import ensure_gateway_runtime, ensure_timeout_default
 
     try:
+        # `--timeout` absent is the caller naming no deadline: the named setting decides.
+        timeout = ensure_timeout_default() if args.timeout is None else float(args.timeout)
         # Legacy imported utilities can print; protocol stdout belongs only to us.
         with redirect_stdout(sys.stderr):
-            result = ensure_gateway_runtime(get_hermes_home(), timeout=float(args.timeout))
+            result = ensure_gateway_runtime(get_hermes_home(), timeout=timeout)
         payload, code = _verdict_payload(result), ensure_exit_code(result)
     except (ValueError, TypeError):
         payload, code = INVALID_INVOCATION, 2
@@ -55,7 +57,7 @@ def cmd_gateway_attach(args) -> None:
     Every reply carries ``start_context.windows_service_session``."""
     from hermes_constants import get_hermes_home
     from hermes_cli.gateway_client import GATEWAY_WS_PROTOCOL, gateway_ws_target
-    from hermes_cli.gateway_runtime import GatewayDiscovery
+    from hermes_cli.gateway_runtime import GatewayDiscovery, ensure_timeout_default
     from hermes_cli.gateway_runtime_attach import (SERVICE_SESSION_START_WARNING, GatewayAttach, TicketUnavailable,
                                                    attach_gateway, failure_message, scrub_client_launch_env,
                                                    windows_service_session)
@@ -64,7 +66,7 @@ def cmd_gateway_attach(args) -> None:
     service_session = windows_service_session()
     start_context = {"start_context": {"windows_service_session": service_session}}
     try:
-        timeout = float(args.timeout)
+        timeout = ensure_timeout_default() if args.timeout is None else float(args.timeout)
     except ValueError:
         timeout = math.nan
     if not math.isfinite(timeout) or timeout <= 0:
