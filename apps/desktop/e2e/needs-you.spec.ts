@@ -133,9 +133,6 @@ test.describe('Needs you column (gm-asks part 2)', () => {
   let shots: string = ''
 
   test.beforeAll(async () => {
-    // Hook timeout (not test timeout): Playwright has no beforeAll(fn, { timeout })
-    // overload — that form is TS2345 (fn not assignable to string title).
-    test.setTimeout(180_000)
     shots = proofDir(gitSha())
     // Custom setup so we can seed HERMES_HOME before launch.
     const mock = await startMockServer()
