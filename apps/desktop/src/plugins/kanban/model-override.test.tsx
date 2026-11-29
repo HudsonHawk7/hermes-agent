@@ -23,7 +23,8 @@ const getGlobalModelOptions = vi.fn()
 
 vi.mock('@/hermes', () => ({
   getGlobalModelOptions: (...args: unknown[]) => getGlobalModelOptions(...args),
-  setApiRequestProfile: vi.fn()
+  setApiRequestProfile: vi.fn(),
+  setPluginRestOwner: vi.fn()
 }))
 
 beforeEach(() => {
