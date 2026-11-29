@@ -61,9 +61,11 @@ SLASH_SWITCH_TOOLS = frozenset(
     }
 )
 
-# A shell command word position: start of text or after a control operator.
-_COMMAND_START = "\\A\\s*(?:[{]\\s*!?\\s*)?|(?<=[;&|()])\\s*(?:[{]\\s*!?\\s*)?"
 _QUOTE_CHARS = "'\""
+# Bare tokens that can open a command position before the real command word.
+# A brace group, a subshell, and pipeline-not bang all sit in front of the
+# tool name; ``lstrip("(")`` alone never reached them.
+_STRUCTURAL_OPENERS = frozenset("{(!")
 
 
 def _split_segments(cmd: str) -> list[tuple[int, int]]:
@@ -96,13 +98,40 @@ def _split_segments(cmd: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _split_structural_prefix(segment: str) -> tuple[str, str]:
+    """Split leading whitespace and bare ``{`` ``(`` ``!`` from a segment.
+
+    Bash command position can open with a brace group, a subshell, or a
+    pipeline-not bang before the real command word. The conversion opt-out
+    must sit on that word — ``VAR=1 { cmd; }`` is a syntax error, and a
+    first-word lookup that stops at ``{`` or ``!`` leaves ``tasklist /FO``
+    unguarded inside ``{ tasklist /FO; }`` and after ``_rewrite_compound_background``
+    turns ``A && B &`` into ``A && { B & }``.
+    """
+    i = 0
+    n = len(segment)
+    while i < n and segment[i] in " \t":
+        i += 1
+    progressed = True
+    while progressed and i < n:
+        progressed = False
+        if segment[i] in _STRUCTURAL_OPENERS:
+            i += 1
+            progressed = True
+            while i < n and segment[i] in " \t":
+                i += 1
+    return segment[:i], segment[i:]
+
+
 def _first_word(segment: str) -> str | None:
     """The command word of a segment, or None for assignments-only text.
 
-    Strips a leading environment assignment (``FOO=bar``) so
-    ``MSYS_NO_PATHCONV=1 tasklist`` is still recognised as invoking tasklist.
+    Skips a leading brace group / subshell / bang opener, then strips a
+    leading environment assignment (``FOO=bar``) so
+    ``MSYS_NO_PATHCONV=1 tasklist`` and ``{ tasklist ...; }`` are still
+    recognised as invoking tasklist.
     """
-    text = segment.strip()
+    _, text = _split_structural_prefix(segment)
     if not text:
         return None
     m = re.match(r"(?:\w+=\S*\s+)*([^\s;|&]+)", text)
@@ -116,7 +145,7 @@ def tool_needs_guard(segment: str) -> bool:
     word = _first_word(segment)
     if not word:
         return False
-    base = word.replace("\\", "/").lstrip("(").rsplit("/", 1)[-1].removesuffix(".exe")
+    base = word.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
     return base in SLASH_SWITCH_TOOLS
 
 
@@ -130,14 +159,21 @@ _GUARD = "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* "
 
 
 def _guarded(segment: str) -> str:
-    """Prefix one command segment with the per-command conversion opt-out."""
-    stripped = segment.lstrip()
-    lead = segment[: len(segment) - len(stripped)]
-    return f"{lead}{_GUARD}{stripped}"
+    """Put the per-command conversion opt-out on the command word.
+
+    Keeps any leading ``{`` / ``(`` / ``!`` in place so the shell still sees a
+    valid brace group or bang, and so ``VAR=1`` rides the tool rather than the
+    group opener.
+    """
+    prefix, rest = _split_structural_prefix(segment)
+    if not rest:
+        return segment
+    return f"{prefix}{_GUARD}{rest}"
 
 
 def _already_guarded(segment: str) -> bool:
-    return segment.lstrip().startswith("MSYS_NO_PATHCONV=")
+    _, rest = _split_structural_prefix(segment)
+    return rest.startswith("MSYS_NO_PATHCONV=")
 
 
 def _match_close(text: str, open_idx: int, open_ch: str, close_ch: str) -> int | None:
@@ -262,6 +298,9 @@ def guard_slash_switch_commands(command: str, *, _depth: int = 0) -> str:
     the way Git Bash means them to. A command that invokes ``tasklist /FO``,
     ``tasklist.exe /FO``, ``net stop /y`` or ``cmd /c`` is returned with the
     opt-out on that segment only, which is what keeps #56700 / #56147 fixed.
+    The same tools stay guarded inside ``{ ... }``, after ``!``, and after
+    ``_rewrite_compound_background`` turns ``A && B &`` into ``A && { B & }``
+    — a first-word-only skip that stops at ``{`` or ``echo`` is not enough.
     An unquoted or double-quoted ``$(...)`` or backtick is rewritten the same
     way, because an assignment outside the substitution does not reach the
     command inside it.

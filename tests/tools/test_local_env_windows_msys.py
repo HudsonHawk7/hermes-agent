@@ -467,6 +467,55 @@ class TestSlashSwitchToolsStillProtected:
         assert "Invalid argument/option" not in output, output[:400]
         assert '"' in output, output[:400]
 
+    def test_tasklist_inside_brace_group_is_not_mangled(self, tmp_path):
+        """Brace groups are a real command position; first-word `{` must not skip the guard.
+
+        Live hole at 961d94a9: ``{ tasklist /FO CSV /NH; }`` came back as #56700
+        (``Invalid argument/option - '.../FO'``) because the guard only looked at
+        the first word of each segment and never skipped ``{``.
+        """
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("{ tasklist /FO CSV /NH; }", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_cmd_c_inside_brace_group_still_runs(self, tmp_path):
+        """Same hole for cmd /c: brace form must echo the marker, not the Windows banner."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute(
+            '{ cmd.exe /d /c "echo hermes-brace-ok"; }',
+            allow_cwd_fallback=True,
+        )
+        assert result.get("returncode") == 0, result.get("output")
+        assert "hermes-brace-ok" in (result.get("output") or ""), result.get("output")
+
+    def test_tasklist_after_bang_is_not_mangled(self, tmp_path):
+        """Pipeline-not bang is another command-position prefix the guard must skip."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("! tasklist /FO CSV /NH", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_tasklist_after_compound_background_rewrite_is_not_mangled(self, tmp_path):
+        """``A && B &`` becomes ``A && { B & }`` before the guard; that brace shape must stay safe.
+
+        Backgrounding drops B's stdout, so this runs the same brace group the
+        rewrite emits but with ``;`` so tasklist output is still captured.
+        """
+        from tools.terminal_tool_sudo import _rewrite_compound_background
+
+        rewritten = _rewrite_compound_background("echo ok && tasklist /FO CSV /NH &")
+        assert rewritten == "echo ok && { tasklist /FO CSV /NH & }", rewritten
+        # Same brace position the rewrite produces; foreground so CSV is visible.
+        foreground = "echo ok && { tasklist /FO CSV /NH; }"
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute(foreground, allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
 
 class TestMangledFolderDetection:
     def test_suspicious_names(self):
@@ -551,6 +600,34 @@ class TestMangledFolderDetection:
         quoted_bt = "grep -rn '`tasklist /FO`' docs/"
         assert guard_slash_switch_commands(quoted_bt) == quoted_bt
         assert guard_slash_switch_commands("netsh interface show") == "netsh interface show"
+
+    def test_command_guard_covers_brace_group_bang_and_compound_background(self):
+        """Brace / bang / rewritten ``A && B &`` must put the opt-out on the tool word."""
+        from tools.environments.msys_paths import guard_slash_switch_commands
+        from tools.terminal_tool_sudo import _rewrite_compound_background
+
+        prefix = "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* "
+        cases = {
+            "{ tasklist /FO CSV /NH; }": "{ " + prefix + "tasklist /FO CSV /NH; }",
+            "! tasklist /FO CSV /NH": "! " + prefix + "tasklist /FO CSV /NH",
+            "{ ! tasklist /FO CSV /NH; }": "{ ! " + prefix + "tasklist /FO CSV /NH; }",
+            "{ cmd.exe /d /c echo x; }": "{ " + prefix + "cmd.exe /d /c echo x; }",
+            "( tasklist /FO CSV )": "( " + prefix + "tasklist /FO CSV )",
+            # First word is echo; the tool sits inside the brace the rewrite emits.
+            "echo ok && { tasklist /FO CSV & }": (
+                "echo ok && { " + prefix + "tasklist /FO CSV & }"
+            ),
+        }
+        for raw, expected in cases.items():
+            assert guard_slash_switch_commands(raw) == expected, (raw, expected)
+
+        rewritten = _rewrite_compound_background("echo ok && tasklist /FO CSV &")
+        assert rewritten == "echo ok && { tasklist /FO CSV & }", rewritten
+        guarded = guard_slash_switch_commands(rewritten)
+        assert guarded == "echo ok && { " + prefix + "tasklist /FO CSV & }", guarded
+        assert guarded.count("MSYS_NO_PATHCONV=1") == 1
+        # Direct form stays as before — do not weaken it.
+        assert guard_slash_switch_commands("tasklist /FO CSV") == prefix + "tasklist /FO CSV"
 
     def test_terminal_tool_json_carries_mangled_paths(self):
         import json
