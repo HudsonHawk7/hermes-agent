@@ -524,6 +524,21 @@ describe('useVoiceConversation scripted line (host.voice.submitLine)', () => {
     expect(onSubmit).not.toHaveBeenCalled()
   })
 
+  it('refuses a line while the composer is busy (negative first)', async () => {
+    const { hook, onSubmit } = renderConversation()
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    hook.rerender({ busy: true })
+
+    await expect(hook.result.current.submitScriptedLine('hello there')).rejects.toThrow(
+      /composer is busy/
+    )
+
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
   it('submits the line as a voice turn and speaks the reply (happy path)', async () => {
     $autoSpeakReplies.set(true)
 
