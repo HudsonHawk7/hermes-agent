@@ -26,6 +26,7 @@ import { defaultRemarkPlugins } from 'streamdown'
 
 import { useSessionView } from '@/app/chat/session-view'
 import { ExpandableBlock } from '@/components/chat/expandable-block'
+import { ChatMediaActionBar } from '@/components/chat/media-action-bar'
 import { PreviewAttachment } from '@/components/chat/preview-attachment'
 import { chunkByLines, SyntaxHighlighter } from '@/components/chat/shiki-highlighter'
 import { TranscriptVideo } from '@/components/chat/transcript-video'
@@ -208,13 +209,16 @@ function MediaPlaybackAttachment({ path }: { path: string }) {
     return (
       <span className="my-3 block max-w-2xl rounded-xl border border-(--ui-stroke-tertiary) bg-muted/35 p-3">
         <span className="mb-2 block truncate text-xs font-medium text-muted-foreground">{name}</span>
-        <TranscriptVideo
-          className="block max-h-112 w-full rounded-lg bg-black"
-          controls
-          onError={onError}
-          onLoadedMetadata={onLoadedMetadata}
-          src={src}
-        />
+        <span className="group/image relative block">
+          <TranscriptVideo
+            className="block max-h-112 w-full rounded-lg bg-black"
+            controls
+            onError={onError}
+            onLoadedMetadata={onLoadedMetadata}
+            src={src}
+          />
+          <ChatMediaActionBar kind="video" path={path} />
+        </span>
         {failed && <OpenMediaButton kind="video" path={path} />}
       </span>
     )
@@ -508,6 +512,8 @@ function MarkdownImageContent({
             image.onLoad(event.currentTarget)
             onLoad?.(event)
           }}
+          overlay={rawSrc ? <ChatMediaActionBar kind="image" path={rawSrc} /> : undefined}
+          slot="aui_markdown-image"
           src={image.src}
           style={style}
         />

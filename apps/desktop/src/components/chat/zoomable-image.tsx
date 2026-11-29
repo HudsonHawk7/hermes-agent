@@ -1,7 +1,7 @@
 'use client'
 
 import { useStore } from '@nanostores/react'
-import { type ComponentProps, useEffect, useRef } from 'react'
+import { type ComponentProps, type ReactNode, useEffect, useRef } from 'react'
 
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { useZoomPan } from '@/components/ui/use-zoom-pan'
@@ -16,6 +16,8 @@ export interface ZoomableImageProps extends ComponentProps<'img'> {
   buttonClassName?: string
   containerClassName?: string
   slot?: string
+  /** Plugin media actions. Rendered inside the hover group, left of Save. */
+  overlay?: ReactNode
   /** Full-resolution source for the lightbox and download. When set, the inline
    * `<img>` keeps its bounded `src` (avoiding heavy inline paints) while the
    * zoom view and Save action use the original — so a click-to-zoom shows real
@@ -39,6 +41,7 @@ export function ZoomableImage({
   zoomSrc,
   alt,
   slot,
+  overlay,
   ...props
 }: ZoomableImageProps) {
   const { t } = useI18n()
@@ -75,6 +78,7 @@ export function ZoomableImage({
         >
           <img alt={alt ?? ''} className={className} src={src} {...props} />
         </button>
+        {overlay}
         {src && (
           <ImageActionButton className="group-hover/image:opacity-100" copy={copy} onClick={download} saving={saving} />
         )}

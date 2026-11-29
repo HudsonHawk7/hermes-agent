@@ -1,6 +1,10 @@
 // Contribution-area constants the SDK barrel re-exports whole: host-owned
 // areas with no feature module of their own, plus area contracts whose module
 // lives in core but has no other public door.
+//
+// A button on a chat picture or clip is not one of these mounts. Plugins
+// register into `chat.mediaActions` (MEDIA_ACTION_AREA in app/chat/media-actions.ts).
+// The host shows it on hover/tap and passes the media path, session id and profile.
 
 export const PANES_AREA = 'panes'
 export const STATUSBAR_AREAS = { left: 'statusBar.left', right: 'statusBar.right' } as const
