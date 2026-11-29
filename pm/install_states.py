@@ -195,6 +195,24 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
 DEFAULT_KEEP_NEWEST = 1
 
 
+def _checkout_root_from_entry(entry: Path) -> Path | None:
+    """Walk up from a launcher or module path to the checkout that contains ``hermes_cli``.
+
+    The published launcher records ``argv[0]`` as ``…/hermes_cli/main.py`` (see
+    ``gateway.status._record_argv``), so the immediate parent is the package dir, not the
+    checkout root. Taking only ``.parent`` would look for ``hermes_cli/hermes_cli`` and miss.
+    """
+    try:
+        path = entry.resolve()
+    except OSError:
+        return None
+    start = path if path.is_dir() else path.parent
+    for candidate in (start, *start.parents):
+        if (candidate / "hermes_cli").is_dir():
+            return candidate
+    return None
+
+
 def live_install_state_names(installs: Path) -> set[str]:
     """State-dir names the running gateway's checkout still needs.
 
@@ -208,15 +226,23 @@ def live_install_state_names(installs: Path) -> set[str]:
     data_root = installs.resolve().parent
     lock = data_root / "gateway.lock"
     if lock.is_file():
+        # Stale lock files still on disk must not shape retention; only a held flock counts.
+        from gateway.status import is_gateway_runtime_lock_active
+
         try:
-            payload = json.loads(lock.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            payload = None
-        argv = payload.get("argv") if isinstance(payload, dict) else None
-        if isinstance(argv, list) and argv and argv[0]:
-            root = Path(str(argv[0])).resolve().parent
-            if (root / "hermes_cli").is_dir():
-                names.add(install_key(root))
+            held = is_gateway_runtime_lock_active(lock)
+        except OSError:
+            held = True  # unknown ownership: keep argv rather than drop a live checkout
+        if held:
+            try:
+                payload = json.loads(lock.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                payload = None
+            argv = payload.get("argv") if isinstance(payload, dict) else None
+            if isinstance(argv, list) and argv and argv[0]:
+                root = _checkout_root_from_entry(Path(str(argv[0])))
+                if root is not None:
+                    names.add(install_key(root))
     sibling = data_root / "hermes-agent"
     if (sibling / "hermes_cli").is_dir():
         names.add(install_key(sibling))

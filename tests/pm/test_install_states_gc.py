@@ -3,6 +3,7 @@ whose checkout this process merely cannot see, is kept (``pm/install_states.py``
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -14,8 +15,10 @@ from pm.filesystem import lock_fd
 from pathlib import Path
 
 import pm.install_states
+from pm.environments import install_key
 from pm.install_states import (
     collect_orphan_install_states,
+    live_install_state_names,
     orphan_install_states,
     prune_install_states,
     retain_install_state_names,
@@ -168,6 +171,83 @@ def test_retention_fail_closed_when_live_unknown(tmp_path, monkeypatch):
     removed = prune_install_states(installs, keep_newest=1)
     assert a.is_dir() and b.is_dir() and c.is_dir(), "fail-closed: non-orphans must all survive empty live"
     assert removed == []
+
+
+def test_retention_protects_worktree_when_lock_argv_is_main_py(tmp_path, monkeypatch):
+    """Published launcher argv[0] is hermes_cli/main.py; sibling alone must not drop the worktree.
+
+    gateway/status._record_argv rewrites ``-c`` to ``…/hermes_cli/main.py``. Taking only that
+    path's parent looks for hermes_cli/hermes_cli and misses the running checkout. A different
+    sibling hermes-agent still makes live non-empty, so prune would delete the worktree state.
+    """
+    home = tmp_path / "home"
+    installs = home / "installs"
+    running = home / "wt" / "gateway-checkout"
+    (running / "hermes_cli").mkdir(parents=True)
+    main_py = running / "hermes_cli" / "main.py"
+    main_py.write_text("# entry\n", encoding="utf-8")
+    sibling = home / "hermes-agent"
+    (sibling / "hermes_cli").mkdir(parents=True)
+
+    run_key = install_key(running)
+    sib_key = install_key(sibling)
+    assert run_key != sib_key
+    run_state = _state(installs, run_key, running)
+    sib_state = _state(installs, sib_key, sibling)
+    old_state = _state(installs, "oldkey0000000003", tmp_path / "wt-old")
+    base = time.time() - 300
+    for state, offset in ((run_state, 0), (sib_state, 100), (old_state, 200)):
+        os.utime(state, (base + offset, base + offset))
+
+    (home / "gateway.lock").write_text(
+        json.dumps({"pid": 1, "argv": [str(main_py), "gateway", "run"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "gateway.status.is_gateway_runtime_lock_active",
+        lambda path=None: True,
+    )
+
+    names = live_install_state_names(installs)
+    assert run_key in names, "walk-up from hermes_cli/main.py must find the checkout root"
+    assert sib_key in names
+
+    removed = prune_install_states(installs, keep_newest=0)
+    assert run_state.is_dir(), "running worktree state must survive prune"
+    assert sib_state.is_dir()
+    assert not old_state.exists()
+    assert sorted(p.name for p in removed) == ["oldkey0000000003"]
+
+
+def test_retention_ignores_lock_argv_when_lock_not_held(tmp_path, monkeypatch):
+    """A lock file on disk with no holder must not shape the live set from its argv."""
+    home = tmp_path / "home"
+    installs = home / "installs"
+    running = home / "wt" / "stale-checkout"
+    (running / "hermes_cli").mkdir(parents=True)
+    main_py = running / "hermes_cli" / "main.py"
+    main_py.write_text("# entry\n", encoding="utf-8")
+    sibling = home / "hermes-agent"
+    (sibling / "hermes_cli").mkdir(parents=True)
+
+    run_key = install_key(running)
+    sib_key = install_key(sibling)
+    _state(installs, run_key, running)
+    _state(installs, sib_key, sibling)
+
+    (home / "gateway.lock").write_text(
+        json.dumps({"pid": 1, "argv": [str(main_py), "gateway", "run"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "gateway.status.is_gateway_runtime_lock_active",
+        lambda path=None: False,
+    )
+
+    names = live_install_state_names(installs)
+    assert run_key not in names
+    assert names == {sib_key}
+
 
 def test_unprovable_missing_checkout_is_reclaimed_once_unused_past_retention(tmp_path):
     installs = tmp_path / "home" / "installs"
