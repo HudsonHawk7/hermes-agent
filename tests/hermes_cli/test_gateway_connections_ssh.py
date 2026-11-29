@@ -6,7 +6,6 @@ marker gate are proven by execution rather than by string shape.
 """
 
 from __future__ import annotations
-from tests.absent_path import absent
 
 import json
 import os
@@ -194,12 +193,19 @@ class socket_port:
 
 
 def test_control_dir_stays_under_the_root_when_sun_path_fits():
-    # Pure path arithmetic. The root is under the temp dir so it is not a drive-root path.
-    root = absent("h")
+    # Pure path arithmetic. Short relative root so the probe fits sun_path (<=104)
+    # and is not a leading-slash drive-root path on Windows (/srv/h -> \srv\h).
+    # Do not use absent(): temp-dir roots push the probe past SUN_PATH_MAX and
+    # drop into short_control_dir() -> os.getuid(), which crashes on Windows.
+    root = Path("srv") / "h"
+    probe = root / "gateway-ssh" / "0123456789abcdef.sock.0123456789abcdef"
+    assert len(os.fsencode(str(probe))) <= 104
     assert default_control_dir(root) == root / "gateway-ssh"
 
 
+@pytest.mark.platforms("posix")
 def test_control_dir_falls_back_to_the_short_dir_for_a_deep_root(tmp_path):
+    # short_control_dir() uses os.getuid(); win32 is refused upstream for AF_UNIX mux.
     assert default_control_dir(tmp_path / ("d" * 120)) == short_control_dir()
 
 
