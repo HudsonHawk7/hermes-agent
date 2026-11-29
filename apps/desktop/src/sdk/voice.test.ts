@@ -8,7 +8,7 @@
 // rather than broadcasting to whichever composer happens to be mounted.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { activeComposerTarget, requestComposerVoiceMute } from '@/app/chat/composer/focus'
+import { activeComposerTarget, requestComposerVoiceMute, requestComposerVoiceSubmitLine } from '@/app/chat/composer/focus'
 import { requestForOwnedSession } from '@/store/session-states'
 import {
   publishVoiceConversation,
@@ -24,19 +24,26 @@ import {
 
 import { resolveComposerAddress } from './composer'
 import type * as ComposerModule from './composer'
+import { setCallPaneProfile } from './pane-profile'
 import { createVoiceHost } from './voice'
 
+vi.mock('@/api/plugins', () => ({
+  getPluginRestOwner: vi.fn(() => ({ connectionId: 'conn-1', profile: 'solara' }))
+}))
 vi.mock('@/app/chat/composer/focus', () => ({
   activeComposerTarget: vi.fn(() => 'main'),
   requestComposerVoiceMute: vi.fn(),
   requestComposerVoiceStart: vi.fn(),
-  requestComposerVoiceStop: vi.fn()
+  requestComposerVoiceStop: vi.fn(),
+  requestComposerVoiceSubmitLine: vi.fn()
 }))
 vi.mock('@/store/session-states', () => ({
   $sessionTiles: { get: () => [] },
   requestForOwnedSession: vi.fn()
 }))
 vi.mock('./composer', () => ({ resolveComposerAddress: vi.fn() }))
+
+import { getPluginRestOwner } from '@/api/plugins'
 
 const address = (target: 'active' | null | string) => ({ ids: [], stored: '', target }) as never
 
@@ -55,16 +62,20 @@ const track: VoicePlaybackEnvelope = {
 beforeEach(() => {
   resetVoiceEnvelope()
   resetVoiceConversations()
+  setCallPaneProfile(null)
   vi.mocked(resolveComposerAddress).mockReset()
   vi.mocked(activeComposerTarget).mockReset()
   vi.mocked(activeComposerTarget).mockReturnValue('main')
   vi.mocked(requestComposerVoiceMute).mockReset()
+  vi.mocked(requestComposerVoiceSubmitLine).mockReset()
   vi.mocked(requestForOwnedSession).mockReset()
+  vi.mocked(getPluginRestOwner).mockReturnValue({ connectionId: 'conn-1', profile: 'solara' })
 })
 
 afterEach(() => {
   resetVoiceEnvelope()
   resetVoiceConversations()
+  setCallPaneProfile(null)
 })
 
 describe('host.voice.conversation — the call-status light', () => {
@@ -180,6 +191,7 @@ describe('host.voice.conversation — the call-status light', () => {
       'start',
       'state',
       'stop',
+      'submitLine',
       'subscribe',
       'subscribePlayback',
       'subscribeReplyAudio',
@@ -255,6 +267,42 @@ describe('host.voice.toggleMic — the mic button', () => {
     vi.mocked(requestComposerVoiceMute).mockResolvedValue(null)
 
     await expect(door.toggleMic('stored-1')).resolves.toBeNull()
+  })
+})
+
+describe('host.voice.submitLine — scripted spoken turn', () => {
+  // Negative first: blank never hits the bus.
+  it('refuses blank text before the composer bus', async () => {
+    setCallPaneProfile('solara')
+    await expect(door.submitLine('')).rejects.toThrow(/needs text/)
+    await expect(door.submitLine('  ')).rejects.toThrow(/needs text/)
+    expect(requestComposerVoiceSubmitLine).not.toHaveBeenCalled()
+  })
+
+  it('a missing composer fails loud, not as a spoken turn', async () => {
+    setCallPaneProfile('solara')
+    vi.mocked(resolveComposerAddress).mockReturnValue({ ids: ['stored-1'], stored: 'stored-1', target: 'main' })
+    vi.mocked(requestComposerVoiceSubmitLine).mockResolvedValue(null)
+
+    await expect(door.submitLine('hello')).rejects.toThrow(/no composer answered/)
+    expect(requestComposerVoiceSubmitLine).toHaveBeenCalledWith('main', 'hello')
+  })
+
+  it('forwards a trimmed line and returns the spoken-turn receipt', async () => {
+    setCallPaneProfile('solara')
+    vi.mocked(resolveComposerAddress).mockReturnValue({ ids: ['stored-1'], stored: 'stored-1', target: 'main' })
+    vi.mocked(requestComposerVoiceSubmitLine).mockResolvedValue({
+      submitted: true,
+      text: 'hello from the call',
+      spokenTurn: true
+    })
+
+    await expect(door.submitLine('  hello from the call  ')).resolves.toEqual({
+      submitted: true,
+      text: 'hello from the call',
+      spokenTurn: true
+    })
+    expect(requestComposerVoiceSubmitLine).toHaveBeenCalledWith('main', 'hello from the call')
   })
 })
 

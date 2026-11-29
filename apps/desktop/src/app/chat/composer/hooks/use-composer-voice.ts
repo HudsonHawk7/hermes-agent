@@ -28,7 +28,7 @@ import { resumeWakeAfterVoice } from '@/store/wake-word'
 
 import { pinFloatingComposerCapture } from '../floating-target'
 import type { ComposerTarget } from '../focus'
-import { onComposerDictationRequest, onComposerVoiceMuteRequest, onComposerVoiceStartRequest, onComposerVoiceStopRequest, onComposerVoiceToggleRequest } from '../focus'
+import { onComposerDictationRequest, onComposerVoiceMuteRequest, onComposerVoiceStartRequest, onComposerVoiceStopRequest, onComposerVoiceSubmitLineRequest, onComposerVoiceToggleRequest } from '../focus'
 import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
@@ -36,7 +36,7 @@ import { useAutoSpeakReplies } from './use-auto-speak-replies'
 import { useVoiceConversation } from './use-voice-conversation'
 import { useVoiceLiveConversation } from './use-voice-live-conversation'
 import { useVoiceRecorder } from './use-voice-recorder'
-import { applyVoiceStart, applyVoiceStop } from './voice-call-door'
+import { applyVoiceStart, applyVoiceStop, requireVoiceSubmitLineText } from './voice-call-door'
 
 interface UseComposerVoiceArgs {
   busy: boolean
@@ -382,6 +382,48 @@ export function useComposerVoice({
         })
       ),
     [conversation, target, voiceConversationActive]
+  )
+
+  // Scripted call line → same spoken path as the mic (voice turn + speak flag).
+  // Live engine owns its own speech; still records voice_turn on the gateway.
+  useEffect(
+    () =>
+      onComposerVoiceSubmitLineRequest(target, async text => {
+        if (disabled) {
+          throw new Error('voice.submitLine: composer is disabled')
+        }
+
+        if (!voiceConversationActive) {
+          throw new Error('voice.submitLine: start the call first')
+        }
+
+        if (liveEngineActive) {
+          const line = requireVoiceSubmitLineText(text)
+
+          if (busyRef.current) {
+            throw new Error('voice.submitLine: composer is busy')
+          }
+
+          triggerHaptic('submit')
+          resetBrowseState(sessionId)
+          clearDraft()
+          await onSubmit(line, { voiceTurn: true })
+
+          return { submitted: true as const, text: line, spokenTurn: true as const }
+        }
+
+        return chainedConversation.submitScriptedLine(text)
+      }),
+    [
+      chainedConversation,
+      clearDraft,
+      disabled,
+      liveEngineActive,
+      onSubmit,
+      sessionId,
+      target,
+      voiceConversationActive
+    ]
   )
 
   // The bindable `composer.dictate` action shares the mic button's callback,
