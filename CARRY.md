@@ -55,6 +55,8 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 
 ## Current carries on force/carry (in addition to historical live ports)
 
+<!-- carry-ledger:begin -->
+<!-- Generated from carry.d/*.md by scripts/rebuild_carry_ledger.py. Do not edit these rows. Add a fragment instead. -->
 | Commit | What | Notes |
 |--------|------|-------|
 | 8027813a14c | preserve unknown top-level config sections (scene_builder etc) in load_config_readonly() | Hermes core fix so Force plugins always see their sections after merge/canonicalize. Paired with Force_2.1 side patch in Tools/hermes-force-media. |
@@ -101,9 +103,28 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 6a48a491e95 | stop stamping clarify_batch on session.resume | A closed clarify card is not a new batch. session.resume no longer mints a submission_id or sets clarify_batch. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
 | a65a35ac1c2 | let the desktop lint job run from a Windows worktree | lefthook 2.2.1 wraps the script in double quotes, so a quoted template died before eslint. The unquoted form runs. A path with a space still fails, as it already would. Card t_9e8a7a47. PR 84. Upstream not opened. Not installed. |
 | 3b721462c09 | send plugin REST to the focused chat | A solara pane on the darkeyes socket asks solara, not the socket home. Card t_9e8a7a47. PR 85. Upstream not opened. Not installed. |
-| f0dd5e931a2 | let a plugin add an action on a chat picture or clip | Host slot `chat.mediaActions`. The Refine button stays a plugin. Card t_aa52bbd5. Upstream not opened. |
+| 936007dab60 | open desktop on the last chat, with a Settings pin | A bare boot opens the last local chat, not the launch pin. Settings, General, Open Hermes on, saves on the existing default route. Last used clears that route. A profile with desktop_startup false is never chosen. Card t_ff191801. Upstream not opened. Not installed. |
+| 13fc4aa1645 | one command runs the HermesForce live-update protocol | `hermes force-live-update` refuses a busy board, keeps a rollback point, fast-forwards only, and rolls back when boot or MyMeter proof fails. Card t_d3552f80. Not run against the live install. |
+| 5a2932c286b | quiet window uses hermes pause (privacy restore later dropped) | The live-update command pauses first and lifts the pause on every exit. Privacy restore was temporary until PR 82 landed on carry; dropped in 8154f844223. Card t_b93272dd. Not run against the live install. |
+| 8154f844223 | live-update waits source+plugins, stages Desktop only | Drops restore_privacy_images (PR 82 on carry). Never swap_release or launch_desktop; stage pack and wait for GM Restart now. Waits source-completion-pending clear + install-stamp, default_plugins settled, and C: free floor before restart. Card t_8e41ace5. Not run against the live install. |
+| 0a4e7660647 | name the kanban run when a managed worker is lost | The lost-worker line carries task id, run id, profile, and ended or running. An ended run logs INFO. Card t_63abdada. Upstream not opened (origin/main has no common history). |
+| 578685c7f04 | never start a tui-fanout thread on the event loop | write() no longer calls Thread.start. One drain thread per peer is started off the loop by a process spawner. A busy drain is woken, not joined. Card t_61d8e184. Upstream not opened. Not installed. |
+| 656acf4e39e | refuse an opted-out pin on the window boot dial | The window startup dial asks main to apply the start decision before ensureBackend. An opted-out pin is not the dial, and a cold --profile wins over that pin. A later switch is unchanged. Card t_ff191801. PR 88. Upstream not opened. Not installed. |
+| 66c17a3154f | a call pane can start the focused chat's mic and hold a private frame | voice.start and voice.stop use the composer mic. Her reply audio start and end are events. prompt.attachImage holds the frame in memory and sends it as a privacy image on the next turn. A pane in another profile cannot drive this chat. Card t_f370b38b. Upstream not opened. Not installed. |
+| a2b6d05fe6b | refuse a call pane whose profile tab is unknown | An unset pane profile cannot start or stop the focused chat, hear her reply audio, or attach a frame. The host arms the guard from this window's profile tab. Card t_f370b38b. PR 87. Upstream not opened. Not installed. |
+| b7805089b58 | arm the call pane from the chat it renders | A darkeyes window serving a solara chat no longer refuses the doors. The pane follows that chat's owner, not the window gateway profile. An unknown owner stays refused. A pane on another profile tab still cannot drive the chat. Card t_b58c118e. PR 87. Upstream not opened. Not installed. |
+| 7978a98c144 | age install-state trees without follow_symlinks on Windows | os.utime follow_symlinks=False is NotImplemented on CPython Windows. One helper keeps the no-follow path on posix and drops the arg elsewhere. Card t_eb7832c7. Upstream not opened. Not installed. |
+<!-- carry-ledger:end -->
 
-Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
+Add one new file `carry.d/<card-or-branch>.md` with this PR's row. Do not edit the table above, and do not edit another PR's fragment. CI rebuilds the table on force/carry after the fragment merges. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
+
+## Ledger fragments
+
+The table above is generated from `carry.d/`. Add one new file per PR. Do not edit the table, and do not edit a file another open PR added.
+
+- Name it `carry.d/t_<card>.md`. If that name is taken, use `carry.d/t_<card>-<11-char-sha>.md`. A branch name is fine: replace each `/` with `__`.
+- One row per line, same three columns. Leave the `order` comment out. Those comments only keep the migrated rows in their old order. CI sorts a new fragment after them.
+- A pull request adds the fragment and leaves the table as it is. That job fails if the generated table is edited. Do not commit a `--write`. After the fragment merges, CI runs `--write` on `force/carry`, then `--check`.
 
 ## Automation
 

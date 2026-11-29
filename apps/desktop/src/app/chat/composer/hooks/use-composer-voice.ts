@@ -28,7 +28,7 @@ import { resumeWakeAfterVoice } from '@/store/wake-word'
 
 import { pinFloatingComposerCapture } from '../floating-target'
 import type { ComposerTarget } from '../focus'
-import { onComposerDictationRequest, onComposerVoiceMuteRequest, onComposerVoiceToggleRequest } from '../focus'
+import { onComposerDictationRequest, onComposerVoiceMuteRequest, onComposerVoiceStartRequest, onComposerVoiceStopRequest, onComposerVoiceToggleRequest } from '../focus'
 import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
@@ -36,6 +36,7 @@ import { useAutoSpeakReplies } from './use-auto-speak-replies'
 import { useVoiceConversation } from './use-voice-conversation'
 import { useVoiceLiveConversation } from './use-voice-live-conversation'
 import { useVoiceRecorder } from './use-voice-recorder'
+import { applyVoiceStart, applyVoiceStop } from './voice-call-door'
 
 interface UseComposerVoiceArgs {
   busy: boolean
@@ -356,6 +357,31 @@ export function useComposerVoice({
   useEffect(
     () => onComposerVoiceToggleRequest(toggled => toggled === target && toggleVoiceConversation()),
     [target, toggleVoiceConversation]
+  )
+
+  // The call-pane door (`host.voice.start` / `stop`) uses this same recorder.
+  // Start while already on does not call activate — that would be a second stream.
+  useEffect(
+    () =>
+      onComposerVoiceStartRequest(target, () => {
+        if (disabled) {
+          return { active: voiceConversationActive, alreadyOn: voiceConversationActive }
+        }
+
+        return applyVoiceStart(voiceConversationActive, () => activateConversation())
+      }),
+    [activateConversation, disabled, target, voiceConversationActive]
+  )
+
+  useEffect(
+    () =>
+      onComposerVoiceStopRequest(target, () =>
+        applyVoiceStop(voiceConversationActive, () => {
+          setVoiceConversationActive(false)
+          void conversation.end()
+        })
+      ),
+    [conversation, target, voiceConversationActive]
   )
 
   // The bindable `composer.dictate` action shares the mic button's callback,
