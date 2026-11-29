@@ -437,6 +437,7 @@ def test_block_happy_path(worker_env):
 def test_schedule_parks_current_worker_with_reason(worker_env):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_wake as kw
     from tools import kanban_tools
     from tools.registry import registry
 
@@ -447,7 +448,7 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
 
     assert out == {
         "ok": True, "task_id": worker_env, "run_id": out["run_id"],
-        "status": "scheduled", "reason": reason,
+        "status": "scheduled", "reason": reason, "wake_kinds": ["time"],
     }
     with kbc.connect() as conn:
         assert kb.get_task(conn, worker_env).status == "scheduled"
@@ -457,6 +458,30 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
             event.kind == "scheduled" and event.payload == {"reason": reason}
             for event in kb.list_events(conn, worker_env)
         )
+        # Machine wake must match SCHEDULED_UNTIL — not free-text task ids.
+        assert kw.wake_kinds(conn, worker_env) == ["time"]
+        rows = conn.execute(
+            "SELECT until_ts FROM task_wakes WHERE task_id=? AND kind='time'",
+            (worker_env,),
+        ).fetchall()
+        assert len(rows) == 1
+        assert rows[0]["until_ts"] == kw.parse_until("2026-09-13T00:00:00Z")
+
+
+def test_schedule_without_until_records_wake_none(worker_env):
+    """A free-text park with no SCHEDULED_UNTIL must not latch incidental task ids."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_wake as kw
+    from tools.registry import registry
+
+    reason = "waiting on parent t_deadbeef while filed t_abad1dea"
+    out = json.loads(registry.get_entry("kanban_schedule").handler({"reason": reason}))
+    assert out["ok"] is True
+    assert out["wake_kinds"] == ["none"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "scheduled"
+        assert kw.wake_kinds(conn, worker_env) == ["none"]
 
 
 def test_schedule_rejects_invalid_reason_and_unowned_contexts(monkeypatch, worker_env):
