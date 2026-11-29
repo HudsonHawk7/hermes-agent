@@ -34,7 +34,8 @@ def _rows(scope) -> list[dict]:
     with sqlite3.connect(store_for(scope)) as conn:
         conn.row_factory = sqlite3.Row
         return [dict(r) for r in conn.execute(
-            "SELECT id, active, compacted, content, message_uid FROM messages WHERE session_id = ? ORDER BY id", (SID,))]
+            "SELECT id, active, compacted, content, message_uid, display_order, display_identity "
+            "FROM messages WHERE session_id = ? ORDER BY id", (SID,))]
 
 
 def _copies(scope, content: str) -> list[dict]:
@@ -169,3 +170,29 @@ def test_a_rewritten_carry_claims_only_what_the_compressor_rewrote(store, scope_
     assert _live(store) == expected_live
     display = _display(store)
     assert versions and all(text in display for text in versions)
+
+
+def test_a_repeated_line_folds_onto_the_rewound_original_not_the_oldest_copy(store, scope_a):
+    """Compacting a later "run the tests" keeps that turn's own display slot.
+
+    Two user turns say the same words. Only the one the compressor just rewound is the copy's
+    original; matching by text alone takes the older, summarized row and paints the later turn in
+    the first turn's slot, so the later one drops out of the banner.
+    """
+    store.messages.append(SID, NewMessage("user", "run the tests"))
+    store.messages.append(SID, NewMessage("assistant", "first answer"))
+    store.messages.append(SID, NewMessage("user", "run the tests"))
+    store.messages.append(SID, NewMessage("assistant", "second answer"))
+    watermark = store.messages.active_watermark(SID)
+    held = _held(store, 2)
+    assert [m.content for m in held] == ["run the tests", "second answer"]
+
+    store.messages.compact(SID, [SUMMARY, *held], watermark=watermark, carried_tail_count=2)
+
+    earlier, rewound = _copies(scope_a, "run the tests")[:2]
+    assert (earlier["active"], earlier["compacted"]) == (0, 1), "the first turn was summarized"
+    assert (rewound["active"], rewound["compacted"]) == (0, 0), "the later turn was just rewound"
+    (copy,) = [r for r in _copies(scope_a, "run the tests") if r["active"]]
+    assert copy["display_order"] == rewound["display_order"]
+    assert copy["display_identity"] == rewound["display_identity"]
+    assert copy["display_order"] != earlier["display_order"]

@@ -615,7 +615,10 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
                              (msg["_display_order_override"], cur.lastrowid))
             # A compaction's carried tail is the same turns written again, with a fresh uid and timestamp,
             # so its display identity cannot join the original and the banner paints the turn twice. The
-            # tail follows the summary carrier in this same insert; fold those rows onto the earlier copy.
+            # tail follows the summary carrier in this same insert; fold those rows onto the newest
+            # rewound copy of the same words. That must be the row this compaction just rewound (the
+            # latest earlier one, ``active = 0 AND compacted = 0``): an older, summarized row can repeat
+            # the same text, and folding onto it would pin the later turn to the earlier turn's slot.
             if msg.get("_compressed_summary"):
                 following = messages[messages.index(msg) + 1:messages.index(msg) + 9]
                 for later in following:
@@ -623,7 +626,8 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
                         continue
                     earlier = conn.execute(
                         "SELECT display_order, display_identity FROM messages WHERE session_id = ? "
-                        "AND role = ? AND content = ? AND id < ? ORDER BY id LIMIT 1",
+                        "AND role = ? AND content = ? AND id < ? AND active = 0 AND compacted = 0 "
+                        "ORDER BY id DESC LIMIT 1",
                         (session_id, later.get("role", "unknown"), _encode_content(later.get("content")),
                          cur.lastrowid)).fetchone()
                     if earlier:
@@ -1138,13 +1142,19 @@ def _fold_carried_tail(holder: StoreHolder, conn, session_id: str, compacted_mes
     content-derived identity is fresh too, and the banner paints the turn beside the summary. The
     original (just rewound, so inactive and not compacted) is the turn; the copy takes its slot.
     Runs after the reconcile, which recomputes identities from content and would undo an earlier fold.
+
+    The original is the LATEST earlier copy that carries rewind flags, never the oldest same-text row:
+    a transcript can repeat a line ("continue", "run the tests"), and an older copy of it has already
+    been summarized (``compacted = 1``). Folding onto that one pins the later turn to the earlier
+    turn's display slot, so the later turn drops out of the banner.
     """
     for msg in compacted_messages:
         if msg.get("_compressed_summary") or not msg.get("content") or msg.get("_row_id") is None:
             continue
         earlier = conn.execute(
             "SELECT display_order, display_identity FROM messages WHERE session_id = ? AND role = ? "
-            "AND content = ? AND id < ? ORDER BY id LIMIT 1",
+            "AND content = ? AND id < ? AND active = 0 AND compacted = 0 "
+            "ORDER BY id DESC LIMIT 1",
             (session_id, msg.get("role"), _encode_content(msg.get("content")), msg["_row_id"])).fetchone()
         if earlier and earlier["display_identity"] is not None:
             conn.execute("UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?",
