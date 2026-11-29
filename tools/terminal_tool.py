@@ -1477,6 +1477,7 @@ def _run_foreground(
             "status": "yielded_to_background", "session_id": result["yielded_session_id"],
             "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
             **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
+            **({"mangled_paths": paths} if (paths := result.get("mangled_paths")) else {}),
         }, ensure_ascii=False)
     if metered:
         record_terminal_outcome(command, env_type, result)

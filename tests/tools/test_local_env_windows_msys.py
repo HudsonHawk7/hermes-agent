@@ -219,8 +219,15 @@ class TestExtractCwdFromOutputWindowsMsys:
 
 @pytest.mark.platforms("windows")
 class TestWindowsMsysPathconvDefaults:
-    def test_make_run_env_sets_msys_no_pathconv_on_windows(self):
+    def test_make_run_env_does_not_disable_conversion_globally(self):
+        """A plain command must keep Git Bash's path conversion: the blanket
+        opt-out is what turned ``/s/...`` arguments into ``S:\\s\\...``."""
         run_env = _make_run_env({})
+        assert run_env.get("MSYS_NO_PATHCONV") is None
+        assert run_env.get("MSYS2_ARG_CONV_EXCL") is None
+
+    def test_make_run_env_respects_user_override(self):
+        run_env = _make_run_env({"MSYS_NO_PATHCONV": "1"})
         assert run_env.get("MSYS_NO_PATHCONV") == "1"
 
     def test_sanitize_subprocess_env_sets_msys_no_pathconv_on_windows(self):
@@ -355,3 +362,379 @@ def test_git_bash_dirs_stay_first_when_hermes_tools_move_behind_the_users(monkey
     monkeypatch.setattr(local_mod, "_git_bash_bin_dirs", lambda: [bash_dir])
     path = os.pathsep.join([bash_dir, node_dir, system32])
     assert local_mod._user_tools_first(path).split(os.pathsep) == [bash_dir, system32, node_dir]
+
+
+# ---------------------------------------------------------------------------
+# Path conversion ON for native programs, OFF only for slash-switch tools
+# ---------------------------------------------------------------------------
+
+def _native_program(tmp_path):
+    """A native program that writes its argv as JSON (no shell involved)."""
+    script = tmp_path / "argv_echo.py"
+    out = tmp_path / "argv.json"
+    script.write_text(
+        "import json, sys\n"
+        f"open(r'{out.as_posix()}', 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+@pytest.mark.platforms("windows")
+class TestNativeProgramGetsWindowsPaths:
+    def test_posix_drive_and_tmp_paths_reach_native_program_as_windows_paths(self, tmp_path):
+        """The literal bug: /s/..., /c/... and /tmp arguments must not reach a native
+        program unchanged. Windows reads them as folders on the current drive
+        (S:\\s, S:\\c, S:\\tmp), which is what created 3.3 GB of junk."""
+        import json
+        import sys
+
+        script = _native_program(tmp_path)
+        out = tmp_path / "argv.json"
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+
+        result = env.execute(
+            f'"{sys.executable}" "{script.as_posix()}" /s/ForceAgents/x /c/Users/judso/y /tmp/z',
+            allow_cwd_fallback=True,
+        )
+
+        assert result.get("returncode") == 0, result.get("output")
+        argv = json.loads(out.read_text(encoding="utf-8"))
+        assert len(argv) == 3, argv
+        assert not argv[0].startswith("/s/"), f"native program got a POSIX path: {argv[0]!r}"
+        assert not argv[1].startswith("/c/"), f"native program got a POSIX path: {argv[1]!r}"
+        assert not argv[2].startswith("/tmp"), f"native program got a POSIX path: {argv[2]!r}"
+        assert argv[0].startswith("S:") and "ForceAgents" in argv[0], argv[0]
+        assert argv[1].startswith("C:") and "Users" in argv[1], argv[1]
+        assert os.path.isabs(argv[2].replace("/", os.sep)), argv[2]
+
+    def test_guarded_command_does_not_disable_conversion_for_later_commands(self, tmp_path):
+        """One slash-switch command must not leave conversion off afterwards."""
+        import json
+        import sys
+
+        script = _native_program(tmp_path)
+        out = tmp_path / "argv.json"
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+
+        env.execute(f'"{sys.executable}" "{script.as_posix()}" /s/one', allow_cwd_fallback=True)
+        assert json.loads(out.read_text(encoding="utf-8"))[0].startswith("S:")
+        env.execute('cmd.exe /d /c "echo x"', allow_cwd_fallback=True)
+        env.execute(f'"{sys.executable}" "{script.as_posix()}" /s/two', allow_cwd_fallback=True)
+        assert json.loads(out.read_text(encoding="utf-8"))[0].startswith("S:"), (
+            "a guarded command left path conversion off for later commands"
+        )
+
+
+@pytest.mark.platforms("windows")
+class TestSlashSwitchToolsStillProtected:
+    """#56700 / #56147 must stay fixed: these tools take their own flags as paths."""
+
+    def test_tasklist_fo_is_not_mangled_by_conversion(self, tmp_path):
+        import shutil
+
+        if shutil.which("tasklist") is None:
+            pytest.skip("tasklist is not on PATH")
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("tasklist /FO CSV /NH", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_cmd_c_still_runs_its_command_line(self, tmp_path):
+        import shutil
+
+        if shutil.which("cmd") is None:
+            pytest.skip("cmd.exe is not on PATH")
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute('cmd.exe /d /c "echo hermes-cmd-ok"', allow_cwd_fallback=True)
+        assert result.get("returncode") == 0, result.get("output")
+        assert "hermes-cmd-ok" in (result.get("output") or "")
+
+    def test_tasklist_exe_fo_is_not_mangled_by_conversion(self, tmp_path):
+        """#56700 also hits the .exe form. A bare-name guard is not enough."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("tasklist.exe /FO CSV /NH", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_tasklist_inside_command_substitution_is_not_mangled(self, tmp_path):
+        """An env prefix outside $(...) does not apply to the command inside it."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("echo $(tasklist.exe /FO CSV /NH)", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_tasklist_inside_brace_group_is_not_mangled(self, tmp_path):
+        """Brace groups are a real command position; first-word `{` must not skip the guard.
+
+        Live hole at 961d94a9: ``{ tasklist /FO CSV /NH; }`` came back as #56700
+        (``Invalid argument/option - '.../FO'``) because the guard only looked at
+        the first word of each segment and never skipped ``{``.
+        """
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("{ tasklist /FO CSV /NH; }", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_cmd_c_inside_brace_group_still_runs(self, tmp_path):
+        """Same hole for cmd /c: brace form must echo the marker, not the Windows banner."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute(
+            '{ cmd.exe /d /c "echo hermes-brace-ok"; }',
+            allow_cwd_fallback=True,
+        )
+        assert result.get("returncode") == 0, result.get("output")
+        assert "hermes-brace-ok" in (result.get("output") or ""), result.get("output")
+
+    def test_tasklist_after_bang_is_not_mangled(self, tmp_path):
+        """Pipeline-not bang is another command-position prefix the guard must skip."""
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("! tasklist /FO CSV /NH", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_tasklist_after_compound_background_rewrite_is_not_mangled(self, tmp_path):
+        """``A && B &`` becomes ``A && { B & }`` before the guard; that brace shape must stay safe.
+
+        Backgrounding drops B's stdout, so this runs the same brace group the
+        rewrite emits but with ``;`` so tasklist output is still captured.
+        """
+        from tools.terminal_tool_sudo import _rewrite_compound_background
+
+        rewritten = _rewrite_compound_background("echo ok && tasklist /FO CSV /NH &")
+        assert rewritten == "echo ok && { tasklist /FO CSV /NH & }", rewritten
+        # Same brace position the rewrite produces; foreground so CSV is visible.
+        foreground = "echo ok && { tasklist /FO CSV /NH; }"
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute(foreground, allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+
+class TestMangledFolderDetection:
+    def test_suspicious_names(self):
+        from tools.environments.mangled_paths import is_suspicious_root_name
+
+        for name in ("c", "s", "d", "tmp", "dev", "srv", "usr", "nope", "fake", "TMP"):
+            assert is_suspicious_root_name(name), name
+        for name in ("Windows", "Users", "ForceAgents", "Program Files", "tempfiles", "tmpl"):
+            assert not is_suspicious_root_name(name), name
+
+    @pytest.mark.platforms("windows")
+    def test_scan_reports_only_new_mangled_folders(self, tmp_path):
+        from pathlib import Path
+
+        from tools.environments.mangled_paths import find_new_mangled_roots
+
+        (tmp_path / "s").mkdir()
+        (tmp_path / "tmp").mkdir()
+        (tmp_path / "Windows").mkdir()
+        found = find_new_mangled_roots([str(tmp_path)], set())
+        assert sorted(Path(p).name for p in found) == ["s", "tmp"], found
+
+        baseline = set(found)
+        (tmp_path / "c").mkdir()
+        found = find_new_mangled_roots([str(tmp_path)], baseline)
+        assert [Path(p).name for p in found] == ["c"], found
+
+    def test_command_guard_is_a_noop_for_plain_commands(self):
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        assert guard_slash_switch_commands("git status --short") == "git status --short"
+        assert guard_slash_switch_commands("python tool.py /s/ForceAgents/x") == (
+            "python tool.py /s/ForceAgents/x"
+        )
+
+    def test_command_guard_prefixes_only_the_tool_segment(self):
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        guarded = guard_slash_switch_commands("cd /s/ForceAgents && tasklist /FO CSV")
+        assert guarded.startswith("cd /s/ForceAgents && MSYS_NO_PATHCONV=1"), guarded
+        assert guarded.count("MSYS_NO_PATHCONV=1") == 1
+        assert "MSYS2_ARG_CONV_EXCL=*" in guarded
+
+    def test_command_guard_leaves_quoted_tool_names_alone(self):
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        cmd = "grep -rn 'cmd /c' docs/"
+        assert guard_slash_switch_commands(cmd) == cmd
+
+    def test_command_guard_covers_exe_path_net_and_substitutions(self):
+        """Probe's holes: .exe, a path ending in .exe, net, $(...), and backticks."""
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        prefix = "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* "
+        cases = {
+            "tasklist.exe /FO CSV": prefix + "tasklist.exe /FO CSV",
+            "TASKLIST.EXE /FO CSV": prefix + "TASKLIST.EXE /FO CSV",
+            "C:/Windows/System32/tasklist.exe /FO CSV": (
+                prefix + "C:/Windows/System32/tasklist.exe /FO CSV"
+            ),
+            "net stop spooler /y": prefix + "net stop spooler /y",
+            "$(tasklist /FO CSV)": "$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV)",
+            "echo $(tasklist /FO CSV)": (
+                "echo $(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV)"
+            ),
+            "`tasklist /FO CSV`": "`MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV`",
+            'echo "$(tasklist /FO CSV)"': (
+                'echo "$(MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* tasklist /FO CSV)"'
+            ),
+        }
+        for raw, expected in cases.items():
+            assert guard_slash_switch_commands(raw) == expected, raw
+        # net must not swallow netsh/netstat, and a later convertible command stays open.
+        chained = guard_slash_switch_commands(
+            "tasklist.exe /FO CSV && git status /s/ForceAgents/x"
+        )
+        assert chained.count("MSYS_NO_PATHCONV=1") == 1, chained
+        assert chained.endswith("git status /s/ForceAgents/x"), chained
+        assert guard_slash_switch_commands("netstat -an") == "netstat -an"
+        quoted = "grep -rn '$(tasklist /FO)' docs/"
+        assert guard_slash_switch_commands(quoted) == quoted
+        quoted_bt = "grep -rn '`tasklist /FO`' docs/"
+        assert guard_slash_switch_commands(quoted_bt) == quoted_bt
+        assert guard_slash_switch_commands("netsh interface show") == "netsh interface show"
+
+    def test_command_guard_covers_brace_group_bang_and_compound_background(self):
+        """Brace / bang / rewritten ``A && B &`` must put the opt-out on the tool word."""
+        from tools.environments.msys_paths import guard_slash_switch_commands
+        from tools.terminal_tool_sudo import _rewrite_compound_background
+
+        prefix = "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* "
+        cases = {
+            "{ tasklist /FO CSV /NH; }": "{ " + prefix + "tasklist /FO CSV /NH; }",
+            "! tasklist /FO CSV /NH": "! " + prefix + "tasklist /FO CSV /NH",
+            "{ ! tasklist /FO CSV /NH; }": "{ ! " + prefix + "tasklist /FO CSV /NH; }",
+            "{ cmd.exe /d /c echo x; }": "{ " + prefix + "cmd.exe /d /c echo x; }",
+            "( tasklist /FO CSV )": "( " + prefix + "tasklist /FO CSV )",
+            # First word is echo; the tool sits inside the brace the rewrite emits.
+            "echo ok && { tasklist /FO CSV & }": (
+                "echo ok && { " + prefix + "tasklist /FO CSV & }"
+            ),
+        }
+        for raw, expected in cases.items():
+            assert guard_slash_switch_commands(raw) == expected, (raw, expected)
+
+        rewritten = _rewrite_compound_background("echo ok && tasklist /FO CSV &")
+        assert rewritten == "echo ok && { tasklist /FO CSV & }", rewritten
+        guarded = guard_slash_switch_commands(rewritten)
+        assert guarded == "echo ok && { " + prefix + "tasklist /FO CSV & }", guarded
+        assert guarded.count("MSYS_NO_PATHCONV=1") == 1
+        # Direct form stays as before — do not weaken it.
+        assert guard_slash_switch_commands("tasklist /FO CSV") == prefix + "tasklist /FO CSV"
+
+    def test_terminal_tool_json_carries_mangled_paths(self):
+        import json
+
+        from tools.terminal_tool_result import finalize_foreground_result
+
+        common: dict = dict(
+            env=None, env_type="local", effective_task_id="t", task_id="t",
+            session_id="s", session_key="k", workdir=None, command_cwd=None,
+            approval_note=None,
+        )
+        flagged = json.loads(finalize_foreground_result(
+            command="git worktree add /s/ForceAgents/x",
+            result={"output": "", "returncode": 0, "mangled_paths": [r"S:\s"]},
+            **common,
+        ))
+        assert flagged["mangled_paths"] == [r"S:\s"]
+        clean = json.loads(finalize_foreground_result(
+            command="echo hi",
+            result={"output": "hi", "returncode": 0},
+            **common,
+        ))
+        assert "mangled_paths" not in clean
+
+    @pytest.mark.platforms("windows")
+    def test_a_command_that_leaves_a_mangled_folder_is_flagged(self, tmp_path, monkeypatch):
+        """A folder that already exists is not blamed on the next command. A folder
+        this command creates is named on it, and the same folder is not reported twice."""
+        import tools.environments.mangled_paths as mp
+
+        root = tmp_path / "drive"
+        root.mkdir()
+        monkeypatch.setattr(mp, "fixed_drive_roots", lambda: [str(root)])
+
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        mp.reset_for_tests()
+        first = env.execute("echo baseline", allow_cwd_fallback=True)
+        assert not first.get("mangled_paths"), first
+
+        (root / "s").mkdir()
+        second = env.execute("echo after", allow_cwd_fallback=True)
+        assert not second.get("mangled_paths"), (
+            "a folder that already existed is not this command's"
+        )
+
+        made = root / "tmp"
+        third = env.execute(f'mkdir "{made.as_posix()}"', allow_cwd_fallback=True)
+        assert third.get("mangled_paths") == [str(made)], third
+
+        fourth = env.execute("echo again", allow_cwd_fallback=True)
+        assert not fourth.get("mangled_paths"), "the same folder must not be reported twice"
+
+    @pytest.mark.platforms("windows")
+    def test_the_creating_command_is_named_on_the_first_call_and_inside_the_window(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        """Snapshot before, scan after. The first command is named, and a second
+        command inside the old 10s window is named too — not the one that follows."""
+        import logging
+
+        import tools.environments.mangled_paths as mp
+
+        root = tmp_path / "drive"
+        root.mkdir()
+        monkeypatch.setattr(mp, "fixed_drive_roots", lambda: [str(root)])
+        mp.reset_for_tests()
+        caplog.set_level(logging.WARNING, logger="hermes.terminal.mangled_paths")
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+
+        first_dir = root / "s"
+        first_cmd = f'mkdir "{first_dir.as_posix()}"'
+        first = env.execute(first_cmd, allow_cwd_fallback=True)
+        assert first.get("returncode") == 0, first.get("output")
+        assert first.get("mangled_paths") == [str(first_dir)], first
+        assert first_cmd in caplog.text
+
+        caplog.clear()
+        second_dir = root / "tmp"
+        second_cmd = f'mkdir "{second_dir.as_posix()}"'
+        second = env.execute(second_cmd, allow_cwd_fallback=True)
+        assert second.get("mangled_paths") == [str(second_dir)], second
+        assert second_cmd in caplog.text
+        assert first_cmd not in caplog.text
+
+        third = env.execute("echo innocent", allow_cwd_fallback=True)
+        assert not third.get("mangled_paths"), third
+
+    @pytest.mark.platforms("windows")
+    def test_background_completion_names_the_command_that_created_the_folder(
+        self, tmp_path, monkeypatch,
+    ):
+        """A background session snapped before it starts names itself when it exits."""
+        import tools.environments.mangled_paths as mp
+        from tools.process_registry import ProcessRegistry, ProcessSession
+
+        root = tmp_path / "drive"
+        root.mkdir()
+        monkeypatch.setattr(mp, "fixed_drive_roots", lambda: [str(root)])
+        mp.reset_for_tests()
+        session = ProcessSession(id="proc_test", command="mkdir /tmp/x")
+        ProcessRegistry._stamp_mangled_before(session)
+        made = root / "tmp"
+        made.mkdir()
+        ProcessRegistry._attach_mangled_paths(session)
+        assert ProcessRegistry._mangled_completion_fields(session) == {
+            "mangled_paths": [str(made)],
+        }
+        ProcessRegistry._attach_mangled_paths(session)
+        assert session.mangled_paths == [str(made)]
+
