@@ -77,6 +77,24 @@ def _commit_fragment(root: Path, name: str, sha: str, what: str) -> None:
     _run(root, "git", "commit", "-m", f"add {name}")
 
 
+def _commit_at(root: Path, rel: str, message: str, stamp: int) -> None:
+    """Commit one path at a distinct second so git-time sort is stable."""
+    _run(root, "git", "add", rel)
+    env = os.environ.copy()
+    when = f"{stamp} +0000"
+    env["GIT_AUTHOR_DATE"] = when
+    env["GIT_COMMITTER_DATE"] = when
+    ran = subprocess.run(
+        ["git", "commit", "-m", message],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+
+
 def _script(*args: str) -> subprocess.CompletedProcess[str]:
     assert SCRIPT.is_file(), f"missing rebuild script: {SCRIPT}"
     return subprocess.run(
@@ -315,8 +333,48 @@ def test_fragment_only_branch_passes_the_pr_job(tmp_path: Path) -> None:
         encoding="utf-8",
         newline="\n",
     )
-    _run(root, "git", "add", "CARRY.md", "carry.d", "scripts", "tests", ".github")
+    # One commit for every fragment collapses git time. Unordered rows that
+    # are already in the table then sort by filename and fail --check-pr.
+    # Commit each fragment on its own second, table order first.
+    _run(root, "git", "add", "CARRY.md", "scripts", "tests", ".github")
+    readme = folder / "README.md"
+    if readme.is_file():
+        _run(root, "git", "add", "carry.d/README.md")
     _run(root, "git", "commit", "-m", "base ledger")
+    ledger = (root / "CARRY.md").read_text(encoding="utf-8")
+    inside = ledger.split(BEGIN, 1)[1].split(END, 1)[0]
+    table_shas: list[str] = []
+    for line in inside.splitlines():
+        if (
+            line.startswith("| ")
+            and not line.startswith("| Commit")
+            and "---" not in line
+        ):
+            table_shas.append(line.split("|")[1].strip())
+    by_sha: dict[str, Path] = {}
+    extras: list[Path] = []
+    for path in sorted(folder.glob("*.md")):
+        if path.name.lower() == "readme.md":
+            continue
+        sha = None
+        for row in path.read_text(encoding="utf-8").splitlines():
+            if row.startswith("| ") and "---" not in row:
+                sha = row.split("|")[1].strip()
+                break
+        if sha in table_shas and sha not in by_sha:
+            by_sha[sha] = path
+        else:
+            extras.append(path)
+    stamp = 1_700_000_000
+    for sha in table_shas:
+        path = by_sha.get(sha)
+        if path is None:
+            continue
+        _commit_at(root, f"carry.d/{path.name}", f"add {path.name}", stamp)
+        stamp += 1
+    for path in extras:
+        _commit_at(root, f"carry.d/{path.name}", f"add {path.name}", stamp)
+        stamp += 1
     base_table = (root / "CARRY.md").read_bytes()
 
     _run(root, "git", "checkout", "-b", "fragment-only")
