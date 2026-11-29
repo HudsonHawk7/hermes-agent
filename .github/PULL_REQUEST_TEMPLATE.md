@@ -74,3 +74,9 @@ Fixes #
 
 <!-- If applicable, add screenshots or log output showing the fix/feature in action. -->
 
+## Force carry ledger
+
+<!-- HudsonHawk7 fork PRs into force/carry only. Upstream PRs: delete this section. -->
+
+- [ ] I added one new file `carry.d/<card-or-branch>.md` and did not edit the generated table in `CARRY.md` — or N/A, this PR is not a force/carry change
+
