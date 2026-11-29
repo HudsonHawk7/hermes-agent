@@ -457,6 +457,10 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             # leaves the user without the fence diagnosis or a usable restart remedy.
             or _is_read_only_gateway_status(command)
             or os.environ.get("HERMES_DISABLE_LAZY_INSTALLS", "").lower() in ("1", "true", "yes")
+            # A hidden Desktop proof home borrows this checkout. Rebuilding its
+            # dependencies before gateway ensure writes an update marker and
+            # outlasts the isolated deadline, so the sandbox never gets a gateway.
+            or os.environ.get("HERMES_E2E_SANDBOX", "") == "1"
             or not (root / ".git").exists()
             or not (root / "pyproject.toml").is_file()):
         return None
