@@ -1080,6 +1080,14 @@ def _spawn_gateway_restart_watcher(old_pid: int, run_argv: list[str], *, host: b
             respawn_cwd = ""
             respawn_env_overlay = {}
 
+    respawn_env_overlay = dict(respawn_env_overlay or {})
+    e2e_sandbox = os.environ.get("HERMES_E2E_SANDBOX") == "1"
+    if e2e_sandbox:
+        # The worker's detach flags must not ride the watcher or the gateway it
+        # respawns. Breakaway would leave that child outside the e2e kill-on-close job.
+        respawn_env_overlay.pop("HERMES_GATEWAY_DETACHED", None)
+        respawn_env_overlay.pop("HERMES_SUPERVISED_CHILD", None)
+        respawn_env_overlay["HERMES_E2E_SANDBOX"] = "1"
     watcher = watcher_source(old_pid, respawn_cwd=respawn_cwd, respawn_env_overlay=respawn_env_overlay,
                              timeout_s=GATEWAY_RESTART_WATCHER_TIMEOUT_S, project_root=str(PROJECT_ROOT))
 
@@ -1090,9 +1098,18 @@ def _spawn_gateway_restart_watcher(old_pid: int, run_argv: list[str], *, host: b
     popen_env = {"env": restart_watcher_env(
         run_argv, host=_restart_argv_is_host_gateway(run_argv) if host is None else host, home=home)}
     # Same detach for the watcher itself, so closing the terminal doesn't kill it.
+    # A desktop e2e sandbox must NOT break away: the kill-on-close job is what
+    # takes the watcher (and the gateway it would respawn) with a hard-killed worker.
+    watcher_detach: dict = (
+        {"creationflags": windows_detach_flags_without_breakaway()}
+        if e2e_sandbox and sys.platform == "win32"
+        else windows_detach_popen_kwargs()
+    )
     try:
-        subprocess.Popen(watcher_argv, **devnull, **popen_env, **windows_detach_popen_kwargs())  # detached-spawn: ok — restart watcher, must outlive the process that asked for the restart
+        subprocess.Popen(watcher_argv, **devnull, **popen_env, **watcher_detach)  # detached-spawn: ok — restart watcher, must outlive the process that asked for the restart
     except OSError:
+        if e2e_sandbox:
+            return False
         # Parent job object rejected CREATE_BREAKAWAY_FROM_JOB; retry without it (Windows only —
         # ``start_new_session=True`` cannot raise OSError on POSIX).
         fallback_kwargs: dict = (

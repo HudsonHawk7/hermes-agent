@@ -70,19 +70,32 @@ _SOURCE = textwrap.dedent(
         _base_env = {{**os.environ, **_respawn_env_overlay}}
         try:
             if sys.platform == "win32":
-                try:
-                    _popen_kwargs["creationflags"] = windows_detach_flags()
-                    # Stamp the breakaway state exactly like gateway_windows._spawn_detached so the
-                    # respawned gateway's exit-diag / lifecycle records show whether it escaped the
-                    # parent Job Object (a job-teardown kill is otherwise indistinguishable).
-                    _popen_kwargs["env"] = {{**_base_env, _WINDOWS_GATEWAY_BREAKAWAY_ENV: "1"}}
-                    subprocess.Popen(cmd, **_popen_kwargs)
-                except OSError:
-                    # CREATE_BREAKAWAY_FROM_JOB is rejected with ERROR_ACCESS_DENIED when the parent's
-                    # job object refuses breakaway; retry without it (mirrors _spawn_detached).
+                _e2e = (
+                    _respawn_env_overlay.get("HERMES_E2E_SANDBOX") == "1"
+                    or os.environ.get("HERMES_E2E_SANDBOX") == "1"
+                )
+                if _e2e:
+                    # A desktop e2e sandbox must stay in the kill-on-close job.
+                    # Breakaway would leave the respawned gateway running after the worker dies.
+                    _base_env.pop("HERMES_GATEWAY_DETACHED", None)
+                    _base_env.pop("HERMES_SUPERVISED_CHILD", None)
                     _popen_kwargs["creationflags"] = windows_detach_flags_without_breakaway()
-                    _popen_kwargs["env"] = {{**_base_env, _WINDOWS_GATEWAY_BREAKAWAY_ENV: "0"}}
+                    _popen_kwargs["env"] = _base_env
                     subprocess.Popen(cmd, **_popen_kwargs)
+                else:
+                    try:
+                        _popen_kwargs["creationflags"] = windows_detach_flags()
+                        # Stamp the breakaway state exactly like gateway_windows._spawn_detached so the
+                        # respawned gateway's exit-diag / lifecycle records show whether it escaped the
+                        # parent Job Object (a job-teardown kill is otherwise indistinguishable).
+                        _popen_kwargs["env"] = {{**_base_env, _WINDOWS_GATEWAY_BREAKAWAY_ENV: "1"}}
+                        subprocess.Popen(cmd, **_popen_kwargs)
+                    except OSError:
+                        # CREATE_BREAKAWAY_FROM_JOB is rejected with ERROR_ACCESS_DENIED when the parent's
+                        # job object refuses breakaway; retry without it (mirrors _spawn_detached).
+                        _popen_kwargs["creationflags"] = windows_detach_flags_without_breakaway()
+                        _popen_kwargs["env"] = {{**_base_env, _WINDOWS_GATEWAY_BREAKAWAY_ENV: "0"}}
+                        subprocess.Popen(cmd, **_popen_kwargs)
             elif sys.platform == "darwin" and _stdio_fh and start_gateway_job(
                     cmd, env=_base_env, cwd=os.getcwd(), log_path=_log_dir / "gateway-stdio.log"):
                 pass  # a launchd job: its LAN access outlives whoever ran this one
