@@ -62,3 +62,22 @@ class TestCoalesceSessionNameArgs:
         assert _coalesce_session_name_args(
             ["-c", "my", "setup"]
         ) == ["-c", "my", "setup"]
+
+    def test_stops_at_desktop_subcommand(self):
+        """hermes -c My Session desktop → desktop is the subcommand, not part of the name.
+
+        PR 73 catch-up dropped desktop (and claw/gui/peer/security) from the coalescer
+        set; without them, ``hermes -c My Session desktop`` folds desktop into the name.
+        """
+        assert _coalesce_session_name_args(
+            ["-c", "My", "Session", "desktop"]
+        ) == ["-c", "My Session", "desktop"]
+
+    def test_stops_at_peer_and_security_subcommands(self):
+        """peer and security are real top-level subcommands and must end a -c join."""
+        assert _coalesce_session_name_args(
+            ["-c", "My", "Session", "peer", "list"]
+        ) == ["-c", "My Session", "peer", "list"]
+        assert _coalesce_session_name_args(
+            ["-c", "ops", "desk", "security", "status"]
+        ) == ["-c", "ops desk", "security", "status"]
