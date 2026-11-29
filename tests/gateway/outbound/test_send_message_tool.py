@@ -1,4 +1,5 @@
 """Tests for gateway/outbound/send.py."""
+from tests.absent_path import absent
 
 import asyncio
 import json
@@ -1169,14 +1170,14 @@ class TestSendToPlatformDiscordMedia:
                     SimpleNamespace(enabled=True, token="tok", extra={}),
                     "999",
                     long_msg,
-                    media_files=[("/fake/img.png", False)],
+                    media_files=[(str(absent("img.png")), False)],
                 )
             )
 
         assert result["success"] is True
         assert len(call_log) == 2  # Message was chunked
         assert call_log[0]["media_files"] == []  # First chunk: no media
-        assert call_log[1]["media_files"] == [("/fake/img.png", False)]  # Last chunk: media attached
+        assert call_log[1]["media_files"] == [(str(absent("img.png")), False)]  # Last chunk: media attached
 
 
 

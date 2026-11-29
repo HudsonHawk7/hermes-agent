@@ -52,7 +52,7 @@ class FakeHost(SystemHost):
         return "linux"
 
     def unit_props(self, unit, scope):
-        return {"UnitFileState": "enabled", "ActiveState": "active", "ControlGroup": f"/fake/{unit}"}
+        return {"UnitFileState": "enabled", "ActiveState": "active", "ControlGroup": f"cgroup/{unit}"}
 
     def process_env(self, pid):
         return {"HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "spike", "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": _PASSWORD}

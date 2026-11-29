@@ -5,6 +5,7 @@ tested separately because they involve config persistence and prompt
 formatting that's surface-specific."""
 
 from __future__ import annotations
+from tests.absent_path import absent
 
 from unittest.mock import patch
 
@@ -104,7 +105,7 @@ class TestApply:
             mig.return_value.plugin_query_error = None
             mig.return_value.wrote_permissions_default = ":workspace"
             mig.return_value.errors = []
-            mig.return_value.target_path = "/fake/.codex/config.toml"
+            mig.return_value.target_path = str(absent(".codex", "config.toml"))
             r = crs.apply(cfg, "codex_app_server",
                           persist_callback=persist)
         assert r.success
@@ -145,7 +146,7 @@ class TestApply:
             mig.return_value.plugin_query_error = None
             mig.return_value.wrote_permissions_default = ":workspace"
             mig.return_value.errors = []
-            mig.return_value.target_path = "/fake/.codex/config.toml"
+            mig.return_value.target_path = str(absent(".codex", "config.toml"))
             r = crs.apply(cfg, "codex_app_server")
         assert r.success
         assert mig.called  # migration was triggered

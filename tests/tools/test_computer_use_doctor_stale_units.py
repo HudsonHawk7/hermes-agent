@@ -6,6 +6,7 @@ autostart entries against a concrete ``packages/releases/<version>/`` directory.
 keeps only the last five release dirs, so after an upgrade the unit crash-loops with 203/EXEC
 while every binary-level check stays green.  Doctor is the only surface that can name it.
 """
+from tests.absent_path import absent
 
 import json
 import os
@@ -48,7 +49,7 @@ def _run_doctor_json(monkeypatch, home, daemon_probe=lambda *_a, **_kw: None):
         monkeypatch.delenv("XDG_CONFIG_HOME")  # the host's own config dir must not leak into the scan
     monkeypatch.setattr("tools.computer_use.cua_backend.cua_daemon_listening", daemon_probe)
     monkeypatch.setattr(doctor, "_read_cli_version", lambda binary, timeout=5.0: "cua-driver 0.28.2")
-    installed = InstalledPackage(Path("/fake"), "0.28.2", Path("/fake/cua-driver"))
+    installed = InstalledPackage(absent("pkg"), "0.28.2", absent("cua-driver"))
     out = StringIO()
     with patch("pm.installed_package", return_value=installed) as select, \
          patch.object(doctor, "_open_mcp", return_value=_fake_health_report_proc()) as open_mcp, \
@@ -129,7 +130,7 @@ def test_doctor_fails_a_configured_daemon_unit_whose_serve_is_not_listening(tmp_
     assert code == 1 and report["overall"] == "degraded"
     assert rows[0]["status"] == "fail" and "no daemon is listening" in rows[0]["message"]
     assert "reinstall" in rows[0]["hint"]
-    assert probes == [("/fake/cua-driver", str(tmp_path / ".cache" / "cua-driver" / "cua-driver.sock"))]
+    assert probes == [(str(absent("cua-driver")), str(tmp_path / ".cache" / "cua-driver" / "cua-driver.sock"))]
 
 
 def test_doctor_passes_a_configured_daemon_unit_whose_serve_answers(tmp_path, monkeypatch):

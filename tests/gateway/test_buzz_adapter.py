@@ -1,4 +1,5 @@
 """Tests for the Buzz platform adapter plugin."""
+from tests.absent_path import absent
 
 import asyncio
 import base64
@@ -2900,7 +2901,7 @@ class TestBuzzAdapterLifecycle:
             lambda scope, identity, metadata=None: (False, {"pid": 4242, "profile": "other"}),
         )
         adapter = _make_adapter()
-        adapter.cli_path = "/fake/buzz"
+        adapter.cli_path = str(absent("buzz"))
         monkeypatch.setattr(_buzz_mod, "_resolve_private_key", lambda extra=None: "nsec1test")
         cli = _ScriptedCli()
         cli.script(

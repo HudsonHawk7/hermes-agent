@@ -512,8 +512,12 @@ class TestBoundedExit:
 
 class TestDumpPath:
 
-    def test_dump_write_failure_is_swallowed(self, monkeypatch):
+    def test_dump_write_failure_is_swallowed(self, monkeypatch, tmp_path):
+        # A parent that is a file makes the append fail. /dev/null/nope is
+        # \dev\null\nope on Windows and creates a real drive-root folder.
+        blocked = tmp_path / "not-a-directory"
+        blocked.write_text("x")
         monkeypatch.setattr(
-            sw, "get_startup_watchdog_dump_path", lambda home=None: Path("/dev/null/nope")
+            sw, "get_startup_watchdog_dump_path", lambda home=None: blocked / "nope"
         )
         sw._write_dump_record({"tag": "x"})

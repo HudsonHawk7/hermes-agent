@@ -188,7 +188,7 @@ class TestShellFileOpsCwdTracking:
     def test_container_hint_only_for_container_backends(self, tmp_path):
         """The in-container path hint misdirects on local/ssh backends (the cwd may
         be an explicit arg, a session ``cd`` or a deleted directory)."""
-        local = ShellFileOperations(_WrapperEnv("/nope/local", env_type="local")).read_file_raw("/x")
-        docker = ShellFileOperations(_WrapperEnv("/nope/docker", env_type="docker")).read_file_raw("/x")
+        local = ShellFileOperations(_WrapperEnv(str(tmp_path / "missing-local"), env_type="local")).read_file_raw("/x")
+        docker = ShellFileOperations(_WrapperEnv(str(tmp_path / "missing-docker"), env_type="docker")).read_file_raw("/x")
         assert "/workspace" not in local.error
         assert "/workspace" in docker.error

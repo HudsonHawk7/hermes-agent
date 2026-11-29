@@ -106,7 +106,7 @@ class FakeHost(SystemHost):
     def unit_props(self, unit, scope):
         state = self.unit_file_state or ("enabled" if self.old["enabled"] else "disabled")
         return {"UnitFileState": state, "ActiveState": "active" if self.old["active"] else "inactive",
-                "ControlGroup": self.unit_cgroup or f"/fake/{unit}"}
+                "ControlGroup": self.unit_cgroup or f"cgroup/{unit}"}
 
     def process_env(self, pid):
         return {"PATH": "/usr/bin", "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": "spike",

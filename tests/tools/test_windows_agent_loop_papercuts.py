@@ -4,6 +4,7 @@ Covers the papercut class swept in #84364/#84378's follow-up: silent path
 mangling, crashes, and divergent hashing that made day-to-day agent use on
 Windows unpleasant. Each test names the issue it pins.
 """
+from tests.absent_path import absent
 
 import sys
 from pathlib import Path
@@ -90,7 +91,7 @@ class TestAutocompleteDevicePaths:
         device = os.path.abspath(os.path.join(os.sep, "nul-device"))
         real = os.path.join(cwd, "real.txt")
 
-        monkeypatch.setattr(cc.shutil, "which", lambda name: "/fake/rg" if name == "rg" else None)
+        monkeypatch.setattr(cc.shutil, "which", lambda name: str(absent("rg")) if name == "rg" else None)
         monkeypatch.setattr(
             cc.subprocess, "run",
             lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, f"{device}\n{real}\n", ""),

@@ -113,9 +113,9 @@ class TestDetectToolFailureStructured:
 
     def test_read_file_error_surfaced(self):
         result = json.dumps({
-            "path": "/nope/missing.py",
+            "path": "missing.py",
             "success": False,
-            "error": "File not found: /nope/missing.py",
+            "error": "File not found: missing.py",
         })
         is_failure, suffix = _detect_tool_failure("read_file", result)
         assert is_failure is True

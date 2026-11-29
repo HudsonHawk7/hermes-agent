@@ -5,6 +5,7 @@ asyncio task with no profile scope, so _resolve_session_agent_runtime()'s
 credential reads raise UnscopedSecretError when multiplex_profiles is on.
 The fix wraps the task body in _profile_runtime_scope, mirroring _run_agent.
 """
+from tests.absent_path import absent
 import asyncio
 from pathlib import Path
 from unittest import mock
@@ -33,7 +34,7 @@ class TestBackgroundTaskProfileScope:
         with mock.patch.object(
             GatewayRunner,
             "_resolve_profile_home_for_source",
-            return_value=Path("/fake/profile"),
+            return_value=absent("profile"),
         ), mock.patch("gateway.run._profile_runtime_scope") as scope:
             scope.return_value.__enter__ = mock.MagicMock()
             scope.return_value.__exit__ = mock.MagicMock(return_value=False)
@@ -43,7 +44,7 @@ class TestBackgroundTaskProfileScope:
                 )
             )
 
-        scope.assert_called_once_with(Path("/fake/profile"))
+        scope.assert_called_once_with(absent("profile"))
         inner.assert_awaited_once()
 
 
