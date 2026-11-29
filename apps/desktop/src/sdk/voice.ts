@@ -36,7 +36,12 @@ import {
   requestComposerVoiceStart,
   requestComposerVoiceStop
 } from '@/app/chat/composer/focus'
+import {
+  armSpokenRepliesForCall,
+  restoreSpokenRepliesAfterCall
+} from '@/app/chat/composer/hooks/voice-call-door'
 import { $sessionTiles, requestForOwnedSession } from '@/store/session-states'
+import { $autoSpeakReplies, setAutoSpeakReplies } from '@/store/voice-prefs'
 import {
   subscribeVoiceConversation,
   type VoiceConversationChange,
@@ -176,7 +181,11 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
   },
 
   /** Start the focused chat's voice conversation. Same recorder as the mic
-   *  button. Already on is a no-op (`alreadyOn`), not a second stream. */
+   *  button. Already on is a no-op (`alreadyOn`), not a second stream.
+   *  Also arms Read-replies-aloud (`$autoSpeakReplies`) for this call so a
+   *  voice-submitted reply can be spoken. Does not write a TTS provider or
+   *  voice name. `host.prompt.submit` is not spoken through this door — only
+   *  voice-submitted turns (see voice-call-door contract). */
   start: async () => {
     const owner = getPluginRestOwner()
 
@@ -194,10 +203,17 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
       throw new Error('voice.start: no composer answered')
     }
 
+    await armSpokenRepliesForCall(
+      () => $autoSpeakReplies.get(),
+      enabled => setAutoSpeakReplies(enabled)
+    )
+
     return reply
   },
 
-  /** Stop the focused chat's voice conversation. Same end path as the mic button. */
+  /** Stop the focused chat's voice conversation. Same end path as the mic
+   *  button. Restores the Read-replies-aloud switch saved when start armed it
+   *  (including the default off). */
   stop: async () => {
     const owner = getPluginRestOwner()
 
@@ -209,13 +225,17 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
       throw new Error('voice.stop needs a focused chat')
     }
 
-    const reply = await requestComposerVoiceStop(target as ComposerTarget | 'active')
+    try {
+      const reply = await requestComposerVoiceStop(target as ComposerTarget | 'active')
 
-    if (!reply) {
-      throw new Error('voice.stop: no composer answered')
+      if (!reply) {
+        throw new Error('voice.stop: no composer answered')
+      }
+
+      return reply
+    } finally {
+      await restoreSpokenRepliesAfterCall(enabled => setAutoSpeakReplies(enabled))
     }
-
-    return reply
   },
 
   /** Her reply audio started or ended. An unknown or other profile tab hears nothing. */

@@ -11,7 +11,7 @@ import {
   requestComposerVoiceStart,
   requestComposerVoiceStop
 } from '@/app/chat/composer/focus'
-import { applyVoiceStart, applyVoiceStop } from '@/app/chat/composer/hooks/voice-call-door'
+import { applyVoiceStart, applyVoiceStop, resetSpokenRepliesCallArmForTests } from '@/app/chat/composer/hooks/voice-call-door'
 import { publishVoiceConversation, resetVoiceConversations } from '@/store/voice-conversation'
 import {
   clearVoiceEnvelope,
@@ -19,6 +19,7 @@ import {
   resetVoiceEnvelope,
   type VoicePlaybackEnvelope
 } from '@/store/voice-playback'
+import { $autoSpeakReplies, setAutoSpeakReplies } from '@/store/voice-prefs'
 
 import { resolveComposerAddress } from './composer'
 import { callPaneProfile, setCallPaneProfile } from './pane-profile'
@@ -43,11 +44,14 @@ const track: VoicePlaybackEnvelope = {
 const request = vi.fn()
 const voice = createVoiceHost(request)
 const prompt = createPromptHost()
+const unsubs: Array<() => void> = []
 
 beforeEach(() => {
   resetVoiceEnvelope()
   resetVoiceConversations()
   resetPrivacyFrames()
+  resetSpokenRepliesCallArmForTests()
+  void setAutoSpeakReplies(false)
   setCallPaneProfile(null)
   request.mockReset()
   vi.mocked(getPluginRestOwner).mockReturnValue({ connectionId: 'conn-1', profile: 'solara' })
@@ -59,11 +63,24 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  while (unsubs.length) {
+    unsubs.pop()?.()
+  }
   resetVoiceEnvelope()
   resetVoiceConversations()
   resetPrivacyFrames()
+  resetSpokenRepliesCallArmForTests()
+  void setAutoSpeakReplies(false)
   setCallPaneProfile(null)
 })
+
+function listenStart(target: 'main' | (string & {}), handler: () => { active: boolean; alreadyOn?: boolean }) {
+  unsubs.push(onComposerVoiceStartRequest(target, handler as () => { active: boolean; alreadyOn: boolean }))
+}
+
+function listenStop(target: 'main' | (string & {}), handler: () => { active: false }) {
+  unsubs.push(onComposerVoiceStopRequest(target, handler))
+}
 
 describe('voice.start / voice.stop — the composer mic, not a second recorder', () => {
   it('start while the conversation is already on does not start a second stream', () => {
@@ -89,7 +106,7 @@ describe('voice.start / voice.stop — the composer mic, not a second recorder',
     let starts = 0
 
     setCallPaneProfile('solara')
-    onComposerVoiceStartRequest('main', () => {
+    listenStart('main', () => {
       starts += 1
 
       return applyVoiceStart(starts > 1, () => undefined)
@@ -104,7 +121,7 @@ describe('voice.start / voice.stop — the composer mic, not a second recorder',
   it('a pane in a different profile tab cannot start or stop this chat', async () => {
     const starts = vi.fn()
 
-    onComposerVoiceStartRequest('main', () => {
+    listenStart('main', () => {
       starts()
 
       return { active: true, alreadyOn: false }
@@ -120,7 +137,7 @@ describe('voice.start / voice.stop — the composer mic, not a second recorder',
   it('a pane with no profile cannot start, stop, or read this chat', async () => {
     const starts = vi.fn()
 
-    onComposerVoiceStartRequest('main', () => {
+    listenStart('main', () => {
       starts()
 
       return { active: true, alreadyOn: false }
@@ -130,6 +147,98 @@ describe('voice.start / voice.stop — the composer mic, not a second recorder',
     await expect(voice.stop()).rejects.toThrow(/pane profile is unknown/)
     expect(() => voice.state()).toThrow(/pane profile is unknown/)
     expect(starts).not.toHaveBeenCalled()
+  })
+})
+describe('voice.start / voice.stop — arm spoken replies for the call', () => {
+  // Contract (t_a9fbb6fe): host.prompt.submit does not set awaitingSpokenResponseRef
+  // and is not spoken by the voice-conversation loop, even when this door has
+  // armed spoken replies. Only a voice-submitted turn (STT → conversation
+  // submit) sets that flag and can be spoken when $autoSpeakReplies is on.
+  // The door never writes tts.provider or a voice name.
+
+  it('start arms Read-replies-aloud so a voice-submitted reply can be spoken', async () => {
+    setCallPaneProfile('solara')
+    await setAutoSpeakReplies(false)
+    listenStart('main', () => applyVoiceStart(false, () => undefined))
+    listenStop('main', () => applyVoiceStop(true, () => undefined))
+
+    expect($autoSpeakReplies.get()).toBe(false)
+
+    await expect(voice.start()).resolves.toMatchObject({ active: true, alreadyOn: false })
+    expect($autoSpeakReplies.get()).toBe(true)
+
+    // Voice-submitted path: conversation loop reads $autoSpeakReplies and
+    // speaks when awaitingSpokenResponseRef is set (use-voice-conversation).
+    // Arming the switch is what makes the next voice-submitted reply spoken.
+  })
+
+  it('stop restores the previous switch value, including the default off', async () => {
+    setCallPaneProfile('solara')
+    await setAutoSpeakReplies(false)
+    listenStart('main', () => applyVoiceStart(false, () => undefined))
+    listenStop('main', () => applyVoiceStop(true, () => undefined))
+
+    await voice.start()
+    expect($autoSpeakReplies.get()).toBe(true)
+
+    await expect(voice.stop()).resolves.toEqual({ active: false })
+    expect($autoSpeakReplies.get()).toBe(false)
+  })
+
+  it('stop restores a prior on switch after the call', async () => {
+    setCallPaneProfile('solara')
+    await setAutoSpeakReplies(true)
+    listenStart('main', () => applyVoiceStart(false, () => undefined))
+    listenStop('main', () => applyVoiceStop(true, () => undefined))
+
+    await voice.start()
+    expect($autoSpeakReplies.get()).toBe(true)
+
+    await voice.stop()
+    expect($autoSpeakReplies.get()).toBe(true)
+  })
+
+  it('a nested start keeps the first previous; one stop restores it', async () => {
+    setCallPaneProfile('solara')
+    await setAutoSpeakReplies(false)
+    let starts = 0
+
+    listenStart('main', () => {
+      starts += 1
+
+      return applyVoiceStart(starts > 1, () => undefined)
+    })
+    listenStop('main', () => applyVoiceStop(true, () => undefined))
+
+    await voice.start()
+    await voice.start()
+    expect($autoSpeakReplies.get()).toBe(true)
+
+    await voice.stop()
+    expect($autoSpeakReplies.get()).toBe(false)
+  })
+
+  it('states the prompt.submit contract: not spoken through this door', () => {
+    // Documented contract for Aurora / call pane (t_a9fbb6fe):
+    // host.prompt.submit is a normal turn. It does not set
+    // awaitingSpokenResponseRef. Even with spoken replies armed, that path
+    // is not spoken by the voice-conversation loop. The pane must not guess
+    // otherwise. Voice-submitted turns only.
+    expect(typeof voice.start).toBe('function')
+    expect(typeof voice.stop).toBe('function')
+    // No tts.provider / voice name on the door surface.
+    expect(voice).not.toHaveProperty('tts')
+    expect(voice).not.toHaveProperty('provider')
+    expect(voice).not.toHaveProperty('voiceName')
+  })
+
+  it('refuses arming when the pane cannot drive (fail closed)', async () => {
+    await setAutoSpeakReplies(false)
+    listenStart('main', () => applyVoiceStart(false, () => undefined))
+    setCallPaneProfile('darkeyes')
+
+    await expect(voice.start()).rejects.toThrow(/darkeyes/)
+    expect($autoSpeakReplies.get()).toBe(false)
   })
 })
 
@@ -242,7 +351,7 @@ describe('prompt.attachImage — memory only, privacy path', () => {
 
 describe('composer voice bus', () => {
   it('stop is addressed to one composer', async () => {
-    onComposerVoiceStopRequest('tile:other', () => ({ active: false }))
+    listenStop('tile:other', () => ({ active: false }))
 
     await expect(requestComposerVoiceStop('main')).resolves.toBeNull()
   })
