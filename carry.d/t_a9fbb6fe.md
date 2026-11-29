@@ -1,0 +1,1 @@
+| a3e9e36a14c | arm spoken replies on call voice.start; restore switch on stop | host.voice arms $autoSpeakReplies for the call and restores the previous Read-replies-aloud value on stop (including default off). prompt.submit is not spoken through this door. No tts.provider or voice name. Card t_a9fbb6fe. Upstream not opened. Not installed. |
