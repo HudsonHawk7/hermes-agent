@@ -55,6 +55,8 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 
 ## Current carries on force/carry (in addition to historical live ports)
 
+<!-- carry-ledger:begin -->
+<!-- Generated from carry.d/*.md by scripts/rebuild_carry_ledger.py. Do not edit these rows. Add a fragment instead. -->
 | Commit | What | Notes |
 |--------|------|-------|
 | 8027813a14c | preserve unknown top-level config sections (scene_builder etc) in load_config_readonly() | Hermes core fix so Force plugins always see their sections after merge/canonicalize. Paired with Force_2.1 side patch in Tools/hermes-force-media. |
@@ -111,8 +113,17 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 66c17a3154f | a call pane can start the focused chat's mic and hold a private frame | voice.start and voice.stop use the composer mic. Her reply audio start and end are events. prompt.attachImage holds the frame in memory and sends it as a privacy image on the next turn. A pane in another profile cannot drive this chat. Card t_f370b38b. Upstream not opened. Not installed. |
 | a2b6d05fe6b | refuse a call pane whose profile tab is unknown | An unset pane profile cannot start or stop the focused chat, hear her reply audio, or attach a frame. The host arms the guard from this window's profile tab. Card t_f370b38b. PR 87. Upstream not opened. Not installed. |
 | b7805089b58 | arm the call pane from the chat it renders | A darkeyes window serving a solara chat no longer refuses the doors. The pane follows that chat's owner, not the window gateway profile. An unknown owner stays refused. A pane on another profile tab still cannot drive the chat. Card t_b58c118e. PR 87. Upstream not opened. Not installed. |
+<!-- carry-ledger:end -->
 
-Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
+Add one new file `carry.d/<card-or-branch>.md` with this PR's row. Do not edit the table above, and do not edit another PR's fragment. CI rebuilds the table on force/carry after the fragment merges. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
+
+## Ledger fragments
+
+The table above is generated from `carry.d/`. Add one new file per PR. Do not edit the table, and do not edit a file another open PR added.
+
+- Name it `carry.d/t_<card>.md`. If that name is taken, use `carry.d/t_<card>-<11-char-sha>.md`. A branch name is fine: replace each `/` with `__`.
+- One row per line, same three columns. Leave the `order` comment out. Those comments only keep the migrated rows in their old order. CI sorts a new fragment after them.
+- A pull request adds the fragment and leaves the table as it is. That job fails if the generated table is edited. Do not commit a `--write`. After the fragment merges, CI runs `--write` on `force/carry`, then `--check`.
 
 ## Automation
 
