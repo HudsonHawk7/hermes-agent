@@ -17,7 +17,32 @@ if TYPE_CHECKING:
 # runtime, seeds the skill library and warms the turn machinery: ~10-20 s on a loaded
 # 32-core CI runner with dozens of sibling boots, where 30 s tipped every attaching client
 # of a parallel e2e shard into `starting: deadline`. A minute is still a verdict, not a hang.
+#
+# A caller whose start is colder or more crowded than a plain cold boot names its own deadline
+# through HERMES_GATEWAY_ENSURE_TIMEOUT (seconds): a sandbox that boots its own gateway beside a
+# live one on the same box measured 70 s+ to ready, and the harness that owns that sandbox is the
+# one that knows it. The product default stays a minute; nothing hardcodes a longer one.
 DEFAULT_ENSURE_TIMEOUT = 60.0
+ENSURE_TIMEOUT_ENV = "HERMES_GATEWAY_ENSURE_TIMEOUT"
+
+
+def ensure_timeout_default() -> float:
+    """The startup deadline a client uses when it names none.
+
+    ``HERMES_GATEWAY_ENSURE_TIMEOUT`` (seconds, positive and finite) overrides
+    :data:`DEFAULT_ENSURE_TIMEOUT`. Unset, malformed or non-positive keeps the default, so a
+    typo in the setting can never shorten a boot's patience or crash it.
+    """
+    raw = os.environ.get(ENSURE_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_ENSURE_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_ENSURE_TIMEOUT
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_ENSURE_TIMEOUT
+    return value
 
 
 @dataclass(frozen=True)
@@ -453,7 +478,7 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None = 
 
     from hermes_cli.gateway_launchd_runtime import GatewayJob
     from hermes_cli.gateway_runtime_progress import StartRunway
-    runway = StartRunway(timeout, DEFAULT_ENSURE_TIMEOUT)
+    runway = StartRunway(timeout, ensure_timeout_default())
     deadline = runway.deadline
     home = _overlay_owner_home(Path(_canonical_home(profile_home)))
     requested = False
