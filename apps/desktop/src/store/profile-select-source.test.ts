@@ -171,6 +171,14 @@ describe('selectProfile startup preference (#79886)', () => {
     expect(rememberProfile).not.toHaveBeenCalled()
   })
 
+  it('remembers a local-source pick so the next boot opens the profile you left on', async () => {
+    activeGatewayConnectionId.mockReturnValue('local')
+
+    selectProfile('solara')
+
+    await vi.waitFor(() => expect(rememberProfile).toHaveBeenCalledWith('solara'))
+  })
+
   it('remembers an already-active local profile after returning from All Profiles', async () => {
     activeGatewayConnectionId.mockReturnValue(null)
     $activeGatewayProfile.set('tilly')

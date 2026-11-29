@@ -35,4 +35,19 @@ VOICE_DEFAULTS = {
     # Saying EXACTLY one of these (case-insensitive, punctuation ignored) ends the voice chat
     # instead of going to the agent. [] disables.
     "stop_phrases": ["stop"],
+    # Who is speaking (VH5). Off until you enrol a voice: the listening guard decides THAT
+    # someone spoke, and this decides WHO before an utterance can become a message.
+    # Nothing here is derived — a null enrolment_dir is a named refusal, not a guess.
+    #   hermes voice setup --install-speaker-model   fetch the model (29.6 MB, sha verified)
+    #   hermes voice enrol --identity <name> --threshold 0.62 --enable
+    "speaker": {
+        "enabled": False,
+        # Directory holding <identity>.enrol.json. null = refuse to listen (enrolment_missing).
+        "enrolment_dir": None,
+        # Utterance cosine at or above this is trusted. null = off. The VH4 measurement on the
+        # fixture set recommends 0.62 (FAR 0/164, FRR 0/20).
+        "match_threshold": None,
+        # Enrolled identities allowed to be treated as themselves. [] = everyone is unknown.
+        "trusted_identities": [],
+    },
 }
