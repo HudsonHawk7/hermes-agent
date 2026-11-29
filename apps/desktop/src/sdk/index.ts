@@ -121,6 +121,7 @@ import {
   pluginRouteStillRegistered,
   requestPluginProfile
 } from './profile-request'
+import { createPromptHost } from './prompt'
 import { sessionsHost } from './sessions'
 import { desktopSettings } from './settings'
 import { spellcheckHost } from './spellcheck'
@@ -1571,7 +1572,11 @@ const hostBase = {
 /** THE plugin SDK surface. `voice` is attached here rather than inside the
  *  literal above because its door routes session-scoped RPCs through this
  *  aggregate's own `request` — see `sdk/voice.ts`. */
-export const host = { ...hostBase, voice: createVoiceHost(hostBase.request) }
+export const host = {
+  ...hostBase,
+  prompt: createPromptHost(),
+  voice: createVoiceHost(hostBase.request)
+}
 
 // -- react bridge -------------------------------------------------------------
 

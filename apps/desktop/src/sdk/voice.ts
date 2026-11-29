@@ -28,7 +28,14 @@
  * (stored or runtime) = that session's composer, `'new'` = the fresh draft. An
  * address with no live surface yields `null` — never a broadcast.
  */
-import { activeComposerTarget, type ComposerTarget, requestComposerVoiceMute } from '@/app/chat/composer/focus'
+import { getPluginRestOwner } from '@/api/plugins'
+import {
+  activeComposerTarget,
+  type ComposerTarget,
+  requestComposerVoiceMute,
+  requestComposerVoiceStart,
+  requestComposerVoiceStop
+} from '@/app/chat/composer/focus'
 import { $sessionTiles, requestForOwnedSession } from '@/store/session-states'
 import {
   subscribeVoiceConversation,
@@ -44,6 +51,7 @@ import {
 } from '@/store/voice-playback'
 
 import { resolveComposerAddress } from './composer'
+import { assertPaneMayDrive, callPaneProfile } from './pane-profile'
 
 export type { VoiceConversationChange, VoiceConversationSnapshot, VoiceConversationStatus } from '@/store/voice-conversation'
 export type { VoicePlaybackEnvelope } from '@/store/voice-playback'
@@ -154,6 +162,90 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
     }
 
     return requestComposerVoiceMute(target as ComposerTarget | 'active')
+  },
+
+  /** The focused chat's conversation, or null when no composer owns it. */
+  state: (): null | VoiceConversationSnapshot => {
+    const { ids, target } = resolveComposerAddress(null)
+
+    return voiceConversationFor(ids) ?? voiceConversationForTarget(target === 'active' ? activeComposerTarget() : target)
+  },
+
+  /** Start the focused chat's voice conversation. Same recorder as the mic
+   *  button. Already on is a no-op (`alreadyOn`), not a second stream. */
+  start: async () => {
+    const owner = getPluginRestOwner()
+
+    assertPaneMayDrive(owner?.profile ?? null, 'voice.start')
+
+    const { target } = resolveComposerAddress(null)
+
+    if (target === null) {
+      throw new Error('voice.start needs a focused chat')
+    }
+
+    const reply = await requestComposerVoiceStart(target as ComposerTarget | 'active')
+
+    if (!reply) {
+      throw new Error('voice.start: no composer answered')
+    }
+
+    return reply
+  },
+
+  /** Stop the focused chat's voice conversation. Same end path as the mic button. */
+  stop: async () => {
+    const owner = getPluginRestOwner()
+
+    assertPaneMayDrive(owner?.profile ?? null, 'voice.stop')
+
+    const { target } = resolveComposerAddress(null)
+
+    if (target === null) {
+      throw new Error('voice.stop needs a focused chat')
+    }
+
+    const reply = await requestComposerVoiceStop(target as ComposerTarget | 'active')
+
+    if (!reply) {
+      throw new Error('voice.stop: no composer answered')
+    }
+
+    return reply
+  },
+
+  /** Her reply audio started or ended. A pane in another profile's tab hears nothing. */
+  subscribeReplyAudio: (
+    listener: (event: { envelope: null | VoicePlaybackEnvelope; phase: 'end' | 'start' }) => void
+  ): (() => void) => {
+    let open = false
+
+    return subscribePlaybackEnvelope(next => {
+      const pane = callPaneProfile()
+      const owner = getPluginRestOwner()?.profile ?? null
+
+      if (pane && pane !== owner) {
+        open = next != null
+
+        return
+      }
+
+      if (next) {
+        if (open) {
+          listener({ envelope: null, phase: 'end' })
+        }
+
+        open = true
+        listener({ envelope: next, phase: 'start' })
+
+        return
+      }
+
+      if (open) {
+        open = false
+        listener({ envelope: null, phase: 'end' })
+      }
+    })
   }
 })
 
