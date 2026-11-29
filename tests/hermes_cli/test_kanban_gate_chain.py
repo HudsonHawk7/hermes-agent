@@ -7,7 +7,7 @@ children post. Those children cannot start until the proof card is done.
 
 from __future__ import annotations
 
-import hermes_state_wal  # home-I/O guard
+import sqlite_support  # home-I/O guard
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_pr_acceptance as acc
