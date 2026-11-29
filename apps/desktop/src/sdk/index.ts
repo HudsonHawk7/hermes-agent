@@ -112,6 +112,7 @@ import { logBotWake } from './bot-wake-log'
 import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
 import { i18nHost } from './i18n'
+import { bindCallPaneTab } from './pane-profile'
 import { planPluginOpenSession } from './plugin-open-session-plan'
 import { profileBackendHost } from './profile-backend'
 import { dropLeftoverProfilePrefs, warmProfile } from './profile-local'
@@ -121,6 +122,7 @@ import {
   pluginRouteStillRegistered,
   requestPluginProfile
 } from './profile-request'
+import { createPromptHost } from './prompt'
 import { sessionsHost } from './sessions'
 import { desktopSettings } from './settings'
 import { spellcheckHost } from './spellcheck'
@@ -1571,7 +1573,18 @@ const hostBase = {
 /** THE plugin SDK surface. `voice` is attached here rather than inside the
  *  literal above because its door routes session-scoped RPCs through this
  *  aggregate's own `request` — see `sdk/voice.ts`. */
-export const host = { ...hostBase, voice: createVoiceHost(hostBase.request) }
+export const host = {
+  ...hostBase,
+  prompt: createPromptHost(),
+  voice: createVoiceHost(hostBase.request)
+}
+
+/** The call pane renders the focused chat. Arm from that chat's owner, not
+ *  this window's gateway profile. An unknown owner stays refused. */
+bindCallPaneTab({
+  get: () => $focusedSessionOwner.get()?.profile ?? '',
+  subscribe: listener => $focusedSessionOwner.subscribe(owner => listener(owner?.profile ?? ''))
+})
 
 // -- react bridge -------------------------------------------------------------
 
