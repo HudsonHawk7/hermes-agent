@@ -785,7 +785,16 @@ export const en: Translations = {
       billing: 'Billing',
       notifications: 'Notifications',
       vault: 'Passwords & Logins',
-      plugins: 'Plugins'
+      plugins: 'Plugins',
+      general: 'General'
+    },
+    startProfile: {
+      title: 'Open Hermes on',
+      description:
+        'Last used opens the profile you were chatting in when Hermes closed. A fixed profile always opens that one. A profile set not to start with Desktop is not listed.',
+      lastUsed: 'Last used',
+      saved: 'Saved.',
+      unavailable: 'This Desktop version cannot save a start profile.'
     },
     plugins: {
       title: 'Desktop plugins',

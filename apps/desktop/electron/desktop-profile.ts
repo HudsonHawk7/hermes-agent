@@ -380,6 +380,7 @@ export function createDesktopProfilePreferences(
     importConnectionProfiles,
     remember,
     rememberConnectionProfile,
-    setDefault
+    setDefault,
+    clearDefault
   }
 }

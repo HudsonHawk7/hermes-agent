@@ -645,6 +645,14 @@ export interface Translations extends NoticeTranslations {
       notifications: string
       vault: string
       plugins: string
+      general: string
+    }
+    startProfile: {
+      title: string
+      description: string
+      lastUsed: string
+      saved: string
+      unavailable: string
     }
     plugins: {
       title: string
