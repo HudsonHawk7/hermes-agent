@@ -24,7 +24,6 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  gatewayActivationEpoch,
   host,
   Input,
   ListeningLight,
@@ -33,6 +32,7 @@ import {
   RowButton,
   Tip,
   ToggleRow,
+  useGatewayActivationEpoch,
   useI18n,
   useValue
 } from '@hermes/plugin-sdk'
@@ -41,19 +41,21 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { avatarColor, botAppearance, BotFace } from './avatar'
 import { isBackfilledFacePng } from './avatar-image'
-import { groupCreationSource, groupExecutionMode } from './canonical-group-capabilities'
+import { groupCreationSource, groupDrivenByDesktop, groupExecutionMode, groupRoomRecorded } from './canonical-group-capabilities'
 import type { GroupExecutionMode } from './canonical-group-capabilities'
+import type { CanonicalGroupMessages } from './canonical-group-locales'
 import type { CanonicalGroupOrigin } from './canonical-group-registry'
 import {
   $canonicalGroupBindings,
   canonicalGroupBindingFor,
   canonicalGroupKeyRoute,
   publishCanonicalGroup,
-  registerCanonicalGroup,
+  refreshGatewayGroupRooms,
   resolveCanonicalGroup
 } from './canonical-group-registry'
 import { CanonicalGroupWorkspace } from './canonical-group-workspace'
-import { canonicalGroupRequest, createCanonicalGroup } from './canonical-groups'
+import type { GroupCreationIntent } from './canonical-groups'
+import { canonicalGroupCreateError, canonicalGroupRequest, canonicalGroupRoster, createCanonicalGroup, onCanonicalConnection } from './canonical-groups'
 import {
   $botMeta,
   $lastRoster,
@@ -73,13 +75,14 @@ import {
   groupActivityTone
 } from './group-activity'
 import type { GroupActivityEntry } from './group-activity'
-import { filesToGroupAttachments, pickGroupAttachments } from './group-attachments'
+import { filesToGroupAttachments, pathToGroupAttachment, pickGroupAttachments } from './group-attachments'
 import {
   $groupChats,
   $groupChatWorkspace,
   $groupClarify,
   $groupNeedsYou,
   groupThreadOf,
+  persistGroupChatRooms,
   rememberGroupChatTombstone,
   scheduleGroupChatServerSync,
   setGroupChatHoldDetection,
@@ -87,10 +90,17 @@ import {
   updateGroupChat
 } from './group-chat'
 import type { GroupChatRoom } from './group-chat'
-import { GroupClarifyCard, GroupImageControls, GroupMentionInput } from './group-chat-parts'
+import {
+  isGroupChatNearBottom,
+  observeGroupChatLogResize,
+  scrollGroupChatToBottom
+} from './group-chat-follow'
+import { LegacyRoomTitle, LegacyWorkingRow } from './group-chat-legacy-parts'
+import { focusComposerEnd, GroupClarifyCard, GroupImageControls, GroupMentionInput } from './group-chat-parts'
 import type { GroupRoomPrompt } from './group-chat-parts'
 import { GroupMemberPicker } from './group-chat-view-members'
 import { compressGroupMemberHistory } from './group-compress'
+import { gatewayGroupEngine, type GatewayGroupEngine } from './group-engine'
 import { sweepExternalGroupWrites } from './group-external-writes'
 import { GroupHoldStatus } from './group-hold-status'
 import {
@@ -116,12 +126,16 @@ import {
   updateGroupComposerDraft
 } from './group-panes'
 import type { GroupComposerDraft, GroupDraftSetter } from './group-panes'
+import { browserWebcamCapture, captureWebcamStill } from './group-picture-capture'
+import { GroupPicturePanel } from './group-picture-panel'
+import { normalizeGroupPictureSettings, pictureDirsFromConfig } from './group-picture-settings'
+import { ROOM_AVATAR_SIZE, ROOM_COMPOSER_AREAS, ROOM_COMPOSER_INPUT_CLASS, RoomComposer, RoomHeader, RoomMessage } from './group-room-ui'
 import { groupReplyMentionTag, sendToGroupChat, stopGroupThread } from './group-rounds'
 import { clearGroupClarify, renameGroupClarify } from './group-turns'
 import { botsText, useBots } from './i18n'
 import { displayName, slugifyProfileName } from './labels'
-import { botRosterMeta, groupTranscriptSpeakerMeta, setBotsWorkspaceOwner } from './routing'
-import { bumpBotOpenGeneration, getPluginCtx, ID } from './shared'
+import { botRosterMeta, groupTranscriptSpeaker, groupTranscriptSpeakerMeta, setBotsWorkspaceOwner } from './routing'
+import { bumpBotOpenGeneration, ID } from './shared'
 import type { Attachment, BotMeta, GroupChat, GroupMember, GroupMessage, RosterRow } from './types'
 
 const Streamdown = typeof sdk === 'undefined' ? undefined : sdk.Streamdown
@@ -216,28 +230,7 @@ export async function disbandGroupChat(group: string, members: RosterRow[]) {
 
   // Persist the room map WITHOUT the disbanded room so it can't come back
   // on the next window load.
-  try {
-    const durable: Record<string, GroupChat> = {}
-
-    for (const [name, room] of Object.entries($groupChats.get())) {
-      if (name !== group && Array.isArray(room.log)) {
-        durable[name] = {
-          log: room.log,
-          watermarks: room.watermarks,
-          sessions: room.sessions || {},
-          sessionOwners: room.sessionOwners || {},
-          members: Array.isArray(room.members) ? room.members : [],
-          roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
-          image: room.image || null,
-          syncRevision: Math.max(0, Number(room.syncRevision || 0))
-        }
-      }
-    }
-
-    await Promise.resolve(getPluginCtx()?.storage?.set?.('group-chats', durable))
-  } catch {
-    /* storage unavailable — the atom reset above still empties the room */
-  }
+  await persistGroupChatRooms($groupChats.get())
 
   scheduleGroupChatServerSync($groupChats.get(), {
     allowEmpty: true,
@@ -554,7 +547,7 @@ function GroupChatSettingsDialog({
             variant="secondary"
           >
             <Codicon name="organization" />
-            {`Manage members (${(members || []).length})…`}
+            {`${b.group.manageMembers} (${(members || []).length})…`}
           </Button>
         ) : null}
         <DialogFooter>
@@ -584,48 +577,182 @@ interface GroupChatWorkspaceProps {
   members: GroupMember[]
   onBack?: () => void
   visible?: boolean
+  owner?: Omit<GatewayGroupEngine, 'kind'>
 }
 
 export function GroupChatWorkspace(props: GroupChatWorkspaceProps) {
+  const b = useBots()
   const bindings = useValue($canonicalGroupBindings)
   const connectionId = useValue(host.state.connectionId)
   const profile = useValue(host.state.profile)
-  const binding = canonicalGroupBindingFor(bindings, { connectionId: connectionId ?? '', profile }, props.group, props.origin ?? 'name')
+  const record: GroupChatRoom | undefined = useValue($groupChats)[props.group]
+  const owner = canonicalGroupKeyRoute(props.group, props.origin ?? 'name') ?? gatewayGroupEngine(record).engine
+  const binding = canonicalGroupBindingFor(bindings, owner ?? { connectionId: connectionId ?? '', profile }, props.group, props.origin ?? 'name')
 
-  if (binding) {return <CanonicalGroupWorkspace binding={binding} onBack={props.onBack} visible={props.visible} />}
+  // The in-panel fallback has no tab to close, so leaving deselects the room, as in the legacy view.
+  if (binding && (!owner || (binding.connectionId === owner.connectionId && binding.profile === owner.profile && binding.roomId === owner.roomId))) {
+    return <div className="flex h-full min-h-0 flex-col">
+      {canonicalGroupKeyRoute(props.group, props.origin ?? 'name') === null && !!record?.log?.length &&
+        <details className="max-h-64 shrink-0 overflow-y-auto p-3">
+          <summary className="cursor-pointer text-xs">{b.canonical.earlierMessages}</summary>
+          <GateEarlierMessages labels={b.canonical} room={record} />
+        </details>}
+      <div className="min-h-0 flex-1">
+        <CanonicalGroupWorkspace binding={binding} onBack={props.onBack ?? (() => $groupChatWorkspace.set(null))} onReplaced={key => openGroupChat(key, 'key')} visible={props.visible} />
+      </div>
+    </div>
+  }
+
+  // A recorded gateway owner takes precedence over membership inference.
+  if (owner) {return <GroupExecutionGate {...props} owner={owner} />}
+
+  // Desktop ownership survives subsequent membership edits.
+  if (canonicalGroupKeyRoute(props.group, props.origin ?? 'name') === null && groupDrivenByDesktop(record, props.members, connectionId)) {
+    return <LegacyGroupChatWorkspace {...props} />
+  }
 
   return <GroupExecutionGate {...props} />
 }
 
+type GateLookup = 'pending' | 'missing' | 'failed'
+interface GateOpenCopy { opening: string; lookupFailed: string; missing: string }
+/** Why a gateway connection cannot open group chats right now; each reason has its own words. */
+type GateUnavailable = 'unsupported' | 'stopped' | 'unreachable'
+
+/** A server without the group surface (JSON-RPC method-not-found), or an answer this Desktop can't
+ *  read, is too old; an answer whose room driver isn't running is stopped; anything else, a socket
+ *  that isn't open included, did not reach the gateway. */
+function gateUnavailable(value: unknown, error?: unknown): GateUnavailable {
+  if (error !== undefined) {return (error as { code?: unknown } | null)?.code === -32601 ? 'unsupported' : 'unreachable'}
+
+  return (value as { driver?: unknown } | null)?.driver === false ? 'stopped' : 'unsupported'
+}
+
+const UNAVAILABLE_COPY = { unsupported: 'groupsUnsupported', stopped: 'groupDriverStopped', unreachable: 'groupsUnreachable' } as const
+
+interface GatePlan {
+  classic: boolean
+  message: string
+  problem: string
+  canCreate: boolean
+  retry: 'capability' | 'lookup' | null
+}
+
+/** What a room with no gateway binding shows: on a classic connection its classic workspace, as on
+ *  main; on a gateway connection (or while that is unknown) what happened, why, what to do, and what
+ *  happens to its earlier messages. Only a classic room whose Bots can form a gateway group here is
+ *  offered Start new group. Workspace routing decides which rooms reach this gate. */
+function groupGatePlan({ mode, unavailable, lookup, props, route, canonical, open, recorded, updateRequired }: {
+  mode: GroupExecutionMode | 'checking'
+  unavailable: GateUnavailable
+  lookup: GateLookup
+  props: GroupChatWorkspaceProps
+  route: { connectionId: string; profile: string }
+  canonical: CanonicalGroupMessages
+  open: GateOpenCopy
+  /** This Desktop has a room record for the name (`groupRoomRecorded`). */
+  recorded: boolean
+  /** What New group chat says when this gateway is too old to run group chats. */
+  updateRequired: string
+}): GatePlan {
+  const plan = { classic: false, problem: '', canCreate: false, retry: null }
+
+  // An outdated gateway keeps running the rooms it already ran; a new name is a new group chat,
+  // which it cannot run, so the gate says so as New group chat does.
+  if (mode === 'legacy' && !props.owner) {
+    return recorded ? { ...plan, classic: true, message: '' } : { ...plan, message: updateRequired, retry: 'capability' }
+  }
+
+  if (mode !== 'canonical') {
+    return mode === 'checking' ? { ...plan, message: canonical.checkingDriver }
+      : { ...plan, message: canonical[UNAVAILABLE_COPY[unavailable]], retry: 'capability' }
+  }
+
+  // A `canonical:` key names an existing gateway room; it never seeds a new one.
+  const classicRoom = !props.owner && canonicalGroupKeyRoute(props.group, props.origin ?? 'name') === null
+
+  if (lookup !== 'missing') {
+    const message = lookup === 'pending' ? open.opening : classicRoom ? canonical.groupsUnreachable : open.lookupFailed
+
+    return { ...plan, message, retry: lookup === 'pending' ? null : 'lookup' }
+  }
+
+  if (!classicRoom) {return { ...plan, message: open.missing, retry: 'lookup' }}
+  const checked = canonicalGroupRoster(route, props.members)
+
+  if (!('problem' in checked)) {return { ...plan, message: canonical.legacyRoom, canCreate: true }}
+
+  if (checked.problem !== 'otherConnection') {
+    return { ...plan, message: canonical.legacyRoomBlocked, problem: canonicalGroupCreateError({ canonicalGroupProblem: checked.problem }, canonical) }
+  }
+
+  const elsewhere = [...new Set(props.members.filter(member => !onCanonicalConnection(route, member))
+    .map(member => member.connectionLabel || member.connectionId).filter((label): label is string => Boolean(label)))]
+
+  return { ...plan, message: canonical.legacyRoomElsewhere,
+    problem: elsewhere.length ? canonical.otherConnections.replace('{connections}', elsewhere.join(', ')) : '' }
+}
+
+/** A classic room's earlier messages under the gate: read only and fully inert (no MEDIA:, file or
+ *  session resolution, no directive cards; only a public web link opens, on a click). */
+function GateEarlierMessages({ room, labels }: { room: GroupChatRoom | undefined; labels: CanonicalGroupMessages }) {
+  if (!room?.log?.length) {return null}
+
+  return <section aria-label={labels.earlierMessages} className="grid gap-2 border-t border-(--ui-stroke-secondary) pt-3">
+    <p className="text-xs text-(--ui-text-tertiary)">{labels.earlierMessages}</p>
+    {room.log.map((entry, index) => <div className="grid gap-0.5 text-xs" data-selectable-text="true" key={entry.id ?? `${entry.at}:${index}`}>
+      <strong className="text-[0.7rem] font-semibold">{entry.from.kind === 'user' ? labels.you : entry.from.name}</strong>
+      {MessageTextContent ? <MessageTextContent media={false} previewOnly text={entry.text} /> : entry.text}
+    </div>)}
+  </section>
+}
+
 function GroupExecutionGate(props: GroupChatWorkspaceProps) {
+  const intent = useRef<GroupCreationIntent>({})
   const b = useBots()
   const { t } = useI18n()
-  const connectionId = useValue(host.state.connectionId)
-  const profile = useValue(host.state.profile)
-  const gateway = useValue(host.state.gateway)
-  const activationEpoch = gatewayActivationEpoch()
+  const foreground = useValue(host.state.connectionId)
+  const foregroundProfile = useValue(host.state.profile)
+  const foregroundGateway = useValue(host.state.gateway)
+  const connectionId = props.owner?.connectionId ?? foreground
+  const profile = props.owner?.profile ?? foregroundProfile
+  const gateway = connectionId === foreground ? foregroundGateway : 'open'
+  const activationEpoch = useGatewayActivationEpoch()
   const source = JSON.stringify([connectionId, profile, gateway, activationEpoch])
-  const [capability, setCapability] = useState<{ source: string; mode: GroupExecutionMode } | null>(null)
-  const mode = capability?.source === source ? capability.mode : 'checking'
+  const [capability, setCapability] = useState<{ source: string; mode: GroupExecutionMode; unavailable: GateUnavailable } | null>(null)
+  const current = capability?.source === source ? capability : null
+  const mode = current ? current.mode : 'checking'
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   // #140805: 'found' means the binding was adopted and the workspace re-renders
   // onto it; only 'missing' (the authority answered, no such room) may offer creation.
-  const [lookup, setLookup] = useState<{ source: string; status: 'pending' | 'missing' | 'failed' } | null>(null)
+  const [lookup, setLookup] = useState<{ source: string; status: GateLookup } | null>(null)
   const [lookupAttempt, setLookupAttempt] = useState(0)
+  const [capabilityAttempt, setCapabilityAttempt] = useState(0)
+  const classicRoom = useValue($groupChats)[props.group]
   const lookupStatus = lookup?.source === source ? lookup.status : 'pending'
   useEffect(() => {
-    if (mode !== 'canonical') {return}
+    if (mode !== 'canonical') {
+      return
+    }
+
     let cancelled = false
     setLookup({ source, status: 'pending' })
     setError('')
     const route = { connectionId: connectionId ?? '', profile }
     const origin = props.origin ?? 'name'
-    void resolveCanonicalGroup(route, props.group, origin)
+    const lookupKey = props.owner ? `canonical:${encodeURIComponent(connectionId ?? '')}:${encodeURIComponent(profile)}:${props.owner.roomId}` : props.group
+    void resolveCanonicalGroup(route, lookupKey, props.owner ? 'key' : origin)
       .then(resolved => {
-        if (cancelled) {return}
+        if (cancelled) {
+          return
+        }
 
-        if (resolved) {publishCanonicalGroup(route, props.group, resolved, origin)} else {setLookup({ source, status: 'missing' })}
+        if (resolved) {
+          publishCanonicalGroup(route, props.group, resolved, origin)
+        } else {
+          setLookup({ source, status: 'missing' })
+        }
       })
       .catch(e => {
         if (!cancelled) {
@@ -635,78 +762,81 @@ function GroupExecutionGate(props: GroupChatWorkspaceProps) {
       })
 
     return () => { cancelled = true }
-  }, [mode, source, props.group, props.origin, lookupAttempt, connectionId, profile])
+  }, [mode, source, props.group, props.origin, lookupAttempt, connectionId, profile, props.owner])
   useEffect(() => {
     let cancelled = false
     setCapability(null)
     setError('')
 
     if (gateway !== 'open') {
-      setCapability({ source, mode: 'unavailable' })
+      setCapability({ source, mode: 'unavailable', unavailable: 'unreachable' })
 
       return
     }
 
     void canonicalGroupRequest<unknown>({ connectionId: connectionId ?? '', profile }, 'groups.capabilities')
-      .then(result => { if (!cancelled) {setCapability({ source, mode: groupExecutionMode(result) })} })
+      .then(result => { if (!cancelled) {setCapability({ source, mode: groupExecutionMode(result), unavailable: gateUnavailable(result) })} })
       .catch(e => {
         if (!cancelled) {
-          setCapability({ source, mode: 'unavailable' })
+          setCapability({ source, mode: 'unavailable', unavailable: gateUnavailable(undefined, e) })
           setError(String(e))
         }
       })
 
     return () => { cancelled = true }
-  }, [connectionId, profile, gateway, source])
+  }, [connectionId, profile, gateway, source, capabilityAttempt])
 
-  if (mode === 'legacy') {return <LegacyGroupChatWorkspace {...props} />}
+  const route = { connectionId: connectionId ?? '', profile }
 
-  // A `canonical:` key names an existing room; it never seeds a new one.
-  const canCreate = mode === 'canonical' && lookupStatus === 'missing' && canonicalGroupKeyRoute(props.group, props.origin ?? 'name') === null
+  const place = connectionId === 'local' ? b.bot.thisDevice
+    : props.members.find(member => member.connectionId === connectionId)?.connectionLabel || connectionId || b.bot.thisDevice
 
-  const message = mode !== 'canonical'
-    ? mode === 'unavailable' ? b.canonical.driverUnavailable : 'Checking group driver…'
-    : lookupStatus === 'pending' ? t.gatewayGroupOpen.opening
-      : lookupStatus === 'failed' ? t.gatewayGroupOpen.lookupFailed
-        : canCreate ? 'This is a legacy Desktop room. Start a gateway-owned group with these members; the old history stays here and is not replayed.'
-          : t.gatewayGroupOpen.missing
+  const plan = groupGatePlan({ mode, unavailable: current?.unavailable ?? 'unreachable', lookup: lookupStatus, props, route,
+    canonical: b.canonical, open: t.gatewayGroupOpen, recorded: groupRoomRecorded(classicRoom),
+    updateRequired: b.crossGateway.ownerUpdateRequired(place) })
+
+  if (plan.classic) {return <LegacyGroupChatWorkspace {...props} />}
+  const { canCreate } = plan
 
   return <div className="grid gap-3 p-3">
     <h2>{props.group}</h2>
-    <p>{message}</p>
+    <p>{plan.message}</p>
+    {plan.problem && <p role="status">{plan.problem}</p>}
     {error && <p role="alert">{error}</p>}
-    {mode === 'canonical' && lookupStatus !== 'pending' && !canCreate &&
-      <Button onClick={() => setLookupAttempt(value => value + 1)} variant="secondary">{t.common.retry}</Button>}
-    <Button disabled={!canCreate || busy} onClick={() => {
-      const route = { connectionId: connectionId ?? '', profile }
-
+    {plan.retry && <Button onClick={() => (plan.retry === 'capability' ? setCapabilityAttempt : setLookupAttempt)(value => value + 1)}>
+      {t.common.retry}</Button>}
+    {canCreate && <Button disabled={busy} onClick={() => {
       const sourceCurrent = groupCreationSource(route, activationEpoch)
 
-      if (!canCreate || !sourceCurrent()) {
+      if (!sourceCurrent()) {
         setError(b.canonical.driverUnavailable)
 
         return
       }
 
       setBusy(true)
-      void createCanonicalGroup(route, props.group, props.members)
+      void createCanonicalGroup(route, props.group, props.members, intent.current)
         .then(({ room }) => {
-          if (sourceCurrent()) {openGroupChat(registerCanonicalGroup(route, room), 'key')}
+          refreshGatewayGroupRooms()
+
+          if (sourceCurrent()) {
+            publishCanonicalGroup(route, props.group, { authority: route, room }, props.origin ?? 'name')
+          }
         })
-        .catch(e => { if (sourceCurrent()) {setError(String(e))} }).finally(() => setBusy(false))
-    }}>Start gateway group</Button>
+        .catch(e => { if (sourceCurrent()) {setError(canonicalGroupCreateError(e, b.canonical))} }).finally(() => setBusy(false))
+    }}>{b.canonical.startGatewayGroup}</Button>}
+    {mode !== 'checking' && canonicalGroupKeyRoute(props.group, props.origin ?? 'name') === null && <GateEarlierMessages labels={b.canonical} room={classicRoom} />}
   </div>
 }
 
 function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: GroupChatWorkspaceProps) {
+  const { locale } = useI18n()
   const b = useBots()
-  const rooms: Record<string, GroupChatRoom> = useValue($groupChats)
   const allMeta: Record<string, BotMeta> = useValue($botMeta)
+  // A former member's line is labelled from the live roster (renderEntry).
+  const liveRoster: RosterRow[] = useValue($lastRoster)
 
-  const room: GroupChatRoom = rooms[group] || {
-    log: [],
-    running: false
-  }
+  const room: GroupChatRoom = useValue($groupChats)[group] || { log: [], running: false }
 
   const composerKey = groupComposerDraftKey(group, room)
   const composerKeyRef = useRef(composerKey)
@@ -843,7 +973,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
         setComposerDraft(next)
         host.notify({
           kind: 'success',
-          message: `${Number(request.count) || attachments.length} Browser comment${Number(request.count) === 1 ? '' : 's'} added to ${group}. Review the New Thread draft before sending.`
+          message: botsText().group.browserCommentsAdded(Number(request.count) || attachments.length, group)
         })
         send({
           ok: true,
@@ -883,40 +1013,82 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
   // composer, otherwise the reply box of that thread. Data URLs, already
   // downscaled — they ride the send into every responding member's session.
 
-  // Scroll anchoring (#89835): rooms used to open at scroll position 0 and
-  // stay there while replies streamed in. Scroll the bottom sentinel into
-  // view on mount and whenever the log grows — but only when the user is
-  // already near the bottom, so reading history is never yanked away.
+  // Scroll anchoring (#89835 + t_53595138): stick to the newest line while the
+  // reader is near the bottom. Follow ANY content height change (streaming
+  // text into the same entry, late-loading images) via ResizeObserver — not
+  // only log.length / running flips. The room body is a plain overflow div
+  // (no scroll-area-viewport ancestor), so the viewport ref is the listener
+  // target. When the reader has scrolled up, show Jump-to-latest instead of
+  // yanking them down. Sending always re-sticks and jumps.
+  const logViewportRef = useRef<HTMLDivElement | null>(null)
+  const logContentRef = useRef<HTMLDivElement | null>(null)
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null)
+  const [mainComposerInput, threadReplyInput] = [useRef<HTMLTextAreaElement>(null), useRef<HTMLTextAreaElement>(null)]
   const stickToBottomRef = useRef(true)
-  // eslint-disable-next-line no-restricted-syntax -- tracks live scroll position from a DOM listener, not an atom
-  useEffect(() => {
-    const sentinel = bottomSentinelRef.current
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false)
 
-    if (!sentinel) {
+  const jumpToLatest = (behavior: ScrollBehavior = 'auto') => {
+    stickToBottomRef.current = true
+    setShowJumpToLatest(false)
+    const viewport = logViewportRef.current
+
+    if (viewport) {
+      scrollGroupChatToBottom(viewport, behavior)
+
       return
     }
 
-    const viewport = sentinel.closest('[data-slot="scroll-area-viewport"]')
+    bottomSentinelRef.current?.scrollIntoView({
+      block: 'end',
+      behavior
+    })
+  }
 
-    if (viewport) {
-      const onScroll = () => {
-        stickToBottomRef.current = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80
-      }
+  // eslint-disable-next-line no-restricted-syntax -- tracks live scroll position from a DOM listener, not an atom
+  useEffect(() => {
+    const viewport = logViewportRef.current
 
-      viewport.addEventListener('scroll', onScroll, {
-        passive: true
-      })
-
-      return () => viewport.removeEventListener('scroll', onScroll)
+    if (!viewport) {
+      return
     }
-  }, [])
+
+    // First layout of this room (and each room switch): land at the latest
+    // before position sync. A sync read of scrollTop 0 here would mark
+    // stick=false and skip every later follow, including ResizeObserver.
+    stickToBottomRef.current = true
+    setShowJumpToLatest(false)
+    scrollGroupChatToBottom(viewport, 'auto')
+
+    const onScroll = () => {
+      const near = isGroupChatNearBottom(viewport)
+      stickToBottomRef.current = near
+      setShowJumpToLatest(!near)
+    }
+
+    viewport.addEventListener('scroll', onScroll, {
+      passive: true
+    })
+
+    return () => viewport.removeEventListener('scroll', onScroll)
+  }, [group])
+
+  useEffect(() => {
+    const viewport = logViewportRef.current
+    const content = logContentRef.current
+
+    if (!viewport || !content || typeof ResizeObserver === 'undefined') {
+      return
+    }
+
+    return observeGroupChatLogResize(content, viewport, () => stickToBottomRef.current)
+  }, [group])
+
   useEffect(() => {
     if (stickToBottomRef.current) {
-      bottomSentinelRef.current?.scrollIntoView({
-        block: 'end'
-      })
+      jumpToLatest('auto')
     }
+    // jumpToLatest closes over stable refs; length/running still force a pass
+    // when stick is true (empty → first message, working indicator).
   }, [room.log.length, room.running])
 
   // Retained-pane reopen (#89835 follow-up): a hot-mounted room pane stays
@@ -928,10 +1100,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
   // eslint-disable-next-line no-restricted-syntax -- previous-value tracker for the hidden → visible edge; lagging a render IS the contract
   useEffect(() => {
     if (visible && !wasVisibleRef.current) {
-      stickToBottomRef.current = true
-      bottomSentinelRef.current?.scrollIntoView({
-        block: 'end'
-      })
+      jumpToLatest('auto')
     }
 
     wasVisibleRef.current = visible
@@ -974,16 +1143,137 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
   // open reply box when one owns the composer, else the main (new-thread)
   // composer. Matches the 1:1 chat's drop affordance.
   const [dragOver, setDragOver] = useState(false)
+  // Click-to-enlarge for a user image shown in the log.
+  const [previewImage, setPreviewImage] = useState<null | { alt: string; src: string }>(null)
+
+  // While the room is mounted, kill Chromium's default "navigate to the dropped
+  // file" behavior for any miss outside our handlers (header chrome, empty
+  // gaps, Electron shell). preventDefault on dragover is required for drop to fire.
+  useEffect(() => {
+    const blockFileNav = (event: globalThis.DragEvent) => {
+      if ([...(event.dataTransfer?.types || [])].includes('Files')) {
+        event.preventDefault()
+      }
+    }
+
+    window.addEventListener('dragover', blockFileNav)
+    window.addEventListener('drop', blockFileNav)
+
+    return () => {
+      window.removeEventListener('dragover', blockFileNav)
+      window.removeEventListener('drop', blockFileNav)
+    }
+  }, [])
+
+  const pictureSettings = normalizeGroupPictureSettings(room.pictures)
+  const [pictureDirs, setPictureDirs] = useState<string[] | null>(null)
+  const [picturesOpen, setPicturesOpen] = useState(false)
+
+  useEffect(() => {
+    let live = true
+    const api = window.hermesDesktop?.api
+
+    if (!api) {return}
+
+    void api<{ desktop?: { group_chat_picture_dirs?: unknown } }>({
+      path: '/api/config?include_defaults=false'
+    })
+      .then(record => {
+        if (live) {setPictureDirs(pictureDirsFromConfig(record))}
+      })
+      .catch(() => {
+        if (live) {setPictureDirs(null)}
+      })
+
+    return () => {
+      live = false
+    }
+  }, [group])
+
+  useEffect(() => {
+    if (!visible || !pictureSettings.shareFolders || !pictureDirs?.length) {return}
+
+    const seen = new Set<string>()
+    let stopped = false
+
+    const scan = async (seedOnly: boolean) => {
+      const readDir = window.hermesDesktop?.readDir
+
+      if (!readDir || stopped) {return}
+
+      for (const dir of pictureDirs) {
+        const listing = await readDir(dir).catch(() => null)
+        const entries = listing && Array.isArray(listing.entries) ? listing.entries : []
+
+        for (const entry of entries) {
+          if (entry.isDirectory) {continue}
+
+          const file = entry.path
+
+          if (seen.has(file)) {continue}
+
+          seen.add(file)
+
+          if (seedOnly) {continue}
+
+          const attachment = await pathToGroupAttachment(file)
+
+          if (attachment && !stopped) {addImages(null, [attachment])}
+        }
+      }
+    }
+
+    let timer = 0
+
+    void scan(true).then(() => {
+      if (!stopped) {timer = window.setInterval(() => void scan(false), 4000)}
+    })
+
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+    // The scan must not restart just because the composer callback identity changed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, pictureSettings.shareFolders, pictureDirs, group])
+
+  useEffect(() => {
+    if (!visible || pictureSettings.sendMode !== 'every-n-minutes') {return}
+
+    const minutes = pictureSettings.sendEveryMinutes
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') {return}
+
+      void captureWebcamStill(browserWebcamCapture())
+        .then(data => {
+          sendToGroupChat(group, memberDescriptors(), '', null, [{ name: 'webcam.jpg', data, kind: 'image' }])
+        })
+        .catch(() => undefined)
+    }, minutes * 60_000)
+
+    return () => window.clearInterval(timer)
+    // The cadence must not restart just because the roster callback identity changed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, pictureSettings.sendMode, pictureSettings.sendEveryMinutes, group])
 
   const dropFiles = (event: DragEvent<HTMLDivElement>) => {
-    const files = [...(event.dataTransfer?.files || [])]
+    const hasFiles = [...(event.dataTransfer?.types || [])].includes('Files')
     setDragOver(false)
+
+    // Always stop a Files drop from navigating the window, even when the
+    // payload is empty or filtered out later.
+    if (hasFiles) {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+
+    const files = [...(event.dataTransfer?.files || [])]
 
     if (!files.length) {
       return
     }
 
-    event.preventDefault()
     void filesToGroupAttachments(files).then(picked => addImages(replyThread, picked))
   }
 
@@ -1000,78 +1290,61 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     .sort((a, b) => (a.at || 0) - (b.at || 0))
 
   const availableMembers = members.filter(member => botSourceStatus(member).available).length
-  const availabilityLabel = `${availableMembers} of ${members.length} available`
+  const availabilityLabel = b.group.availableCount(availableMembers, members.length)
 
   const memberNames =
-    members.map(b => displayName(b, botRosterMeta(b, allMeta))).join(', ') || 'No bots in this group chat'
+    members.map(b => displayName(b, botRosterMeta(b, allMeta))).join(', ') || b.group.noBots
 
   const header = (
-    <div className="flex items-center gap-2 px-2.5 pt-2.5 pb-2">
-      <Button onClick={() => (onBack ? onBack() : $groupChatWorkspace.set(null))} size="sm" variant="ghost">
-        Back
-      </Button>
-      {/* Room picture (set via Group settings) leads the title when present. */}
-      {room.image ? (
-        <img
-          alt=""
-          className="size-6 shrink-0 rounded-md object-cover ring-1 ring-(--ui-stroke-secondary)"
-          src={room.image}
+    <RoomHeader
+      backLabel="Back"
+      onBack={() => (onBack ? onBack() : $groupChatWorkspace.set(null))}
+      stopLabel={b.group.stopHint}
+      title={
+        <LegacyRoomTitle
+          availabilityLabel={availabilityLabel}
+          countLabel={b.group.memberCount(members.length)}
+          group={group}
+          image={room.image}
+          memberNames={memberNames}
+          short={members.length > 0 && availableMembers < members.length}
         />
-      ) : (
-        <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-(--chrome-action-hover) text-(--ui-text-tertiary)">
-          <Codicon name="organization" />
-        </span>
-      )}
-      <div className="min-w-0 flex-1 truncate text-sm font-semibold">{group}</div>
-      {/* VH8: same hub-driven light on the group-chat surface (AC3). */}
-      <ListeningLight className="shrink-0" />
-      <Tip label={memberNames}>
-        <span
-          aria-label={availabilityLabel}
-          className={cn(
-            'shrink-0 text-[0.65rem] text-(--ui-text-quaternary)',
-            members.length > 0 && availableMembers < members.length && 'text-amber-600 dark:text-amber-300'
-          )}
-        >
-          {members.length > 0 && availableMembers < members.length
-            ? availabilityLabel
-            : b.group.memberCount(members.length)}
-        </span>
-      </Tip>
-      <Tip label={b.group.settingsHint(group)}>
-        <Button
-          aria-label={b.group.settingsLabel(group)}
-          className="shrink-0 text-(--ui-text-tertiary) hover:text-foreground"
-          onClick={() => setSettingsOpen(true)}
-          size="sm"
-          variant="ghost"
-        >
-          <Codicon name="gear" />
-        </Button>
-      </Tip>
-      <Tip label="Manage members">
-        <Button
-          aria-label="Manage group members"
-          className="shrink-0 text-(--ui-text-tertiary) hover:text-foreground"
-          onClick={() => setMemberPickerOpen(true)}
-          size="sm"
-          variant="ghost"
-        >
-          <Codicon name="organization" />
-        </Button>
-      </Tip>
-      <Tip label={b.group.disbandHint(group)}>
-        <Button
-          aria-label={b.group.disbandLabel(group)}
-          className="shrink-0 text-(--ui-text-tertiary) hover:text-destructive"
-          onClick={() => setConfirmDisband(true)}
-          size="sm"
-          variant="ghost"
-        >
-          <Codicon name="trash" />
-        </Button>
-      </Tip>
-    </div>
+      }
+      trailing={
+        <>
+        <ListeningLight className="shrink-0" />
+        <GroupPicturePanel
+          onChange={patch =>
+            updateGroupChat(group, (current: GroupChatRoom) => ({
+              ...current,
+              pictures: normalizeGroupPictureSettings({ ...current.pictures, ...patch })
+            }))
+          }
+          onToggle={() => setPicturesOpen(open => !open)}
+          open={picturesOpen}
+          pictureDirs={pictureDirs}
+          priceTable={undefined}
+          settings={pictureSettings}
+        />
+        <Tip label={b.group.settingsHint(group)}>
+          <Button aria-label={b.group.settingsLabel(group)} className="shrink-0 text-(--ui-text-tertiary) hover:text-foreground" onClick={() => setSettingsOpen(true)} size="icon-sm" variant="ghost">
+            <Codicon name="gear" />
+          </Button>
+        </Tip>
+        <Tip label={b.group.manageMembers}>
+          <Button aria-label={b.group.manageMembers} className="shrink-0 text-(--ui-text-tertiary) hover:text-foreground" onClick={() => setMemberPickerOpen(true)} size="icon-sm" variant="ghost">
+            <Codicon name="organization" />
+          </Button>
+        </Tip>
+        <Tip label={b.group.disbandHint(group)}>
+          <Button aria-label={b.group.disbandLabel(group)} className="shrink-0 text-(--ui-text-tertiary) hover:text-destructive" onClick={() => setConfirmDisband(true)} size="icon-sm" variant="ghost">
+            <Codicon name="trash" />
+          </Button>
+        </Tip>
+        </>
+      }
+      working={Boolean(room.running)}
+    />
   )
 
   // Seat from the live sources at send time, not from the painted `members`
@@ -1124,12 +1397,12 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
   }
 
   const activityPanel = (
-    <div className="border-b border-(--ui-stroke-secondary)">
-      <div className="flex items-center gap-1">
+    <div className="border-b border-(--ui-stroke-tertiary) px-4">
+      <div className="mx-auto flex w-full max-w-3xl items-center gap-1">
         <RowButton
           aria-controls={`group-activity:${group}`}
           aria-expanded={activityOpen}
-          className="flex min-w-0 flex-1 items-center gap-1.5 px-2.5 py-1 text-left text-[0.7rem] text-(--ui-text-quaternary) transition-colors hover:text-foreground"
+          className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-1.5 text-left text-xs text-(--ui-text-tertiary) transition-colors hover:text-foreground"
           onClick={() => setActivityOpen(prev => !prev)}
         >
           <Codicon className="shrink-0 text-[0.65rem]" name={activityOpen ? 'chevron-down' : 'chevron-right'} />
@@ -1137,7 +1410,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
           {summaryActivity ? (
             <span
               className={cn('min-w-0 flex-1 truncate', groupActivityTone(summaryActivity.kind))}
-            >{`${groupActivityLabel(summaryActivity, group)} · ${relativeTime(summaryActivity.at)}`}</span>
+            >{`${groupActivityLabel(summaryActivity, group)} · ${relativeTime(summaryActivity.at, undefined, locale)}`}</span>
           ) : null}
         </RowButton>
         {room.running ? (
@@ -1155,7 +1428,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
         ) : null}
       </div>
       {activityOpen ? (
-        <div className="grid gap-0.5 px-2.5 pb-1.5" id={`group-activity:${group}`}>
+        <div className="mx-auto grid w-full max-w-3xl gap-0.5 px-2.5 pb-1.5" id={`group-activity:${group}`}>
           {activityEvents.length ? (
             [...activityEvents].reverse().map((event, i) => (
               <div className="flex items-center gap-1.5 text-[0.7rem]" key={`${event.at}:${i}`}>
@@ -1166,7 +1439,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
                 <span className={cn('min-w-0 flex-1 truncate', groupActivityTone(event.kind))}>
                   {groupActivityLabel(event, group)}
                 </span>
-                <span className="shrink-0 text-[0.625rem] text-(--ui-text-quaternary)">{relativeTime(event.at)}</span>
+                <span className="shrink-0 text-[0.625rem] text-(--ui-text-quaternary)">{relativeTime(event.at, undefined, locale)}</span>
                 {room.running && event.kind === 'working' ? (
                   <Tip label={b.group.stopHint}>
                     <Button
@@ -1190,13 +1463,52 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     </div>
   )
 
+  const deliverComposer = (
+    text: string,
+    images: Attachment[],
+    thread: null | string,
+    clearedRevision: number,
+    before: ReturnType<typeof groupComposerDraftSnapshot>
+  ) => {
+    void (async () => {
+      let next = images
+
+      if (pictureSettings.sendMode === 'every-message') {
+        try {
+          const data = await captureWebcamStill(browserWebcamCapture())
+          next = [...images, { name: 'webcam.jpg', data, kind: 'image' }]
+        } catch {
+          next = images
+        }
+      }
+
+      const restore = () => {
+        const restored = restoreGroupComposerDraft(composerKeyRef.current, clearedRevision, before)
+
+        if (restored) {setComposerDraft(restored)}
+      }
+
+      if (!text && !next.length) {
+        restore()
+
+        return
+      }
+
+      if (!sendToGroupChat(group, memberDescriptors(), text, thread, next)) {restore()}
+    })()
+  }
+
   const submit = () => {
     const text = draft.trim()
     const images = imagesFor(null)
 
-    if (!text && !images.length) {
+    if (!text && !images.length && pictureSettings.sendMode !== 'every-message') {
       return
     }
+
+    // Sending always re-sticks to the newest line (GM: never leave the view
+    // parked a little above the bottom after a send).
+    jumpToLatest('auto')
 
     const before = groupComposerDraftSnapshot(composerKeyRef.current)
 
@@ -1212,24 +1524,20 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     // Main composer = START A NEW THREAD with the whole group (Slack shape).
     // Full descriptors ride into the turn loop: remote members keep their
     // connection fields so their turns route to their own machines.
-    const minted = sendToGroupChat(group, memberDescriptors(), text, null, images)
+    const minted = deliverComposer(text, images, null, cleared.revision, before)
 
-    if (!minted) {
-      const restored = restoreGroupComposerDraft(composerKeyRef.current, cleared.revision, before)
-
-      if (restored) {
-        setComposerDraft(restored)
-      }
-    }
+    void minted
   }
 
   const submitReply = (thread: string) => {
     const text = (replyDrafts[thread] || '').trim()
     const images = imagesFor(thread)
 
-    if (!text && !images.length) {
+    if (!text && !images.length && pictureSettings.sendMode !== 'every-message') {
       return
     }
+
+    jumpToLatest('auto')
 
     const before = groupComposerDraftSnapshot(composerKeyRef.current)
 
@@ -1247,15 +1555,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
 
     // Reply box = CONTINUE this thread; the member turns it triggers are
     // scoped to it.
-    const sent = sendToGroupChat(group, memberDescriptors(), text, thread, images)
-
-    if (!sent) {
-      const restored = restoreGroupComposerDraft(composerKeyRef.current, cleared.revision, before)
-
-      if (restored) {
-        setComposerDraft(restored)
-      }
-    }
+    deliverComposer(text, images, thread, cleared.revision, before)
   }
 
   /** Pending-attachment chips + the picker for one composer (thread = null →
@@ -1269,7 +1569,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     }
 
     return (
-      <div className="flex flex-wrap items-center gap-1.5 px-1 pb-1">
+      <div className="flex flex-wrap items-center gap-1.5 px-1 pb-1" data-testid="group-pending-attachments">
         {images.map((img, index) => (
           <div
             className="flex items-center gap-1 rounded-md border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-1 py-0.5"
@@ -1315,10 +1615,57 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     </Tip>
   )
 
+  const pictureButtons = (thread: null | string) => (
+    <>
+      <Tip label="Webcam picture">
+        <Button
+          aria-label="Webcam picture"
+          className="shrink-0 text-(--ui-text-tertiary) hover:text-foreground"
+          data-testid="group-webcam"
+          onClick={() =>
+            void captureWebcamStill(browserWebcamCapture())
+              .then(data => addImages(thread, [{ name: 'webcam.jpg', data, kind: 'image' }]))
+              .catch(() => undefined)
+          }
+          size="sm"
+          type="button"
+          variant="ghost"
+        >
+          📸
+        </Button>
+      </Tip>
+      <Tip label="Screenshot">
+        <Button
+          aria-label="Screenshot"
+          className="shrink-0 text-(--ui-text-tertiary) hover:text-foreground"
+          data-testid="group-screenshot"
+          onClick={() => {
+            const shot = window.hermesDesktop?.captureGroupScreenshot
+
+            if (!shot) {return}
+
+            void shot()
+              .then(data => {
+                if (typeof data === 'string' && data.startsWith('data:image/')) {
+                  addImages(thread, [{ name: 'screenshot.png', data, kind: 'image' }])
+                }
+              })
+              .catch(() => undefined)
+          }}
+          size="sm"
+          type="button"
+          variant="ghost"
+        >
+          🖥
+        </Button>
+      </Tip>
+    </>
+  )
+
   // #91359: recognized @mentions render as inline references; recomputed
-  // only when the roster changes since the classifier consults the members.
-  const mentionComponents = useMemo(() => groupMentionComponents(members), [members])
-  const mentionText = useMemo(() => groupMentionText(members), [members])
+  // when the roster or the translated tooltip labels change.
+  const mentionComponents = useMemo(() => groupMentionComponents(members, b.group), [members, b.group])
+  const mentionText = useMemo(() => groupMentionText(members, b.group), [members, b.group])
 
   // #89883: answer ONE bot from its message. Seeds `@tag ` into the composer
   // that owns this entry's thread — the open reply box when it is this
@@ -1339,42 +1686,41 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
       current.includes(`@${tag}`) ? current : `@${tag} ${current}`.replace(/\s+$/, ' ')
 
     const thread = groupThreadOf(entry)
+    const inThread = replyThread === thread
+    focusComposerEnd(inThread ? threadReplyInput : mainComposerInput)
 
-    if (replyThread === thread) {
-      setReplyDrafts(prev => ({
-        ...prev,
-        [thread]: seed(prev[thread] || '')
-      }))
-    } else {
-      setDraft(seed)
-    }
+    if (inThread) {setReplyDrafts(prev => ({ ...prev, [thread]: seed(prev[thread] || '') }))} else {setDraft(seed)}
+  }
+
+  // Same appearance pipeline as the roster: custom image/pet, else the deterministic shape+color face.
+  const speakerFace = (name: string, meta: BotMeta | null | undefined) => {
+    const appearance = botAppearance(name, meta)
+    const image = appearance.image ?? null
+
+    return (
+      <BotFace
+        color={avatarColor(appearance.color, name)}
+        image={image && !isBackfilledFacePng(image) ? image : null}
+        name={name}
+        shape={appearance.shape}
+        size={ROOM_AVATAR_SIZE}
+      />
+    )
   }
 
   // One log entry, rendered exactly as before conversation folding existed.
   const renderEntry = (entry: GroupMessage, index: number) => {
     const isUser = entry.from.kind === 'user'
-    const meta = groupTranscriptSpeakerMeta(entry, members, allMeta)
+    const meta = groupTranscriptSpeakerMeta(entry, members, allMeta, liveRoster)
 
     // Match this speaker back to its member descriptor so display
     // names and disambiguating handles come from the roster (the
     // primary "default" profile renders as Hermes, remote dupes
-    // carry their @name-device handle) instead of raw profile ids.
-    const member = isUser
-      ? null
-      : members.find(
-          b =>
-            b.name === entry.from.name &&
-            (entry.from.source ? (b.connectionLabel || b.connectionId) === entry.from.source : !b.remoteSource)
-        ) || null
+    // carry their @name-device handle); a former member as its own machine names it.
+    const speaker = groupTranscriptSpeaker(entry, members, liveRoster)
+    const member = members.find(bot => bot === speaker) ?? null
 
-    const display = isUser
-      ? b.group.you
-      : displayName(
-          member || {
-            name: entry.from.name
-          },
-          meta
-        )
+    const display = isUser || !speaker ? b.group.you : displayName(speaker, meta)
 
     const entryKey = `${entry.at}:${index}`
     const revealed = !isUser && revealedSpeaker === entryKey
@@ -1387,114 +1733,130 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
         ? `${display}${entry.from.source ? `-${entry.from.source}` : ''} (@${botHandle(entry.from.name, member || undefined)})`
         : display
 
-    // Speaker avatar: same appearance pipeline as the roster
-    // (custom image/pet, else deterministic shape+color face).
+    // Speaker avatar: same appearance pipeline as the roster (speakerFace).
     // Source-qualified speakers use owner-aware botRosterMeta (#96432).
-    // Non-null exactly when !isUser — the user's own lines carry no avatar.
-    const appearance = isUser ? null : botAppearance(entry.from.name, meta)
-    const image = appearance?.image ?? null
-    const photo = Boolean(image && !isBackfilledFacePng(image))
+    // The user's own lines carry no avatar.
+    const actions = entry.text.trim() || !isUser ? (
+      <>
+        {isUser ? null : (
+          <Tip label={b.group.replyTo(`@${replyMentionTag(entry, member)}`)}>
+            <Button
+              aria-label={b.group.replyTo(display)}
+              className="text-(--ui-text-tertiary) hover:text-foreground"
+              onClick={() => replyToMember(entry, member)}
+              size="icon"
+              variant="ghost"
+            >
+              <Codicon name="reply" />
+            </Button>
+          </Tip>
+        )}
+        {entry.text.trim() ? <CopyButton appearance="icon" buttonSize="icon" stopPropagation text={entry.text} /> : null}
+      </>
+    ) : undefined
+
+    const author = isUser ? (
+      label
+    ) : (
+      <Tip label={revealed ? b.group.hideHandle : b.group.showHandle}>
+        <Button
+          className="text-left text-[0.8125rem] font-semibold text-foreground"
+          onClick={() => setRevealedSpeaker(revealed ? null : entryKey)}
+          size="inline"
+          variant="text"
+        >
+          {label}
+        </Button>
+      </Tip>
+    )
 
     return (
-      <div
-        className={cn(
-          'group flex items-start gap-2',
-          isUser ? 'rounded-md bg-(--chrome-action-hover) px-2 py-1.5' : 'px-2 py-1'
-        )}
+      <RoomMessage
+        actions={actions}
+        author={author}
+        avatar={isUser ? undefined : speakerFace(entry.from.name, meta)}
+        isUser={isUser}
         key={entryKey}
+        timestampMs={entry.at}
       >
-        {appearance ? (
-          <div className="mt-0.5 shrink-0">
-            <BotFace
-              color={avatarColor(appearance.color, entry.from.name)}
-              image={photo ? image : null}
-              name={entry.from.name}
-              shape={appearance.shape}
-              size={24}
-            />
-          </div>
-        ) : null}
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            {isUser ? (
-              <span className="text-[0.7rem] font-semibold text-foreground">{label}</span>
-            ) : (
-              <Tip label={revealed ? 'Hide full handle' : 'Show full handle'}>
-                <Button
-                  className="text-left text-[0.7rem] font-semibold text-(--ui-accent)"
-                  onClick={() => setRevealedSpeaker(revealed ? null : entryKey)}
-                  size="inline"
-                  variant="text"
-                >
-                  {label}
-                </Button>
-              </Tip>
-            )}
-            <span className="text-[0.625rem] text-(--ui-text-quaternary)">{relativeTime(entry.at)}</span>
-            {entry.text.trim() || !isUser ? (
-              <div className="ml-auto flex shrink-0 items-center gap-0.5 opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100">
-                {isUser ? null : (
-                  <Tip label={`Reply to @${replyMentionTag(entry, member)}`}>
-                    <Button
-                      aria-label={`Reply to ${display}`}
-                      className="text-(--ui-text-tertiary) hover:text-foreground"
-                      onClick={() => replyToMember(entry, member)}
-                      size="icon"
-                      variant="ghost"
-                    >
-                      <Codicon name="reply" />
-                    </Button>
-                  </Tip>
-                )}
-                {entry.text.trim() ? (
-                  <CopyButton appearance="icon" buttonSize="icon" stopPropagation text={entry.text} />
-                ) : null}
-              </div>
-            ) : null}
-          </div>
           <div
-            className="min-w-0 text-xs text-(--ui-text-secondary) [&_p]:mb-1 [&_p:last-child]:mb-0 [&_ul]:mb-1 [&_ul]:list-disc [&_ul]:pl-4 [&_ol]:mb-1 [&_ol]:list-decimal [&_ol]:pl-4 [&_pre]:whitespace-pre-wrap [&_pre]:wrap-anywhere" // The app shell sets user-select: none globally; message bodies opt
-            // back in so drag-select and ⌘C work in group chat logs.
-            data-selectable-text="true"
-            data-slot="group-chat-message-content"
-          >
-            {MessageTextContent ? (
-              <MessageTextContent decorateText={mentionText} media={!member?.remoteSource} text={entry.text} />
-            ) : Streamdown ? (
-              <Streamdown components={mentionComponents}>{entry.text}</Streamdown>
-            ) : (
-              entry.text
-            )}
-          </div>
+          className="min-w-0 [&_pre]:whitespace-pre-wrap [&_pre]:wrap-anywhere" // The app shell sets user-select: none globally; message bodies opt
+          // back in so drag-select and ⌘C work in group chat logs.
+          data-selectable-text="true"
+          data-slot="group-chat-message-content"
+        >
+          {MessageTextContent ? (
+            <MessageTextContent decorateText={mentionText} media={!member?.remoteSource} text={entry.text} />
+          ) : Streamdown ? (
+            <Streamdown components={mentionComponents}>{entry.text}</Streamdown>
+          ) : (
+            entry.text
+          )}
+        </div>
           {/* User attachments: what every responding bot was */
-          /* shown — image previews, or a named chip for */
-          /* PDFs/files. */}
-          {Array.isArray(entry.images) && entry.images.length ? (
-            <div className="mt-1 flex flex-wrap items-center gap-1.5">
-              {entry.images.map((img, imgIndex) =>
-                img.kind === 'pdf' || img.kind === 'file' ? (
-                  <div
-                    className="flex items-center gap-1 rounded-md border border-(--ui-stroke-secondary) px-1.5 py-1 text-[0.65rem] text-(--ui-text-tertiary)"
-                    key={`${entryKey}:img:${imgIndex}`}
-                    title={img.name || 'attached file'}
-                  >
-                    <Codicon className="text-[0.8rem]" name={img.kind === 'pdf' ? 'file-pdf' : 'file'} />
-                    <span className="max-w-48 truncate">{img.name || 'attached file'}</span>
-                  </div>
-                ) : (
+        /* shown — image previews, or a named chip for */
+        /* PDFs/files. */}
+        {Array.isArray(entry.images) && entry.images.length ? (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            {entry.images.map((img, imgIndex) =>
+              img.kind === 'pdf' || img.kind === 'file' ? (
+                <div
+                  className="flex items-center gap-1 rounded-md border border-(--ui-stroke-secondary) px-1.5 py-1 text-[0.65rem] text-(--ui-text-tertiary)"
+                  key={`${entryKey}:img:${imgIndex}`}
+                  title={img.name || 'attached file'}
+                >
+                  <Codicon className="text-[0.8rem]" name={img.kind === 'pdf' ? 'file-pdf' : 'file'} />
+                  <span className="max-w-48 truncate">{img.name || 'attached file'}</span>
+                </div>
+              ) : (
+                <button
+                  aria-label={img.name || b.group.enlargeImage}
+                  className="rounded-md"
+                  key={`${entryKey}:img:${imgIndex}`}
+                  onClick={() =>
+                    setPreviewImage({
+                      alt: img.name || 'attached image',
+                      src: img.data
+                    })
+                  }
+                  title={img.name || b.group.enlargeImage}
+                  type="button"
+                >
                   <img
                     alt={img.name || 'attached image'}
                     className="max-h-40 max-w-60 rounded-md border border-(--ui-stroke-secondary) object-contain"
-                    key={`${entryKey}:img:${imgIndex}`}
                     src={img.data}
-                    title={img.name || 'attached image'}
                   />
-                )
-              )}
-            </div>
+                </button>
+              )
+            )}
+          </div>
+        ) : null}
+          {entry.noPicture ? (
+            <span className="mr-1 rounded bg-amber-500/15 px-1 text-[0.65rem] text-amber-700 dark:text-amber-300" data-testid="group-no-picture">
+              no picture
+            </span>
           ) : null}
-        </div>
-      </div>
+          {entry.from?.kind === 'member' && entry.vision && entry.vision.count > 0 ? (
+            entry.vision.saw ? (
+              <div
+                className="mt-1 w-fit rounded-full border border-(--ui-stroke-secondary) bg-(--ui-bg-secondary) px-2 py-0.5 text-[0.65rem] text-(--ui-text-secondary)"
+                data-testid="group-vision-saw"
+                title={entry.vision.mode === 'native' ? 'native vision' : undefined}
+              >
+                {b.group.sawImages(entry.vision.attached ?? entry.vision.count)}
+              </div>
+            ) : (
+              <div
+                className="mt-1 w-fit rounded-md border border-red-500/40 bg-red-500/10 px-2 py-0.5 text-[0.65rem] text-red-600 dark:text-red-400"
+                data-testid="group-vision-miss"
+                title={entry.vision.reason || undefined}
+              >
+                {b.group.missedImage(entry.from.name || 'Member', entry.vision.reason || b.group.missedImageFallback)}
+              </div>
+            )
+          ) : null}
+        </RoomMessage>
     )
   }
 
@@ -1539,8 +1901,10 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
               onPaste={event => pasteImages(id, event)}
               onSubmitDraft={() => submitReply(id)}
               placeholder={b.group.replyInThreadPlaceholder}
+              ref={threadReplyInput}
               value={replyDrafts[id] || ''}
             />
+            {pictureButtons(id)}
             {attachButton(id)}
             <Button disabled={!(replyDrafts[id] || '').trim() && !imagesFor(id).length} size="sm" type="submit">
               {b.group.reply}
@@ -1579,18 +1943,37 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
       onDragOver={event => {
         if ([...(event.dataTransfer?.types || [])].includes('Files')) {
           event.preventDefault()
+          event.stopPropagation()
           setDragOver(true)
         }
       }}
       onDrop={dropFiles}
     >
       {dragOver ? (
-        <div
-          className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-(--ui-accent) text-sm font-medium text-(--ui-accent)"
-          key={'dropzone'}
-        >
+        <div className="pointer-events-none absolute inset-0 z-40 flex items-center justify-center border-2 border-dashed border-(--ui-accent) text-sm font-medium text-(--ui-accent)" key={'dropzone'}>
           {replyThread ? b.group.dropToThread : b.group.dropToRoom}
         </div>
+      ) : null}
+      {previewImage ? (
+        <Dialog
+          onOpenChange={open => {
+            if (!open) {
+              setPreviewImage(null)
+            }
+          }}
+          open
+        >
+          <DialogContent className="max-h-[90vh] max-w-[90vw] overflow-auto p-2">
+            <DialogHeader>
+              <DialogTitle>{previewImage.alt}</DialogTitle>
+            </DialogHeader>
+            <img
+              alt={previewImage.alt}
+              className="mx-auto max-h-[80vh] max-w-full object-contain"
+              src={previewImage.src}
+            />
+          </DialogContent>
+        </Dialog>
       ) : null}
       {header}
       <GroupHoldStatus
@@ -1599,11 +1982,13 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
         members={members}
       />
       {activityPanel}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div className="relative min-h-0 flex-1">
+        <div className="flex h-full min-h-0 flex-col overflow-y-auto overscroll-contain px-4" ref={logViewportRef}>
         {/* minmax(0,1fr): an implicit grid track is min-content sized, so one */}
         {/* unbreakable code line widened every entry to its own width and the */}
         {/* log scrolled sideways as a whole instead of the code block (#91878). */}
-        <div className="grid grid-cols-[minmax(0,1fr)] gap-1.5 px-2.5 pb-2">
+        {/* mt-auto anchors a short room on the composer, like a chat thread. */}
+        <div className="mx-auto mt-auto grid w-full max-w-3xl grid-cols-[minmax(0,1fr)] gap-0.5 py-4" ref={logContentRef}>
           {room.log.length
             ? logChildren
             : [
@@ -1618,46 +2003,62 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
               members={members}
             />
           ))}
-          {room.running ? (
-            <div className="px-2 py-1 text-[0.7rem] italic text-(--ui-text-quaternary)" key={'working'}>
-              {roomClarifies.length
-                ? b.group.waitingForAnswer
-                : room.turn
-                  ? b.group.memberThinking(displayName(room.turn, botRosterMeta(room.turn, allMeta)))
-                  : b.group.roomWorking}
-            </div>
-          ) : null}
-          {/* Scroll anchor (#89835): rooms opened at scroll position 0, mid- */
-          /* history. The effect below scrolls this sentinel into view on */
-          /* mount and on log growth — unless the user has scrolled up. */}
+          <LegacyWorkingRow
+            activity={activityEvents}
+            avatar={(turn: GroupMember) => speakerFace(turn.name, botRosterMeta(turn, allMeta))}
+            clarifying={roomClarifies.length > 0}
+            key={'working'}
+            labels={{ roomWorking: b.group.roomWorking, waitingForAnswer: b.group.waitingForAnswer }}
+            nameOf={(turn: GroupMember) => displayName(turn, botRosterMeta(turn, allMeta))}
+            running={Boolean(room.running)}
+            turn={room.turn}
+          />
+          {/* Scroll anchor (#89835): rooms opened at scroll position 0, mid-history.
+              The effect below scrolls this sentinel into view on mount and on log
+              growth — unless the user has scrolled up. */}
           <div aria-hidden key={'bottom-sentinel'} ref={bottomSentinelRef} />
         </div>
-      </div>
-      <div className="border-t border-(--ui-stroke-secondary) p-2">
-        <form
-          className="grid gap-0"
-          onSubmit={event => {
-            event.preventDefault()
-            submit()
-          }}
-        >
-          {attachmentRow(null)}
-          <div className="flex items-center gap-1.5">
-            <GroupMentionInput
-              aria-label={b.group.messageRoom(group)}
-              members={members}
-              onChange={setDraft}
-              onPaste={event => pasteImages(null, event)}
-              onSubmitDraft={submit}
-              placeholder={b.group.newThreadPlaceholder(group)}
-              value={draft}
-            />
-            {attachButton(null)}
-            <Button disabled={!draft.trim() && !imagesFor(null).length} size="sm" type="submit">
-              {b.group.newThread}
+        </div>
+        {showJumpToLatest ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-2 z-10 flex justify-center">
+            <Button
+              aria-label={b.group.jumpToLatest}
+              className="pointer-events-auto shadow-md"
+              onClick={() => jumpToLatest('smooth')}
+              size="sm"
+              type="button"
+              variant="secondary"
+            >
+              {b.group.jumpToLatest}
             </Button>
           </div>
-        </form>
+        ) : null}
+      </div>
+      <div className="px-4">
+      <RoomComposer
+        above={attachmentRow(null)}
+        attach={
+          <div className={`${ROOM_COMPOSER_AREAS.button} flex items-center`}>
+            {pictureButtons(null)}
+            {attachButton(null)}
+          </div>
+        }
+        canSend={Boolean(draft.trim() || imagesFor(null).length)}
+        className="mx-auto w-full max-w-3xl"
+        onSubmit={submit}
+        sendLabel={b.group.newThread}>
+        <GroupMentionInput
+          aria-label={b.group.messageRoom(group)}
+          className={ROOM_COMPOSER_INPUT_CLASS}
+          members={members}
+          onChange={setDraft}
+          onPaste={event => pasteImages(null, event)}
+          onSubmitDraft={submit}
+          placeholder={b.group.newThreadPlaceholder(group)}
+          ref={mainComposerInput}
+          value={draft}
+        />
+      </RoomComposer>
       </div>
       <GroupChatSettingsDialog
         group={group}
@@ -1735,7 +2136,13 @@ function GroupChatMainView({ group, origin }: GroupChatMainViewProps) {
   const visible = useValue($visible)
 
   return (
-    <GroupChatWorkspace group={group} members={members} onBack={() => closeGroupChatMainTab(group)} origin={origin} visible={visible} />
+    <GroupChatWorkspace
+      group={group}
+      members={members}
+      onBack={() => closeGroupChatMainTab(group)}
+      origin={origin}
+      visible={visible}
+    />
   )
 }
 
@@ -1760,7 +2167,7 @@ export function openGroupChat(group: string, origin: CanonicalGroupOrigin): void
   })
   recordGroupOpenOrigin(group, origin)
   const ownerKey = groupWorkspaceOwnerKey(group)
-  setBotsWorkspaceOwner(ownerKey, null, 'New group conversations start in the group composer.')
+  setBotsWorkspaceOwner(ownerKey, null, botsText().group.startInComposer())
   // #93813: what reached the members' room sessions while nobody drove them
   // (a Bot posting reports into its own session, a CLI resume) is posted as
   // the room opens, not only once the room next drives that member.
