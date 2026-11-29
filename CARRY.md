@@ -105,6 +105,7 @@ print('recipes_root:', cfg.get('scene_builder', {}).get('recipes_root'))
 | 5a2932c286b | quiet window uses hermes pause (privacy restore later dropped) | The live-update command pauses first and lifts the pause on every exit. Privacy restore was temporary until PR 82 landed on carry; dropped in 8154f844223. Card t_b93272dd. Not run against the live install. |
 | 8154f844223 | live-update waits source+plugins, stages Desktop only | Drops restore_privacy_images (PR 82 on carry). Never swap_release or launch_desktop; stage pack and wait for GM Restart now. Waits source-completion-pending clear + install-stamp, default_plugins settled, and C: free floor before restart. Card t_8e41ace5. Not run against the live install. |
 | 0a4e7660647 | name the kanban run when a managed worker is lost | The lost-worker line carries task id, run id, profile, and ended or running. An ended run logs INFO. Card t_63abdada. Upstream not opened (origin/main has no common history). |
+| 578685c7f04 | never start a tui-fanout thread on the event loop | write() no longer calls Thread.start. One drain thread per peer is started off the loop by a process spawner. A busy drain is woken, not joined. Card t_61d8e184. Upstream not opened. Not installed. |
 
 Add new rows here before pushing a carry. Upstream the individual fix as a normal PR from a short-lived branch off origin/main when appropriate.
 
