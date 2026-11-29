@@ -97,7 +97,6 @@ def test_partly_removed_orphan_keeps_its_record_until_retried(tmp_path):
     assert collect_orphan_install_states(installs) == [state] and not state.exists()
 
 
-<<<<<<< HEAD
 def test_retention_keeps_live_and_newest_only(tmp_path, monkeypatch):
     """After prune, live install survives even when older than others; only newest other kept."""
     import time
@@ -114,7 +113,7 @@ def test_retention_keeps_live_and_newest_only(tmp_path, monkeypatch):
     new = _state(installs, "newkey000000004", tmp_path / "wt-new")
     base = time.time() - 400
     for state, offset in ((live, 0), (old, 100), (mid, 200), (new, 300)):
-        os.utime(state, (base + offset, base + offset))
+        _utime(state, (base + offset, base + offset))
 
     keep = retain_install_state_names(installs, keep_newest=1, live_names={"livekey00000001"})
     assert keep == {"livekey00000001", "newkey000000004"}
@@ -163,7 +162,7 @@ def test_retention_fail_closed_when_live_unknown(tmp_path, monkeypatch):
     c = _state(installs, "cccnew000000003", tmp_path / "checkout-c")
     base = time.time() - 300
     for state, offset in ((a, 0), (b, 100), (c, 200)):
-        os.utime(state, (base + offset, base + offset))
+        _utime(state, (base + offset, base + offset))
 
     monkeypatch.setattr(pm.install_states, "live_install_state_names", lambda installs: set())
     keep = retain_install_state_names(installs, keep_newest=1, live_names=set())
@@ -198,7 +197,7 @@ def test_retention_protects_worktree_when_lock_argv_is_main_py(tmp_path, monkeyp
     old_state = _state(installs, "oldkey0000000003", tmp_path / "wt-old")
     base = time.time() - 300
     for state, offset in ((run_state, 0), (sib_state, 100), (old_state, 200)):
-        os.utime(state, (base + offset, base + offset))
+        _utime(state, (base + offset, base + offset))
 
     (home / "gateway.lock").write_text(
         json.dumps({"pid": 1, "argv": [str(main_py), "gateway", "run"]}),
@@ -248,7 +247,7 @@ def test_retention_ignores_lock_argv_when_lock_not_held(tmp_path, monkeypatch):
     names = live_install_state_names(installs)
     assert run_key not in names
     assert names == {sib_key}
-=======
+
 def _utime(path, times):
     """Stamp atime/mtime. Prefer not following links where the platform allows it (posix);
     CPython on Windows raises NotImplementedError for ``follow_symlinks=False`` on utime."""
@@ -262,8 +261,6 @@ def _age(state, days):
     then = time.time() - days * 86400
     for path in sorted(state.rglob("*"), reverse=True) + [state]:
         _utime(path, (then, then))
->>>>>>> origin/force/carry
-
 
 def test_unprovable_missing_checkout_is_reclaimed_once_unused_past_retention(tmp_path):
     installs = tmp_path / "home" / "installs"
