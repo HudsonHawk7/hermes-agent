@@ -1,0 +1,1 @@
+| 7e92a31c306 | one package that will not load does not keep the rest dark | A twin test seeds two marker'd packages, makes enablePackageDesktopHalf throw for one, and asserts the other still reaches loaded with the could-not-enable log line naming the failing package. The importActual calls and seed helpers are typed so renderer tsc stays green. Card t_f71da6f6. Not installed. |
