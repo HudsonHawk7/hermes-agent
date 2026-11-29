@@ -492,6 +492,74 @@ describe('useVoiceConversation honors the read-aloud toggle (#44263)', () => {
   })
 })
 
+// `host.voice.submitLine` reaches the composer's scripted-line seam. A scripted
+// line must take the same spoken path as the mic: the reply is eligible for the
+// speak loop (the flag is armed before the submit, so the answer is spoken), and
+// a line that cannot submit is refused without claiming a spoken turn.
+describe('useVoiceConversation scripted line (host.voice.submitLine)', () => {
+  let replyReady: boolean
+
+  beforeEach(() => {
+    replyReady = false
+    monitorCalls.length = 0
+    vi.clearAllMocks()
+    micHandle.start.mockResolvedValue(undefined)
+    micHandle.stop.mockResolvedValue(null)
+  })
+
+  afterEach(() => {
+    $autoSpeakReplies.set(false)
+    cleanup()
+  })
+
+  it('refuses blank text without submitting a turn (negative first)', async () => {
+    const { hook, onSubmit } = renderConversation()
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+
+    await expect(hook.result.current.submitScriptedLine('   ')).rejects.toThrow(/needs text/)
+
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('submits the line as a voice turn and speaks the reply (happy path)', async () => {
+    $autoSpeakReplies.set(true)
+
+    const { hook, onSubmit, onBusyChange, reply } = renderConversation({
+      pendingResponse: () => (replyReady ? reply : null)
+    })
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    await waitFor(() => expect(hook.result.current.status).toBe('listening'))
+
+    let result: Awaited<ReturnType<typeof hook.result.current.submitScriptedLine>> | undefined
+
+    await act(async () => {
+      result = await hook.result.current.submitScriptedLine('  kick off the task  ')
+    })
+
+    // Trimmed line is the submitted turn, and the seam reports a spoken turn.
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(onSubmit).toHaveBeenCalledWith('kick off the task')
+    expect(result).toEqual({ submitted: true, text: 'kick off the task', spokenTurn: true })
+
+    // The turn is in generation — the state the speak loop answers from.
+    await waitFor(() => expect(hook.result.current.status).toBe('thinking'))
+
+    // The reply lands and the turn completes; because the spoken-response flag
+    // was armed before the submit, the reply is spoken instead of skipped.
+    replyReady = true
+    onBusyChange.current(false)
+
+    await waitFor(() => expect(startSpeechStreamMock).toHaveBeenCalled())
+    await waitFor(() => expect(playSpeechTextMock).toHaveBeenCalled())
+  })
+})
+
 // #123357 Part 1 — when a barge capture genuinely cannot submit (live busy
 // never clears within the settle window), the transcript must still reach the
 // composer instead of vanishing: it is parked in the input so the user sees

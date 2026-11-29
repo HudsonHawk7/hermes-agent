@@ -385,10 +385,20 @@ export function useComposerVoice({
   )
 
   // Scripted call line → same spoken path as the mic (voice turn + speak flag).
-  // Live engine owns its own speech; still records voice_turn on the gateway.
+  // The GPT-Live engine speaks only what its own voice model delegates back to
+  // Hermes (`submitLiveDelegation` ← onDelegation): its speak loop is the live
+  // session, the classic auto-speak loop bails while any call is active, and
+  // the TTS lease is released in live mode. A door line submitted through the
+  // plain composer path therefore produces a silent turn. Refuse it loudly
+  // instead of returning `spokenTurn: true` for audio nobody will hear.
+  //
+  // The chained branch delegates the busy check: `submitScriptedLine` refuses a
+  // busy conversation itself, from the same busy state this hook renders from.
   useEffect(
     () =>
       onComposerVoiceSubmitLineRequest(target, async text => {
+        const line = requireVoiceSubmitLineText(text)
+
         if (disabled) {
           throw new Error('voice.submitLine: composer is disabled')
         }
@@ -398,32 +408,12 @@ export function useComposerVoice({
         }
 
         if (liveEngineActive) {
-          const line = requireVoiceSubmitLineText(text)
-
-          if (busyRef.current) {
-            throw new Error('voice.submitLine: composer is busy')
-          }
-
-          triggerHaptic('submit')
-          resetBrowseState(sessionId)
-          clearDraft()
-          await onSubmit(line, { voiceTurn: true })
-
-          return { submitted: true as const, text: line, spokenTurn: true as const }
+          throw new Error('voice.submitLine: the GPT-Live engine cannot speak a scripted line')
         }
 
-        return chainedConversation.submitScriptedLine(text)
+        return chainedConversation.submitScriptedLine(line)
       }),
-    [
-      chainedConversation,
-      clearDraft,
-      disabled,
-      liveEngineActive,
-      onSubmit,
-      sessionId,
-      target,
-      voiceConversationActive
-    ]
+    [chainedConversation, disabled, liveEngineActive, target, voiceConversationActive]
   )
 
   // The bindable `composer.dictate` action shares the mic button's callback,

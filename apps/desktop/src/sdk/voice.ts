@@ -218,6 +218,11 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
    * the speak-loop flag and submits with `voiceTurn: true`. Empty text fails
    * loud and does not mark a turn. Does not set a TTS provider or voice name —
    * `voice.start`'s arm + the existing speak loop are the only speech path.
+   *
+   * Only the chained (classic) engine can speak a scripted line: the GPT-Live
+   * engine speaks what its own voice model delegates back to Hermes, so a line
+   * pushed in behind it would be a silent turn. That mode rejects loudly rather
+   * than reporting a spoken turn.
    */
   submitLine: async (text: string) => {
     const line = requireVoiceSubmitLineText(text)
