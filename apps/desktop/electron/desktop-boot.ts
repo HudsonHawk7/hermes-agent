@@ -89,3 +89,27 @@ export function runDesktopBootStartup<T>(
 
   return start(action.profile)
 }
+
+/** True when the window's startup dial asked main to apply the start decision. */
+export function isWindowBootDial(opts: unknown): boolean {
+  return opts != null && typeof opts === 'object' && (opts as { boot?: unknown }).boot === true
+}
+
+/**
+ * Profile the window startup dial may pass on toward ensureBackend.
+ * The renderer still reads the raw saved pin. A boot dial replaces that name
+ * with the start decision: an opted-out pin is never the result, and a cold
+ * `--profile` wins over that pin. An eligible pin still beats `--profile`.
+ * A later switch (boot false) is left alone.
+ */
+export function windowBootEnsureProfile(
+  requested: string | null,
+  boot: boolean,
+  facts: DesktopStartFacts
+): string | null {
+  if (!boot) {
+    return requested
+  }
+
+  return decideDesktopStartProfile(facts)
+}

@@ -5,8 +5,8 @@ import path from 'node:path'
 
 import { test } from 'vitest'
 
-import { desktopBootAction, desktopBootFactsFrom, runDesktopBootStartup } from './desktop-boot'
-import { createDesktopProfilePreferences } from './desktop-profile'
+import { desktopBootAction, desktopBootFactsFrom, runDesktopBootStartup, windowBootEnsureProfile } from './desktop-boot'
+import { createDesktopProfilePreferences, resolveDesktopConnectionRequest } from './desktop-profile'
 import { applyLaunchProfileOverride } from './launch-profile'
 import { decideDesktopStartProfile, type DesktopStartFacts } from './start-profile'
 
@@ -42,6 +42,84 @@ test('the startup line hands the decided profile to startHermes', () => {
 
   assert.match(block, /profile => \(profile \? startHermes\(profile\) : startHermes\(\)\)/)
   assert.equal(block.includes('() => startHermes()'), false)
+})
+
+test('the window connection applies the start decision before the backend dial', () => {
+  const source = mainSource()
+  const at = source.indexOf("ipcMain.handle('hermes:connection'")
+  const handler = source.slice(at, source.indexOf('async function connectDesktopProfileRoute', at))
+  const decision = handler.indexOf('windowBootEnsureProfile(')
+  const connect = handler.indexOf('connectDesktopProfileRoute(')
+
+  assert.ok(decision >= 0)
+  assert.ok(connect > decision)
+})
+
+function windowDial(requested: string, boot: boolean, facts: DesktopStartFacts): string {
+  const name = windowBootEnsureProfile(requested, boot, facts)
+  const route = resolveDesktopConnectionRequest(name, { connectionId: null, profile: 'probe', registryScoped: false }, 'darkeyes')
+  const ensured: string[] = []
+
+  ensured.push(route.profile)
+
+  return ensured[0]
+}
+
+test('the window boot dial does not pass an opted-out pin to ensureBackend', () => {
+  const facts: DesktopStartFacts = {
+    argvProfile: null,
+    fixed: { connectionId: null, profile: 'probe' },
+    launchProfile: 'darkeyes',
+    localLastChat: 'solara',
+    optsOut: probeOptsOut
+  }
+
+  assert.equal(windowDial('probe', true, facts), 'solara')
+})
+
+test('a cold --profile wins over the saved pin on the window boot dial', () => {
+  const facts: DesktopStartFacts = {
+    argvProfile: 'writer',
+    fixed: { connectionId: null, profile: 'probe' },
+    launchProfile: 'darkeyes',
+    localLastChat: 'solara',
+    optsOut: probeOptsOut
+  }
+
+  assert.equal(windowDial('probe', true, facts), 'writer')
+})
+
+test('an eligible pin still beats a cold --profile on the window boot dial', () => {
+  const facts: DesktopStartFacts = {
+    argvProfile: 'writer',
+    fixed: { connectionId: null, profile: 'solara' },
+    launchProfile: 'darkeyes',
+    localLastChat: 'darkeyes',
+    optsOut: neverOptsOut
+  }
+
+  assert.equal(windowDial('solara', true, facts), 'solara')
+})
+
+test('a later switch is not rewritten by the window boot decision', () => {
+  const facts: DesktopStartFacts = {
+    argvProfile: 'writer',
+    fixed: { connectionId: null, profile: 'probe' },
+    launchProfile: 'darkeyes',
+    localLastChat: 'solara',
+    optsOut: probeOptsOut
+  }
+
+  assert.equal(windowBootEnsureProfile('aurora', false, facts), 'aurora')
+})
+
+test('the window boot marks the startup dial instead of sending the raw pin alone', () => {
+  const source = fs.readFileSync(new URL('../src/app/gateway/hooks/use-gateway-boot.ts', import.meta.url), 'utf8')
+  const at = source.indexOf('async function getWindowBackend')
+  const fn = source.slice(at, source.indexOf('function primaryProfileOverride', at))
+
+  assert.match(fn, /boot:\s*true/)
+  assert.match(fn, /startup && !profile && !peer/)
 })
 
 test('a saved pin that opts out is not passed to the backend connect', () => {

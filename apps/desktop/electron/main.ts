@@ -229,7 +229,7 @@ import { describeCrashReason, installCrashForensics } from './crash-forensics'
 import { adoptServedDashboardToken } from './dashboard-token'
 import { resolveDesktopUserData } from './data-paths'
 import { extractDeepLink, handleLaunchDeepLink, registerDeepLinkProtocol as registerDeepLinkProtocolWith } from './deep-link-protocol'
-import { desktopBootAction, desktopBootFactsFrom, runDesktopBootStartup } from './desktop-boot'
+import { desktopBootAction, desktopBootFactsFrom, isWindowBootDial, runDesktopBootStartup, windowBootEnsureProfile } from './desktop-boot'
 import { loadOrCreateInstallationId, sshOwnershipId } from './desktop-installation'
 import { formatDesktopLogLine, formatLogStamp } from './desktop-log-line'
 import {
@@ -13676,12 +13676,16 @@ function createWindow() {
   })
 }
 
-ipcMain.handle('hermes:connection', async (event, profile) => {
+ipcMain.handle('hermes:connection', async (event, profile, opts) => {
   const source = windowConnectionRoutes.get(event.sender.id) ?? null
-  const route = resolveDesktopConnectionRequest(profile, source, primaryProfileKey())
+  const requested = typeof profile === 'string' ? profile : null
+  // The window boot sends the raw saved pin. Apply the start decision before
+  // ensureBackend: an opted-out pin is refused, and a cold --profile wins.
+  const name = windowBootEnsureProfile(requested, isWindowBootDial(opts), currentDesktopBootFacts())
+  const route = resolveDesktopConnectionRequest(name, source, primaryProfileKey())
 
   // A profile-less request follows the primary even though the route carries its name.
-  return connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(profile, source))
+  return connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(name, source))
 })
 
 async function connectDesktopProfileRoute(route: DesktopProfileRoute, sender?: Electron.WebContents, inherits = false) {
