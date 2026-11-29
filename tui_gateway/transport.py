@@ -17,6 +17,7 @@ import errno
 import json
 import logging
 import os
+import queue
 import threading
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
@@ -138,13 +139,61 @@ class _FanoutPeer:
     writing: bool = False
     attached: bool = True
     generation: int = 0
+    wake: threading.Event = field(default_factory=threading.Event)
+    # True while this peer's one drain thread exists, including while it is parked.
+    drainer_live: bool = False
+
+
+# write() must not call Thread.start. That call blocked the gateway event loop
+# when Windows commit was tight, and the watchdog then exited 75.
+_fanout_starts: queue.SimpleQueue = queue.SimpleQueue()
+
+
+def _fanout_spawner() -> None:
+    """The only place a tui-fanout thread is started. Never runs on the event loop."""
+    while True:
+        fanout, peer = _fanout_starts.get()
+        try:
+            threading.Thread(
+                target=fanout._drain,
+                args=(peer,),
+                name="tui-fanout",
+                daemon=True,
+            ).start()
+        except Exception:
+            logger.warning("fanout drain thread failed to start", exc_info=True)
+            with fanout._lock:
+                peer.drainer_live = False
+                retry = bool(peer.pending)
+                if not retry:
+                    peer.writing = False
+            if not retry:
+                continue
+            # The OS refused a thread. Pause here, not on the event loop, then
+            # retry so the queued frames are not stuck with no drainer.
+            threading.Event().wait(0.05)
+            with fanout._lock:
+                if peer.drainer_live or not peer.pending:
+                    continue
+                peer.drainer_live = True
+                peer.writing = True
+            _fanout_starts.put((fanout, peer))
+
+
+threading.Thread(
+    target=_fanout_spawner,
+    name="tui-fanout-spawner",
+    daemon=True,
+).start()
 
 
 class FanoutTransport:
     """Ordered, bounded session-event mailboxes; RPC replies remain request-local.
 
     One slow socket must not stop the emitting turn or any healthy subscriber.
-    Each peer has at most one daemon writer and a bounded backlog. On overflow
+    Each peer has at most one daemon writer and a bounded backlog. ``write``
+    never calls ``Thread.start``; a process-wide spawner owns that, because
+    ``start`` on the event loop froze the gateway (watchdog exit 75). On overflow
     it loses its subscription; unless the writer supplies a resume notice for a
     still-healthy socket, that peer's transport is closed so the client
     notices, reconnects and replays history. Closing the socket also drops any
@@ -190,6 +239,9 @@ class FanoutTransport:
         peer.generation += 1
         peer.pending.clear()
         peer.pending_bytes = 0
+        # A parked drain is blocked on wake, not on the queue. Wake it so it
+        # exits instead of leaking a thread per detach.
+        peer.wake.set()
         if not peer.writing and peer in self._peers:
             self._peers.remove(peer)
 
@@ -218,6 +270,15 @@ class FanoutTransport:
         with self._lock:
             return peer.generation == generation
 
+    def _ensure_drainer(self, peer: _FanoutPeer) -> None:
+        """Wake this peer's one drain. Caller holds ``_lock``. Never starts a thread."""
+        peer.writing = True
+        peer.wake.set()
+        if peer.drainer_live:
+            return
+        peer.drainer_live = True
+        _fanout_starts.put((self, peer))
+
     def _drain(self, peer: _FanoutPeer) -> None:
         while True:
             with self._lock:
@@ -227,15 +288,31 @@ class FanoutTransport:
                     peer.writing = False
                     if not peer.attached:
                         self._remove(peer)
-                    return
-                generation = peer.generation
-                # Everything queued so far goes out as ONE batch: a producer with no per-frame I/O
-                # (an in-process turn streaming tokens) otherwise outruns one cross-thread round trip
-                # per frame and overflows a healthy socket's mailbox. In flight stays bounded: the
-                # next batch is taken only after this one is on the wire.
-                batch = list(peer.pending)
-                peer.pending.clear()
-                peer.pending_bytes = 0
+                        peer.drainer_live = False
+                        return
+                    # Park on this same thread. write() sets wake under this lock,
+                    # so a set after clear and before wait is not lost, and the
+                    # event loop never calls Thread.start to wake us.
+                    peer.wake.clear()
+                    if peer.pending:
+                        peer.writing = True
+                        continue
+                    waiting = True
+                    generation = peer.generation
+                    batch: list = []
+                else:
+                    waiting = False
+                    generation = peer.generation
+                    # Everything queued so far goes out as ONE batch: a producer with no per-frame I/O
+                    # (an in-process turn streaming tokens) otherwise outruns one cross-thread round trip
+                    # per frame and overflows a healthy socket's mailbox. In flight stays bounded: the
+                    # next batch is taken only after this one is on the wire.
+                    batch = list(peer.pending)
+                    peer.pending.clear()
+                    peer.pending_bytes = 0
+            if waiting:
+                peer.wake.wait()
+                continue
             try:
                 # Duck-typed on purpose: importing ``tui_gateway.ws`` here would pull
                 # ``tui_gateway.server`` in on this drain thread, racing any concurrent
@@ -269,6 +346,7 @@ class FanoutTransport:
                         continue
                     peer.writing = False
                     self._remove(peer)
+                    peer.drainer_live = False
                 return
 
     def _signal_overflow_detach(self, transport: Transport) -> None:
@@ -308,17 +386,11 @@ class FanoutTransport:
                         peer.pending.append((notice, 0))
                         if peer not in self._peers:
                             self._peers.append(peer)
-                        if not peer.writing:
-                            peer.writing = True
-                            threading.Thread(target=self._drain, args=(peer,),
-                                             name="tui-fanout", daemon=True).start()
+                        self._ensure_drainer(peer)
                     continue
                 peer.pending.append((frame, size))
                 peer.pending_bytes += size
-                if not peer.writing:
-                    peer.writing = True
-                    threading.Thread(target=self._drain, args=(peer,),
-                                     name="tui-fanout", daemon=True).start()
+                self._ensure_drainer(peer)
             remaining = any(peer.attached for peer in self._peers)
         for transport in overflowed:
             self._signal_overflow_detach(transport)
