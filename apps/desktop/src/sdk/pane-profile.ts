@@ -1,8 +1,10 @@
 /**
  * Which profile tab the call pane is sitting in.
  *
- * The desktop host arms this from the window's gateway profile. An unknown
- * tab is refused. Only the focused chat's own profile tab may drive that chat.
+ * The desktop host arms this from the chat the pane renders (its owner), not
+ * from the window's gateway profile. An unknown owner is refused. Only that
+ * chat's own profile may drive it. A pane bound to another profile's tab is
+ * refused.
  */
 
 type PaneTab = {

@@ -1579,8 +1579,12 @@ export const host = {
   voice: createVoiceHost(hostBase.request)
 }
 
-/** This window's profile tab is the call pane. A blank tab stays refused. */
-bindCallPaneTab($activeGatewayProfile)
+/** The call pane renders the focused chat. Arm from that chat's owner, not
+ *  this window's gateway profile. An unknown owner stays refused. */
+bindCallPaneTab({
+  get: () => $focusedSessionOwner.get()?.profile ?? '',
+  subscribe: listener => $focusedSessionOwner.subscribe(owner => listener(owner?.profile ?? ''))
+})
 
 // -- react bridge -------------------------------------------------------------
 
