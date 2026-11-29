@@ -219,8 +219,15 @@ class TestExtractCwdFromOutputWindowsMsys:
 
 @pytest.mark.platforms("windows")
 class TestWindowsMsysPathconvDefaults:
-    def test_make_run_env_sets_msys_no_pathconv_on_windows(self):
+    def test_make_run_env_does_not_disable_conversion_globally(self):
+        """A plain command must keep Git Bash's path conversion: the blanket
+        opt-out is what turned ``/s/...`` arguments into ``S:\\s\\...``."""
         run_env = _make_run_env({})
+        assert run_env.get("MSYS_NO_PATHCONV") is None
+        assert run_env.get("MSYS2_ARG_CONV_EXCL") is None
+
+    def test_make_run_env_respects_user_override(self):
+        run_env = _make_run_env({"MSYS_NO_PATHCONV": "1"})
         assert run_env.get("MSYS_NO_PATHCONV") == "1"
 
     def test_sanitize_subprocess_env_sets_msys_no_pathconv_on_windows(self):
@@ -355,3 +362,164 @@ def test_git_bash_dirs_stay_first_when_hermes_tools_move_behind_the_users(monkey
     monkeypatch.setattr(local_mod, "_git_bash_bin_dirs", lambda: [bash_dir])
     path = os.pathsep.join([bash_dir, node_dir, system32])
     assert local_mod._user_tools_first(path).split(os.pathsep) == [bash_dir, system32, node_dir]
+
+
+# ---------------------------------------------------------------------------
+# Path conversion ON for native programs, OFF only for slash-switch tools
+# ---------------------------------------------------------------------------
+
+def _native_program(tmp_path):
+    """A native program that writes its argv as JSON (no shell involved)."""
+    script = tmp_path / "argv_echo.py"
+    out = tmp_path / "argv.json"
+    script.write_text(
+        "import json, sys\n"
+        f"open(r'{out.as_posix()}', 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+@pytest.mark.platforms("windows")
+class TestNativeProgramGetsWindowsPaths:
+    def test_posix_drive_and_tmp_paths_reach_native_program_as_windows_paths(self, tmp_path):
+        """The literal bug: /s/..., /c/... and /tmp arguments must not reach a native
+        program unchanged. Windows reads them as folders on the current drive
+        (S:\\s, S:\\c, S:\\tmp), which is what created 3.3 GB of junk."""
+        import json
+        import sys
+
+        script = _native_program(tmp_path)
+        out = tmp_path / "argv.json"
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+
+        result = env.execute(
+            f'"{sys.executable}" "{script.as_posix()}" /s/ForceAgents/x /c/Users/judso/y /tmp/z',
+            allow_cwd_fallback=True,
+        )
+
+        assert result.get("returncode") == 0, result.get("output")
+        argv = json.loads(out.read_text(encoding="utf-8"))
+        assert len(argv) == 3, argv
+        assert not argv[0].startswith("/s/"), f"native program got a POSIX path: {argv[0]!r}"
+        assert not argv[1].startswith("/c/"), f"native program got a POSIX path: {argv[1]!r}"
+        assert not argv[2].startswith("/tmp"), f"native program got a POSIX path: {argv[2]!r}"
+        assert argv[0].startswith("S:") and "ForceAgents" in argv[0], argv[0]
+        assert argv[1].startswith("C:") and "Users" in argv[1], argv[1]
+        assert os.path.isabs(argv[2].replace("/", os.sep)), argv[2]
+
+    def test_guarded_command_does_not_disable_conversion_for_later_commands(self, tmp_path):
+        """One slash-switch command must not leave conversion off afterwards."""
+        import json
+        import sys
+
+        script = _native_program(tmp_path)
+        out = tmp_path / "argv.json"
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+
+        env.execute(f'"{sys.executable}" "{script.as_posix()}" /s/one', allow_cwd_fallback=True)
+        assert json.loads(out.read_text(encoding="utf-8"))[0].startswith("S:")
+        env.execute('cmd.exe /d /c "echo x"', allow_cwd_fallback=True)
+        env.execute(f'"{sys.executable}" "{script.as_posix()}" /s/two', allow_cwd_fallback=True)
+        assert json.loads(out.read_text(encoding="utf-8"))[0].startswith("S:"), (
+            "a guarded command left path conversion off for later commands"
+        )
+
+
+@pytest.mark.platforms("windows")
+class TestSlashSwitchToolsStillProtected:
+    """#56700 / #56147 must stay fixed: these tools take their own flags as paths."""
+
+    def test_tasklist_fo_is_not_mangled_by_conversion(self, tmp_path):
+        import shutil
+
+        if shutil.which("tasklist") is None:
+            pytest.skip("tasklist is not on PATH")
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute("tasklist /FO CSV /NH", allow_cwd_fallback=True)
+        output = result.get("output") or ""
+        assert "Invalid argument/option" not in output, output[:400]
+        assert '"' in output, output[:400]
+
+    def test_cmd_c_still_runs_its_command_line(self, tmp_path):
+        import shutil
+
+        if shutil.which("cmd") is None:
+            pytest.skip("cmd.exe is not on PATH")
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        result = env.execute('cmd.exe /d /c "echo hermes-cmd-ok"', allow_cwd_fallback=True)
+        assert result.get("returncode") == 0, result.get("output")
+        assert "hermes-cmd-ok" in (result.get("output") or "")
+
+
+class TestMangledFolderDetection:
+    def test_suspicious_names(self):
+        from tools.environments.mangled_paths import is_suspicious_root_name
+
+        for name in ("c", "s", "d", "tmp", "dev", "srv", "usr", "nope", "fake", "TMP"):
+            assert is_suspicious_root_name(name), name
+        for name in ("Windows", "Users", "ForceAgents", "Program Files", "tempfiles", "tmpl"):
+            assert not is_suspicious_root_name(name), name
+
+    @pytest.mark.platforms("windows")
+    def test_scan_reports_only_new_mangled_folders(self, tmp_path):
+        from pathlib import Path
+
+        from tools.environments.mangled_paths import find_new_mangled_roots
+
+        (tmp_path / "s").mkdir()
+        (tmp_path / "tmp").mkdir()
+        (tmp_path / "Windows").mkdir()
+        found = find_new_mangled_roots([str(tmp_path)], set())
+        assert sorted(Path(p).name for p in found) == ["s", "tmp"], found
+
+        baseline = set(found)
+        (tmp_path / "c").mkdir()
+        found = find_new_mangled_roots([str(tmp_path)], baseline)
+        assert [Path(p).name for p in found] == ["c"], found
+
+    def test_command_guard_is_a_noop_for_plain_commands(self):
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        assert guard_slash_switch_commands("git status --short") == "git status --short"
+        assert guard_slash_switch_commands("python tool.py /s/ForceAgents/x") == (
+            "python tool.py /s/ForceAgents/x"
+        )
+
+    def test_command_guard_prefixes_only_the_tool_segment(self):
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        guarded = guard_slash_switch_commands("cd /s/ForceAgents && tasklist /FO CSV")
+        assert guarded.startswith("cd /s/ForceAgents && MSYS_NO_PATHCONV=1"), guarded
+        assert guarded.count("MSYS_NO_PATHCONV=1") == 1
+        assert "MSYS2_ARG_CONV_EXCL=*" in guarded
+
+    def test_command_guard_leaves_quoted_tool_names_alone(self):
+        from tools.environments.msys_paths import guard_slash_switch_commands
+
+        cmd = "grep -rn 'cmd /c' docs/"
+        assert guard_slash_switch_commands(cmd) == cmd
+
+    @pytest.mark.platforms("windows")
+    def test_a_command_that_leaves_a_mangled_folder_is_flagged(self, tmp_path, monkeypatch):
+        """The detection the card asks for: a terminal call that leaves a drive-root
+        folder like ``S:\\s`` names the folder and the command in the result/log."""
+        import tools.environments.mangled_paths as mp
+
+        root = tmp_path / "drive"
+        root.mkdir()
+        monkeypatch.setattr(mp, "fixed_drive_roots", lambda: [str(root)])
+        monkeypatch.setattr(mp, "_SCAN_INTERVAL_S", 0.0)
+
+        env = LocalEnvironment(cwd=str(tmp_path), timeout=60)
+        mp.reset_for_tests()
+        first = env.execute("echo baseline", allow_cwd_fallback=True)
+        assert not first.get("mangled_paths"), first
+
+        (root / "s").mkdir()
+        second = env.execute("echo after", allow_cwd_fallback=True)
+        assert second.get("mangled_paths") == [str(root / "s")], second
+
+        third = env.execute("echo again", allow_cwd_fallback=True)
+        assert not third.get("mangled_paths"), "the same folder must not be reported twice"
+

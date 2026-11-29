@@ -1134,6 +1134,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         from agent.session_client_env import toolchain_environ
         env = _terminal_env(_sanitize_subprocess_env(toolchain_environ(routed_terminal_base()), env_vars))
         env["PYTHONUNBUFFERED"] = "1"
+        # Same rule as foreground terminal commands (_make_run_env): Git Bash keeps converting
+        # the agent's POSIX spellings, and the command line carries its own opt-out when it
+        # invokes a slash-switch Windows tool (msys_paths.guard_slash_switch_commands).
+        for key in ("MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL"):
+            if key not in (env_vars or {}):
+                env.pop(key, None)
         return env
 
     def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
@@ -1188,6 +1194,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         from tools.terminal_tool_sudo import _rewrite_compound_background as _rewrite_bg
 
         safe_command = _append_dropped_path_entries(_rewrite_bg(command), self._spawn_env(env_vars).get("PATH", "") if restore_login_path else "")
+        # A background line that invokes a slash-switch Windows tool needs the same per-command
+        # conversion opt-out as a foreground one (see tools/environments/msys_paths.py).
+        from tools.environments.msys_paths import guard_slash_switch_commands
+        safe_command = guard_slash_switch_commands(safe_command)
         session = self._new_session(command, task_id, owner_task_id, session_key, _resolve_safe_cwd(cwd or os.getcwd()),
                                     persist_on_release=persist_on_release)
         pty_scope_attempted = False

@@ -36,6 +36,8 @@ from tools.environments.local_pythonpath import (
 from tools.environments.base_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
 from tools.environments.local_secret_handoff import SecretHandoff, profile_secret_names
+from tools.environments.msys_paths import guard_slash_switch_commands
+from tools.environments.mangled_paths import note_terminal_command
 from hermes_cli._startup_fast import project_root_str
 
 
@@ -829,17 +831,22 @@ def _append_missing_sane_path_entries(existing_path: str) -> str:
 
 
 def _apply_windows_msys_bash_env_defaults(env: dict) -> None:
-    """Disable MSYS argument path conversion (``/FO`` -> ``C:/.../git/FO`` breaks
-    tasklist/schtasks/wmic/``cmd /c``). Git for Windows honors ``MSYS_NO_PATHCONV``;
+    """Disable MSYS argument path conversion for direct spawn surfaces (``/FO`` -> ``C:/.../git/FO``
+    breaks tasklist/schtasks/wmic/``cmd /c``). Git for Windows honors ``MSYS_NO_PATHCONV``;
     MSYS2/Cygwin bash honor ``MSYS2_ARG_CONV_EXCL`` — set both; users can override.
 
     Git Bash rewrites arguments that look like Unix paths (``/FO``, ``/TN``, ``/Create``) into
     ``C:/.../git/FO``-style paths, which breaks native Windows commands such as ``tasklist``, ``schtasks``,
-    and ``wmic``. Hermes runs terminal commands through bash on Windows, so set the standard MSYS opt-out by
-    default. Refs #56700.
+    and ``wmic``. Refs #56700.
     MSYS2-proper and Cygwin bash (which ``_find_bash`` can still return via the final ``shutil.which``
     fallback) ignore it and honor ``MSYS2_ARG_CONV_EXCL`` instead, so set both. ``*`` disables all argv
     conversion — the semantic equivalent of ``MSYS_NO_PATHCONV=1``. Also fixes ``cmd /c`` mangling (#56147).
+
+    Terminal commands take the opposite default: ``_make_run_env`` drops both so the POSIX
+    paths the agent is handed still convert, and ``msys_paths.guard_slash_switch_commands``
+    re-applies the opt-out on the one command line that invokes a slash-switch tool. Direct
+    spawns (a native CLI with no shell in between) keep the blanket value here so nothing
+    that relied on it changes.
     """
     if _IS_WINDOWS:
         env.setdefault("MSYS_NO_PATHCONV", "1")
@@ -900,6 +907,17 @@ def _make_run_env(env: dict) -> dict:
     if published:
         run_env.update(published)
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
+    # Keep Git Bash's argument path conversion ON. The agent is handed POSIX spellings of
+    # real folders (/s/..., /c/..., /tmp); with conversion off, a native program receives
+    # them verbatim and Windows resolves them against the current drive (S:\s, C:\c, \tmp).
+    # The command line that invokes a slash-switch Windows tool carries its own per-command
+    # opt-out instead (``msys_paths.guard_slash_switch_commands``), which is what keeps
+    # #56700 / #56147 fixed. A user who sets either variable still wins.
+    for _msys_key in ("MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL"):
+        if _msys_key in env:
+            run_env[_msys_key] = env[_msys_key]
+        else:
+            run_env.pop(_msys_key, None)
     return run_env
 
 
@@ -1228,6 +1246,33 @@ class LocalEnvironment(BaseEnvironment):
     def _quote_shell_path(self, path: str) -> str:
         """Rewrite native/mixed Windows paths before quoting for Git Bash."""
         return _quote_bash_path(path)
+
+    def _wrap_command(self, command: str, cwd: str, *, cwd_fallback: bool = False) -> str:
+        """Git Bash script for *command*.
+
+        On Windows, a command line that invokes a slash-switch Windows tool
+        (``tasklist /FO``, ``schtasks /Query``, ``cmd /c``) carries its own
+        conversion opt-out on that segment, so Git Bash leaves the switch alone
+        (#56700 / #56147). Every other command keeps conversion on, so the POSIX
+        paths the agent is handed reach native programs as Windows paths instead
+        of becoming ``S:\\s`` / ``C:\\c`` folders.
+        """
+        if _IS_WINDOWS:
+            command = guard_slash_switch_commands(command)
+        return super()._wrap_command(command, cwd, cwd_fallback=cwd_fallback)
+
+    def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
+        """Run *command*; on Windows, flag any drive-root folder a POSIX path just
+        created (``S:\\s``, ``C:\\c``, ``\\tmp``) so it can never be silent again."""
+        result = super().execute(command, cwd, **kwargs)
+        if _IS_WINDOWS:
+            try:
+                new = note_terminal_command(command)
+            except Exception:  # detection must never break a terminal call
+                new = []
+            if new:
+                result["mangled_paths"] = new
+        return result
 
     def _usable_cwd(self, cwd: str) -> tuple[str, dict | None]:
         """The directory ``execute`` embeds in the wrapper's ``cd``: ``cwd`` if enterable, else
