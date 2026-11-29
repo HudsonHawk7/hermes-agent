@@ -233,7 +233,7 @@ def durable_write_bytes(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_when_free(temporary, path)
         if os.name != "nt":
             directory = os.open(path.parent, os.O_RDONLY)
             try:
@@ -293,6 +293,29 @@ def retry_held(operation):
             if delay is None or error.errno not in _HELD_ERRNOS:
                 raise
             time.sleep(delay)
+
+
+def replace_when_free(temporary, path) -> None:
+    """``os.replace`` that rides out a Windows process holding *path* open.
+
+    CPython opens a file for reading without ``FILE_SHARE_DELETE``, so while anything holds *path*
+    -- the gateway's change watcher re-reading ``config.yaml``, an antivirus scan, an indexer --
+    Windows refuses the rename with WinError 5 or 32 (both surface as EACCES). Measured here: the
+    root ``config.yaml`` is held about 30% of the time in windows of 10-100 ms, so retrying keeps
+    the replacement atomic instead of failing a publish that would have worked a moment later.
+    Past the ~3s budget the refusal names the file that was held, not a bare "Access is denied".
+    """
+    try:
+        retry_held(lambda: os.replace(temporary, path))
+    except OSError as error:
+        if error.errno not in _HELD_ERRNOS:
+            raise
+        raise PermissionError(
+            error.errno,
+            f"cannot replace {os.fspath(path)}: another process holds it open without "
+            f"FILE_SHARE_DELETE; retried for {sum(_HELD_RETRY_DELAYS):.1f}s",
+            os.fspath(path),
+        ) from error
 
 
 def remove_tree(path: Path) -> None:

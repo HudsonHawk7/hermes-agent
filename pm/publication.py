@@ -13,7 +13,9 @@ import threading
 from pathlib import Path
 
 from pm.environments import dependency_home_root, install_state_dir, runtime_facts_path
-from pm.filesystem import durable_write_bytes, file_digest, inherit_parent_acl, read_bytes_or_none
+from pm.filesystem import (
+    durable_write_bytes, file_digest, inherit_parent_acl, read_bytes_or_none, retry_held,
+)
 from pm.workspace import enabled_plugin_dirs, _is_member_candidate
 
 
@@ -205,8 +207,8 @@ class StagedPlugin:
             }
             durable_write_bytes(install_state_dir(project) / "publication.json", json.dumps(row).encode())
             if self.target.exists():
-                os.replace(self.target, backup)
-            os.replace(self.staged, self.target)
+                retry_held(lambda: os.replace(self.target, backup))
+            retry_held(lambda: os.replace(self.staged, self.target))
             # The staging folder's private Windows DACL must not travel with the plugin (#111804 is the
             # unreadable-at-install sibling); the plugin takes plugins/'s entries like any new file.
             if not inherit_parent_acl(self.target) and os.name == "nt":

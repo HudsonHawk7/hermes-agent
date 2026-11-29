@@ -21,8 +21,8 @@ import { resolveElectronBinary } from '../electron-binary'
 
 import { isSandboxProcess, procfsCensus, type ProcInfo, readProc, reapOrphanSandboxProcesses, sandboxProcessesOf, treeKill } from './process-census'
 import { pathUnder, windowsProcessHomes } from './process-environment'
-import { bindSandboxLifetime } from './sandbox-lifetime'
 import { type ScriptedProvider, startScriptedProvider } from './provider'
+import { bindSandboxLifetime } from './sandbox-lifetime'
 
 export type { ProcInfo } from './process-census'
 
@@ -38,7 +38,7 @@ export interface CoreSandbox {
   home: string
   hermesHome: string
   userDataDir: string
-  cleanup: () => void
+  cleanup: (options?: { keep?: boolean }) => void
 }
 
 /**
@@ -85,16 +85,131 @@ export function createCoreSandbox(label: string): CoreSandbox {
     home,
     hermesHome,
     userDataDir,
-    cleanup: () => {
+    cleanup: (options?: { keep?: boolean }) => {
+      // Read the boot verdict and copy the gateway's OWN logs before anything signals the daemon,
+      // so a failed boot keeps the story (still importing, blocked on a lock/port, crashed) even
+      // though the sandbox is disposable. A kept sandbox is the failure's evidence, not a leak:
+      // its gateway is still stopped and its path is printed below.
+      const boot = sandboxBootReady(hermesHome)
+      // Auto-keep only when Desktop was actually attempted and never reached ready (desktop.log
+      // exists without the ready line). No desktop.log means this spec never booted Desktop —
+      // delete the home, same as before the keep-on-failed-boot path. Caller keep:true and
+      // HERMES_E2E_CORE_KEEP still force a keep. keep:false cannot override a failed boot.
+      const keep = shouldKeepCoreSandbox(boot, options)
+      const keptLogs = keep ? keepGatewayLogs(root, hermesHome) : null
+
       // Attach-mode Desktop never stops the gateway it dialled, so without this
       // every spec left its sandbox `gateway run` behind (~20 per suite run).
       stopSandboxGatewayDaemons(root, hermesHome)
 
-      if (!process.env.HERMES_E2E_CORE_KEEP) {
-        fs.rmSync(root, { recursive: true, force: true })
+      if (keep) {
+        const why = boot.detail
+          ?? (boot.ready ? 'caller asked to keep this sandbox' : 'boot never reached a ready gateway')
+
+        const note = `${why}\n\ngateway logs: ${keptLogs ?? '(none written)'}\n`
+
+        fs.writeFileSync(path.join(root, 'BOOT-FAILED.txt'), note)
+         
+        console.error(`[e2e] sandbox kept at ${root}\n${note}`)
+
+        return
       }
+
+      fs.rmSync(root, { recursive: true, force: true })
     }
   }
+}
+
+/**
+ * This sandbox's own boot verdict, read from its `desktop.log`.
+ *
+ * Desktop writes "Resolving Hermes runtime" before it resolves a backend and "Hermes gateway is
+ * ready" once its gateway answers, so the file carries both the outcome and how long the boot
+ * took. A boot that dies before ready writes "Desktop boot failed: ..." instead; that line is what
+ * makes a kept sandbox worth reading.
+ */
+export function sandboxBootReady(hermesHome: string): {
+  ready: boolean
+  elapsedMs: number | null
+  detail: string | null
+  /** True when Desktop wrote logs/desktop.log — a missing file means this sandbox never booted Desktop. */
+  logPresent: boolean
+} {
+  let text: string
+
+  try {
+    text = fs.readFileSync(path.join(hermesHome, 'logs', 'desktop.log'), 'utf8')
+  } catch {
+    return { ready: false, elapsedMs: null, detail: 'no desktop.log written', logPresent: false }
+  }
+
+  const stamp = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}),(\d{3})/
+
+  const at = (line: string): number | null => {
+    const match = stamp.exec(line)
+
+    return match ? Date.parse(`${match[1]}T${match[2]}.${match[3]}`) : null
+  }
+
+  const lines = text.split('\n').filter(Boolean)
+  const readyLine = lines.find(entry => entry.includes('Hermes gateway is ready'))
+  const failureLine = lines.find(entry => entry.includes('Desktop boot failed'))
+  const started = lines.find(entry => entry.includes('Resolving Hermes runtime'))
+  const startAt = started ? at(started) : null
+  const readyAt = readyLine ? at(readyLine) : null
+
+  return {
+    ready: Boolean(readyLine),
+    elapsedMs: startAt !== null && readyAt !== null ? readyAt - startAt : null,
+    detail: failureLine ?? null,
+    logPresent: true
+  }
+}
+
+/**
+ * Whether cleanup should keep the sandbox home.
+ *
+ * Auto-keep only when Desktop was attempted and did not reach ready (desktop.log
+ * exists without the ready line). No desktop.log means this spec never booted
+ * Desktop — delete it. Caller keep:true and HERMES_E2E_CORE_KEEP still force keep;
+ * keep:false cannot override a failed boot.
+ */
+export function shouldKeepCoreSandbox(
+  boot: { ready: boolean; logPresent: boolean },
+  options?: { keep?: boolean },
+  envKeep: string | undefined = process.env.HERMES_E2E_CORE_KEEP
+): boolean {
+  return options?.keep === true
+    || Boolean(envKeep)
+    || (boot.logPresent && !boot.ready)
+}
+
+/**
+ * Copy a sandbox home's `logs/` (the gateway's own `gateway.log` and `gateway-stdio.log`, the
+ * Desktop's `desktop.log`) and its `gateway.lock` into `root/kept-logs`, and return that path.
+ * Called before the daemon is signalled so a boot still writing its log is captured, not truncated.
+ */
+export function keepGatewayLogs(root: string, hermesHome: string): string | null {
+  const destination = path.join(root, 'kept-logs')
+  const logs = path.join(hermesHome, 'logs')
+
+  try {
+    fs.mkdirSync(destination, { recursive: true })
+
+    if (fs.existsSync(logs)) {
+      fs.cpSync(logs, destination, { recursive: true, force: true })
+    }
+
+    const lock = path.join(hermesHome, 'gateway.lock')
+
+    if (fs.existsSync(lock)) {
+      fs.copyFileSync(lock, path.join(destination, 'gateway.lock'))
+    }
+  } catch (error) {
+    return `copy failed: ${String(error)}`
+  }
+
+  return destination
 }
 
 const exitRoots: Array<{ root: string; hermesHome: string }> = []
@@ -289,6 +404,10 @@ export function coreAppEnv(sandbox: CoreSandbox, extra: Record<string, string> =
     // setup-pm exports an install-scoped interpreter, not a checkout .venv.
     // The Desktop override must be explicit because the sandbox strips HERMES_*.
     ...(process.env.HERMES_E2E_PYTHON ? { HERMES_DESKTOP_PYTHON: process.env.HERMES_E2E_PYTHON } : {}),
+    // A core sandbox always boots its own cold gateway next to whatever else this box is running
+    // (usually the GM's live one), which measured past the 60 s product default. The harness owns
+    // that sandbox, so it names its own deadline here; the product default stays a minute.
+    HERMES_GATEWAY_ENSURE_TIMEOUT: process.env.HERMES_GATEWAY_ENSURE_TIMEOUT || '180',
     HERMES_DESKTOP_APP_NAME: `HermesCoreE2E-${path.basename(sandbox.root)}`,
     HERMES_DESKTOP_SKIP_QUIT_CONFIRM: '1',
     // Never repoint the user's OS hermes:// handler (HKCU on Windows) at a test checkout.
