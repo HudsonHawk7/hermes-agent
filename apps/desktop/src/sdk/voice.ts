@@ -34,14 +34,15 @@ import {
   type ComposerTarget,
   requestComposerVoiceMute,
   requestComposerVoiceStart,
-  requestComposerVoiceStop
+  requestComposerVoiceStop,
+  requestComposerVoiceSubmitLine
 } from '@/app/chat/composer/focus'
 import {
   armSpokenRepliesForCall,
+  requireVoiceSubmitLineText,
   restoreSpokenRepliesAfterCall
 } from '@/app/chat/composer/hooks/voice-call-door'
 import { $sessionTiles, requestForOwnedSession } from '@/store/session-states'
-import { $autoSpeakReplies, setAutoSpeakReplies } from '@/store/voice-prefs'
 import {
   subscribeVoiceConversation,
   type VoiceConversationChange,
@@ -54,6 +55,7 @@ import {
   type VoicePlaybackEnvelope,
   voicePlaybackEnvelope
 } from '@/store/voice-playback'
+import { $autoSpeakReplies, setAutoSpeakReplies } from '@/store/voice-prefs'
 
 import { resolveComposerAddress } from './composer'
 import { assertPaneMayDrive, paneMayDrive } from './pane-profile'
@@ -185,7 +187,7 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
    *  Also arms Read-replies-aloud (`$autoSpeakReplies`) for this call so a
    *  voice-submitted reply can be spoken. Does not write a TTS provider or
    *  voice name. `host.prompt.submit` is not spoken through this door — only
-   *  voice-submitted turns (see voice-call-door contract). */
+   *  voice-submitted turns (mic STT or `submitLine`; see voice-call-door). */
   start: async () => {
     const owner = getPluginRestOwner()
 
@@ -207,6 +209,38 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
       () => $autoSpeakReplies.get(),
       enabled => setAutoSpeakReplies(enabled)
     )
+
+    return reply
+  },
+
+  /**
+   * Scripted call line as a spoken turn. Same path as the composer mic: arms
+   * the speak-loop flag and submits with `voiceTurn: true`. Empty text fails
+   * loud and does not mark a turn. Does not set a TTS provider or voice name —
+   * `voice.start`'s arm + the existing speak loop are the only speech path.
+   *
+   * Only the chained (classic) engine can speak a scripted line: the GPT-Live
+   * engine speaks what its own voice model delegates back to Hermes, so a line
+   * pushed in behind it would be a silent turn. That mode rejects loudly rather
+   * than reporting a spoken turn.
+   */
+  submitLine: async (text: string) => {
+    const line = requireVoiceSubmitLineText(text)
+    const owner = getPluginRestOwner()
+
+    assertPaneMayDrive(owner?.profile ?? null, 'voice.submitLine')
+
+    const { target } = resolveComposerAddress(null)
+
+    if (target === null) {
+      throw new Error('voice.submitLine needs a focused chat')
+    }
+
+    const reply = await requestComposerVoiceSubmitLine(target as ComposerTarget | 'active', line)
+
+    if (!reply) {
+      throw new Error('voice.submitLine: no composer answered')
+    }
 
     return reply
   },
