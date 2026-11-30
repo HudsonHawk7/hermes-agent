@@ -162,3 +162,78 @@ def test_route_refuses_before_spawn(monkeypatch):
 
         asyncio.run(ops.run_carry_merge())
     assert spawned == []
+
+
+def test_profiles_skills_are_synced_after_the_rebuild(tmp_path, monkeypatch):
+    """A merge only updates the checkout; each profile keeps its own skill copy."""
+    repo = _init(tmp_path / "live", FORK_REF)
+    _remote(repo, "fork", f"https://github.com/{FORK_OWNER}/hermes-agent.git")
+
+    order: list[str] = []
+    monkeypatch.setattr("hermes_cli.carry_merge._run_step", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "hermes_cli.carry_merge._rebuild", lambda _repo: order.append("rebuild")
+    )
+    monkeypatch.setattr(
+        "hermes_cli.carry_merge._sync_profile_skills", lambda: order.append("skills")
+    )
+    monkeypatch.setattr("hermes_cli.carry_merge.enabled_plugin_names", list)
+
+    assert run_carry_merge(type("Args", (), {"repo": str(repo)})()) == 0
+    assert order == ["rebuild", "skills"]
+
+
+def test_skill_sync_failure_does_not_fail_a_landed_merge(tmp_path, monkeypatch, capsys):
+    repo = _init(tmp_path / "live", FORK_REF)
+    _remote(repo, "fork", f"https://github.com/{FORK_OWNER}/hermes-agent.git")
+
+    def boom() -> None:
+        raise OSError("skills tree locked")
+
+    monkeypatch.setattr("hermes_cli.carry_merge._run_step", lambda *_a, **_k: None)
+    monkeypatch.setattr("hermes_cli.carry_merge._rebuild", lambda _repo: None)
+    monkeypatch.setattr("hermes_cli.carry_merge._sync_profile_skills", boom)
+    monkeypatch.setattr("hermes_cli.carry_merge.enabled_plugin_names", list)
+
+    assert run_carry_merge(type("Args", (), {"repo": str(repo)})()) == 0
+    assert "profile skill sync failed" in capsys.readouterr().err.lower()
+
+
+def test_skill_sync_skips_profiles_that_opted_out_of_bundled_skills(
+    tmp_path, monkeypatch, capsys
+):
+    from types import SimpleNamespace
+
+    from hermes_cli import profiles as profiles_mod
+    from hermes_cli.carry_merge import _sync_profile_skills
+
+    default_home = tmp_path / "default-home"
+    default_home.mkdir()
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    opted_out = tmp_path / "opted-out"
+    opted_out.mkdir()
+    (opted_out / profiles_mod.NO_BUNDLED_SKILLS_MARKER).write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(
+        profiles_mod,
+        "list_profiles",
+        lambda: [
+            SimpleNamespace(name="default", path=default_home),
+            SimpleNamespace(name="plain", path=plain),
+            SimpleNamespace(name="opted-out", path=opted_out),
+        ],
+    )
+    seeded: list[Path] = []
+
+    def seed(path, quiet=False):
+        seeded.append(Path(path))
+        return {"copied": [], "updated": ["sdlc-review"], "user_modified": []}
+
+    monkeypatch.setattr(profiles_mod, "seed_profile_skills", seed)
+    _sync_profile_skills()
+
+    assert seeded == [default_home, plain]
+    out = capsys.readouterr().out
+    assert "default" in out and "sdlc-review" in out
+    assert "opted-out" not in out

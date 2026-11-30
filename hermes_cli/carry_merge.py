@@ -1,4 +1,4 @@
-"""Merge the fork's force/carry into this install and rebuild.
+"""Merge the fork's force/carry into this install, rebuild, refresh profile skills.
 
 The live install is the directory that contains this module, or an absolute
 ``--repo`` path. The process cwd is never the target. origin is NousResearch
@@ -184,6 +184,37 @@ def _rebuild(repo: Path) -> None:
     _emit(output, failed=False)
 
 
+def _sync_profile_skills() -> None:
+    """Refresh each profile's copy of the bundled skills this merge changed.
+
+    ``hermes update`` is the only other place that runs this. Without it a landed
+    skill (a lesson, a new pitfall bullet) sits in the checkout while every profile
+    keeps serving the text from before the merge until the next update. Profiles
+    that opted out of bundled skills hold no managed copy to refresh, so they are
+    skipped rather than paying a subprocess each.
+    """
+    from hermes_cli.profiles import (
+        NO_BUNDLED_SKILLS_MARKER,
+        list_profiles,
+        seed_profile_skills,
+    )
+
+    profiles = list_profiles()
+    if not profiles:
+        return
+    print("→ Syncing bundled skills to profiles...")
+    for profile in profiles:
+        if (Path(profile.path) / NO_BUNDLED_SKILLS_MARKER).exists():
+            continue
+        result = seed_profile_skills(profile.path, quiet=True) or {}
+        parts = []
+        for key in ("copied", "updated"):
+            names = result.get(key) or []
+            if names:
+                parts.append(f"{key} {', '.join(names)}")
+        print(f"  {profile.name}: {'; '.join(parts) if parts else 'up to date'}")
+
+
 def run_carry_merge(args: object | None = None) -> int:
     raw = getattr(args, "repo", None) if args is not None else None
     explicit = raw if isinstance(raw, str) or raw is None else str(raw)
@@ -197,6 +228,11 @@ def run_carry_merge(args: object | None = None) -> int:
         _run_step(repo, "fetch", remote, FORK_REF)
         _run_step(repo, "merge", "--no-edit", f"{remote}/{FORK_REF}")
         _rebuild(repo)
+        try:
+            _sync_profile_skills()
+        except (Exception, SystemExit) as exc:
+            # health: allow BLE001 -- the merge landed; housekeeping must not fail it
+            print(f"⚠ Profile skill sync failed: {exc}", file=sys.stderr)
         print(f"Merged {remote}/{FORK_REF} into {repo}. Every step exited 0.")
         _log.info("Force carry merge finished for %s", repo)
         return 0
