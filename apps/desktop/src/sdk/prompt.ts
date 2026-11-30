@@ -33,8 +33,12 @@ export function resetPrivacyFrames(): void {
   held.clear()
 }
 
-/** Send held frames for one session. Called from the submit path, not the pane. */
-export async function flushPrivacyFrames(sessionId: string, request: GatewayRequest): Promise<void> {
+/** Send held frames for one session and name where each one staged.
+ *
+ * Called from the submit path, not the pane: the staged path has to ride the
+ * same submit as an image attachment, or the turn carries no frame at all. The
+ * gateway keeps no copy past the turn, so the path is the only hand-off. */
+export async function flushPrivacyFrames(sessionId: string, request: GatewayRequest): Promise<string[]> {
   const key = sessionId.trim()
   const frames = key ? held.get(key) : undefined
 
@@ -43,17 +47,31 @@ export async function flushPrivacyFrames(sessionId: string, request: GatewayRequ
   }
 
   if (!frames?.length) {
-    return
+    return []
   }
 
+  const staged: string[] = []
+
   for (const bytes of frames) {
-    await request('image.attach_bytes', {
+    const reply = (await request('image.attach_bytes', {
       content_base64: toBase64(bytes),
       filename: 'camera.jpg',
       privacy: true,
       session_id: key
-    })
+    })) as { path?: unknown } | null | undefined
+
+    const path = typeof reply?.path === 'string' ? reply.path.trim() : ''
+
+    if (!path) {
+      // No path means the frame staged nowhere and cannot ride this turn. Say so
+      // instead of letting the turn go out looking like it carried a frame.
+      throw new Error('image.attach_bytes staged no path for a held camera frame')
+    }
+
+    staged.push(path)
   }
+
+  return staged
 }
 
 export function createPromptHost() {

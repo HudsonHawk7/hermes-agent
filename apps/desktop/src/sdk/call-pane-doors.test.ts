@@ -428,15 +428,24 @@ describe('voice.state', () => {
 })
 
 describe('prompt.attachImage — memory only, privacy path', () => {
+  it('a frame that staged nowhere is reported, never flushed as if it rode', async () => {
+    setCallPaneProfile('solara')
+
+    await prompt.attachImage(new Blob([Uint8Array.from([1, 2, 3, 4])], { type: 'image/jpeg' }))
+    request.mockResolvedValue({ attached: true, path: '', privacy: true })
+
+    await expect(flushPrivacyFrames('stored-solara', request)).rejects.toThrow(/staged no path/)
+  })
+
   it('holds the blob and flushes it on the next turn as a privacy image', async () => {
     setCallPaneProfile('solara')
 
     const blob = new Blob([Uint8Array.from([1, 2, 3, 4])], { type: 'image/jpeg' })
 
     await expect(prompt.attachImage(blob)).resolves.toEqual({ held: true, bytes: 4 })
-    request.mockResolvedValue({ attached: true, path: '', privacy: true })
+    request.mockResolvedValue({ attached: true, path: '/cache/images/privacy_abc.jpg', privacy: true })
 
-    await flushPrivacyFrames('stored-solara', request)
+    await expect(flushPrivacyFrames('stored-solara', request)).resolves.toEqual(['/cache/images/privacy_abc.jpg'])
 
     expect(request).toHaveBeenCalledWith(
       'image.attach_bytes',
