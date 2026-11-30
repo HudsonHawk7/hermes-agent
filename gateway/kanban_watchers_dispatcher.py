@@ -350,3 +350,12 @@ def _log_spawn_results(results: Optional[list]) -> bool:
                 len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
             )
     return any_spawned
+
+
+def _memory_hold_active(results: Optional[list]) -> bool:
+    """True when any board's tick was held back by free-commit admission."""
+    return any(
+        getattr(res, "memory_hold", None) is not None
+        for _slug, res in (results or [])
+    )
+

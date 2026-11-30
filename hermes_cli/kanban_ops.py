@@ -113,6 +113,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "memory_hold": (
+                {"free_gb": res.memory_hold.free_gb, "need_gb": res.memory_hold.need_gb,
+                 "reason": res.memory_hold.reason}
+                if res.memory_hold is not None else None
+            ),
+            "memory_held": res.memory_held,
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")
@@ -141,6 +147,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         print(f"Skipped (unassigned): {', '.join(res.skipped_unassigned)}")
     for tid, who, current in res.skipped_per_profile_capped:
         print(f"Deferred ({who} at per-profile cap, {current} running): {tid}")
+    if res.memory_hold is not None:
+        print(
+            f"Held (memory): {res.memory_hold.reason}"
+            f" — {len(res.memory_held)} card(s) wait for the next tick"
+        )
     if res.skipped_nonspawnable:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
@@ -217,6 +228,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         if kbd.tick_is_stuck(
             spawned=len(res.spawned),
             spawnable_uncapped=_ready_queue_nonempty(),
+            memory_hold=res.memory_hold is not None,
         ):
             health_state["bad_ticks"] += 1
         else:

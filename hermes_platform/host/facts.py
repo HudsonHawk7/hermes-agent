@@ -215,15 +215,22 @@ def cpu_vendor() -> str:
 
 def parse_meminfo_total(text: str) -> int | None:
     """Return ``MemTotal`` from ``/proc/meminfo`` text, in bytes."""
-    for line in text.splitlines():
-        if line.startswith("MemTotal:"):
+    kib = _meminfo_kib(text, "MemTotal")
+    return kib * 1024 if kib is not None else None
+
+
+def _meminfo_kib(text: str | None, key: str) -> int | None:
+    """Return *key* from ``/proc/meminfo`` text, in KiB (``None`` when absent)."""
+    for line in (text or "").splitlines():
+        if line.startswith(f"{key}:"):
             fields = line.split()
             if len(fields) >= 2 and fields[1].isdigit():
-                return int(fields[1]) * 1024
+                return int(fields[1])
     return None
 
 
-def _windows_ram_total() -> int | None:
+def _windows_memory_status():
+    """The ``GlobalMemoryStatusEx`` result, or ``None`` off Windows / on failure."""
     import ctypes
     from ctypes import wintypes
 
@@ -236,11 +243,45 @@ def _windows_ram_total() -> int | None:
             ("ullAvailExtendedVirtual", ctypes.c_uint64),
         ]
 
-    status = MEMORYSTATUSEX()
-    status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+    try:
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return status
+    except (AttributeError, OSError):
         return None
-    return int(status.ullTotalPhys) or None
+
+
+def _windows_ram_total() -> int | None:
+    status = _windows_memory_status()
+    return (int(status.ullTotalPhys) or None) if status is not None else None
+
+
+def free_commit_bytes() -> int | None:
+    """Free pagefile-backed commit in bytes, or ``None`` where the host cannot say.
+
+    Windows: ``GlobalMemoryStatusEx`` ``ullAvailPageFile`` — the commit limit minus the charge right
+    now, i.e. what a newly started process can still reserve (the number psutil reports as
+    ``virtual_memory().available`` on Windows). Linux: ``MemAvailable`` plus free swap, the closest
+    equivalent. macOS and every read failure return ``None``: callers must read that as "no reading",
+    never as "plenty of headroom".
+    """
+    try:
+        if sys.platform == "win32":
+            status = _windows_memory_status()
+            return int(status.ullAvailPageFile) if status is not None else None
+        if sys.platform.startswith("linux"):
+            meminfo = _read_text("/proc/meminfo", 4096)
+            available = _meminfo_kib(meminfo, "MemAvailable")
+            if available is None:
+                return None
+            swap_free = _meminfo_kib(meminfo, "SwapFree") or 0
+            return (available + swap_free) * 1024
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    return None
+
 
 
 @functools.cache
