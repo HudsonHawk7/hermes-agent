@@ -13,8 +13,8 @@ from gateway.run_profile_reconcile import (
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_authorities import SessionAuthorities
 from gateway.session_managed_worker import ManagedWorker
-from hermes_state import SessionDB
-from hermes_state_runtime import begin_runtime_epoch
+from tests.fixtures.storage_seed import seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
 
 
 def _served_authority(tmp_path):
@@ -22,9 +22,9 @@ def _served_authority(tmp_path):
     served = tmp_path / "hera"
     launch.mkdir()
     served.mkdir()
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session("s", source="test")
-    epoch = begin_runtime_epoch(db, instance_id="owner")
+    store = storage_handle(served)
+    seed_session(store, "s", "test")
+    epoch = store.runtime.begin_epoch(instance_id="owner")
     runner = SimpleNamespace(
         _draining=False,
         config=SimpleNamespace(multiplex_profiles=True),
@@ -37,7 +37,7 @@ def _served_authority(tmp_path):
     )
     profile_id = str(served.resolve())
     authority = SessionAuthority(
-        runner, profile_id=profile_id, instance_id="owner", db=db, epoch=epoch
+        runner, profile_id=profile_id, instance_id="owner", persistence=store, epoch=epoch
     )
     launch_id = str(launch.resolve())
     registry = SessionAuthorities(launch, multiplexed=True)
@@ -52,14 +52,14 @@ def _served_authority(tmp_path):
     runner.session_ticket_store.profile_ids = frozenset(
         {launch_id, profile_id}
     )
-    return db, runner, authority, served
+    return store, runner, authority, served
 
 
 @pytest.mark.asyncio
 async def test_unserve_stops_managed_worker_abi_running_agent(
     tmp_path, monkeypatch
 ):
-    db, runner, authority, served = _served_authority(tmp_path)
+    store, runner, authority, served = _served_authority(tmp_path)
     frames = []
     worker = ManagedWorker.__new__(ManagedWorker)
     worker.control = frames.append
@@ -80,12 +80,12 @@ async def test_unserve_stops_managed_worker_abi_running_agent(
         assert all(frame == {"type": "stop"} for frame in frames)
         assert runner.session_authorities.for_home(served) is None
     finally:
-        db.close()
+        pass  # close_storage_handles closes the profile store after the test
 
 
 @pytest.mark.asyncio
 async def test_raising_retire_keeps_authority_served(tmp_path, monkeypatch):
-    db, runner, authority, served = _served_authority(tmp_path)
+    store, runner, authority, served = _served_authority(tmp_path)
 
     def _boom(*_a, **_k):
         raise RuntimeError("stop failed")
@@ -106,7 +106,7 @@ async def test_raising_retire_keeps_authority_served(tmp_path, monkeypatch):
         assert authority.profile_id in served_ids
         assert authority.profile_id in runner.session_ticket_store.profile_ids
     finally:
-        db.close()
+        pass  # close_storage_handles closes the profile store after the test
 
 
 @pytest.mark.asyncio

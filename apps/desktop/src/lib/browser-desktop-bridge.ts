@@ -235,7 +235,22 @@ export function installBrowserDesktopBridge(): boolean {
         }
       }
     }),
-    ...createBrowserProfileBridge({ basePath: bootstrap.basePath, currentProfile, openWindow }),
+    ...createBrowserProfileBridge({
+      basePath: bootstrap.basePath,
+      currentProfile,
+      openWindow,
+      // The settings picker offers the profiles this gateway serves; a failure
+      // leaves the saved choice as the only one.
+      listProfiles: async () => {
+        try {
+          const { profiles } = await api<{ profiles?: Array<{ name: string }> }>({ path: '/api/profiles' })
+
+          return (profiles ?? []).map(profile => profile.name).filter(Boolean)
+        } catch {
+          return []
+        }
+      }
+    }),
     uiPreferences: createBrowserUiPreferences(api),
     zoom: createBrowserZoom(bootstrap.basePath)
   }

@@ -7,8 +7,13 @@ import { useComposerVoice } from './use-composer-voice'
 const mocks = vi.hoisted(() => ({
   clearDraft: vi.fn(),
   conversationSubmits: [] as Array<(text: string) => Promise<void>>,
+  /** Engine `voice.voice_chat_mode` selects at call start (null → chained). */
+  engineMode: { value: null as null | 'gpt-live' },
   onSubmit: vi.fn(async () => true),
   resetBrowseState: vi.fn(),
+  startHandlers: [] as Array<() => unknown>,
+  submitLineHandlers: [] as Array<(text: string) => Promise<unknown>>,
+  submitScriptedLine: vi.fn(async (text: string) => ({ submitted: true as const, text, spokenTurn: true as const })),
   triggerHaptic: vi.fn()
 }))
 
@@ -16,10 +21,28 @@ vi.mock('@nanostores/react', () => ({
   useStore: (store: unknown) => store
 }))
 
+// The real `computed` builds a live store; a hook test only needs a readable
+// stand-in that evaluates its dependencies on read. Returning the raw function
+// (the old mock) crashed every store that builds a real computed store during
+// import (interface-mode → layout → preview), so the whole file failed to
+// collect.
 vi.mock('nanostores', async () => {
   const actual = await vi.importActual<typeof Nanostores>('nanostores')
 
-  return { ...actual, computed: (deps: unknown, fn: unknown) => fn }
+  return {
+    ...actual,
+    computed: (deps: unknown, fn: (...values: unknown[]) => unknown) => {
+      const list = (Array.isArray(deps) ? deps : [deps]) as Array<{ get: () => unknown }>
+
+      const store = {
+        get: () => fn(...list.map(dep => dep.get())),
+        listen: () => () => undefined,
+        subscribe: () => () => undefined
+      }
+
+      return store
+    }
+  }
 })
 
 vi.mock('@/i18n', () => ({
@@ -55,6 +78,7 @@ vi.mock('@/lib/wake-indicator', () => ({
 
 vi.mock('@/store/composer', () => ({
   $voiceConversationStartRequest: { get: () => null },
+  freshDraftScope: () => 'draft',
   takeVoiceConversationStart: vi.fn(() => false)
 }))
 
@@ -71,6 +95,14 @@ vi.mock('@/store/notifications', () => ({
   notifyError: vi.fn()
 }))
 
+vi.mock('@/store/voice-live', () => ({
+  $voiceLiveStatus: {
+    get: () => ({ available: true, mode: mocks.engineMode.value, model: 'gpt-live', reason: null, voice: 'marin' })
+  },
+  refreshVoiceLiveStatus: vi.fn(async () => undefined),
+  selectedVoiceChatMode: () => mocks.engineMode.value ?? 'chained'
+}))
+
 vi.mock('@/store/voice-prefs', () => ({
   $autoSpeakReplies: { get: () => false },
   $voiceStopPhrase: { get: () => null },
@@ -81,8 +113,22 @@ vi.mock('@/store/wake-word', () => ({
   resumeWakeAfterVoice: vi.fn(async () => undefined)
 }))
 
+// Capture the call-pane doors this composer answers, so a test drives the same
+// verbs `host.voice.start` / `host.voice.submitLine` reach at runtime.
 vi.mock('../focus', () => ({
   onComposerDictationRequest: vi.fn(() => () => undefined),
+  onComposerVoiceMuteRequest: vi.fn(() => () => undefined),
+  onComposerVoiceStartRequest: (_target: string, handler: () => unknown) => {
+    mocks.startHandlers.push(handler)
+
+    return () => undefined
+  },
+  onComposerVoiceStopRequest: vi.fn(() => () => undefined),
+  onComposerVoiceSubmitLineRequest: (_target: string, handler: (text: string) => Promise<unknown>) => {
+    mocks.submitLineHandlers.push(handler)
+
+    return () => undefined
+  },
   onComposerVoiceToggleRequest: vi.fn(() => () => undefined)
 }))
 
@@ -106,9 +152,22 @@ vi.mock('./use-voice-conversation', () => ({
       start: vi.fn(async () => undefined),
       status: 'idle',
       stopTurn: vi.fn(),
+      submitScriptedLine: mocks.submitScriptedLine,
       toggleMute: vi.fn()
     }
   }
+}))
+
+vi.mock('./use-voice-live-conversation', () => ({
+  useVoiceLiveConversation: () => ({
+    end: vi.fn(async () => undefined),
+    levelStore: { get: () => 0, listen: () => () => {}, set: () => {} },
+    muted: false,
+    start: vi.fn(async () => undefined),
+    status: 'idle',
+    stopTurn: vi.fn(),
+    toggleMute: vi.fn()
+  })
 }))
 
 vi.mock('./use-voice-recorder', () => ({
@@ -123,11 +182,53 @@ vi.mock('./use-voice-recorder', () => ({
   })
 }))
 
+interface VoiceProps {
+  busy: boolean
+  disabled?: boolean
+}
+
+function renderVoice(initialProps: VoiceProps = { busy: false }) {
+  return renderHook(
+    ({ busy, disabled = false }: VoiceProps) =>
+      useComposerVoice({
+        busy,
+        clearDraft: mocks.clearDraft,
+        disabled,
+        focusInput: vi.fn(),
+        insertText: vi.fn(),
+        maxRecordingSeconds: 60,
+        onSubmit: mocks.onSubmit,
+        onTranscribeAudio: vi.fn(async () => ''),
+        sessionId: 'session-1',
+        target: 'tile:test'
+      }),
+    { initialProps }
+  )
+}
+
+/** The door handler the LAST mount registered for `host.voice.submitLine`. */
+const submitLine = () => mocks.submitLineHandlers.at(-1)!
+
+/** Turn the call on through the same door `host.voice.start` uses. */
+async function startCall() {
+  await act(async () => {
+    await mocks.startHandlers.at(-1)!()
+  })
+}
+
 describe('useComposerVoice voice submission', () => {
   afterEach(() => {
     cleanup()
     vi.clearAllMocks()
     mocks.conversationSubmits.length = 0
+    mocks.engineMode.value = null
+    mocks.startHandlers.length = 0
+    mocks.submitLineHandlers.length = 0
+    mocks.submitScriptedLine.mockImplementation(async (text: string) => ({
+      submitted: true as const,
+      text,
+      spokenTurn: true as const
+    }))
   })
 
   it('uses live busy state when a retained voice callback submits after barge-in', async () => {
@@ -163,5 +264,96 @@ describe('useComposerVoice voice submission', () => {
 
     expect(mocks.onSubmit).toHaveBeenCalledTimes(1)
     expect(mocks.clearDraft).toHaveBeenCalledTimes(1)
+  })
+})
+
+// `host.voice.submitLine` — a scripted call line must be a SPOKEN turn. These
+// drive the composer's own door handler (the same one the plugin bus reaches),
+// so a hook that reports `spokenTurn: true` for an unspoken turn fails here.
+describe('useComposerVoice scripted call line (host.voice.submitLine)', () => {
+  afterEach(() => {
+    cleanup()
+    vi.clearAllMocks()
+    mocks.engineMode.value = null
+    mocks.startHandlers.length = 0
+    mocks.submitLineHandlers.length = 0
+    mocks.submitScriptedLine.mockImplementation(async (text: string) => ({
+      submitted: true as const,
+      text,
+      spokenTurn: true as const
+    }))
+  })
+
+  it('refuses a line while the composer is disabled (negative first)', async () => {
+    renderVoice({ busy: false, disabled: true })
+
+    await expect(submitLine()('hello there')).rejects.toThrow(/composer is disabled/)
+
+    expect(mocks.submitScriptedLine).not.toHaveBeenCalled()
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('refuses a line before the call has started (negative first)', async () => {
+    renderVoice()
+
+    await expect(submitLine()('hello there')).rejects.toThrow(/start the call first/)
+
+    expect(mocks.submitScriptedLine).not.toHaveBeenCalled()
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('refuses blank text without marking a turn (negative first)', async () => {
+    renderVoice()
+    await startCall()
+
+    await expect(submitLine()('   ')).rejects.toThrow(/needs text/)
+
+    expect(mocks.submitScriptedLine).not.toHaveBeenCalled()
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('never claims a spoken turn under the GPT-Live engine (negative first)', async () => {
+    mocks.engineMode.value = 'gpt-live'
+
+    try {
+      renderVoice()
+      await startCall()
+
+      // The live engine speaks only what its own voice model delegates back to
+      // Hermes; a scripted line pushed in behind it is silent. The door must
+      // fail loud instead of resolving `spokenTurn: true`.
+      await expect(submitLine()('hello there')).rejects.toThrow(/GPT-Live/)
+
+      expect(mocks.submitScriptedLine).not.toHaveBeenCalled()
+      expect(mocks.onSubmit).not.toHaveBeenCalled()
+    } finally {
+      mocks.engineMode.value = null
+    }
+  })
+
+  it('a failed submit is not reported as a spoken turn (negative first)', async () => {
+    mocks.submitScriptedLine.mockRejectedValueOnce(new Error('gateway rejected the turn'))
+
+    renderVoice()
+    await startCall()
+
+    await expect(submitLine()('hello there')).rejects.toThrow(/gateway rejected the turn/)
+
+    expect(mocks.submitScriptedLine).toHaveBeenCalledWith('hello there')
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('a real line goes down the mic path, not the plain submit (happy path)', async () => {
+    renderVoice()
+    await startCall()
+
+    const reply = await submitLine()('  hello there  ')
+
+    // Trimmed line handed to the voice conversation — the path that arms the
+    // speak flag and submits `voiceTurn: true`.
+    expect(mocks.submitScriptedLine).toHaveBeenCalledWith('hello there')
+    // The plain composer submit (not spoken) is never used.
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
+    expect(reply).toEqual({ submitted: true, text: 'hello there', spokenTurn: true })
   })
 })

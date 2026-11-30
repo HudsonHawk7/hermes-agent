@@ -17,8 +17,11 @@ import { dataUrlToBlob } from '@/lib/preview-annotate/pack'
 import { newSessionDraftAnnouncedFor, pendingNewSessionDraftKey } from '@/store/composer'
 
 import { $floatingComposerOwner } from './floating-state'
+import type { VoiceSubmitLineReply } from './hooks/voice-call-door'
 import type { InlineRefInput } from './inline-refs'
 import { placeCaretEnd, RICH_INPUT_SLOT } from './rich-editor'
+
+export type { VoiceSubmitLineReply } from './hooks/voice-call-door'
 
 /** Composer routing key. The main chat is `'main'`, the edit composer
  *  `'edit'`; scoped composers (session tiles) use `'tile:<id>'`. */
@@ -893,6 +896,109 @@ export const onComposerVoiceStartRequest = (target: ComposerTarget, handler: () 
 
 export const onComposerVoiceStopRequest = (target: ComposerTarget, handler: () => VoiceCallReply): (() => void) =>
   onComposerVoiceCallRequest('stop', target, handler)
+
+/**
+ * Scripted call line → same spoken path as the composer mic (voice turn +
+ * speak-loop flag). Handlers run synchronously during `dispatchEvent` so a
+ * missing composer is known immediately (`null`); a claimed handler may then
+ * finish asynchronously and resolve or reject the door promise. Fails closed:
+ * never broadcasts to an unaddressed surface.
+ */
+interface VoiceSubmitLineRequestDetail {
+  target: ComposerTarget | 'active'
+  text: string
+  token: number
+}
+
+interface VoiceSubmitLinePending {
+  claimed: boolean
+  resolve: (reply: VoiceSubmitLineReply) => void
+  reject: (error: Error) => void
+}
+
+const VOICE_SUBMIT_LINE_EVENT = 'hermes:composer-voice-submit-line'
+const VOICE_SUBMIT_LINE_TIMEOUT_MS = 60_000
+
+let voiceSubmitLineToken = 0
+
+const voiceSubmitLinePending =
+  typeof window === 'undefined' ? null : new Map<number, VoiceSubmitLinePending>()
+
+export const requestComposerVoiceSubmitLine = (
+  target: ComposerTarget | 'active',
+  text: string
+): Promise<null | VoiceSubmitLineReply> => {
+  const pending = voiceSubmitLinePending
+
+  if (!pending || typeof window === 'undefined') {
+    return Promise.resolve(null)
+  }
+
+  const token = ++voiceSubmitLineToken
+
+  return new Promise((resolve, reject) => {
+    const entry: VoiceSubmitLinePending = {
+      claimed: false,
+      resolve: reply => {
+        pending.delete(token)
+        resolve(reply)
+      },
+      reject: error => {
+        pending.delete(token)
+        reject(error)
+      }
+    }
+
+    pending.set(token, entry)
+    window.dispatchEvent(
+      new CustomEvent<VoiceSubmitLineRequestDetail>(VOICE_SUBMIT_LINE_EVENT, {
+        detail: { target, text, token }
+      })
+    )
+
+    // Handlers run synchronously inside dispatchEvent. No claim → no composer.
+    if (!entry.claimed) {
+      pending.delete(token)
+      resolve(null)
+
+      return
+    }
+
+    window.setTimeout(() => {
+      if (pending.has(token)) {
+        entry.reject(new Error('voice.submitLine: composer timed out'))
+      }
+    }, VOICE_SUBMIT_LINE_TIMEOUT_MS)
+  })
+}
+
+/** Answer scripted-line submits addressed to THIS composer. Returns disposer. */
+export const onComposerVoiceSubmitLineRequest = (
+  target: ComposerTarget,
+  handler: (text: string) => Promise<VoiceSubmitLineReply> | VoiceSubmitLineReply
+): (() => void) =>
+  subscribe<VoiceSubmitLineRequestDetail>(VOICE_SUBMIT_LINE_EVENT, detail => {
+    const addressed = detail.target === 'active' ? target === activeTarget : detail.target === target
+
+    if (!addressed) {
+      return
+    }
+
+    const entry = voiceSubmitLinePending?.get(detail.token)
+
+    if (!entry || entry.claimed) {
+      return
+    }
+
+    entry.claimed = true
+
+    void Promise.resolve()
+      .then(() => handler(detail.text))
+      .then(reply => entry.resolve(reply))
+      .catch(error => {
+        entry.reject(error instanceof Error ? error : new Error(String(error)))
+      })
+  })
 
 /** Start or stop dictation on one composer. Like voice conversation, the
  * rebindable action targets only the active visible composer. */

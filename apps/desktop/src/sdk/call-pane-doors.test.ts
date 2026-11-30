@@ -8,10 +8,16 @@ import { getPluginRestOwner } from '@/api/plugins'
 import {
   onComposerVoiceStartRequest,
   onComposerVoiceStopRequest,
+  onComposerVoiceSubmitLineRequest,
   requestComposerVoiceStart,
   requestComposerVoiceStop
 } from '@/app/chat/composer/focus'
-import { applyVoiceStart, applyVoiceStop, resetSpokenRepliesCallArmForTests } from '@/app/chat/composer/hooks/voice-call-door'
+import {
+  applyVoiceStart,
+  applyVoiceStop,
+  requireVoiceSubmitLineText,
+  resetSpokenRepliesCallArmForTests
+} from '@/app/chat/composer/hooks/voice-call-door'
 import { publishVoiceConversation, resetVoiceConversations } from '@/store/voice-conversation'
 import {
   clearVoiceEnvelope,
@@ -66,6 +72,7 @@ afterEach(() => {
   while (unsubs.length) {
     unsubs.pop()?.()
   }
+
   resetVoiceEnvelope()
   resetVoiceConversations()
   resetPrivacyFrames()
@@ -153,8 +160,8 @@ describe('voice.start / voice.stop — arm spoken replies for the call', () => {
   // Contract (t_a9fbb6fe): host.prompt.submit does not set awaitingSpokenResponseRef
   // and is not spoken by the voice-conversation loop, even when this door has
   // armed spoken replies. Only a voice-submitted turn (STT → conversation
-  // submit) sets that flag and can be spoken when $autoSpeakReplies is on.
-  // The door never writes tts.provider or a voice name.
+  // submit, or host.voice.submitLine) sets that flag and can be spoken when
+  // $autoSpeakReplies is on. The door never writes tts.provider or a voice name.
 
   it('start arms Read-replies-aloud so a voice-submitted reply can be spoken', async () => {
     setCallPaneProfile('solara')
@@ -239,6 +246,112 @@ describe('voice.start / voice.stop — arm spoken replies for the call', () => {
 
     await expect(voice.start()).rejects.toThrow(/darkeyes/)
     expect($autoSpeakReplies.get()).toBe(false)
+  })
+})
+
+describe('voice.submitLine — scripted line is a spoken turn (t_6edacb30)', () => {
+  // Negative case first: blank text fails loud and does not mark a turn.
+  it('empty or blank text fails loud and does not mark a turn submitted', async () => {
+    const submits = vi.fn()
+
+    setCallPaneProfile('solara')
+    unsubs.push(
+      onComposerVoiceSubmitLineRequest('main', text => {
+        submits(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      })
+    )
+
+    await expect(voice.submitLine('')).rejects.toThrow(/needs text/)
+    await expect(voice.submitLine('   ')).rejects.toThrow(/needs text/)
+    await expect(voice.submitLine('\n\t')).rejects.toThrow(/needs text/)
+    expect(submits).not.toHaveBeenCalled()
+  })
+
+  it('requireVoiceSubmitLineText rejects blank before any bus hop', () => {
+    expect(() => requireVoiceSubmitLineText('')).toThrow(/needs text/)
+    expect(() => requireVoiceSubmitLineText('  ')).toThrow(/needs text/)
+    expect(() => requireVoiceSubmitLineText(null)).toThrow(/needs text/)
+    expect(requireVoiceSubmitLineText('  hello  ')).toBe('hello')
+  })
+
+  it('a failed composer reply does not look like a spoken turn', async () => {
+    setCallPaneProfile('solara')
+    unsubs.push(
+      onComposerVoiceSubmitLineRequest('main', () => {
+        throw new Error('composer refused the line')
+      })
+    )
+
+    await expect(voice.submitLine('hi there')).rejects.toThrow(/composer refused/)
+  })
+
+  it('no composer answering fails loud (not a silent spoken turn)', async () => {
+    setCallPaneProfile('solara')
+    // No submit-line listener mounted.
+
+    await expect(voice.submitLine('hi there')).rejects.toThrow(/no composer answered/)
+  })
+
+  it('a pane in a different profile tab cannot submit a line to this chat', async () => {
+    const submits = vi.fn()
+
+    unsubs.push(
+      onComposerVoiceSubmitLineRequest('main', text => {
+        submits(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      })
+    )
+    setCallPaneProfile('darkeyes')
+
+    await expect(voice.submitLine('hi there')).rejects.toThrow(/darkeyes/)
+    expect(submits).not.toHaveBeenCalled()
+  })
+
+  it('a pane with no profile cannot submit a line', async () => {
+    const submits = vi.fn()
+
+    unsubs.push(
+      onComposerVoiceSubmitLineRequest('main', text => {
+        submits(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      })
+    )
+
+    await expect(voice.submitLine('hi there')).rejects.toThrow(/pane profile is unknown/)
+    expect(submits).not.toHaveBeenCalled()
+  })
+
+  // Happy path after negatives.
+  it('a real line takes the spoken path (submitted + spokenTurn)', async () => {
+    const seen: string[] = []
+
+    setCallPaneProfile('solara')
+    unsubs.push(
+      onComposerVoiceSubmitLineRequest('main', text => {
+        seen.push(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      })
+    )
+
+    await expect(voice.submitLine('  hello from the call  ')).resolves.toEqual({
+      submitted: true,
+      text: 'hello from the call',
+      spokenTurn: true
+    })
+    expect(seen).toEqual(['hello from the call'])
+  })
+
+  it('does not invent a TTS provider, voice name, or private speak request', () => {
+    expect(typeof voice.submitLine).toBe('function')
+    expect(voice).not.toHaveProperty('tts')
+    expect(voice).not.toHaveProperty('provider')
+    expect(voice).not.toHaveProperty('voiceName')
+    expect(voice).not.toHaveProperty('speak')
   })
 })
 
