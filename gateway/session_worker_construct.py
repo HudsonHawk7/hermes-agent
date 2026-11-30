@@ -21,10 +21,28 @@ def construct_inputs(authority, policy, chat_id, source=None):
                 'prefill_messages': session_prefill(authority, policy, chat_id)}
 
 
+def pinned_route(policy):
+    """The card's ``--model`` / ``--provider`` pin, or None. A pinned session runs that route or
+    fails: neither the profile's live fallback chain nor a resolution-time fallback may replace it."""
+    try:
+        request = json.loads(policy.request_json or '{}')
+    except ValueError:
+        return None
+    pin = request.get('pin') if isinstance(request, dict) else None
+    if isinstance(pin, dict) and (pin.get('model') or pin.get('provider')):
+        return pin
+    return None
+
+
 def _fallback_chain(authority, policy):
     """The chain ``_build_fresh_agent`` gives an in-process turn. Ordinary sessions keep the
     profile refresh semantics (re-read per turn, last-known-good per home); a config-only session
-    takes its frozen explicit snapshot (never the profile); safe mode carries none."""
+    takes its frozen explicit snapshot (never the profile); safe mode carries none.
+
+    A pinned kanban card carries none: the profile chain would silently swap the card's named
+    provider for another one (and bill it) the moment the pin refuses a turn."""
+    if pinned_route(policy) is not None:
+        return None
     if policy.safe_mode:
         return None
     if policy.ignore_user_config:
@@ -209,7 +227,8 @@ def worker_route(policy, construct):
     frozen, model = policy.effective()
     if 'fallback_model' in construct:
         frozen = {**frozen, 'fallback_providers': construct['fallback_model'] or [], 'fallback_model': None}
-    runtime, fallback_entry = route_runtime(policy, frozen, model, construct['api_key'])
+    pinned = pinned_route(policy) is not None
+    runtime, fallback_entry = route_runtime(policy, frozen, model, construct['api_key'], fallback=not pinned)
     if fallback_entry is not None:
         return {}
     api_mode = runtime.get('api_mode')

@@ -8,6 +8,7 @@ An agent cannot approve its own card.
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import os
 import shutil
@@ -106,6 +107,15 @@ def test_gated_card_is_not_dispatched_until_the_gm_answers(
     assert any(item[0] == task_id for item in second.spawned)
     assert [item.id for item in spawned] == [task_id]
     assert spawned[0].model_override == GATED
+    # The mirror of the refusal: once the GM answered Yes, the card must reach session creation with
+    # its pinned route. The launch policy has no board connection, so it must not judge the gate --
+    # otherwise dispatch admits the approved card and session creation kills it.
+    from gateway.session_kanban import kanban_launch_policy
+    approved = kanban_launch_policy(
+        spawned[0], str(kanban_home), {"model": {"provider": "copilot", "default": GATED}},
+    )
+    assert approved.model == GATED
+    assert json.loads(approved.request_json)["pin"] == {"model": GATED, "provider": "copilot"}
 
 
 def test_ungated_card_still_dispatches(kanban_home, all_assignees_spawnable, gated):

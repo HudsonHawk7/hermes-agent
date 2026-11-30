@@ -80,6 +80,17 @@ _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 # ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
+# A billing / credits wall is the one quota exit that no amount of respawn spacing clears: the
+# provider keeps refusing this account until money, a plan or the allowance window changes. The
+# card is parked with the provider's own words (and its reset time when the worker reported one)
+# instead of being re-spawned every cooldown against the same wall.
+_BILLING_WALL_RE = re.compile(
+    r"billing or credits exhausted|credits? (?:are |is )?(?:exhausted|used up|depleted)|"
+    r"insufficient (?:credits|balance|funds|quota)|out of credits|no credits|"
+    r"spending limit|payment required|quota exceeded|\b402\b",
+    re.IGNORECASE,
+)
+
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
@@ -1519,6 +1530,38 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     return " ".join(lines)[-400:]
 
 
+def _billing_wall(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
+    """The provider message that ended the attempt, when it says the account is out of money or
+    credits — or None. A worker reports its own result to the board (``worker_result``, current
+    run only) with the tail of its output; a billing wall is the one rate-limited exit that will
+    not clear on its own inside any cooldown, so the caller parks the card instead of re-spawning
+    it. The provider's reset time is included when the turn reported one."""
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'worker_result' "
+        "AND run_id = (SELECT current_run_id FROM tasks WHERE id = ?) "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, task_id),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = _kb._json_dict(row["payload"])
+    output = _kb._lossy_text(payload.get("last_output")).strip()
+    if not output or not _BILLING_WALL_RE.search(output):
+        return None
+    resets_at = payload.get("resets_at")
+    if not isinstance(resets_at, (int, float)) or isinstance(resets_at, bool):
+        resets_at = None
+    detail = output[-300:]
+    if resets_at is not None and resets_at > time.time():
+        when = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(resets_at))
+        reason = (f"provider billing wall: {detail} — the allowance resets {when}. "
+                  "Held, not retried; unblock after the reset or after topping up.")
+    else:
+        reason = (f"provider billing wall: {detail} — top up or fix the provider account, "
+                  "then unblock. Not retried on a timer.")
+    return {"reason": reason, "resets_at": resets_at}
+
+
 @dataclass
 class _DeadWorker:
     """How ``detect_crashed_workers`` should book one dead worker."""
@@ -1676,8 +1719,15 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            # A billing/credits wall will not clear by respawning: park the card with the provider's
+            # own words (and its reset time) instead of re-spawning it every cooldown forever.
+            billing = _billing_wall(conn, row["id"]) if dead.rate_limited else None
+            if billing:
+                dead.error_text = billing["reason"]
+                dead.event_payload["billing_exhausted"] = True
+                dead.event_payload["resets_at"] = billing["resets_at"]
             apply_attempt_note(conn, row["id"], pid, dead)
-            retry_status = _kb._retry_status_for_run(conn, row["id"])
+            retry_status = "blocked" if billing else _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -1715,9 +1765,21 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
                 )
-            if dead.rate_limited:
+            if billing:
+                # Typed, so ``block_task``/``recompute_ready`` leave it parked: a person (or the
+                # allowance reset) lifts it, never the dispatcher's timer.
+                conn.execute(
+                    "UPDATE tasks SET block_kind = 'needs_input' "
+                    "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL",
+                    (row["id"],),
+                )
+                _kb._append_event(conn, row["id"], "blocked",
+                                  {"kind": "needs_input", "reason": billing["reason"],
+                                   "billing_exhausted": True, "resets_at": billing["resets_at"]},
+                                  run_id=run_id)
+            if dead.rate_limited and not billing:
                 sweep.rate_limited.append(row["id"])
-            else:
+            elif not dead.rate_limited:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep

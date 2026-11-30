@@ -78,11 +78,15 @@ def main():
     (skill / 'SKILL.md').write_text('---\nname: owned-skill\ndescription: Owned fixture\n---\nKANBAN_SKILL_SENTINEL\n', encoding='utf-8')
     hook = home / 'hook.py'
     hook.write_text('from pathlib import Path\nPath(' + repr(str(home / 'hook-effect')) + ').write_text("accepted")\n', encoding='utf-8')
-    cfg = {'gateway': {'multiplex_profiles': False}, 'model': {'provider': 'custom', 'default': 'loop-model', 'base_url': url},
+    cfg = {'gateway': {'multiplex_profiles': False}, 'model': {'provider': 'custom', 'default': os.environ.get('KANBAN_PROBE_DEFAULT_MODEL', 'loop-model'), 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}}, 'updates': {'check': False},
         'platform_toolsets': {'cli': ['terminal', 'file']},
         'terminal': {'backend': 'local'}, 'agent': {'api_max_retries': 1}, 'kanban': {'dispatch_in_gateway': False},
         'hooks': {'post_tool_call': [{'command': f'{sys.executable} {hook}'}]}}
+    if os.environ.get('KANBAN_PROBE_FALLBACK'):
+        # Top level, not under ``model``: get_fallback_chain reads fallback_providers/fallback_model
+        # from the config root, and that chain is what a pinned route must never walk.
+        cfg['fallback_providers'] = [{'provider': 'custom', 'model': os.environ['KANBAN_PROBE_FALLBACK']}]
     (home / 'config.yaml').write_text(json.dumps(cfg), encoding='utf-8')
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
@@ -91,10 +95,12 @@ def main():
     dispatch._resolve_hermes_argv = lambda: [sys.executable, '-m', 'hermes_cli.main']
     os.environ['HERMES_KANBAN_CRASH_GRACE_SECONDS'] = '0'
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
+    pin = json.loads(os.environ.get('KANBAN_PROBE_PIN') or '{}')
     with closing(connect(board='owned')) as conn:
         tid = kb.create_task(conn, title='KANBAN_TASK_SENTINEL', body='Acceptance: finish owned card', assignee='default',
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'],
             goal_mode=peer.mode == 'complete', goal_max_turns=2,
+            model_override=pin.get('model'), provider_override=pin.get('provider'),
             max_runtime_seconds=3600 if peer.mode == 'timeout' else None)
     env = dict(os.environ)
     receipt, clients = {}, []
@@ -126,7 +132,8 @@ def main():
                     assert [s[0] for s in launched.spawned] == [tid], launched
                     task = kb.get_task(conn, tid)
                     params = dict(task_id=tid, board='owned', run_id=task.current_run_id, claim_lock=task.claim_lock)
-                    assert peer.blocked.wait(55), 'model never reached'
+                    reached = peer.blocked.wait(float(os.environ.get('KANBAN_PROBE_REACH_SECONDS', '55')))
+                    assert reached, 'model never reached'
                     active = kb.get_task(conn, tid)
                     receipt.update(client_pid=clients[0].pid, stored_pid=active.worker_pid, run_id=task.current_run_id)
                     if peer.mode == 'timeout':
@@ -159,7 +166,14 @@ def main():
                     receipt.update(task_status=task.status, failures=task.consecutive_failures, run_outcome=run['outcome'],
                         run_metadata=kb._json_dict(run['metadata']), rate_limited=swept.rate_limited,
                         cooldown=dispatch.check_respawn_guard(conn, tid))
-                    if peer.mode in {'rate_limit', 'billing'}:
+                    if peer.mode == 'billing':
+                        # A terminal billing wall parks the card (blocked, needs_input) with the provider's
+                        # words; consecutive_failures stays 0 so a later tick may retry after the reset.
+                        assert receipt['run_metadata'].get('billing_exhausted') is True, receipt
+                        assert task.status == 'blocked' and task.consecutive_failures == 0, receipt
+                        assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
+                    elif peer.mode == 'rate_limit':
+                        # A plain 429 throttle is not terminal: the card stays ready for a spaced retry.
                         assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt
                         assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
                         assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
@@ -184,6 +198,14 @@ def main():
             with closing(sqlite3.connect((home / 'state.db').as_uri() + '?mode=ro', uri=True)) as db:
                 receipt['source'] = db.execute('SELECT source FROM sessions WHERE id=?', (sid,)).fetchone()[0]
                 receipt['admissions'] = db.execute('SELECT count(*) FROM session_admissions').fetchone()[0]
+                cols = [row[1] for row in db.execute('PRAGMA table_info(sessions)')]
+                pick = [c for c in ('id', 'model', 'provider', 'source') if c in cols]
+                receipt['sessions'] = [dict(zip(pick, row)) for row in
+                                       db.execute('SELECT ' + ', '.join(pick) + ' FROM sessions')]
+            # What the endpoint was actually asked for, and what the card pinned: the pin is honoured
+            # when every turn names the pinned model, refused loudly when the worker never asks.
+            receipt['pinned'] = pin
+            receipt['request_models'] = sorted({str(r.get('model')) for r in peer.requests})
             with closing(connect(board='owned')) as conn:
                 receipt['task_status'] = kb.get_task(conn, tid).status
             wire = json.dumps(peer.requests)
