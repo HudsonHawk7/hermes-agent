@@ -1,0 +1,226 @@
+/**
+ * Temple Guard v1: the Guardian panel in the committed hidden-Desktop harness.
+ *
+ * Real Electron and real `hermes serve`, a sandbox HERMES_HOME, and synthetic
+ * sensor events read from a JSON file (TEMPLEGUARD_E2E_EVENTS) — never the
+ * operator's live machine. The brain is a loopback Ollama stub with a fake local
+ * model whose manifest and GGUF are pinned, so the plain-words explanation comes
+ * from a "pinned local model" over 127.0.0.1 and nowhere else.
+ *
+ * What this proves on screen: the alerts from a test program, a test listener and
+ * a test startup file; a second-check verdict per alert; taps that say v2 and only
+ * log; "Check the chain" holds, and fails after one row is rewritten on disk.
+ */
+import fs from 'node:fs'
+import http from 'node:http'
+import path from 'node:path'
+
+import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
+import { expect, test } from './test'
+
+const RUN = path.join('S:', 'ForceAgents', '_tmp', 'hera', 'temple_guard_e2e', `run-${Date.now()}`)
+const ROOT = path.join(RUN, 'root')
+const MODELS = path.join(RUN, 'models')
+const EVENTS = path.join(RUN, 'events.json')
+const MODEL = 'tiny:3b'
+const GGUF = 'a'.repeat(64)
+
+let fixture: MockBackendFixture | null = null
+let ollama: http.Server | null = null
+let ollamaPort = 0
+let savedEnv: Record<string, string | undefined> = {}
+
+function unix(p: string): string {
+  return p.replace(/\\/g, '/')
+}
+
+function seedModel(): { manifestDigest: string } {
+  const manifest = {
+    layers: [{ mediaType: 'application/vnd.ollama.image.model', digest: `sha256:${GGUF}`, size: 10 }]
+  }
+  const manifestPath = path.join(MODELS, 'manifests', 'registry.ollama.ai', 'library', 'tiny', '3b')
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest))
+  const blob = path.join(MODELS, 'blobs', `sha256-${GGUF}`)
+  fs.mkdirSync(path.dirname(blob), { recursive: true })
+  fs.writeFileSync(blob, 'gguf-bytes')
+  return { manifestDigest: `sha256:${GGUF}` }
+}
+
+/** Phase 1: a quiet machine, so the first scan seeds the baseline. */
+function writeQuietEvents(): void {
+  fs.writeFileSync(
+    EVENTS,
+    JSON.stringify({
+      processes: [{ pid: 1000, ppid: 0, name: 'explorer.exe', path: 'c:\\windows\\explorer.exe', signer: 'Microsoft' }],
+      signers: { 'c:\\windows\\explorer.exe': 'Microsoft' },
+      default_signer: 'unsigned'
+    })
+  )
+}
+
+/** Phase 2: the three synthetic events the card names. */
+function writeSyntheticEvents(): void {
+  const program = 'c:\\users\\sandbox\\downloads\\tg-test-program.exe'
+  fs.writeFileSync(
+    EVENTS,
+    JSON.stringify({
+      processes: [
+        { pid: 1000, ppid: 0, name: 'explorer.exe', path: 'c:\\windows\\explorer.exe', signer: 'Microsoft' },
+        { pid: 4242, ppid: 1000, name: 'tg-test-program.exe', path: program, signer: 'unsigned' }
+      ],
+      connections: [
+        { proto: 'tcp', local_address: '0.0.0.0', local_port: 59821, state: 'LISTEN', pid: 4242, path: program }
+      ],
+      autostarts: [
+        {
+          where: 'startup',
+          hive: 'user',
+          name: 'tg-test-startup.lnk',
+          command: program
+        }
+      ],
+      signers: { 'c:\\windows\\explorer.exe': 'Microsoft', [program]: 'unsigned' },
+      default_signer: 'unsigned'
+    })
+  )
+}
+
+test.beforeAll(async () => {
+  fs.mkdirSync(path.join(ROOT, 'audit'), { recursive: true })
+  fs.mkdirSync(path.join(ROOT, 'state'), { recursive: true })
+  const { manifestDigest } = seedModel()
+  writeQuietEvents()
+
+  // A loopback Ollama: one model, one answer, no network.
+  ollama = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', chunk => chunks.push(chunk as Buffer))
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      const ok = req.url === '/api/generate' && body.model === MODEL
+      res.writeHead(ok ? 200 : 404, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          response: 'A tiny test program appeared in Downloads, it is not signed, and it also added itself to startup.'
+        })
+      )
+    })
+  })
+  await new Promise<void>(resolve => ollama!.listen(0, '127.0.0.1', resolve))
+  ollamaPort = (ollama!.address() as { port: number }).port
+
+  savedEnv = {
+    OLLAMA_MODELS: process.env.OLLAMA_MODELS,
+    TEMPLEGUARD_E2E_EVENTS: process.env.TEMPLEGUARD_E2E_EVENTS,
+    TEMPLEGUARD_NO_WATCHER: process.env.TEMPLEGUARD_NO_WATCHER
+  }
+  process.env.OLLAMA_MODELS = MODELS
+  process.env.TEMPLEGUARD_E2E_EVENTS = EVENTS
+  process.env.TEMPLEGUARD_NO_WATCHER = '1'
+
+  fixture = await setupMockBackend({
+    extraConfig:
+      'templeguard:\n' +
+      `  root: ${unix(ROOT)}\n` +
+      '  watch_enabled: true\n' +
+      '  second_check: true\n' +
+      '  watched_folders: []\n' +
+      `  ollama_url: http://127.0.0.1:${ollamaPort}\n` +
+      '  model_pin:\n' +
+      `    model: ${MODEL}\n` +
+      `    manifest_digest: ${manifestDigest}\n` +
+      `    gguf_sha256: ${GGUF}\n`
+  })
+})
+
+test.afterAll(async () => {
+  await fixture?.cleanup()
+  fixture = null
+  await new Promise<void>(resolve => (ollama ? ollama.close(() => resolve()) : resolve()))
+  ollama = null
+  process.env.OLLAMA_MODELS = savedEnv.OLLAMA_MODELS
+  process.env.TEMPLEGUARD_E2E_EVENTS = savedEnv.TEMPLEGUARD_E2E_EVENTS
+  process.env.TEMPLEGUARD_NO_WATCHER = savedEnv.TEMPLEGUARD_NO_WATCHER
+})
+
+test('Temple Guard panel shows synthetic events, v2 taps, and a chain that holds then breaks', async () => {
+  test.setTimeout(420_000)
+  const page = fixture!.page
+  await waitForAppReady(fixture!, 120_000)
+
+  // The plugin's desktop half is materialized into the sandbox HERMES_HOME by the
+  // backend at register time; one reload picks it up.
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await waitForAppReady(fixture!, 120_000)
+
+  await page.evaluate(() => {
+    window.location.hash = '#/temple-guard'
+  })
+  await expect(page.getByRole('heading', { name: 'Temple Guard' })).toBeVisible({ timeout: 60_000 })
+
+  // First scan on a quiet machine: no alerts, and the panel says so honestly.
+  await page.getByRole('button', { name: 'Scan now' }).click({ timeout: 60_000 })
+  await expect(page.getByText('Nothing new since the last look.')).toBeVisible({ timeout: 60_000 })
+
+  // Now the synthetic events appear: a test program, a test listener, a test startup file.
+  writeSyntheticEvents()
+  await page.getByRole('button', { name: 'Scan now' }).click({ timeout: 60_000 })
+
+  await expect(page.getByText(/A new program started: tg-test-program\.exe/)).toBeVisible({ timeout: 90_000 })
+  await expect(page.getByText(/opened port 59821/)).toBeVisible()
+  await expect(page.getByText(/Something was added to start with Windows: tg-test-startup\.lnk/)).toBeVisible()
+  await expect(page.getByText(/^Local model: /).first()).toBeVisible()
+
+  // The deterministic second check answers per alert, and it disagrees here.
+  await expect(page.getByText(/Second check: disagrees/).first()).toBeVisible()
+
+  // Taps are drawn, say v2, and only log the intent.
+  const quarantine = page.getByRole('button', { name: 'Quarantine (v2)' }).first()
+  await quarantine.click({ timeout: 30_000 })
+  await expect(page.getByText(/Quarantine is a v2 action/).first()).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText(/nothing ran/i).first()).toBeVisible()
+
+  // Check the chain: it holds.
+  await page.getByRole('button', { name: 'Check the chain' }).click({ timeout: 30_000 })
+  await expect(page.getByText(/Chain holds:/)).toBeVisible({ timeout: 30_000 })
+
+  // Rewrite one row on disk; the same button now says broken.
+  const day = fs
+    .readdirSync(path.join(ROOT, 'audit'))
+    .filter(name => name.endsWith('.jsonl'))
+    .sort()
+    .pop()!
+  const file = path.join(ROOT, 'audit', day)
+  const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n')
+  expect(lines.length).toBeGreaterThan(1)
+  const row = JSON.parse(lines[1])
+  row.payload.what = 'a row someone rewrote'
+  lines[1] = JSON.stringify(row)
+  fs.writeFileSync(file, lines.join('\n') + '\n')
+
+  await page.getByRole('button', { name: 'Check the chain' }).click({ timeout: 30_000 })
+  await expect(page.getByText(/Chain broken at/)).toBeVisible({ timeout: 30_000 })
+
+  // Proof artifacts for the card: the shot, the chain verdicts, the audit tail.
+  fs.mkdirSync(RUN, { recursive: true })
+  await page.screenshot({ path: path.join(RUN, 'temple-guard-panel.png'), fullPage: true })
+  fs.writeFileSync(
+    path.join(RUN, 'proof.json'),
+    JSON.stringify(
+      {
+        ok: true,
+        events: ['process', 'port', 'autostart'],
+        brain: 'pinned local model over 127.0.0.1',
+        second_check: 'disagrees',
+        tap: 'logged, nothing ran',
+        chain_before: 'holds',
+        chain_after_rewrite: 'broken',
+        actions_ran: false,
+        root: unix(ROOT)
+      },
+      null,
+      2
+    )
+  )
+})

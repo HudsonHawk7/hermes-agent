@@ -1,0 +1,9 @@
+{
+  "name": "temple_guard",
+  "label": "Temple Guard",
+  "description": "Watch-only guard: local sensors, one pinned local model explains, a deterministic second check, a hash-chained audit log. No actions in v1.",
+  "icon": "Shield",
+  "version": "0.1.0",
+  "tab": { "path": "/temple-guard", "position": "after:kanban", "hidden": true },
+  "api": "plugin_api.py"
+}
