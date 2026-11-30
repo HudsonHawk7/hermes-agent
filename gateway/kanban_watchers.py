@@ -28,6 +28,7 @@ from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_coll
 from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
     _log_spawn_results,
+    _memory_hold_active,
     _resolve_dispatcher_settings,
 )
 
@@ -312,6 +313,10 @@ class GatewayKanbanWatchersMixin:
                     bad_ticks = bad_ticks + 1 if _kbd.tick_is_stuck(
                         spawned=1 if any_spawned else 0,
                         spawnable_uncapped=ready_pending,
+                        # A free-commit hold (kanban.min_free_commit_gb) is a
+                        # deliberate wait, not a broken profile: it logged its
+                        # own start line and must not become a stuck alarm.
+                        memory_hold=_memory_hold_active(results),
                     ) else 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:

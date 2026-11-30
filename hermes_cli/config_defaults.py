@@ -1884,6 +1884,12 @@ DEFAULT_CONFIG = {
         # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
         # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
+        # Free-commit admission (card t_08faeaa8). Hold NEW workers while the host's free commit
+        # charge is below this many GB; cards stay ready/review and spawn on the first tick with
+        # headroom. Windows reads GlobalMemoryStatusEx ullAvailPageFile, Linux MemAvailable + free
+        # swap. None = off (spawn by count only, the old behavior). A host that cannot report the
+        # number fails open. Running workers are never killed or paused.
+        "min_free_commit_gb": None,
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a

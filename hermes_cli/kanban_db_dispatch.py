@@ -24,6 +24,7 @@ from typing import Callable
 from typing import Iterable
 from typing import Iterator
 from typing import Mapping
+from typing import NamedTuple
 from typing import Optional
 from typing import TYPE_CHECKING
 
@@ -183,6 +184,16 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    memory_hold: Optional[MemoryAdmission] = None
+    """Free-commit admission hold that stopped this tick's new claims
+    (``kanban.min_free_commit_gb``). ``None`` when the gate is off, the host
+    cannot report free commit, or there is headroom. Reclaim/promotion
+    bookkeeping still ran; running workers were not touched."""
+    memory_held: list[str] = field(default_factory=list)
+    """Task ids left unclaimed because free commit is under
+    ``kanban.min_free_commit_gb``. Held, not dropped — they stay ``ready`` /
+    ``review`` for a later tick, and each card carries one ``memory_held``
+    event naming the reading."""
 
 
 # Log key for a quota/auth hold. The internal reason stays ``blocker_auth``
@@ -213,6 +224,7 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     ids_by_reason: dict[str, list[str]] = {}
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
+    memory_hold: Optional[MemoryAdmission] = None
     for res in results:
         if res is None:
             continue
@@ -235,6 +247,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
+        if res.memory_hold is not None:
+            memory_hold = res.memory_hold
     parts = [
         f"{key}={','.join(ids)}"
         for key, ids in sorted(ids_by_reason.items())
@@ -243,6 +257,11 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     parts.extend(f"{key}={count}" for key, count in sorted(counts.items()))
     if pressure:
         parts.append(f"memory_pressure={pressure}")
+    if memory_hold is not None:
+        parts.append(
+            f"memory_hold={_format_gb(memory_hold.free_gb)}GB free, "
+            f"needs {_format_gb(memory_hold.need_gb)}GB"
+        )
     return "; ".join(parts)
 
 
@@ -2565,12 +2584,14 @@ def has_spawnable_review(
     )
 
 
-def tick_is_stuck(*, spawned: int, spawnable_uncapped: bool) -> bool:
+def tick_is_stuck(*, spawned: int, spawnable_uncapped: bool, memory_hold: bool = False) -> bool:
     """True only when a dispatchable, uncapped card was not spawned.
 
-    Capacity holds, foreign seats, and unassigned cards are not a failed spawn.
+    Capacity holds, foreign seats, unassigned cards and a deliberate free-commit
+    admission hold (``kanban.min_free_commit_gb``) are not a failed spawn — the
+    hold already said its piece in the log.
     """
-    return spawned == 0 and spawnable_uncapped
+    return spawned == 0 and spawnable_uncapped and not memory_hold
 
 
 def review_dispatch_enabled() -> bool:
@@ -2742,6 +2763,128 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
         return "unknown"
 
 
+# Free-commit admission (card t_08faeaa8). The count caps above cannot see the
+# host's actual headroom: on 11/29 Ilum sat at 538 MB free commit while the
+# dispatcher kept spawning by count, the system pagefile grew 22.0 -> 28.2 GB on
+# C:, and the gates that need 20 GB there refused to start. Before a card is
+# claimed the dispatcher reads free commit and holds NEW workers below
+# ``kanban.min_free_commit_gb``. Opt-in (unset = today's behavior), fail-open
+# where the host cannot report the number, and running workers are never
+# killed or paused — only new claims wait.
+GIB_BYTES = 1024 ** 3
+
+
+class MemoryAdmission(NamedTuple):
+    """Free commit this tick against the configured floor."""
+
+    free_gb: float
+    need_gb: float
+
+    @property
+    def holding(self) -> bool:
+        return self.free_gb < self.need_gb
+
+    @property
+    def reason(self) -> str:
+        """Board-facing reason, e.g. ``waiting for memory: 3.1 GB free, needs 8``."""
+        return (
+            f"waiting for memory: {_format_gb(self.free_gb)} GB free, "
+            f"needs {_format_gb(self.need_gb)}"
+        )
+
+
+def _format_gb(value: float) -> str:
+    """``8.0 -> "8"``, ``3.1 -> "3.1"`` — one decimal at most."""
+    rounded = round(float(value), 1)
+    return str(int(rounded)) if rounded.is_integer() else f"{rounded:.1f}"
+
+
+def configured_min_free_commit_gb() -> Optional[float]:
+    """``kanban.min_free_commit_gb`` in GB, or ``None`` when the gate is off.
+
+    Opt-in: absent, ``null``, zero, negative, non-numeric or an unreadable
+    config all mean off. A typo must never stop dispatch.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("min_free_commit_gb")
+    except Exception:
+        return None
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def free_commit_bytes() -> Optional[int]:
+    """Free commit charge in bytes, or ``None`` where this host cannot report it.
+
+    Thin seam over :func:`hermes_platform.host.facts.free_commit_bytes` so the
+    tick and its tests pin one reading without touching the platform module.
+    """
+    try:
+        from hermes_platform.host.facts import free_commit_bytes as _platform_free_commit
+        return _platform_free_commit()
+    except Exception:
+        return None
+
+
+def memory_admission() -> Optional[MemoryAdmission]:
+    """Free commit against ``kanban.min_free_commit_gb``.
+
+    ``None`` when the gate is off or the host cannot report free commit (fail
+    open). Otherwise the reading, whether or not it holds; callers check
+    :attr:`MemoryAdmission.holding`.
+    """
+    need_gb = configured_min_free_commit_gb()
+    if need_gb is None:
+        return None
+    free_bytes = free_commit_bytes()
+    if free_bytes is None:
+        return None
+    return MemoryAdmission(free_gb=round(free_bytes / GIB_BYTES, 1), need_gb=need_gb)
+
+
+# Free GB at which the current admission hold started, ``None`` when the host
+# is clear — the "one line when it starts, one when it lifts" memory. The
+# reading is host-wide (one sample per tick), so the state is too. Process
+# state on purpose: the gateway's dispatcher is long lived, and a one-shot
+# ``hermes kanban dispatch`` process logs its own transitions rather than one
+# line per tick.
+_memory_hold_started_gb: Optional[float] = None
+
+
+def _note_memory_hold(
+    hold: Optional[MemoryAdmission],
+    admission: Optional[MemoryAdmission],
+) -> None:
+    """Warn once when an admission hold starts, note once when it lifts."""
+    global _memory_hold_started_gb
+    if hold is not None:
+        if _memory_hold_started_gb is not None:
+            return
+        _memory_hold_started_gb = hold.free_gb
+        _kb._log.warning(
+            "kanban dispatch: holding new workers: %s GB free commit, needs %s GB "
+            "(kanban.min_free_commit_gb); running workers continue",
+            _format_gb(hold.free_gb), _format_gb(hold.need_gb),
+        )
+        return
+    if _memory_hold_started_gb is None:
+        return
+    _memory_hold_started_gb = None
+    if admission is None:
+        _kb._log.info("kanban dispatch: memory hold lifted: the free-commit gate is off")
+    else:
+        _kb._log.info(
+            "kanban dispatch: memory hold lifted: %s GB free commit, needs %s GB",
+            _format_gb(admission.free_gb), _format_gb(admission.need_gb),
+        )
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -2828,6 +2971,7 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    memory_hold: Optional[MemoryAdmission] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
@@ -2889,6 +3033,25 @@ def _dispatch_lane_task(
         if not dry_run:
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+        return False
+    # Free-commit admission (``kanban.min_free_commit_gb``): the card was
+    # otherwise claimable, but this host has no memory headroom for a new
+    # worker right now. Hold it — do not claim, do not fail it, never touch a
+    # running worker. The reading travels to the board so ``show``/``tail``
+    # name the wait instead of leaving the card quietly ready.
+    if memory_hold is not None:
+        result.memory_held.append(task_id)
+        if not dry_run:
+            with _kb.write_txn(conn):
+                last = conn.execute(
+                    "SELECT kind FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                if last is None or last["kind"] != "memory_held":
+                    _kb._append_event(conn, task_id, "memory_held", {
+                        "free_gb": memory_hold.free_gb,
+                        "need_gb": memory_hold.need_gb,
+                        "reason": memory_hold.reason,
+                    })
         return False
 
     def _count_spawn(name: str) -> None:
@@ -3129,6 +3292,13 @@ def _dispatch_once_locked(
     the PID so later ticks catch crashes before the TTL. Cap semantics:
     :func:`_tick_spawn_budget`."""
     result = DispatchResult()
+    # One reading per tick, shared by every lane: the hold is a property of the
+    # host right now, not of a card, and two lanes must not disagree.
+    admission = memory_admission()
+    memory_hold = admission if admission is not None and admission.holding else None
+    _note_memory_hold(memory_hold, admission)
+    if memory_hold is not None:
+        result.memory_hold = memory_hold
     _run_reclaim_phase(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
@@ -3177,6 +3347,7 @@ def _dispatch_once_locked(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
         per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+        memory_hold=memory_hold,
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
