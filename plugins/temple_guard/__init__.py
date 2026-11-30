@@ -9,10 +9,40 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
+import os
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+
+def _copy_when_free(src: Path, target: Path, tries: int = 6) -> None:
+    """Copy ``src`` over ``target`` without ever exposing a half-written file.
+
+    On Windows a reader (another gateway, the desktop, an editor's indexer) can
+    hold the destination open, and ``shutil.copy2`` then raises PermissionError
+    after truncating. Write beside it, skip when the bytes already match, and
+    retry the replace a few times before giving up.
+    """
+    import time
+
+    data = src.read_bytes()
+    if target.is_file():
+        try:
+            if target.read_bytes() == data:
+                return
+        except OSError:
+            pass
+    tmp = target.with_name(target.name + ".tg-tmp")
+    tmp.write_bytes(data)
+    for attempt in range(tries):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
 
 def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
@@ -47,12 +77,12 @@ def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
                 continue
             target = dest_desktop / path.relative_to(src_desktop)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, target)
+            _copy_when_free(path, target)
         # Package markers so installers and the loader recognize the folder.
         for name in ("plugin.yaml", "README.md"):
             src = Path(__file__).resolve().parent / name
             if src.is_file():
-                shutil.copy2(src, Path(home) / "plugins" / "temple_guard" / name)
+                _copy_when_free(src, Path(home) / "plugins" / "temple_guard" / name)
         return str(dest_desktop / "plugin.js")
     except Exception as exc:
         logger.warning("temple_guard desktop materialize failed: %s", type(exc).__name__)

@@ -11,6 +11,7 @@
  * a test startup file; a second-check verdict per alert; taps that say v2 and only
  * log; "Check the chain" holds, and fails after one row is rewritten on disk.
  */
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -40,11 +41,15 @@ function seedModel(): { manifestDigest: string } {
   }
   const manifestPath = path.join(MODELS, 'manifests', 'registry.ollama.ai', 'library', 'tiny', '3b')
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest))
+  const bytes = JSON.stringify(manifest)
+  fs.writeFileSync(manifestPath, bytes)
   const blob = path.join(MODELS, 'blobs', `sha256-${GGUF}`)
   fs.mkdirSync(path.dirname(blob), { recursive: true })
   fs.writeFileSync(blob, 'gguf-bytes')
-  return { manifestDigest: `sha256:${GGUF}` }
+  // The pin holds the sha256 of the MANIFEST FILE (bare hex, no "sha256:" prefix)
+  // plus the GGUF layer sha256 — exactly what `make_pin` writes and `verify`
+  // recomputes from disk. The layer digest is not the manifest digest.
+  return { manifestDigest: createHash('sha256').update(bytes).digest('hex') }
 }
 
 /** Phase 1: a quiet machine, so the first scan seeds the baseline. */
@@ -120,7 +125,18 @@ test.beforeAll(async () => {
   process.env.TEMPLEGUARD_NO_WATCHER = '1'
 
   fixture = await setupMockBackend({
+    // Install the shipped package into the sandbox home, the way an install
+    // does, so the gateway loads its agent half and Desktop copies its pane out.
+    seedPlugins: [
+      { name: 'temple_guard', from: path.resolve(import.meta.dirname, '..', '..', '..', 'plugins', 'temple_guard') }
+    ],
     extraConfig:
+      // Agent plugins are opt-in (loader requires `plugins.enabled`), so the
+      // spec enables the agent half the way an install does; the desktop half
+      // is the decision the spec plays the user for, below.
+      'plugins:\n' +
+      '  enabled:\n' +
+      '    - temple_guard\n' +
       'templeguard:\n' +
       `  root: ${unix(ROOT)}\n` +
       '  watch_enabled: true\n' +
@@ -147,25 +163,46 @@ test.afterAll(async () => {
 test('Temple Guard panel shows synthetic events, v2 taps, and a chain that holds then breaks', async () => {
   test.setTimeout(420_000)
   const page = fixture!.page
-  await waitForAppReady(fixture!, 120_000)
 
-  // The plugin's desktop half is materialized into the sandbox HERMES_HOME by the
-  // backend at register time; one reload picks it up.
-  await page.reload({ waitUntil: 'domcontentloaded' })
-  await waitForAppReady(fixture!, 120_000)
+  // The dev renderer occasionally fails a chunk load on the first paint and
+  // shows its "Part of the app didn't load" boundary. That is the harness, not
+  // Temple Guard, so boot gets exactly one honest retry and then must work.
+  const boot = async () => {
+    try {
+      await waitForAppReady(fixture!, 120_000)
+    } catch {
+      await page.reload()
+      await waitForAppReady(fixture!, 120_000)
+    }
+  }
+  await boot()
 
+  // The shipped agent-plugin door stays INERT until the user turns it on
+  // (GHSA-mcfc-hp25-cjv7), so the spec plays the user: record the same decision
+  // the Plugins page writes into localStorage, then reload so boot activates the
+  // pane. The package itself is installed into the sandbox home by seedPlugins.
   await page.evaluate(() => {
-    window.location.hash = '#/temple-guard'
+    window.localStorage.setItem('hermes.desktop.pluginDecisions.v2', JSON.stringify({ temple_guard: true }))
   })
+  await page.reload()
+  await boot()
+
+  await page.getByRole('button', { name: 'Temple Guard' }).first().click({ timeout: 120_000 })
   await expect(page.getByRole('heading', { name: 'Temple Guard' })).toBeVisible({ timeout: 60_000 })
 
   // First scan on a quiet machine: no alerts, and the panel says so honestly.
-  await page.getByRole('button', { name: 'Scan now' }).click({ timeout: 60_000 })
+  // Wait for the scan to actually finish (the button carries the busy state);
+  // the previous text alone can be leftover from before the click.
+  const scanOnce = async () => {
+    await page.getByRole('button', { name: 'Scan now' }).click({ timeout: 60_000 })
+    await expect(page.getByRole('button', { name: 'Scan now' })).toBeEnabled({ timeout: 120_000 })
+  }
+  await scanOnce()
   await expect(page.getByText('Nothing new since the last look.')).toBeVisible({ timeout: 60_000 })
 
   // Now the synthetic events appear: a test program, a test listener, a test startup file.
   writeSyntheticEvents()
-  await page.getByRole('button', { name: 'Scan now' }).click({ timeout: 60_000 })
+  await scanOnce()
 
   await expect(page.getByText(/A new program started: tg-test-program\.exe/)).toBeVisible({ timeout: 90_000 })
   await expect(page.getByText(/opened port 59821/)).toBeVisible()

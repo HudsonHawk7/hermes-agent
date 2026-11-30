@@ -72,6 +72,13 @@ TAP_QUARANTINE = "quarantine"
 TAP_BLOCK = "block"
 TAP_ALLOW_ONCE = "allow"
 TAP_ACTIONS = (TAP_QUARANTINE, TAP_BLOCK, TAP_ALLOW_ONCE)
+# The words the panel uses for each tap. The log stores the key; anything a
+# person reads uses this label, never the lowercased key.
+TAP_LABELS = {
+    TAP_QUARANTINE: "Quarantine",
+    TAP_BLOCK: "Block",
+    TAP_ALLOW_ONCE: "Allow once",
+}
 V2_NOTICE = "v2"
 
 # Second-check outcomes (shown on each alert).

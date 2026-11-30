@@ -421,6 +421,7 @@ def tap(alert_id: str, action: str, *, now: Optional[datetime] = None) -> dict[s
     action = (action or "").strip().lower()
     if action not in C.TAP_ACTIONS:
         return {"ok": False, "error": f"unknown tap {action!r}", "ran": False}
+    label = C.TAP_LABELS.get(action, action)
     now = _now(now)
     stored = _read_json(alerts_path(), {"alerts": []})
     alert = next((a for a in stored.get("alerts") or [] if a.get("id") == alert_id), None)
@@ -443,7 +444,7 @@ def tap(alert_id: str, action: str, *, now: Optional[datetime] = None) -> dict[s
             "ran": False,
             "v2": True,
             "what": (
-                f"You tapped {action}. The second check {verdict}"
+                f"You tapped {label}. The second check {verdict}"
                 + (" — the first tap was refused, as designed" if refused else "")
                 + ". Nothing ran: taps only log in v1."
             ),
@@ -458,10 +459,10 @@ def tap(alert_id: str, action: str, *, now: Optional[datetime] = None) -> dict[s
         "refused": refused,
         "second_check": verdict,
         "message": (
-            f"{action} is a v2 action. The second check {verdict}"
+            f"{label} is a v2 action. The second check {verdict}"
             + ("; the first tap was refused" if refused else "; this tap is logged as an override")
             if verdict == C.CHECK_DISAGREE
-            else f"{action} is a v2 action. Logged; nothing ran."
+            else f"{label} is a v2 action. Logged; nothing ran."
         ),
     }
 

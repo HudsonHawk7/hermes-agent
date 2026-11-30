@@ -258,7 +258,14 @@ function StatusPanel({ data, scanning, onScan }) {
               })
             ]
           }),
-          jsx(Button, { variant: 'ghost', onClick: onScan, children: 'Scan now' })
+          jsx(Button, {
+            variant: 'ghost',
+            onClick: onScan,
+            // The button carries the busy state so a click always lands on a
+            // finished scan, and a second click can never stack two scans.
+            disabled: scanning,
+            children: scanning ? 'Looking…' : 'Scan now'
+          })
         ]
       }),
       jsxs('div', {
@@ -452,8 +459,18 @@ function AuditPanel({ data, onCheck }) {
           jsx(Button, {
             variant: 'ghost',
             onClick: async () => {
-              const out = await onCheck()
-              checked.set(out || null)
+              // A failed request must say so on screen; swallowing it would leave
+              // the panel silent with no result and look like a hang.
+              try {
+                const out = await onCheck()
+                checked.set(out || null)
+              } catch (err) {
+                checked.set({
+                  ok: false,
+                  broken_at: 'request',
+                  reason: String((err && err.message) || err)
+                })
+              }
             },
             children: 'Check the chain'
           })
@@ -490,11 +507,6 @@ function GuardianPage() {
     } finally {
       scanning.set(false)
     }
-  }
-
-  async function checkChain() {
-    statusQ.refetch?.()
-    return api('/chain/check', { method: 'POST' })
   }
 
   if (!data) {
@@ -575,8 +587,10 @@ function GuardianPage() {
         children: jsx(AuditPanel, {
           data,
           onCheck: async () => {
-            await api('/chain/check', { method: 'POST' })
-            checkChain()
+            // One POST returns the report; return it so the panel can show it.
+            const out = await api('/chain/check', { method: 'POST' })
+            statusQ.refetch?.()
+            return out
           }
         })
       })
@@ -673,11 +687,12 @@ export default {
       id: 'temple-guard-route',
       area: ROUTES_AREA,
       order: 41,
-      data: {
-        path: '/temple-guard',
-        label: 'Temple Guard',
-        render: () => jsx(GuardianPage, {})
-      }
+      // ROUTES_AREA reads `path` from `data` and the renderer from the
+      // CONTRIBUTION itself (routes.ts `render: c.render!`). A render nested in
+      // `data` is dropped, the path never registers, and every navigate lands
+      // back on the home screen.
+      data: { path: '/temple-guard' },
+      render: () => jsx(GuardianPage, {})
     })
 
     ctx.register({
