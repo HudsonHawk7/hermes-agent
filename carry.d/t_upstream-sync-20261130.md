@@ -1,0 +1,2 @@
+<!-- order: 59 -->
+| 0f83b5b7d85 | merge NousResearch main (4c7beadc849) into force/carry | Daily sync, 52 upstream commits since merge-base 8b1f3640b4f. The merge applied clean: no conflicted file, so every carry hunk sat on a different line from the upstream changes. Upstream removed no module in this range (81 modified, 15 added, 0 deleted). Gateway contract regenerated check rc 0. Desktop typecheck rc 0. Not installed. Card: daily sync 2026-11-30. |
