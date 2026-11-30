@@ -20,6 +20,7 @@ import tempfile
 import threading
 from hermes_dir_acl import make_user_dir
 
+from gateway.privacy_images import is_privacy_staged_path, release_session_privacy_images
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
 from utils import fsync_directory
@@ -479,8 +480,19 @@ def release_admission_media(store, admission_id):
     # so they are history context like an API image: they go once no live row and no transcript row
     # names them, never while a follow-up turn can still be told to read them. Session deletion
     # collects them through ``retire_media``; ``sweep_settled_media`` bounds the rest at main's 24 h.
-    released = release_unheld_media(store, admission_media_references(row.payload))
+    #
+    # A privacy frame (PR 283, never recorded) is the exception: the vision note names its admitted
+    # path, so the history pass would keep it forever. Its bytes die with the turn that used them,
+    # and the staged copy the owner cache holds is drained by session id here, on the session-authority
+    # route, because ``tui_gateway/prompt_turn.py`` is not the desktop's turn end.
+    references = admission_media_references(row.payload)
+    retained = [reference for reference in references if not is_privacy_staged_path(reference['path'])]
+    ephemeral = [reference for reference in references if is_privacy_staged_path(reference['path'])]
+    released = release_unheld_media(store, retained)
+    if ephemeral:
+        released += release_unheld_media(store, ephemeral, retain_history=False)
     released += release_unheld_media(store, hosted_document_references(row.request_id, row.payload))
+    released += len(release_session_privacy_images(None, row.target_session_id))
     return released + sweep_settled_media(store)
 
 
