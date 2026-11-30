@@ -103,9 +103,9 @@ def test_idle_compaction_does_not_run_inside_the_live_turn(tmp_path: Path) -> No
     busts the chat prefix cache. Overflow preflight still runs when the
     request would not fit; idle can always wait until after the reply.
     """
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     sid = "IDLE_DEFER"
-    db.create_session(sid, source="cli")
+    seed_session(db, sid, "cli")
     agent = _prep_idle_agent(db, sid)
     agent.context_compressor.emit_automatic_compaction_status = True
     del agent.context_compressor.get_automatic_compaction_status_message

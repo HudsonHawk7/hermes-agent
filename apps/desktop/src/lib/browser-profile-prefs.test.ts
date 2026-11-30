@@ -388,3 +388,43 @@ describe('browser folder saved by an older build', () => {
     expect(resolveNewSessionCwd('default')).toBe('/srv/legacy')
   })
 })
+
+describe('browser startup choice for Settings', () => {
+  it('offers the gateway profiles and the saved one, and clears back to the last used', async () => {
+    host()
+    const seen: Array<null | { connectionId: null | string; profile: string }> = []
+    const bridge = createBrowserProfileBridge({
+      basePath: '/hermes',
+      currentProfile: () => null,
+      listProfiles: async () => ['alpha', 'default'],
+      openWindow: async () => ({ ok: true })
+    })
+
+    await bridge.profile!.setDefault({ connectionId: null, profile: 'alpha' })
+    bridge.profile!.onDefaultChanged(route => seen.push(route))
+
+    expect(await bridge.profile!.startupChoices()).toEqual({ choices: ['alpha', 'default'], saved: 'alpha' })
+
+    await bridge.profile!.clearDefault()
+
+    expect(localStorage.getItem(browserStartupProfileKey('/hermes'))).toBeNull()
+    expect(seen).toEqual([null])
+    expect(await bridge.profile!.startupChoices()).toEqual({ choices: ['alpha', 'default'], saved: null })
+  })
+
+  it('falls back to the saved profile when the gateway cannot list profiles', async () => {
+    host()
+    const bridge = createBrowserProfileBridge({
+      basePath: '/hermes',
+      currentProfile: () => null,
+      listProfiles: async () => {
+        throw new Error('offline')
+      },
+      openWindow: async () => ({ ok: true })
+    })
+
+    await bridge.profile!.setDefault({ connectionId: null, profile: 'alpha' })
+
+    expect(await bridge.profile!.startupChoices()).toEqual({ choices: ['alpha'], saved: 'alpha' })
+  })
+})

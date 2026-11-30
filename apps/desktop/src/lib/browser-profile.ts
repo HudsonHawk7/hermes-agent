@@ -6,6 +6,8 @@ interface BrowserProfileOptions {
   basePath: string
   currentProfile: () => string | null
   openWindow: (target: URL) => Promise<{ ok: true }>
+  /** The profiles this gateway serves, for the settings picker. Omitted: only the saved one. */
+  listProfiles?: () => Promise<string[]>
 }
 
 // A tab without `?profile=` boots on this origin's saved default, so a named
@@ -21,7 +23,8 @@ function setUrlProfile(url: URL, profile: string | null): void {
 export function createBrowserProfileBridge({
   basePath,
   currentProfile,
-  openWindow
+  openWindow,
+  listProfiles
 }: BrowserProfileOptions): Pick<Window['hermesDesktop'], 'openWindow' | 'profile'> {
   // localStorage supplies origin isolation; the base path separates colocated servers.
   const storageKey = browserStartupProfileKey(basePath)
@@ -59,6 +62,26 @@ export function createBrowserProfileBridge({
         listeners.forEach(listener => listener(route))
 
         return route
+      },
+      // Clearing is a real delete of the stored route, never a write of null:
+      // a tab without `?profile=` then boots on this origin's default again.
+      clearDefault: async () => {
+        window.localStorage.removeItem(storageKey)
+        listeners.forEach(listener => listener(null))
+
+        return null
+      },
+      startupChoices: async () => {
+        const saved = readDefault()?.profile ?? null
+        let choices: string[] = []
+
+        try {
+          choices = (await listProfiles?.()) ?? []
+        } catch {
+          choices = []
+        }
+
+        return { choices: choices.length > 0 ? choices : saved ? [saved] : [], saved }
       },
       onDefaultChanged: callback => {
         listeners.add(callback)
