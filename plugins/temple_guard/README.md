@@ -8,9 +8,10 @@ and logs everything. It runs nothing.
   (Run/RunOnce, Startup folders, Scheduled Tasks) against a baseline, and a
   SHA-256 baseline of folders you name.
 - **Brain**: one pinned local model on `127.0.0.1` via Ollama.
-  `templeguard.model_pin` holds the manifest digest and the GGUF sha256; start
-  refuses on a mismatch. No cloud provider or fallback is allowed — a test fails
-  if one appears.
+  `templeguard.model_pin` holds the sha256 of the model manifest **and the sha256
+  measured from the GGUF blob's bytes on disk**, so a blob rewritten under the
+  same name is caught; start refuses on a mismatch. No cloud provider or fallback
+  is allowed — a test fails if one appears.
 - **Second check**: deterministic rules only (system paths, known signers, the
   allowlist, new-since-baseline, risky parents). It says agrees / disagrees / no
   opinion per alert, and the model cannot change it.
@@ -54,5 +55,9 @@ sign-ins, and mail links.
 ## Tests
 
 ```
-venv/Scripts/python.exe -m pytest tests/plugins/test_temple_guard.py -q
+.venv/Scripts/python.exe -m pytest tests/plugins/test_temple_guard.py -q
+npx playwright test e2e/temple-guard.e2e.spec.ts   # apps/desktop
 ```
+
+The e2e runs on Windows only and needs a non-`C:` run directory (default
+`S:/ForceAgents/_tmp/hera/temple_guard_e2e`; set `TEMPLEGUARD_E2E_ROOT` to move it).

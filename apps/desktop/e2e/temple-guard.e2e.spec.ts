@@ -19,12 +19,24 @@ import path from 'node:path'
 import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
 import { expect, test } from './test'
 
-const RUN = path.join('S:', 'ForceAgents', '_tmp', 'hera', 'temple_guard_e2e', `run-${Date.now()}`)
-const ROOT = path.join(RUN, 'root')
-const MODELS = path.join(RUN, 'models')
-const EVENTS = path.join(RUN, 'events.json')
+const S_ROOT = 'S:/ForceAgents/_tmp/hera/temple_guard_e2e'
+// A non-C: run directory, because the audit log refuses the C: drive. Set
+// TEMPLEGUARD_E2E_ROOT to point it elsewhere (CI, another machine).
+const RUN = process.env.TEMPLEGUARD_E2E_ROOT
+  ? path.join(process.env.TEMPLEGUARD_E2E_ROOT, `run-${Date.now()}`)
+  : fs.existsSync('S:/')
+    ? path.join(S_ROOT, `run-${Date.now()}`)
+    : ''
+const ROOT = RUN ? path.join(RUN, 'root') : ''
+const MODELS = RUN ? path.join(RUN, 'models') : ''
+const EVENTS = RUN ? path.join(RUN, 'events.json') : ''
 const MODEL = 'tiny:3b'
-const GGUF = 'a'.repeat(64)
+const NEXT_MODEL = 'tiny:next'
+
+test.skip(
+  process.platform !== 'win32' || !RUN,
+  'Temple Guard reads Windows only, and its audit log needs a non-C: run directory'
+)
 
 let fixture: MockBackendFixture | null = null
 let ollama: http.Server | null = null
@@ -35,23 +47,24 @@ function unix(p: string): string {
   return p.replace(/\\/g, '/')
 }
 
-function seedModel(): { manifestDigest: string } {
+/**
+ * One local model in the shape Ollama keeps it: a manifest naming the GGUF's
+ * digest, and a blob whose bytes really hash to that digest. The pin is
+ * measured from those bytes, so a fake digest would (rightly) refuse.
+ */
+function writeModel(name: string, tag: string, body: string): { manifestDigest: string; gguf: string } {
+  const gguf = createHash('sha256').update(body).digest('hex')
   const manifest = {
-    layers: [{ mediaType: 'application/vnd.ollama.image.model', digest: `sha256:${GGUF}`, size: 10 }]
+    layers: [{ mediaType: 'application/vnd.ollama.image.model', digest: `sha256:${gguf}`, size: Buffer.byteLength(body) }]
   }
-
-  const manifestPath = path.join(MODELS, 'manifests', 'registry.ollama.ai', 'library', 'tiny', '3b')
+  const manifestPath = path.join(MODELS, 'manifests', 'registry.ollama.ai', 'library', name, tag)
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
   const bytes = JSON.stringify(manifest)
   fs.writeFileSync(manifestPath, bytes)
-  const blob = path.join(MODELS, 'blobs', `sha256-${GGUF}`)
+  const blob = path.join(MODELS, 'blobs', `sha256-${gguf}`)
   fs.mkdirSync(path.dirname(blob), { recursive: true })
-  fs.writeFileSync(blob, 'gguf-bytes')
-
-  // The pin holds the sha256 of the MANIFEST FILE (bare hex, no "sha256:" prefix)
-  // plus the GGUF layer sha256 — exactly what `make_pin` writes and `verify`
-  // recomputes from disk. The layer digest is not the manifest digest.
-  return { manifestDigest: createHash('sha256').update(bytes).digest('hex') }
+  fs.writeFileSync(blob, body)
+  return { manifestDigest: createHash('sha256').update(bytes).digest('hex'), gguf }
 }
 
 /** Phase 1: a quiet machine, so the first scan seeds the baseline. */
@@ -94,9 +107,12 @@ function writeSyntheticEvents(): void {
 }
 
 test.beforeAll(async () => {
+  if (!RUN) return
   fs.mkdirSync(path.join(ROOT, 'audit'), { recursive: true })
   fs.mkdirSync(path.join(ROOT, 'state'), { recursive: true })
-  const { manifestDigest } = seedModel()
+  const pinned = writeModel('tiny', '3b', 'gguf-bytes')
+  // A second local model, so "Offer a pin" has a different pin to show.
+  writeModel('tiny', 'next', 'a second local model, different bytes')
   writeQuietEvents()
 
   // A loopback Ollama: one model, one answer, no network.
@@ -145,14 +161,15 @@ test.beforeAll(async () => {
       '  second_check: true\n' +
       '  watched_folders: []\n' +
       `  ollama_url: http://127.0.0.1:${ollamaPort}\n` +
-      '  model_pin:\n' +
+      `  model_pin:\n` +
       `    model: ${MODEL}\n` +
-      `    manifest_digest: ${manifestDigest}\n` +
-      `    gguf_sha256: ${GGUF}\n`
+      `    manifest_digest: ${pinned.manifestDigest}\n` +
+      `    gguf_sha256: ${pinned.gguf}\n`
   })
 })
 
 test.afterAll(async () => {
+  if (!RUN) return
   await fixture?.cleanup()
   fixture = null
   await new Promise<void>(resolve => (ollama ? ollama.close(() => resolve()) : resolve()))
@@ -213,6 +230,17 @@ test('Temple Guard panel shows synthetic events, v2 taps, and a chain that holds
   await expect(page.getByText(/Something was added to start with Windows: tg-test-startup\.lnk/)).toBeVisible()
   await expect(page.getByText(/^Local model: /).first()).toBeVisible()
 
+  // The pin panel: it reads the pin on disk, then offers a DIFFERENT local model
+  // by name. The service measures that model and the panel shows the old and the
+  // new hash. Nothing is applied in v1; the pin changes only on a tap (v2), so
+  // the fingerprint must still say the pinned model matches.
+  await expect(page.getByText(/manifest and GGUF match the pin/)).toBeVisible({ timeout: 30_000 })
+  await page.getByLabel('Local model name').fill(NEXT_MODEL)
+  await page.getByRole('button', { name: 'Offer a pin' }).click({ timeout: 30_000 })
+  await expect(page.getByText(/old [0-9a-f]{4}…[0-9a-f]{4}/)).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText(/new [0-9a-f]{4}…[0-9a-f]{4}/)).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByText(/manifest and GGUF match the pin/)).toBeVisible()
+
   // The deterministic second check answers per alert, and it disagrees here.
   await expect(page.getByText(/Second check: disagrees/).first()).toBeVisible()
 
@@ -256,6 +284,7 @@ test('Temple Guard panel shows synthetic events, v2 taps, and a chain that holds
         brain: 'pinned local model over 127.0.0.1',
         second_check: 'disagrees',
         tap: 'logged, nothing ran',
+        offer: 'old and new hashes shown, nothing applied',
         chain_before: 'holds',
         chain_after_rewrite: 'broken',
         actions_ran: false,

@@ -377,6 +377,8 @@ function FingerprintPanel({ model, onOffer }) {
   const print = model.fingerprint || {}
   const offered = stableAtom('model-offer')
   const offer = useValue(offered)
+  const name = stableAtom('model-offer-name', print.model || '')
+  const wanted = useValue(name)
   return jsxs('div', {
     className: 'flex flex-col gap-2',
     children: [
@@ -403,12 +405,29 @@ function FingerprintPanel({ model, onOffer }) {
           jsx(Button, {
             variant: 'ghost',
             onClick: async () => {
-              const out = await onOffer()
-              offered.set(out || { reason: 'Offered. v1 loads no model.' })
+              // The service pins one named model; an empty body could never work.
+              const model_name = String(wanted || '').trim()
+              if (!model_name) {
+                offered.set({ reason: 'Type the model name first, for example llama3.2:3b.' })
+                return
+              }
+              try {
+                const out = await onOffer(model_name)
+                offered.set(out || { reason: 'Offered. v1 loads no model.' })
+              } catch (err) {
+                offered.set({ reason: `The offer request failed: ${err && err.message ? err.message : err}` })
+              }
             },
             children: 'Offer a pin'
           })
         ]
+      }),
+      jsx('input', {
+        'aria-label': 'Local model name',
+        className: 'w-full rounded bg-white/5 border border-white/10 px-2 py-1 text-xs font-mono',
+        placeholder: 'local model name, for example llama3.2:3b',
+        value: wanted || '',
+        onChange: (e) => name.set(e.target.value)
       }),
       print.full && print.full !== 'NULL'
         ? jsx('div', { className: 'text-[10px] font-mono opacity-40 break-all', children: print.full })
@@ -421,9 +440,24 @@ function FingerprintPanel({ model, onOffer }) {
           })
         : null,
       offer
-        ? jsx('div', {
-            className: 'text-xs rounded bg-white/5 px-2 py-1',
-            children: offer.reason || 'Offered. v1 loads no model; a pin changes only by your tap.'
+        ? jsxs('div', {
+            className: 'text-xs rounded bg-white/5 px-2 py-1 flex flex-col gap-1',
+            children: [
+              jsx('div', {
+                children:
+                  offer.reason || 'Offered. v1 loads no model; a pin changes only by your tap.'
+              }),
+              offer.old || offer.new
+                ? jsxs('div', {
+                    className: 'font-mono text-[10px] opacity-70 break-all',
+                    children: [
+                      `old ${(offer.old && offer.old.short) || 'NULL'}`,
+                      jsx('br', {}),
+                      `new ${(offer.new && offer.new.short) || 'NULL'}`
+                    ]
+                  })
+                : null
+            ]
           })
         : null,
       jsx('p', {
@@ -573,8 +607,8 @@ function GuardianPage() {
         open: true,
         children: jsx(FingerprintPanel, {
           model: data.model,
-          onOffer: async () => {
-            const out = await api('/model/offer', { method: 'POST', body: {} })
+          onOffer: async model_name => {
+            const out = await api('/model/offer', { method: 'POST', body: { model: model_name } })
             statusQ.refetch?.()
             return out
           }

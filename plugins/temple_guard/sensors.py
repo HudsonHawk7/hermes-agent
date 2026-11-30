@@ -152,17 +152,69 @@ def list_processes() -> list[Proc]:
 
 _signer_cache: dict[str, str] = {}
 
+_EXE_MARKERS = (".exe", ".com", ".bat", ".cmd", ".lnk", ".scr")
+
+
+def command_executable(command: str) -> str:
+    """The program a Run key, Scheduled Task or shortcut command actually starts.
+
+    ``"C:\\Program Files\\App\\app.exe" --background`` gives the quoted path;
+    ``C:\\Tools\\app.exe -x`` gives the path up to ``.exe``; a bare name with no
+    arguments is returned as it stands. Pure: no I/O, safe to call anywhere.
+    """
+    text = (command or "").strip()
+    if not text:
+        return ""
+    if text[0] in ("\"", "'"):
+        end = text.find(text[0], 1)
+        return text[1:end] if end > 0 else text[1:]
+    lowered = text.lower()
+    for marker in _EXE_MARKERS:
+        index = lowered.find(marker)
+        if index >= 0:
+            return text[: index + len(marker)]
+    return text.split(" ", 1)[0]
+
+
+def _lnk_target(path: str) -> str:
+    """Where a Windows shortcut points. Reads the link's metadata only."""
+    if not path or not IS_WINDOWS:
+        return ""
+    ps = (
+        "$ErrorActionPreference='Stop';"
+        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({json.dumps(path)});"
+        "if($s.TargetPath){$s.TargetPath}else{''}"
+    )
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("temple_guard: shortcut target read failed for %s (%s)", path, exc)
+        return ""
+    return (out.stdout or "").strip()
+
 
 def signer_for(path: str) -> str:
-    """Authenticode signer subject, 'unsigned', or 'unknown'. Metadata only."""
+    """Authenticode signer subject, 'unsigned', or 'unknown'. Metadata only.
+
+    The caller hands over a whole Run/Task command line or a shortcut path; the
+    executable is resolved first, because asking for the signature of a command
+    string (or of a ``.lnk``) always comes back unsigned and makes the second
+    check cry wolf about signed programs.
+    """
     if not path or not IS_WINDOWS:
         return "unknown"
-    key = path.lower()
+    target = command_executable(path)
+    if target.lower().endswith(".lnk"):
+        target = _lnk_target(target) or target
+    key = target.lower()
     if key in _signer_cache:
         return _signer_cache[key]
     ps = (
         "$ErrorActionPreference='Stop';"
-        f"$s=Get-AuthenticodeSignature -LiteralPath {json.dumps(path)};"
+        f"$s=Get-AuthenticodeSignature -LiteralPath {json.dumps(target)};"
         "if($s.Status -eq 'Valid' -and $s.SignerCertificate){"
         "$s.SignerCertificate.Subject}else{'unsigned'}"
     )
@@ -173,7 +225,7 @@ def signer_for(path: str) -> str:
         )
         value = (out.stdout or "").strip() or "unsigned"
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("temple_guard: signer read failed for %s (%s)", path, exc)
+        logger.debug("temple_guard: signer read failed for %s (%s)", target, exc)
         value = "unknown"
     _signer_cache[key] = value
     return value
@@ -254,19 +306,6 @@ def list_connections() -> list[Conn]:
             )
         )
     return conns
-
-
-def listeners(conns: list[Conn]) -> list[Conn]:
-    return [c for c in conns if c.state.upper() == "LISTEN"]
-
-
-def remotes(conns: list[Conn]) -> list[Conn]:
-    return [
-        c
-        for c in conns
-        if c.remote_address and c.remote_address not in ("0.0.0.0", "::", "")
-        and c.state.upper() not in ("LISTEN", "")
-    ]
 
 
 # --------------------------------------------------------------------------- #

@@ -11,11 +11,13 @@ never C:).
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import json
 import os
 import socket
+import subprocess
 import threading
 import uuid
 from pathlib import Path
@@ -267,11 +269,70 @@ def test_pin_matches_the_model_on_disk_and_refuses_a_mismatch(sandbox):
     tampered = dict(built, gguf_sha256="a" * 64)
     out = pin.verify(tampered, models_dir=models)
     assert out["ok"] is False
-    assert "GGUF sha256 on disk" in out["reasons"][0]
+    assert "GGUF sha256 measured from the blob on disk" in out["reasons"][0]
 
     null = pin.verify(None, models_dir=models)
     assert null["ok"] is False
     assert "model_pin is NULL" in null["reasons"][0]
+
+
+def test_a_swapped_gguf_blob_fails_the_pin(sandbox, monkeypatch):
+    """The blob store is user-writable; rewriting the bytes in place must show.
+
+    Same file name and same byte count, so only the measured hash can catch it.
+    """
+    models = sandbox / "models"
+    _fake_model(models)
+    built = pin.make_pin("tiny:3b", models_dir=models)
+    blob = models / "blobs" / f"sha256-{built['gguf_sha256']}"
+    blob.write_bytes(b"evil-bytes")
+    assert blob.stat().st_size == 10
+
+    out = pin.verify(built, models_dir=models, max_cache_age=0)
+    assert out["ok"] is False
+    assert any("measured from the blob on disk" in reason for reason in out["reasons"])
+
+    # The tap that would write the pin refuses too, through the real model store.
+    monkeypatch.setenv("OLLAMA_MODELS", str(models))
+    assert service.set_model_pin(built)["ok"] is False
+
+
+def test_pin_refuses_a_store_that_is_already_changed(sandbox):
+    models = sandbox / "models"
+    _fake_model(models)
+    declared = hashlib.sha256(b"gguf-bytes").hexdigest()
+    (models / "blobs" / f"sha256-{declared}").write_bytes(b"some other body")
+    with pytest.raises(pin.PinError) as raised:
+        pin.make_pin("tiny:3b", models_dir=models)
+    assert "already changed" in str(raised.value)
+
+
+def test_the_blob_is_hashed_once_per_unchanged_file(sandbox, monkeypatch):
+    """A 5 s status poll must not re-read a multi-gigabyte model."""
+    import os as os_mod
+
+    models = sandbox / "models"
+    _fake_model(models)
+    built = pin.make_pin("tiny:3b", models_dir=models)
+    blob = models / "blobs" / f"sha256-{built['gguf_sha256']}"
+
+    reads: list[str] = []
+    real = pin._sha256_file
+
+    def counted(path):
+        reads.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(pin, "_sha256_file", counted)
+    assert pin.verify(built, models_dir=models)["ok"] is True
+    assert pin.verify(built, models_dir=models)["ok"] is True
+    assert reads == []  # make_pin already measured it and nothing changed
+
+    blob.write_bytes(b"evil-bytes")
+    stat = blob.stat()
+    os_mod.utime(blob, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert pin.verify(built, models_dir=models)["ok"] is False
+    assert len(reads) == 1
 
 
 def test_a_cloud_provider_or_fallback_is_refused():
@@ -519,32 +580,196 @@ def test_second_check_ignores_the_model_entirely():
 
 
 # --------------------------------------------------------------------------- #
-# 7. No module can act on the machine (the v1 promise, enforced by source)
+# 7. No module can act on the machine (the v1 promise, proved by behaviour)
 # --------------------------------------------------------------------------- #
 
+# Every process this plugin is allowed to spawn is a read-only query tool.
+_READ_ONLY_TOOLS = {"powershell", "powershell.exe", "schtasks", "schtasks.exe"}
 
-def test_v1_source_contains_no_action_paths():
-    banned = (
-        "TerminateProcess",
-        "taskkill",
-        "netsh advfirewall",
-        "os.kill",
-        "psutil.Process().kill",
-        "Unblock-File",
-        "Set-MpPreference",
-        "Remove-Item",
-        "sc.exe",
-        "reg delete",
+# Words that would mean a spawned query turned into an action.
+_ACTION_WORDS = (
+    "taskkill",
+    "stop-process",
+    "start-process",
+    "netsh",
+    "reg add",
+    "reg delete",
+    "sc stop",
+    "sc delete",
+    "remove-item",
+    "set-mppreference",
+    "unblock-file",
+    "shutdown",
+    "format ",
+    "del /",
+    "rmdir /",
+    "invoke-webrequest",
+)
+
+
+def _trip(name: str, hit: list):
+    def _fail(*args, **kwargs):
+        hit.append((name, args[:1]))
+        raise AssertionError(f"Temple Guard v1 called os.{name}")
+
+    return _fail
+
+
+@contextlib.contextmanager
+def _no_machine_actions(hit: list, spawned: list):
+    """Land mines on the OS calls that could end, delete or shell out.
+
+    Restored in a ``finally`` before the sandbox fixture tears itself down, so
+    the test's own cleanup never trips them.
+    """
+    saved: dict[str, object] = {}
+    for name in ("kill", "killpg", "system", "popen", "remove", "rmdir", "rename"):
+        if hasattr(os, name):
+            saved[name] = getattr(os, name)
+            setattr(os, name, _trip(name, hit))
+    saved_run = subprocess.run
+
+    def guarded_run(argv, *args, **kwargs):
+        text_args = [str(a) for a in argv]
+        spawned.append(text_args)
+        tool = Path(text_args[0]).name.lower()
+        assert tool in _READ_ONLY_TOOLS, f"v1 spawned {tool}"
+        whole = " ".join(text_args).lower()
+        for word in _ACTION_WORDS:
+            assert word not in whole, f"v1 spawned an action: {whole}"
+        return saved_run(argv, *args, **kwargs)
+
+    subprocess.run = guarded_run
+    try:
+        yield
+    finally:
+        subprocess.run = saved_run
+        for name, fn in saved.items():
+            setattr(os, name, fn)
+
+
+def test_a_whole_watch_day_acts_on_nothing(sandbox):
+    """A full day through the real service: no OS action, no action tool spawned.
+
+    This is behavioural, not a grep of the source: every OS function that could
+    end a process, remove a file or run a shell command is replaced with a land
+    mine, and every subprocess is inspected before it is allowed to run.
+    """
+    hit: list[tuple[str, tuple]] = []
+    spawned: list[list[str]] = []
+    with _no_machine_actions(hit, spawned):
+        # The real, read-only sensors first, so the subprocess guard sees traffic.
+        sensors.list_processes()
+        sensors.list_connections()
+        sensors.list_autostarts()
+        sensors.signer_for(r"C:\Windows\System32\notepad.exe")
+
+        # Then a whole day: watch on, a scan with three kinds of event, a tap, the
+        # chain check, the start check, an offered pin and both egress values.
+        _enable_second_check()
+        service.set_watch(True)
+        proc = Proc(pid=4242, ppid=1111, name="tg-test-program.exe",
+                    path=r"c:\users\sandbox\downloads\tg-test-program.exe")
+        conn = Conn(proto="tcp", local_address="0.0.0.0", local_port=59821, state="LISTEN", pid=4242,
+                    path=r"c:\users\sandbox\downloads\tg-test-program.exe")
+        auto = Autostart(where="startup", hive="user", name="tg-test-startup.lnk",
+                         command=r"c:\users\sandbox\downloads\tg-test-program.exe")
+        out = service.run_cycle(
+            sources=sandbox_sources(procs=[proc], conns=[conn], autos=[auto]), brain=StubBrain()
+        )
+        assert out["ok"] is True and len(out["alerts"]) == 3
+        service.tap(out["alerts"][0]["id"], C.TAP_QUARANTINE)
+        service.verify_chain()
+        service.verify_start()
+        service.stage_model_update("tiny:3b")
+        service.set_egress("ask")
+        service.set_egress(None)
+
+    assert hit == [], f"v1 reached an action path: {hit}"
+    assert spawned, "the read-only sensors were never exercised"
+    rows = [row["payload"] for row in audit.read_rows()]
+    assert rows and all(row.get("ran") is False for row in rows)
+
+
+def test_an_autostart_command_is_checked_as_its_executable(sandbox):
+    """A Run value or shortcut is a command line; its executable is the thing to check."""
+    _enable_second_check()
+    service.set_watch(True)
+    exe = r"C:\Tools\Acme\app.exe"
+    auto = Autostart(where="startup", hive="user", name="Acme.lnk",
+                     command=f'"{exe}" --background')
+    sources = Sources(
+        processes=list,
+        connections=list,
+        autostarts=lambda: [auto],
+        folder=lambda name: FolderState(folder=name),
+        signer=lambda path: "CN=Acme Software" if path == exe else "unsigned",
     )
-    root = Path(__file__).resolve().parents[2] / "plugins" / "temple_guard"
-    for path in root.rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        for token in banned:
-            assert token not in text, f"{path.name} contains {token}"
-    for path in root.rglob("*.js"):
-        text = path.read_text(encoding="utf-8")
-        assert "shell.openExternal" not in text
-        assert "child_process" not in text
+    out = service.run_cycle(sources=sources, brain=StubBrain())
+    alert = out["alerts"][0]
+    assert alert["path"] == exe
+    assert alert["signer"] == "CN=Acme Software"
+    assert "the file is signed by CN=Acme Software" in alert["second_check"]["reasons"]
+
+
+def test_command_executable_finds_the_program():
+    assert sensors.command_executable('"C:\\Program Files\\Acme\\app.exe" --background') == (
+        "C:\\Program Files\\Acme\\app.exe"
+    )
+    assert sensors.command_executable("C:\\Tools\\app.exe -x") == "C:\\Tools\\app.exe"
+    assert sensors.command_executable("C:\\Tools\\app.exe") == "C:\\Tools\\app.exe"
+    assert sensors.command_executable("C:\\Users\\judso\\Desktop\\Start\\Acme.lnk") == (
+        "C:\\Users\\judso\\Desktop\\Start\\Acme.lnk"
+    )
+    assert sensors.command_executable("notepad") == "notepad"
+    assert sensors.command_executable("") == ""
+
+
+def test_the_signature_is_read_from_the_executable(monkeypatch):
+    if not sensors.IS_WINDOWS:
+        pytest.skip("Authenticode reads only on Windows")
+
+    asked: list[str] = []
+
+    class Out:
+        stdout = "CN=Acme Software"
+
+    def fake_run(argv, *args, **kwargs):
+        asked.append(str(argv[-1]))
+        return Out()
+
+    monkeypatch.setattr(sensors.subprocess, "run", fake_run)
+    monkeypatch.setattr(sensors, "_signer_cache", {})
+
+    signer = sensors.signer_for('"C:\\Program Files\\Acme\\app.exe" --background')
+    assert signer == "CN=Acme Software"
+    assert "C:\\\\Program Files\\\\Acme\\\\app.exe" in asked[-1]
+    assert "--background" not in asked[-1]
+
+
+def test_a_startup_shortcut_is_signed_by_its_target(monkeypatch):
+    if not sensors.IS_WINDOWS:
+        pytest.skip("Authenticode reads only on Windows")
+
+    asked: list[str] = []
+
+    class Out:
+        stdout = "CN=Acme Software"
+
+    def fake_run(argv, *args, **kwargs):
+        asked.append(str(argv[-1]))
+        return Out()
+
+    monkeypatch.setattr(sensors.subprocess, "run", fake_run)
+    monkeypatch.setattr(sensors, "_signer_cache", {})
+    monkeypatch.setattr(sensors, "_lnk_target", lambda path: "C:\\Program Files\\Acme\\app.exe")
+
+    signer = sensors.signer_for(
+        "C:\\Users\\judso\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Acme.lnk"
+    )
+    assert signer == "CN=Acme Software"
+    assert "app.exe" in asked[-1]
+    assert ".lnk" not in asked[-1]
 
 
 def test_sensors_never_read_file_contents_except_a_hash(sandbox):

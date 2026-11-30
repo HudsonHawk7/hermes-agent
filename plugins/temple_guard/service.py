@@ -17,7 +17,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from plugins.temple_guard import audit, constants as C, explain, pin as pin_mod, second_check, settings
-from plugins.temple_guard.sensors import Proc, Sources
+from plugins.temple_guard.sensors import Proc, Sources, command_executable
 
 logger = logging.getLogger(__name__)
 CT = ZoneInfo("America/Chicago")
@@ -222,19 +222,23 @@ def _new_events(
     for item in snapshot["autostarts"]:
         if item.key in known_auto:
             continue
+        # A Run value or Task is a command line; the thing that runs is its
+        # executable, and that is what gets signed and checked against the
+        # allowlist. Signing the whole command string always reads unsigned.
+        exe = command_executable(item.command)
         events.append(
             {
                 "kind": C.KIND_AUTOSTART,
                 "id": event_id(C.KIND_AUTOSTART, item.key),
                 "key": item.key,
                 "what": f"Something was added to start with Windows: {item.name}.",
-                "path": item.command,
-                "signer": sources.signer(item.command) if item.command else "unknown",
+                "path": exe or item.command,
+                "signer": sources.signer(exe or item.command) if item.command else "unknown",
                 "parent": "",
                 "when": _iso(now),
                 "clock": _clock(now),
                 "new_since_baseline": True,
-                "detail": f"{item.where} in {item.hive}",
+                "detail": f"{item.where} in {item.hive}: {item.command}",
             }
         )
 
@@ -624,7 +628,7 @@ def set_model_pin(pin: Optional[dict[str, Any]]) -> dict[str, Any]:
              "when": _iso(_now())}
         )
         return {"ok": True, "model_pin": None}
-    check = pin_mod.verify(pin)
+    check = pin_mod.verify(pin, max_cache_age=0)  # a tap reads the bytes again
     if not check["ok"]:
         return {"ok": False, "reasons": check["reasons"]}
     settings.write(model_pin=pin)
@@ -642,7 +646,7 @@ def set_model_pin(pin: Optional[dict[str, Any]]) -> dict[str, Any]:
 def verify_start() -> dict[str, Any]:
     """Would the guard start? A NULL or mismatched pin refuses."""
     snap = settings.snapshot()
-    verified = pin_mod.verify(snap["model_pin"])
+    verified = pin_mod.verify(snap["model_pin"], max_cache_age=0)  # start reads the bytes
     try:
         explain.assert_local_provider_only(settings.raw_section())
         provider_ok, provider_reason = True, ""
