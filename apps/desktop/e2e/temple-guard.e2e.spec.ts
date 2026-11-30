@@ -39,6 +39,7 @@ function seedModel(): { manifestDigest: string } {
   const manifest = {
     layers: [{ mediaType: 'application/vnd.ollama.image.model', digest: `sha256:${GGUF}`, size: 10 }]
   }
+
   const manifestPath = path.join(MODELS, 'manifests', 'registry.ollama.ai', 'library', 'tiny', '3b')
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
   const bytes = JSON.stringify(manifest)
@@ -46,6 +47,7 @@ function seedModel(): { manifestDigest: string } {
   const blob = path.join(MODELS, 'blobs', `sha256-${GGUF}`)
   fs.mkdirSync(path.dirname(blob), { recursive: true })
   fs.writeFileSync(blob, 'gguf-bytes')
+
   // The pin holds the sha256 of the MANIFEST FILE (bare hex, no "sha256:" prefix)
   // plus the GGUF layer sha256 — exactly what `make_pin` writes and `verify`
   // recomputes from disk. The layer digest is not the manifest digest.
@@ -175,6 +177,7 @@ test('Temple Guard panel shows synthetic events, v2 taps, and a chain that holds
       await waitForAppReady(fixture!, 120_000)
     }
   }
+
   await boot()
 
   // The shipped agent-plugin door stays INERT until the user turns it on
@@ -197,6 +200,7 @@ test('Temple Guard panel shows synthetic events, v2 taps, and a chain that holds
     await page.getByRole('button', { name: 'Scan now' }).click({ timeout: 60_000 })
     await expect(page.getByRole('button', { name: 'Scan now' })).toBeEnabled({ timeout: 120_000 })
   }
+
   await scanOnce()
   await expect(page.getByText('Nothing new since the last look.')).toBeVisible({ timeout: 60_000 })
 
@@ -228,6 +232,7 @@ test('Temple Guard panel shows synthetic events, v2 taps, and a chain that holds
     .filter(name => name.endsWith('.jsonl'))
     .sort()
     .pop()!
+
   const file = path.join(ROOT, 'audit', day)
   const lines = fs.readFileSync(file, 'utf8').trimEnd().split('\n')
   expect(lines.length).toBeGreaterThan(1)
