@@ -11,7 +11,9 @@
  *  Contract for `host.prompt.submit`: it does not set `awaitingSpokenResponseRef`
  *  and is not spoken by the voice-conversation loop, even when this door has
  *  armed spoken replies. Only a voice-submitted turn (conversation loop STT
- *  → submit) sets that flag and can be spoken when the switch is on.
+ *  → submit, or `host.voice.submitLine`) sets that flag and can be spoken when
+ *  the switch is on. The door never invents a TTS provider, voice name, or a
+ *  private speak request — the existing speak loop is the only speech path.
  */
 
 /** Previous Read-replies-aloud value held while a call has armed spoken replies.
@@ -88,4 +90,33 @@ export function spokenRepliesCallArmed(): boolean {
 /** Test-only: clear the arm slot without touching the switch. */
 export function resetSpokenRepliesCallArmForTests(): void {
   spokenRepliesPrevious = null
+}
+
+/**
+ * Scripted call line text for `host.voice.submitLine`.
+ *
+ * Empty or blank fails loud and does not mark a turn submitted. A real line is
+ * trimmed once here so the door, bus, and conversation share one contract.
+ */
+export function requireVoiceSubmitLineText(text: unknown): string {
+  const line = typeof text === 'string' ? text.trim() : ''
+
+  if (!line) {
+    throw new Error('host.voice.submitLine needs text')
+  }
+
+  return line
+}
+
+/** Outcome of a successful scripted voice submit (mic-path parity). */
+export interface VoiceSubmitLineReply {
+  /** Gateway path recorded this as a voice turn (`voice_turn: true`). */
+  submitted: true
+  /** Trimmed text that was submitted. */
+  text: string
+  /**
+   * Speak-loop flag was armed (`awaitingSpokenResponseRef`), same as STT →
+   * submit. Never true for a failed or blank attempt.
+   */
+  spokenTurn: true
 }

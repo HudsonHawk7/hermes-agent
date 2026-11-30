@@ -48,7 +48,7 @@ const electronNative: TestProjectConfiguration = {
 
 export default defineConfig({
   test: {
-    globalSetup: ['./vitest.run-tmp.ts'],
+    globalSetup: ['./vitest.run-tmp.ts', './vitest.drive-root-guard.ts'],
     projects: [reactUi, electronNative]
   }
 })

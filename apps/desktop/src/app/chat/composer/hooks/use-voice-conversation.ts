@@ -23,6 +23,7 @@ import { $autoSpeakReplies, $bargeInEnabled, $bargeInThresholdMultiplier, $voice
 import { useComposerScope } from '../scope'
 
 import { useMicRecorder } from './use-mic-recorder'
+import { requireVoiceSubmitLineText, type VoiceSubmitLineReply } from './voice-call-door'
 import { feedVoiceConversationSpeech, type PendingVoiceResponse } from './voice-conversation-speech'
 
 export type ConversationStatus = 'idle' | 'listening' | 'transcribing' | 'thinking' | 'speaking'
@@ -1120,5 +1121,45 @@ export function useVoiceConversation({
     wasEnabledRef.current = enabled
   }, [enabled, end, start])
 
-  return { end, levelStore, muted, start, status, stopTurn, toggleMute }
+  /**
+   * Scripted call line (`host.voice.submitLine`): same spoken path as mic STT.
+   * Arms `awaitingSpokenResponseRef`, submits through the composer voice turn
+   * path, and fails loud on blank text / inactive call / busy composer so a
+   * failed attempt never looks like a spoken turn.
+   */
+  const submitScriptedLine = useCallback(
+    async (text: string): Promise<VoiceSubmitLineReply> => {
+      const line = requireVoiceSubmitLineText(text)
+
+      if (!enabledRef.current) {
+        throw new Error('voice.submitLine: start the call first')
+      }
+
+      if (busyRef.current) {
+        throw new Error('voice.submitLine: composer is busy')
+      }
+
+      // Mirror handleTurn / barge STT success: flag BEFORE submit so a stale
+      // previous reply is not re-spoken while the model thinks.
+      awaitingSpokenResponseRef.current = true
+      dropSpeechSession()
+      consumePendingResponse()
+
+      try {
+        await onSubmitRef.current(line)
+
+        if (enabledRef.current) {
+          setStatus('thinking')
+        }
+
+        return { submitted: true, text: line, spokenTurn: true }
+      } catch (error) {
+        awaitingSpokenResponseRef.current = false
+        throw error
+      }
+    },
+    [consumePendingResponse]
+  )
+
+  return { end, levelStore, muted, start, status, stopTurn, submitScriptedLine, toggleMute }
 }
