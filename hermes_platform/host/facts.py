@@ -262,10 +262,12 @@ def free_commit_bytes() -> int | None:
     """Free pagefile-backed commit in bytes, or ``None`` where the host cannot say.
 
     Windows: ``GlobalMemoryStatusEx`` ``ullAvailPageFile`` — the commit limit minus the charge right
-    now, i.e. what a newly started process can still reserve (the number psutil reports as
-    ``virtual_memory().available`` on Windows). Linux: ``MemAvailable`` plus free swap, the closest
-    equivalent. macOS and every read failure return ``None``: callers must read that as "no reading",
-    never as "plenty of headroom".
+    now, i.e. what a newly started process can still reserve. Note that psutil's
+    ``virtual_memory().available`` on Windows reports ``ullAvailPhys`` instead (measured on 11/29: 17.46
+    GB physical against 2.44 GB commit), which is exactly why a host can look healthy while every new
+    worker fails to start. Linux: ``MemAvailable`` plus free swap, the closest equivalent. macOS and
+    every read failure return ``None``: callers must read that as "no reading", never as "plenty of
+    headroom".
     """
     try:
         if sys.platform == "win32":
