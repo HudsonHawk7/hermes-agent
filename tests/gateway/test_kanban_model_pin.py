@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import session_worker_construct as swc
-from gateway.session_kanban import AuthorityRefusal, kanban_launch_policy
+from gateway.session_kanban import kanban_launch_policy
 from hermes_cli.config import DEFAULT_CONFIG
 
 PINNED = {'model': 'grok-4.7', 'provider': 'xai-oauth'}
@@ -63,12 +63,22 @@ def test_unpinned_card_keeps_the_profile_fallbacks():
     assert json.loads(policy.config_json)['fallback_providers'] == PROFILE_FALLBACK
 
 
-def test_pinned_card_refuses_a_gm_gated_model_loudly(monkeypatch):
-    monkeypatch.setattr('hermes_cli.gm_gated_models.model_is_gated', lambda model: model == 'claude-fable-9')
-    with pytest.raises(AuthorityRefusal) as refusal:
-        _launch(_task(model='claude-fable-9', provider='nous'))
-    assert refusal.value.field == 'model'
-    assert (refusal.value.detail or '').startswith('claude-fable-9') or 'gm_gated' in (refusal.value.detail or '')
+def test_launch_policy_does_not_judge_the_gate_it_cannot_see(monkeypatch):
+    """A gated pin is the dispatch gate's call, not the launch policy's.
+
+    ``kanban_launch_policy(task, cwd, config, private=None)`` has no board connection, so it cannot
+    see a GM Yes on the card. Refusing here would kill an approved card at session creation, after
+    dispatch had already admitted it. The authoritative gate is provider-aware, approval-aware and
+    fail-closed, and it runs (and parks) before a worker exists: ``dispatch_refuses_gated``.
+    """
+    def bomb(*_args, **_kwargs):
+        raise AssertionError('kanban_launch_policy must not consult models.gm_gated: '
+                             'it has no board connection to see the GM Yes')
+
+    monkeypatch.setattr('hermes_cli.gm_gated_models.model_is_gated', bomb)
+    gated = _launch(_task(model='claude-fable-9', provider='nous'))
+    assert gated.model == 'claude-fable-9'
+    assert json.loads(gated.request_json)['pin'] == {'model': 'claude-fable-9', 'provider': 'nous'}
 
 
 # --- the worker side: no construct chain, no resolution-time fallback ----------------------

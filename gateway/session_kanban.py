@@ -89,19 +89,16 @@ def _pin_policy(policy, task):
     it, and a silent swap bills a different account and records a model nobody asked for. The pin
     rides the request as ``pin`` so the worker's construct chain (``_fallback_chain``) and its route
     resolution (``worker_route``) stay on it, and the fallback chain is dropped from the frozen
-    config so no reader of it can walk off the pin either. A GM-gated pin is refused here, before a
-    worker exists, naming the setting.
+    config so no reader of it can walk off the pin either.
+
+    ``models.gm_gated`` is NOT judged here. This policy has no board connection, so it cannot see a
+    GM Yes on the card, and a refusal that ignores the approval is wrong the moment the GM answers.
+    The authoritative gate is ``gm_gated_models.dispatch_refuses_gated``: provider-aware,
+    approval-aware, fail-closed, and it runs - and parks the card - before any worker exists.
     """
     pin = {'model': task.model_override or None, 'provider': task.provider_override or None}
     if not (pin['model'] or pin['provider']):
         return policy
-    if pin['model']:
-        from hermes_cli.gm_gated_models import model_is_gated
-        if model_is_gated(pin['model']):
-            raise AuthorityRefusal(
-                'invalid_params', field='model',
-                detail=(f'{pin["model"]!r} is GM-gated (models.gm_gated): a card must name an ungated '
-                        'model until the GM answers Yes for it.'))
     config = json.loads(policy.config_json)
     if config.get('fallback_providers') or config.get('fallback_model'):
         config['fallback_providers'] = []
