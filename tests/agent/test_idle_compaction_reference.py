@@ -18,7 +18,11 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from agent.turn_context_compaction import idle_reference_timestamp
+from agent.turn_context_compaction import (
+    idle_reference_timestamp,
+    run_deferred_idle_compaction,
+)
+
 from tests.agent.test_idle_compaction_lock_and_guards import _prep_idle_agent, _run_prologue
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import storage_handle
@@ -68,12 +72,21 @@ def _fresh(tmp_path: Path, sid: str, *, idle_after: int = 300):
 
 
 def test_fires_after_turn_lease_restamps_the_activity_clock(tmp_path: Path) -> None:
-    """Production order: lease.start() touches activity, then the idle check runs."""
+    """Production order: lease.start() touches activity, then the idle check runs.
+
+    Carry defers the summary until after the reply, so the prologue only schedules
+    it (``_pending_idle_compaction``) and ``run_deferred_idle_compaction`` compresses.
+    """
     agent = _fresh(tmp_path, "IDLE_LEASE")
     agent._touch_activity("starting new turn")  # exactly what DurableTurnLease.start() does
     assert time.time() - agent._last_activity_ts < 5
 
-    _run_prologue(agent, _timed_history(time.time() - 3600))
+    ctx = _run_prologue(agent, _timed_history(time.time() - 3600))
+
+    agent.context_compressor.compress.assert_not_called()
+    assert isinstance(getattr(agent, "_pending_idle_compaction", None), dict)
+
+    run_deferred_idle_compaction(agent, ctx.messages)
 
     agent.context_compressor.compress.assert_called_once()
 
@@ -83,7 +96,12 @@ def test_fires_on_a_rebuilt_agent(tmp_path: Path) -> None:
     agent = _fresh(tmp_path, "IDLE_REBUILT")
     agent._last_activity_ts = time.time()  # construction-time default
 
-    _run_prologue(agent, _timed_history(time.time() - 7200))
+    ctx = _run_prologue(agent, _timed_history(time.time() - 7200))
+
+    agent.context_compressor.compress.assert_not_called()
+    assert isinstance(getattr(agent, "_pending_idle_compaction", None), dict)
+
+    run_deferred_idle_compaction(agent, ctx.messages)
 
     agent.context_compressor.compress.assert_called_once()
 
@@ -93,7 +111,11 @@ def test_recent_transcript_does_not_fire_even_if_the_clock_is_stale(tmp_path: Pa
     agent = _fresh(tmp_path, "IDLE_RECENT")
     agent._last_activity_ts = time.time() - 86_400
 
-    _run_prologue(agent, _timed_history(time.time() - 30))
+    ctx = _run_prologue(agent, _timed_history(time.time() - 30))
+
+    assert getattr(agent, "_pending_idle_compaction", None) is None
+
+    run_deferred_idle_compaction(agent, ctx.messages)
 
     agent.context_compressor.compress.assert_not_called()
 
@@ -102,6 +124,11 @@ def test_untimestamped_transcript_falls_back_to_the_activity_clock(tmp_path: Pat
     agent = _fresh(tmp_path, "IDLE_FALLBACK")
     agent._last_activity_ts = time.time() - 3600
 
-    _run_prologue(agent, [{"role": "user", "content": f"m{i}"} for i in range(20)])
+    ctx = _run_prologue(agent, [{"role": "user", "content": f"m{i}"} for i in range(20)])
+
+    agent.context_compressor.compress.assert_not_called()
+    assert isinstance(getattr(agent, "_pending_idle_compaction", None), dict)
+
+    run_deferred_idle_compaction(agent, ctx.messages)
 
     agent.context_compressor.compress.assert_called_once()
