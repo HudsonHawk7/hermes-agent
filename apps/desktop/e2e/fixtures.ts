@@ -522,10 +522,13 @@ export function buildAppEnv(sandbox: Sandbox, extra: Record<string, string> = {}
   // updated, Electron still finds the live install's hermes first. A worktree
   // `venv` symlink into the live install then becomes the backend interpreter.
   const priorPath = clean.PATH ?? clean.Path ?? ''
+
   const nextPath = priorPath
     ? `${venvBin}${path.delimiter}${priorPath}`
     : venvBin
+
   clean.PATH = nextPath
+
   if (process.platform === 'win32') {
     clean.Path = nextPath
   }
@@ -533,6 +536,7 @@ export function buildAppEnv(sandbox: Sandbox, extra: Record<string, string> = {}
   const worktreePython = process.platform === 'win32'
     ? path.join(REPO_ROOT, '.venv', 'Scripts', 'python.exe')
     : path.join(REPO_ROOT, '.venv', 'bin', 'python')
+
   if (!clean.HERMES_DESKTOP_PYTHON && fs.existsSync(worktreePython)) {
     clean.HERMES_DESKTOP_PYTHON = worktreePython
   }
@@ -691,6 +695,13 @@ export interface MockBackendOptions {
   extraConfig?: string
   /** Override the mock model's context window for compression scenarios. */
   modelContextLength?: number
+  /**
+   * Agent+desktop packages to install into the sandbox home before launch
+   * (`<from>` is copied to `<HERMES_HOME>/plugins/<name>`). Desktop copies the
+   * package's `desktop/` half into `desktop-plugins/<name>` at boot, so a spec
+   * can drive a shipped pane without touching the operator's own home.
+   */
+  seedPlugins?: Array<{ name: string; from: string }>
 }
 
 /**
@@ -715,6 +726,16 @@ export async function setupMockBackend(options: MockBackendOptions = {}): Promis
     options.modelContextLength,
   )
   writeEnvFile(sandbox.hermesHome, 'e2e-mock-key', mock.url)
+
+  // 2b. Install any agent+desktop packages the scenario asks for, before boot,
+  //     so the gateway loads the agent half and Desktop copies its pane out.
+  for (const seed of options.seedPlugins || []) {
+    const target = path.join(sandbox.hermesHome, 'plugins', seed.name)
+    fs.cpSync(seed.from, target, {
+      recursive: true,
+      filter: source => !/[/\\](?:__pycache__|\.venv|node_modules|\.git)(?:[/\\]|$)/.test(source)
+    })
+  }
 
   // 3. Build env + launch
   const env = buildAppEnv(sandbox)

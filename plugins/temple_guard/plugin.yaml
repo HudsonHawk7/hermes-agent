@@ -1,0 +1,14 @@
+name: temple_guard
+label: Temple Guard
+description: >
+  Watch-only guard: local sensors read metadata (processes with signer and parent,
+  listening ports and outbound remotes, autostart, folder hashes), one pinned local
+  model on 127.0.0.1 explains each new event in plain words, a deterministic rules
+  second check says agrees or disagrees, and every look and tap lands in a
+  hash-chained append-only audit log. No actions in v1.
+version: 0.1.0
+# No `provides_tools` on purpose: that field asks the loader to import a
+# `tools.py` for a deferred platform plugin. Temple Guard registers its four
+# tools (temple_guard_status, _scan, _chain, _tap) from register(), so declaring
+# them here would only make the loader warn that the promised tools.py is absent.
+# Force local carry (force/carry). Not proposed upstream as a third-party product plugin yet.
