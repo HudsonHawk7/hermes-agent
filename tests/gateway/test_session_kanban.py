@@ -70,6 +70,11 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     assert result.returncode == 0, result.stdout + result.stderr
     receipt = json.loads((tmp_path / 'state' / 'receipt.json').read_text())
     print(json.dumps(receipt))
+    if mode == 'billing':
+        # The billing wall parks the card with the provider's words instead of respawning it every minute.
+        assert receipt['task_status'] == 'blocked', receipt
+        assert receipt['run_metadata']['billing_exhausted'] is True, receipt
+        return
     if mode != 'complete':
         assert receipt['task_status'] == 'ready'
         return
@@ -78,6 +83,33 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     assert receipt['admissions'] == 1 and receipt['retry_same_session']
     assert receipt['goal_continuation'] and receipt['stable_prefix']
     print(json.dumps(receipt))
+
+
+def test_a_pinned_card_reaches_the_worker_session_with_its_own_model(tmp_path):
+    """AC4, spawn level: a card created with --model/--provider starts a worker whose session is that model.
+
+    The profile default is a different model on the same loopback endpoint, so a worker that fell
+    back to the profile would show the profile's name in its session row and in the request the
+    endpoint receives. Both come from the worker's own state, not from the launch policy.
+    """
+    import os
+    import subprocess
+    import sys
+    repo = Path(__file__).resolve().parents[2]
+    from tests.gateway.fixtures.local_recovery_probe import child_env
+    env = child_env()
+    env.update(HOME=str(tmp_path / 'home'), USERPROFILE=str(tmp_path / 'home'), HERMES_HOME=str(tmp_path / 'state'),
+        PYTHONPATH=str(repo), KANBAN_PROBE_MODE='complete', KANBAN_PROBE_REACH_SECONDS='300',
+        KANBAN_PROBE_PIN=json.dumps({'model': 'pinned-model', 'provider': 'custom'}),
+        KANBAN_PROBE_DEFAULT_MODEL='profile-default-model', KANBAN_PROBE_FALLBACK='profile-default-model')
+    result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
+        env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    receipt = json.loads((tmp_path / 'state' / 'receipt.json').read_text())
+    assert receipt['pinned'] == {'model': 'pinned-model', 'provider': 'custom'}, receipt
+    assert receipt['task_status'] == 'done', receipt
+    assert receipt['request_models'] == ['pinned-model'], receipt
+    assert [row['model'] for row in receipt['sessions']] == ['pinned-model'], receipt
 
 
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
