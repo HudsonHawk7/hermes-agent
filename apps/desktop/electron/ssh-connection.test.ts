@@ -6,7 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
-import { test, vi } from 'vitest'
+import { afterAll, test, vi } from 'vitest'
 
 import {
   baseSshOptions,
@@ -35,6 +35,28 @@ import {
 import { createControlMasterHolders } from './ssh-control-master-holders'
 
 const execFileAsync = promisify(execFile)
+
+// SshConnection.open() creates its control directory before spawning ssh, even
+// when the spawn is a test double. A bare '/tmp/d' is drive-relative on
+// Windows ('<current drive>:\tmp\d'), so the test would create a real folder on
+// a drive root. Each test that hands the connection a controlDir gets its own
+// temp dir; tests that only compute a path share a base that is never created.
+const controlBase = path.join(os.tmpdir(), 'hermes-ssh-control-base')
+const tempControlDirs: string[] = []
+
+function tempControlDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-ssh-control-'))
+
+  tempControlDirs.push(dir)
+
+  return dir
+}
+
+afterAll(() => {
+  for (const dir of tempControlDirs) {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('redactSecrets scrubs the spawn-time session token env var', () => {
   const line = 'setsid env HERMES_DASHBOARD_SESSION_TOKEN=abc123deadbeef HERMES_DESKTOP=1 hermes dashboard'
@@ -90,9 +112,9 @@ test('redactSecrets leaves legitimate ssh target logging untouched', () => {
 })
 
 test('controlSocketPath is stable, short, and host-distinct', () => {
-  const a = controlSocketPath('me', 'box1', 22, '/tmp/d')
-  const a2 = controlSocketPath('me', 'box1', 22, '/tmp/d')
-  const b = controlSocketPath('me', 'box2', 22, '/tmp/d')
+  const a = controlSocketPath('me', 'box1', 22, controlBase)
+  const a2 = controlSocketPath('me', 'box1', 22, controlBase)
+  const b = controlSocketPath('me', 'box2', 22, controlBase)
   assert.equal(a, a2, 'same triple → same socket (ControlMaster reuse)')
   assert.notEqual(a, b, 'different host → different socket')
   // 16 hex chars + .sock keeps the basename short for sun_path 104-byte limit
@@ -344,7 +366,7 @@ test('open() establishes the master when not already alive', async () => {
     return { code: 0 }
   })
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: tempControlDir() })
   await conn.open()
   assert.deepEqual(ops, ['check', 'master'], 'probes liveness first, then opens the master')
 })
@@ -354,7 +376,7 @@ test('open() abort kills an in-flight SSH child instead of waiting for timeout',
 
   const conn = new SshConnection(
     { host: 'box', user: 'me' },
-    { spawnFn: () => child, controlDir: '/tmp/d', connectTimeoutMs: 1000 }
+    { spawnFn: () => child, controlDir: tempControlDir(), connectTimeoutMs: 1000 }
   )
 
   const controller = new AbortController()
@@ -376,7 +398,7 @@ test('open() is a no-op when the master is already alive and execs verify', asyn
     return { code: 0 } // check succeeds → alive; verify exec succeeds → trusted
   })
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: tempControlDir() })
   await conn.open()
   assert.deepEqual(ops, ['check', 'verify'], 'alive master is exec-verified, then trusted without reopening')
 })
@@ -413,7 +435,7 @@ test('open() evicts a wedged master (check passes, exec hangs) and dials fresh',
 
   const conn = new SshConnection(
     { host: 'box', user: 'me' },
-    { spawnFn, mux: true, controlDir: '/tmp/d', connectTimeoutMs: 50 }
+    { spawnFn, mux: true, controlDir: tempControlDir(), connectTimeoutMs: 50 }
   )
 
   await conn.open()
@@ -475,7 +497,7 @@ test('open() surfaces a classified auth error', async () => {
     return { code: 255, stderr: 'Permission denied (publickey).' }
   })
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
   await assert.rejects(
     () => conn.open(),
     (err: any) => {
@@ -501,7 +523,10 @@ test('open() turns a Tailscale browser-check timeout into safe interactive-auth 
     }
   })
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d', connectTimeoutMs: 20 })
+  const conn = new SshConnection(
+    { host: 'box', user: 'me' },
+    { spawnFn, controlDir: tempControlDir(), connectTimeoutMs: 20 }
+  )
 
   await assert.rejects(
     () => conn.open(),
@@ -518,11 +543,11 @@ test('open() turns a Tailscale browser-check timeout into safe interactive-auth 
 
 test('exec() returns stdout on success and rejects (classified) on failure', async () => {
   const okSpawn = scriptedSpawn([{ code: 0, stdout: 'Linux\n' }])
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn: okSpawn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn: okSpawn, controlDir: tempControlDir() })
   assert.equal((await conn.exec('uname -s')).trim(), 'Linux')
 
   const failSpawn = scriptedSpawn([{ code: 1, stderr: 'ssh: Could not resolve hostname box' }])
-  const conn2 = new SshConnection({ host: 'box', user: 'me' }, { spawnFn: failSpawn, controlDir: '/tmp/d' })
+  const conn2 = new SshConnection({ host: 'box', user: 'me' }, { spawnFn: failSpawn, controlDir: tempControlDir() })
   await assert.rejects(
     () => conn2.exec('uname -s'),
     (err: any) => {
@@ -535,7 +560,7 @@ test('exec() returns stdout on success and rejects (classified) on failure', asy
 
 test('exec() treats a hung ssh as a timeout (half-open connection)', async () => {
   const spawnFn = scriptedSpawn([{ hang: true }])
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
   await assert.rejects(
     () => conn.exec('uname -s', { timeoutMs: 30 }),
     (err: any) => {
@@ -548,7 +573,7 @@ test('exec() treats a hung ssh as a timeout (half-open connection)', async () =>
 
 test('forward() issues -O forward with a loopback-bound -L spec', async () => {
   const spawnFn = scriptedSpawn([{ code: 0 }])
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir: tempControlDir() })
   await conn.forward(5000, 6000)
   const args = spawnFn.calls[0]
   assert.equal(args[0], '-O')
@@ -563,7 +588,7 @@ test('mux forward keeps the ControlPersist master alive until the final forward 
   try {
     const spawnFn = scriptedSpawn({ code: 0 })
 
-    const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+    const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
 
     await conn.forward(5000, 6000)
     await conn.forward(5001, 6001)
@@ -591,7 +616,7 @@ test('lifecycle logging passes through redaction', async () => {
 
   const conn = new SshConnection(
     { host: 'box', user: 'me' },
-    { spawnFn, mux: true, controlDir: '/tmp/d', rememberLog: l => logs.push(l) }
+    { spawnFn, mux: true, controlDir: tempControlDir(), rememberLog: l => logs.push(l) }
   )
 
   await conn.open()
@@ -711,7 +736,7 @@ test('mux open() does not classify a signal-killed master with empty stderr as u
     return { signal: 'SIGHUP', stderr: '' }
   })
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
 
   await assert.rejects(
     () => conn.open(),
@@ -721,7 +746,7 @@ test('mux open() does not classify a signal-killed master with empty stderr as u
 
 test('exec() does not classify a signal death with empty stderr as unreachable', async () => {
   const spawnFn = scriptedSpawn([{ signal: 'SIGKILL', stderr: '' }])
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
 
   await assert.rejects(
     () => conn.exec('uname -s'),
@@ -731,7 +756,7 @@ test('exec() does not classify a signal death with empty stderr as unreachable',
 
 test('forward() does not classify a signal death with empty stderr as unreachable', async () => {
   const spawnFn = scriptedSpawn([{ signal: 'SIGPIPE', stderr: '' }])
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
 
   await assert.rejects(
     () => conn.forward(5000, 6000),
@@ -758,7 +783,7 @@ test('close() does not report a signal-killed -O exit with empty stderr as unrea
     { host: 'box', user: 'me' },
     {
       spawnFn,
-      controlDir: '/tmp/d',
+      controlDir: tempControlDir(),
       controlMasterHolders: createControlMasterHolders(),
       rememberLog: line => logs.push(line)
     }
@@ -1241,7 +1266,7 @@ test('open() enforces 0700 on an existing control dir with lax permissions', asy
 })
 
 test('control socket identity separates installation scope and key identity', () => {
-  const base = controlSocketPath('me', 'box', 22, '/tmp/d', {
+  const base = controlSocketPath('me', 'box', 22, controlBase, {
     ownershipId: 'installation-a',
     scope: 'primary',
     keyPath: '/keys/id'
@@ -1249,7 +1274,7 @@ test('control socket identity separates installation scope and key identity', ()
 
   assert.equal(
     base,
-    controlSocketPath('me', 'box', 22, '/tmp/d', {
+    controlSocketPath('me', 'box', 22, controlBase, {
       ownershipId: 'installation-a',
       scope: 'primary',
       keyPath: '/keys/./id'
@@ -1257,7 +1282,7 @@ test('control socket identity separates installation scope and key identity', ()
   )
   assert.notEqual(
     base,
-    controlSocketPath('me', 'box', 22, '/tmp/d', {
+    controlSocketPath('me', 'box', 22, controlBase, {
       ownershipId: 'installation-a',
       scope: 'worker',
       keyPath: '/keys/id'
@@ -1265,7 +1290,7 @@ test('control socket identity separates installation scope and key identity', ()
   )
   assert.notEqual(
     base,
-    controlSocketPath('me', 'box', 22, '/tmp/d', {
+    controlSocketPath('me', 'box', 22, controlBase, {
       ownershipId: 'installation-b',
       scope: 'primary',
       keyPath: '/keys/id'
@@ -1273,7 +1298,7 @@ test('control socket identity separates installation scope and key identity', ()
   )
   assert.notEqual(
     base,
-    controlSocketPath('me', 'box', 22, '/tmp/d', {
+    controlSocketPath('me', 'box', 22, controlBase, {
       ownershipId: 'installation-a',
       scope: 'primary',
       keyPath: '/keys/other'
@@ -1281,7 +1306,7 @@ test('control socket identity separates installation scope and key identity', ()
   )
   assert.notEqual(
     base,
-    controlSocketPath('me', 'box', 22, '/tmp/d', {
+    controlSocketPath('me', 'box', 22, controlBase, {
       ownershipId: 'installation-a',
       scope: 'primary',
       keyPath: '/keys/id',
@@ -1293,13 +1318,14 @@ test('control socket identity separates installation scope and key identity', ()
 test('closing one scope addresses only that scope control master', async () => {
   const firstSpawn = scriptedSpawn({ code: 0 })
   const secondSpawn = scriptedSpawn({ code: 0 })
+  const controlDir = tempControlDir()
 
   const first = new SshConnection(
     { host: 'box', user: 'me' },
     {
       spawnFn: firstSpawn,
       mux: true,
-      controlDir: '/tmp/d',
+      controlDir,
       ownershipId: 'installation',
       scope: 'first'
     }
@@ -1310,7 +1336,7 @@ test('closing one scope addresses only that scope control master', async () => {
     {
       spawnFn: secondSpawn,
       mux: true,
-      controlDir: '/tmp/d',
+      controlDir,
       ownershipId: 'installation',
       scope: 'second'
     }
@@ -1334,7 +1360,7 @@ test('failed ControlMaster close disowns the master instead of retrying it', asy
 
   const conn = new SshConnection(
     { host: 'box', user: 'me' },
-    { spawnFn, mux: true, controlDir: '/tmp/d', controlMasterHolders: createControlMasterHolders() }
+    { spawnFn, mux: true, controlDir: tempControlDir(), controlMasterHolders: createControlMasterHolders() }
   )
 
   conn._opened = true
@@ -1465,7 +1491,7 @@ test('exec wraps POSIX payloads in sh -c so a fish login shell never parses them
     args.at(-1) === 'uname -s' ? { code: 0, stdout: 'Linux\n' } : { code: 0, stdout: 'OK\n' }
   )
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
   await conn.exec('help="$(true)"; echo "${X:-y}"')
   const cmd = spawnFn.calls[1].at(-1)
   assert.match(cmd, /^sh -c '/)
@@ -1477,7 +1503,7 @@ test('exec leaves Windows PowerShell payloads unwrapped', async () => {
     args.at(-1) === 'uname -s' ? { code: 1, stderr: 'uname: command not found' } : { code: 0 }
   )
 
-  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: '/tmp/d' })
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, controlDir: tempControlDir() })
   await conn.exec('powershell.exe -NoProfile -Command "echo hi"')
   assert.equal(spawnFn.calls[1].at(-1), 'powershell.exe -NoProfile -Command "echo hi"')
 })
@@ -1516,7 +1542,7 @@ function sharedMasterSpawn() {
 test('a stale attempt closing late leaves the master its successor attached to (#97264)', async () => {
   const { spawnFn, state } = sharedMasterSpawn()
   const controlMasterHolders = createControlMasterHolders()
-  const opts = { spawnFn, mux: true, controlDir: '/tmp/d', controlMasterHolders }
+  const opts = { spawnFn, mux: true, controlDir: tempControlDir(), controlMasterHolders }
 
   const stale = new SshConnection({ host: 'box', user: 'me' }, opts)
   await stale.open()
@@ -1537,7 +1563,7 @@ test('a stale attempt closing late leaves the master its successor attached to (
 test('a failed newer attempt does not kill the master an older live connection holds (#97264)', async () => {
   const { spawnFn, state } = sharedMasterSpawn()
   const controlMasterHolders = createControlMasterHolders()
-  const opts = { spawnFn, mux: true, controlDir: '/tmp/d', controlMasterHolders }
+  const opts = { spawnFn, mux: true, controlDir: tempControlDir(), controlMasterHolders }
 
   const live = new SshConnection({ host: 'box', user: 'me' }, opts)
   await live.open()
@@ -1574,12 +1600,13 @@ test('a stale close while a successor is still dialing does not exit the master 
     return fakeChild({ code: 0 })
   }
 
-  const opts = { spawnFn, mux: true, controlDir: '/tmp/d', controlMasterHolders, connectTimeoutMs: 5000 }
+  const controlDir = tempControlDir()
+  const opts = { spawnFn, mux: true, controlDir, controlMasterHolders, connectTimeoutMs: 5000 }
   const staleSpawn = scriptedSpawn(args => (args.includes('check') ? { code: 255 } : { code: 0 }))
 
   const stale = new SshConnection(
     { host: 'box', user: 'me' },
-    { spawnFn: staleSpawn, mux: true, controlDir: '/tmp/d', controlMasterHolders }
+    { spawnFn: staleSpawn, mux: true, controlDir, controlMasterHolders }
   )
 
   await stale.open()
@@ -1602,11 +1629,9 @@ test('a stale close while a successor is still dialing does not exit the master 
 test('a failed open releases its claim so the remaining holder can still close the master', async () => {
   const controlMasterHolders = createControlMasterHolders()
   const { spawnFn, state } = sharedMasterSpawn()
+  const controlDir = tempControlDir()
 
-  const live = new SshConnection(
-    { host: 'box', user: 'me' },
-    { spawnFn, mux: true, controlDir: '/tmp/d', controlMasterHolders }
-  )
+  const live = new SshConnection({ host: 'box', user: 'me' }, { spawnFn, mux: true, controlDir, controlMasterHolders })
 
   await live.open()
 
@@ -1616,7 +1641,7 @@ test('a failed open releases its claim so the remaining holder can still close t
 
   const broken = new SshConnection(
     { host: 'box', user: 'me' },
-    { spawnFn: authFail, mux: true, controlDir: '/tmp/d', controlMasterHolders }
+    { spawnFn: authFail, mux: true, controlDir, controlMasterHolders }
   )
 
   await assert.rejects(() => broken.open())
