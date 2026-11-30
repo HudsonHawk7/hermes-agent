@@ -23,28 +23,45 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
-from hermes_cli import config as hconfig
 
 GIB = 1024 ** 3
 
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
-    """Isolated HERMES_HOME with an empty kanban DB."""
+    """Isolated HERMES_HOME with an empty kanban DB.
+
+    Binds the context-local home override as well as ``$HERMES_HOME``: ``get_hermes_home()``
+    prefers the override, and an earlier test in a full-suite run can leave one bound, which
+    otherwise points this file's config reads and DB writes at another home.
+    """
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    kb.init_db()
-    return home
+    token = set_hermes_home_override(home)
+    try:
+        kb.init_db()
+        yield home
+    finally:
+        reset_hermes_home_override(token)
 
 
 @pytest.fixture(autouse=True)
 def _forget_hold_state():
-    """The hold memory is process state; a test never inherits another's."""
+    """Process state a test never inherits from another: the hold memory and the live-worker map.
+
+    ``_live_worker_procs`` holds ``Popen`` handles parked by ``_default_spawn``; a test that spawned
+    with a fake and left entries behind makes the next tick's ``reap_worker_zombies`` explode on
+    ``proc.poll()``, which is a different test's mess, not this one's.
+    """
     kbd._memory_hold_started_gb = None
+    kbd._live_worker_procs.clear()
     yield
     kbd._memory_hold_started_gb = None
+    kbd._live_worker_procs.clear()
 
 
 def _gate(monkeypatch, *, need_gb, free_gb):
@@ -258,14 +275,18 @@ def test_hold_is_not_a_stuck_dispatcher(kanban_home, all_assignees_spawnable, mo
     ],
 )
 def test_configured_min_free_commit_gb(monkeypatch, raw, expected):
+    # Patch by module PATH: another test can purge ``hermes_cli.*`` from ``sys.modules``, and the
+    # reader imports the config module inside its body, so a patch applied to the module object this
+    # file imported at collection time would miss it.
     monkeypatch.setattr(
-        hconfig, "load_config_readonly", lambda: {"kanban": {"min_free_commit_gb": raw}},
+        "hermes_cli.config.load_config_readonly",
+        lambda: {"kanban": {"min_free_commit_gb": raw}},
     )
     assert kbd.configured_min_free_commit_gb() == expected
 
 
 def test_configured_min_free_commit_gb_absent_is_off(monkeypatch):
-    monkeypatch.setattr(hconfig, "load_config_readonly", lambda: {"kanban": {}})
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: {"kanban": {}})
     assert kbd.configured_min_free_commit_gb() is None
 
 
@@ -273,7 +294,7 @@ def test_configured_min_free_commit_gb_unreadable_config_is_off(monkeypatch):
     def boom():
         raise OSError("config.yaml unreadable")
 
-    monkeypatch.setattr(hconfig, "load_config_readonly", boom)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", boom)
     assert kbd.configured_min_free_commit_gb() is None
 
 
