@@ -21,7 +21,10 @@ from agent.message_metadata import (
     ABSORBED_MESSAGE_UIDS, DB_ROW_SNAPSHOT, MERGED_TURN_PREFIX, MESSAGE_UID, REPAIR_BOOKKEEPING_FIELDS,
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, copy_identity_fields, tool_call_uid_from_history,
 )
-from session_rules.turns import message_uid_or_none, _durable_content, _is_ephemeral_scaffolding, strip_privacy_media_refs
+from session_rules.turns import (
+    message_uid_or_none, _durable_content, _is_ephemeral_scaffolding, redact_privacy_media_in_tool_calls,
+    strip_privacy_media_refs,
+)
 from agent.transcript_repair import sync_flushed_message_markers
 from persistence.conversation.messages import NewMessage, RowDisposition
 from session_rules.turns import _EPHEMERAL_SCAFFOLDING_FLAGS, _IMAGE_PART_TYPES
@@ -199,13 +202,24 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     if isinstance(api_content, str):
         # Replay sends the sidecar verbatim, so a privacy frame's name must not survive there either.
         api_content = strip_privacy_media_refs(api_content)
-        if not api_content.strip() or api_content == content:
+        # Keep the sidecar only when replaying ``content`` could not reproduce it: the capture above exists
+        # exactly because sanitize_context rewrites the row, so compare against the projected, loaded form —
+        # never the raw content, which the captured sidecar equals by construction.
+        projected = _durable_content(content)
+        replayed = sanitize_context(projected).strip() if isinstance(projected, str) else projected
+        if not api_content.strip() or api_content == replayed:
             api_content = None  # replay falls back to the clean content instead of an empty sidecar
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list):
+        # Replay sends these verbatim too: the path a vision call was handed must not ride into the next turn.
+        tool_calls = redact_privacy_media_in_tool_calls(tool_calls)
+    else:
+        tool_calls = None
     # Key order is the divert-JSONL wire order (divert_session_transcript_jsonl).
     row = {
         "role": role, "content": _durable_content(content),
         "tool_name": msg.get("tool_name") or (msg.get("name") if role == "tool" else None),
-        "tool_calls": msg["tool_calls"] if isinstance(msg.get("tool_calls"), list) else None,
+        "tool_calls": tool_calls,
         "tool_call_id": msg.get("tool_call_id"), "effect_disposition": msg.get("effect_disposition"),
         "token_count": msg.get("token_count"), "finish_reason": msg.get("finish_reason"),
         **{k: msg.get(k) for k in _ROW_REASONING_KEYS},

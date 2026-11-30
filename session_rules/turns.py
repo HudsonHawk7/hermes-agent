@@ -1007,6 +1007,34 @@ def strip_privacy_media_refs(text: str) -> str:
     return text if len(kept) == len(lines) else "\n".join(kept).lstrip("\n")
 
 
+_PRIVACY_MEDIA_PLACEHOLDER = "[privacy frame released]"
+
+
+def _redact_privacy_names(value: Any) -> Any:
+    """``value`` with every privacy frame's file name replaced; the same object comes back when none is present."""
+    if isinstance(value, str):
+        if "privacy_" not in value.lower():
+            return value
+        return _PRIVACY_MEDIA_NAME_RE.sub(_PRIVACY_MEDIA_PLACEHOLDER, value)
+    if isinstance(value, list):
+        redacted = [_redact_privacy_names(item) for item in value]
+        return value if all(new is old for new, old in zip(redacted, value)) else redacted
+    if isinstance(value, dict):
+        redacted = {key: _redact_privacy_names(item) for key, item in value.items()}
+        return value if all(redacted[key] is value[key] for key in value) else redacted
+    return value
+
+
+def redact_privacy_media_in_tool_calls(tool_calls: Any) -> Any:
+    """``tool_calls`` with a privacy frame's path replaced by a placeholder, every call and its id kept.
+
+    The text-only route hands the model the admitted path so it can call ``vision_analyze``; when it does, the
+    assistant row stores that path in ``tool_calls`` and replay sends it verbatim on the next turn. The name is
+    the frame's last trace, so it goes, while the call itself still pairs with its ``tool`` result row.
+    """
+    return _redact_privacy_names(tool_calls)
+
+
 def _privacy_image_ids(parts: list[dict]) -> set[int]:
     """Ids of the image parts holding a privacy frame.
 

@@ -6,6 +6,7 @@ because a privacy frame keeps no copy past the turn (PR 283 AC3). The non-privac
 keeps the history rule honest: an ordinary image the transcript names still survives.
 """
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -181,3 +182,32 @@ def test_a_native_frame_part_drops_with_its_hint(tmp_path):
     assert str(privacy) not in stored, 'the image part still named the frame'
     assert stored.count('[screenshot]') == 1, 'the ordinary image lost its placeholder'
     assert _split_rebuilt_row(stored) is not None, 'the row no longer pairs its hints with its images'
+
+
+def test_a_vision_call_on_the_frame_is_redacted_but_keeps_its_pairing(tmp_path, monkeypatch):
+    """The text-only route hands the model the admitted path so it can call vision_analyze. When it does, the
+    assistant row stores that path in ``tool_calls`` and replay sends it verbatim on the next turn."""
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    db = storage_handle(tmp_path)
+    seed_session(db, 's', 'cli')
+    try:
+        row, _staged, admitted = _turn(db, privacy=True, note=False)
+        release_admission_media(db, row.admission_id)
+
+        msg = {
+            'role': 'assistant', 'content': '',
+            'tool_calls': [{'id': 'call_1', 'type': 'function',
+                            'function': {'name': 'vision_analyze',
+                                         'arguments': json.dumps({'image_url': admitted})}}],
+        }
+        stored = _db_flush_row(SimpleNamespace(), msg, False)
+        db.messages.append('s', NewMessage.from_live(stored))
+
+        replay = db.messages.read_conversation('s')
+        replayed = replay[-1].as_openai_message()
+        assert 'privacy_' not in str(stored['tool_calls']), 'the durable row kept the frame path'
+        assert 'privacy_' not in str(replayed['tool_calls']), 'the next provider call is told to open a released frame'
+        assert replayed['tool_calls'][0]['id'] == 'call_1', 'the call lost its id, breaking the tool pairing'
+        assert replayed['tool_calls'][0]['function']['name'] == 'vision_analyze'
+    finally:
+        db.close()
