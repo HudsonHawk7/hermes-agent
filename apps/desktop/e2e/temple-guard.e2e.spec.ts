@@ -14,19 +14,26 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 
 import { type MockBackendFixture, setupMockBackend, waitForAppReady } from './fixtures'
 import { expect, test } from './test'
 
-const S_ROOT = 'S:/ForceAgents/_tmp/hera/temple_guard_e2e'
-// A non-C: run directory, because the audit log refuses the C: drive. Set
-// TEMPLEGUARD_E2E_ROOT to point it elsewhere (CI, another machine).
+const scratch = path.resolve(os.tmpdir())
+const scratchOnC = /^[a-z]:/i.test(scratch) && scratch[0].toUpperCase() === 'C'
+// The audit log refuses the C: drive, so the default run directory is the
+// runner's own temp dir when it sits on another drive, else a neutral scratch
+// root (never a named agent's folder). Set TEMPLEGUARD_E2E_ROOT to point it
+// elsewhere (CI, another machine).
+const S_ROOT = scratchOnC ? 'S:/ForceAgents/_tmp/temple_guard_e2e' : path.join(scratch, 'temple_guard_e2e')
+
 const RUN = process.env.TEMPLEGUARD_E2E_ROOT
   ? path.join(process.env.TEMPLEGUARD_E2E_ROOT, `run-${Date.now()}`)
   : fs.existsSync('S:/')
     ? path.join(S_ROOT, `run-${Date.now()}`)
     : ''
+
 const ROOT = RUN ? path.join(RUN, 'root') : ''
 const MODELS = RUN ? path.join(RUN, 'models') : ''
 const EVENTS = RUN ? path.join(RUN, 'events.json') : ''
@@ -54,9 +61,11 @@ function unix(p: string): string {
  */
 function writeModel(name: string, tag: string, body: string): { manifestDigest: string; gguf: string } {
   const gguf = createHash('sha256').update(body).digest('hex')
+
   const manifest = {
     layers: [{ mediaType: 'application/vnd.ollama.image.model', digest: `sha256:${gguf}`, size: Buffer.byteLength(body) }]
   }
+
   const manifestPath = path.join(MODELS, 'manifests', 'registry.ollama.ai', 'library', name, tag)
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
   const bytes = JSON.stringify(manifest)
@@ -64,6 +73,7 @@ function writeModel(name: string, tag: string, body: string): { manifestDigest: 
   const blob = path.join(MODELS, 'blobs', `sha256-${gguf}`)
   fs.mkdirSync(path.dirname(blob), { recursive: true })
   fs.writeFileSync(blob, body)
+
   return { manifestDigest: createHash('sha256').update(bytes).digest('hex'), gguf }
 }
 
@@ -107,7 +117,10 @@ function writeSyntheticEvents(): void {
 }
 
 test.beforeAll(async () => {
-  if (!RUN) return
+  if (!RUN) {
+    return
+  }
+
   fs.mkdirSync(path.join(ROOT, 'audit'), { recursive: true })
   fs.mkdirSync(path.join(ROOT, 'state'), { recursive: true })
   const pinned = writeModel('tiny', '3b', 'gguf-bytes')
@@ -169,7 +182,10 @@ test.beforeAll(async () => {
 })
 
 test.afterAll(async () => {
-  if (!RUN) return
+  if (!RUN) {
+    return
+  }
+
   await fixture?.cleanup()
   fixture = null
   await new Promise<void>(resolve => (ollama ? ollama.close(() => resolve()) : resolve()))

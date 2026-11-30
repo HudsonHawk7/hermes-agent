@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -176,13 +177,26 @@ def command_executable(command: str) -> str:
     return text.split(" ", 1)[0]
 
 
+def _ps_literal(value: str) -> str:
+    """A single-quoted PowerShell string literal.
+
+    Watched text (a Run value, a shortcut name) is data, never code. Inside
+    single quotes PowerShell expands nothing, and an embedded quote is escaped
+    by doubling it, so a planted ``$(...)`` or ``$env:`` stays text. Splicing
+    ``json.dumps`` into a double-quoted PowerShell string did the opposite: a
+    Startup shortcut named ``$(New-Item ...).lnk`` ran at scan time.
+    """
+    text = str(value).replace("\x00", "")
+    return "'" + text.replace("'", "''") + "'"
+
+
 def _lnk_target(path: str) -> str:
     """Where a Windows shortcut points. Reads the link's metadata only."""
     if not path or not IS_WINDOWS:
         return ""
     ps = (
         "$ErrorActionPreference='Stop';"
-        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({json.dumps(path)});"
+        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({_ps_literal(path)});"
         "if($s.TargetPath){$s.TargetPath}else{''}"
     )
     try:
@@ -207,6 +221,12 @@ def signer_for(path: str) -> str:
     if not path or not IS_WINDOWS:
         return "unknown"
     target = command_executable(path)
+    if target and not os.path.dirname(target):
+        # A bare name ("notepad") is not a path: ask Windows where it actually
+        # is, or a genuinely signed program launched by name reads "unsigned".
+        resolved = shutil.which(target)
+        if resolved:
+            target = resolved
     if target.lower().endswith(".lnk"):
         target = _lnk_target(target) or target
     key = target.lower()
@@ -214,7 +234,7 @@ def signer_for(path: str) -> str:
         return _signer_cache[key]
     ps = (
         "$ErrorActionPreference='Stop';"
-        f"$s=Get-AuthenticodeSignature -LiteralPath {json.dumps(target)};"
+        f"$s=Get-AuthenticodeSignature -LiteralPath {_ps_literal(target)};"
         "if($s.Status -eq 'Valid' -and $s.SignerCertificate){"
         "$s.SignerCertificate.Subject}else{'unsigned'}"
     )

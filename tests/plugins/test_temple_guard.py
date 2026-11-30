@@ -743,7 +743,7 @@ def test_the_signature_is_read_from_the_executable(monkeypatch):
 
     signer = sensors.signer_for('"C:\\Program Files\\Acme\\app.exe" --background')
     assert signer == "CN=Acme Software"
-    assert "C:\\\\Program Files\\\\Acme\\\\app.exe" in asked[-1]
+    assert sensors._ps_literal(r"C:\Program Files\Acme\app.exe") in asked[-1]
     assert "--background" not in asked[-1]
 
 
@@ -770,6 +770,94 @@ def test_a_startup_shortcut_is_signed_by_its_target(monkeypatch):
     assert signer == "CN=Acme Software"
     assert "app.exe" in asked[-1]
     assert ".lnk" not in asked[-1]
+
+
+def test_a_powershell_literal_quotes_watched_text():
+    """Watched text is spliced as a single-quoted literal, so nothing expands."""
+    assert sensors._ps_literal(r"C:\Tools\app.exe") == r"'C:\Tools\app.exe'"
+    assert sensors._ps_literal("it's.exe") == "'it''s.exe'"
+    assert sensors._ps_literal("$(New-Item x).exe") == "'$(New-Item x).exe'"
+    assert sensors._ps_literal("$env:USERPROFILE\\app.exe") == "'$env:USERPROFILE\\app.exe'"
+    assert "\x00" not in sensors._ps_literal("a\x00b")
+
+
+def test_a_planted_run_value_never_runs_powershell(tmp_path, monkeypatch):
+    """A Run value is watched text. The guard reads it; it must never run it.
+
+    Real PowerShell, no stub: this is the case a mocked subprocess.run cannot
+    see. Before the fix the value was spliced into a double-quoted -Command
+    string and PowerShell created the marker file while parsing the argument.
+    """
+    if not sensors.IS_WINDOWS:
+        pytest.skip("PowerShell scanning is Windows-only")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sensors, "_signer_cache", {})
+    marker = tmp_path / "tg-injection-marker.txt"
+    payload = "$(New-Item -ItemType File -Force tg-injection-marker.txt).exe"
+
+    signer = sensors.signer_for(f'"{payload}" --background')
+
+    assert not marker.exists(), "the guard ran a PowerShell expression from a Run value"
+    assert signer in ("unsigned", "unknown")
+
+
+def test_a_planted_shortcut_name_never_runs_powershell(tmp_path, monkeypatch):
+    """A Startup entry's file name is watched text too, and it is not code."""
+    if not sensors.IS_WINDOWS:
+        pytest.skip("PowerShell scanning is Windows-only")
+
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / "tg-link-marker.txt"
+    link = tmp_path / "$(New-Item -ItemType File -Force tg-link-marker.txt).lnk"
+    link.write_bytes(b"")
+
+    target = sensors._lnk_target(str(link))
+
+    assert not marker.exists(), "the guard ran a PowerShell expression from a shortcut name"
+    assert isinstance(target, str)
+
+
+def test_an_env_reference_in_watched_text_is_read_as_text(monkeypatch):
+    """``$env:`` is not expanded: the guard checks the path it was given.
+
+    Expanded, this names the signed notepad and returns a Microsoft subject;
+    read as text, it is a file that does not exist and reads "unsigned".
+    """
+    if not sensors.IS_WINDOWS:
+        pytest.skip("PowerShell scanning is Windows-only")
+
+    monkeypatch.setattr(sensors, "_signer_cache", {})
+
+    signer = sensors.signer_for(r"$env:SystemRoot\System32\notepad.exe")
+
+    assert signer in ("unsigned", "unknown")
+
+
+def test_a_bare_run_name_is_looked_up_on_the_path(monkeypatch):
+    """``notepad`` is a program, not an unsigned file: resolve it before signing."""
+    if not sensors.IS_WINDOWS:
+        pytest.skip("Authenticode reads only on Windows")
+
+    asked: list[str] = []
+
+    class Out:
+        stdout = "CN=Microsoft Windows"
+
+    def fake_run(argv, *args, **kwargs):
+        asked.append(str(argv[-1]))
+        return Out()
+
+    monkeypatch.setattr(sensors.subprocess, "run", fake_run)
+    monkeypatch.setattr(sensors, "_signer_cache", {})
+    monkeypatch.setattr(
+        sensors.shutil, "which", lambda name: r"C:\Windows\System32\notepad.exe"
+    )
+
+    signer = sensors.signer_for("notepad")
+
+    assert signer == "CN=Microsoft Windows"
+    assert sensors._ps_literal(r"C:\Windows\System32\notepad.exe") in asked[-1]
 
 
 def test_sensors_never_read_file_contents_except_a_hash(sandbox):

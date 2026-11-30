@@ -59,5 +59,6 @@ sign-ins, and mail links.
 npx playwright test e2e/temple-guard.e2e.spec.ts   # apps/desktop
 ```
 
-The e2e runs on Windows only and needs a non-`C:` run directory (default
-`S:/ForceAgents/_tmp/hera/temple_guard_e2e`; set `TEMPLEGUARD_E2E_ROOT` to move it).
+The e2e runs on Windows only and needs a non-`C:` run directory (default: the
+runner's own temp dir when it is not on `C:`, else the neutral
+`S:/ForceAgents/_tmp/temple_guard_e2e`; `TEMPLEGUARD_E2E_ROOT` overrides it).
