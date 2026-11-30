@@ -79,7 +79,37 @@ def kanban_launch_policy(task, cwd, config, private=None):
             from hermes_constants import get_hermes_home
             raise AuthorityRefusal('invalid_params', field='model', detail=missing_model_detail(task.assignee, get_hermes_home()))
         policy = replace(policy, model=model)
-    return policy
+    return _pin_policy(policy, task)
+
+
+def _pin_policy(policy, task):
+    """A card's ``--model`` / ``--provider`` is a PIN: that route or a loud failure, never a substitute.
+
+    The profile's ``fallback_providers`` exist for a person's chat; a card that names a route means
+    it, and a silent swap bills a different account and records a model nobody asked for. The pin
+    rides the request as ``pin`` so the worker's construct chain (``_fallback_chain``) and its route
+    resolution (``worker_route``) stay on it, and the fallback chain is dropped from the frozen
+    config so no reader of it can walk off the pin either. A GM-gated pin is refused here, before a
+    worker exists, naming the setting.
+    """
+    pin = {'model': task.model_override or None, 'provider': task.provider_override or None}
+    if not (pin['model'] or pin['provider']):
+        return policy
+    if pin['model']:
+        from hermes_cli.gm_gated_models import model_is_gated
+        if model_is_gated(pin['model']):
+            raise AuthorityRefusal(
+                'invalid_params', field='model',
+                detail=(f'{pin["model"]!r} is GM-gated (models.gm_gated): a card must name an ungated '
+                        'model until the GM answers Yes for it.'))
+    config = json.loads(policy.config_json)
+    if config.get('fallback_providers') or config.get('fallback_model'):
+        config['fallback_providers'] = []
+        config['fallback_model'] = None
+        policy = replace(policy, config_json=json.dumps(config, sort_keys=True))
+    request = json.loads(policy.request_json)
+    request['pin'] = pin
+    return replace(policy, request_json=json.dumps(request, sort_keys=True))
 
 
 async def run_task(connection, params):
@@ -288,7 +318,7 @@ def _run_worker_turns(agent, frame, history):
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    code, last_output = 1, ''
+    code, last_output, resets_at = 1, '', None
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
@@ -297,12 +327,13 @@ def _run_worker_turns(agent, frame, history):
             # leaves a body the redactor no longer recognises.
             from hermes_cli import kanban_db as kb
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
+            resets_at = result.get('failure_resets_at')
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
-        _record_worker_result(context, code, last_output)
+        _record_worker_result(context, code, last_output, resets_at=resets_at)
 
 
 def record_start_failure(frame, exc):
@@ -315,18 +346,23 @@ def record_start_failure(frame, exc):
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
 
 
-def _record_worker_result(context, code, last_output):
+def _record_worker_result(context, code, last_output, *, resets_at=None):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
+    payload = {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
+               'last_output': last_output}
+    # The provider's own reset time, when the turn reported one: the dispatcher parks a billing
+    # wall until then instead of re-spawning the card against it.
+    if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
+        payload['resets_at'] = resets_at
     with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
         if _bound_worker_matches(conn, context):
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
-            kb._append_event(conn, context['task_id'], 'worker_result',
-                {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output}, run_id=context['run_id'])
+            kb._append_event(conn, context['task_id'], 'worker_result', payload,
+                             run_id=context['run_id'])
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False):
