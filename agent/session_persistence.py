@@ -21,7 +21,7 @@ from agent.message_metadata import (
     ABSORBED_MESSAGE_UIDS, DB_ROW_SNAPSHOT, MERGED_TURN_PREFIX, MESSAGE_UID, REPAIR_BOOKKEEPING_FIELDS,
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, copy_identity_fields, tool_call_uid_from_history,
 )
-from session_rules.turns import message_uid_or_none, _durable_content, _is_ephemeral_scaffolding
+from session_rules.turns import message_uid_or_none, _durable_content, _is_ephemeral_scaffolding, strip_privacy_media_refs
 from agent.transcript_repair import sync_flushed_message_markers
 from persistence.conversation.messages import NewMessage, RowDisposition
 from session_rules.turns import _EPHEMERAL_SCAFFOLDING_FLAGS, _IMAGE_PART_TYPES
@@ -196,6 +196,11 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
         and sanitize_context(content).strip() != content.strip()
     ):
         api_content = content
+    if isinstance(api_content, str):
+        # Replay sends the sidecar verbatim, so a privacy frame's name must not survive there either.
+        api_content = strip_privacy_media_refs(api_content)
+        if not api_content.strip() or api_content == content:
+            api_content = None  # replay falls back to the clean content instead of an empty sidecar
     # Key order is the divert-JSONL wire order (divert_session_transcript_jsonl).
     row = {
         "role": role, "content": _durable_content(content),

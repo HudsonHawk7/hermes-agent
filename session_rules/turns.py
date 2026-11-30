@@ -970,6 +970,58 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
 
 _IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 
+# A privacy-mode camera frame is never recorded (``gateway.privacy_images`` owns the ``privacy_`` staging
+# prefix). The turn that used it may name its file — a text-only route hands the model the path so it can
+# call ``vision_analyze`` — but the durable row must not: the next turn would be told to open a frame
+# settlement already deleted, and the promise is that the frame leaves no trace.
+_PRIVACY_MEDIA_NAME_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-])privacy_[A-Za-z0-9][A-Za-z0-9._\-]*\.(?:png|jpe?g|gif|webp)", re.IGNORECASE)
+# Every shape a surface uses to name an attached image, one line each: the leading vision note
+# (``agent.image_routing._IMAGE_NOTE_RE``), ``build_native_content_parts``' trailing hints, the TUI's
+# persisted ``@image:`` form and a bare ``image_url:`` handle. A line naming a privacy frame goes whole, so
+# no half-reference survives; the same line is what a later turn would read.
+_IMAGE_REFERENCE_PREFIXES = (
+    "[The user sent an image",
+    "[The user attached an image",
+    "[Examine it with the vision_analyze",
+    "[If you need a closer look",
+    "[Image attached",
+    "[User attached image",
+    "@image:",
+    "image_url:",
+)
+_NATIVE_HINT_LINE_RE = re.compile(r"^\[Image attached(?: at)?: (.+)\]$")
+
+
+def _names_privacy_media(line: str) -> bool:
+    """True when ``line`` is an image reference naming a privacy frame's file."""
+    return bool(_PRIVACY_MEDIA_NAME_RE.search(line)) and line.lstrip().startswith(_IMAGE_REFERENCE_PREFIXES)
+
+
+def strip_privacy_media_refs(text: str) -> str:
+    """``text`` with every image reference naming a privacy frame removed; text without one comes back as-is."""
+    if not text or "privacy_" not in text.lower():
+        return text
+    lines = text.split("\n")
+    kept = [line for line in lines if not _names_privacy_media(line)]
+    return text if len(kept) == len(lines) else "\n".join(kept).lstrip("\n")
+
+
+def _privacy_image_ids(parts: list[dict]) -> set[int]:
+    """Ids of the image parts holding a privacy frame.
+
+    ``build_native_content_parts`` emits one ``[Image attached at: …]`` hint per image part, in order, so a
+    privacy frame's hint and its part drop together and the row still pairs the remaining hints with their
+    ``[screenshot]`` markers (``agent.image_replay`` reads that pairing back).
+    """
+    hints = [match for part in parts if part.get("type") == "text"
+             for line in str(part.get("text", "")).split("\n")
+             if (match := _NATIVE_HINT_LINE_RE.match(line))]
+    images = [part for part in parts if part.get("type") in _IMAGE_PART_TYPES]
+    if len(hints) != len(images):
+        return set()
+    return {id(images[k]) for k, match in enumerate(hints) if _PRIVACY_MEDIA_NAME_RE.search(match[1])}
+
 
 def _is_ephemeral_scaffolding(msg: Any) -> bool:
     """True when ``msg`` is internal recovery scaffolding that must never reach the durable transcript."""
@@ -977,15 +1029,24 @@ def _is_ephemeral_scaffolding(msg: Any) -> bool:
 
 
 def _durable_content(content: Any) -> Any:
-    """Text-only DB projection: multimodal envelopes → summary; part lists keep text, images → ``[screenshot]``."""
+    """Text-only DB projection: multimodal envelopes → summary; part lists keep text, images → ``[screenshot]``.
+    A privacy frame is never recorded: its hint line and its image part both drop."""
     if _is_multimodal_tool_result(content):
         return _multimodal_text_summary(content)
+    if isinstance(content, str):
+        scrubbed = strip_privacy_media_refs(content)
+        if scrubbed is content:
+            return content
+        return scrubbed if scrubbed.strip() else _image_marker({})  # a frame-only turn keeps its row, not its name
     if not isinstance(content, list):
         return content
+    parts = [p for p in content
+             if isinstance(p, dict) and (p.get("type") == "text" or p.get("type") in _IMAGE_PART_TYPES)]
+    privacy_parts = _privacy_image_ids(parts)
     txt = [
-        str(p.get("text", "")) if p.get("type") == "text" else _image_marker(p)
-        for p in content
-        if isinstance(p, dict) and (p.get("type") == "text" or p.get("type") in _IMAGE_PART_TYPES)
+        text for p in parts
+        if p.get("type") == "text" or id(p) not in privacy_parts
+        if (text := (strip_privacy_media_refs(str(p.get("text", ""))) if p.get("type") == "text" else _image_marker(p)))
     ]
     return "\n".join(txt) if txt else None
 
