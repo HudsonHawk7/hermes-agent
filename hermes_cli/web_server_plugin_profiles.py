@@ -257,6 +257,29 @@ async def run_hosted_request(home: Path, name: str, call: Callable[[float], dict
         return JSONResponse({"detail": f"plugin {name!r} did not answer within {timeout:g}s"}, status_code=504)
 
 
+def _host_failure_cause(exc: BaseException) -> str:
+    """Name, in Hermes' own words, why a profile's plugin host could not serve a request.
+
+    The 502 ``detail`` stays fixed text on purpose: a failing plugin's exception may quote its own
+    files and code, and this body reaches a browser. The log line is not enough by itself -- a log
+    that keeps only response bodies then says "could not run" and nothing else, which is how a run
+    ends up reporting a blank call button with no cause. These names separate the failure Hermes
+    owns (its host never started, or died mid-request) from the one the plugin owns.
+    """
+    from hermes_cli.plugin_host_wire import PluginHostUnavailable
+
+    if isinstance(exc, PluginHostUnavailable):
+        text = str(exc)
+        if "failed to start" in text:
+            return "host-start-timeout" if "timeout" in text.lower() else "host-start-failed"
+        if "exited (code" in text:
+            return "host-exited"
+        return "host-unavailable"
+    if isinstance(exc, ImportError):
+        return "plugin-import-failed"
+    return "plugin-error"
+
+
 async def forward_secondary_plugin_request(request, name: str) -> Optional[Response]:
     """Serve ``/api/plugins/<name>/`` for a secondary profile through its own plugin host, or None
     when the in-process router answers (the launch profile, or a bundled plugin). Consent has been
@@ -284,8 +307,11 @@ async def forward_secondary_plugin_request(request, name: str) -> Optional[Respo
     try:
         return await run_hosted_request(home, name, call)
     except Exception as exc:  # health: allow BLE001 -- the host runs third-party code; any failure is this request's 502
-        _log.warning("Plugin %s: its profile's plugin host could not serve %s: %s", name, path, exc)
-        return JSONResponse({"detail": f"plugin {name!r} could not run in this profile's plugin host"},
+        cause = _host_failure_cause(exc)
+        _log.warning("Plugin %s: its profile's plugin host could not serve %s (%s): %s",
+                     name, path, cause, exc)
+        return JSONResponse({"detail": f"plugin {name!r} could not run in this profile's plugin host",
+                             "cause": cause},
                             status_code=502)
 
 

@@ -447,6 +447,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
         return None
 
     from hermes_cli._parser import command_argv
+    from hermes_cli.plugin_isolation import HOST_PROCESS_ENV
     from hermes_cli.steward import read_install_stamp
 
     command = command_argv(argv)
@@ -461,6 +462,12 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             # dependencies before gateway ensure writes an update marker and
             # outlasts the isolated deadline, so the sandbox never gets a gateway.
             or os.environ.get("HERMES_E2E_SANDBOX", "") == "1"
+            # A plugin host child (:mod:`hermes_cli.plugin_host`) must answer the host's 30 s start
+            # handshake before it serves a request at all; a dependency sync here outlasts that
+            # budget, so every plugin request of that profile answers 502 "could not run in this
+            # profile's plugin host" with nothing naming the cause. The child's interpreter is the
+            # gateway's, and the gateway's own launch already ran this sync.
+            or os.environ.get(HOST_PROCESS_ENV) == "1"
             or not (root / ".git").exists()
             or not (root / "pyproject.toml").is_file()):
         return None
