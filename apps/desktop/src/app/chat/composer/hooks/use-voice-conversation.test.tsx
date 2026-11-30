@@ -88,6 +88,8 @@ interface HookProps {
 
 function renderConversation(
   overrides: {
+    enabled?: boolean
+    enabledNow?: () => boolean
     onInterrupt?: () => void
     pendingResponse?: () => { id: string; pending: boolean; text: string } | null
     transcript?: string
@@ -120,7 +122,8 @@ function renderConversation(
       useVoiceConversation({
         busy,
         consumePendingResponse: vi.fn(),
-        enabled: true,
+        enabled: overrides.enabled ?? true,
+        enabledNow: overrides.enabledNow,
         onInterrupt,
         onStopWord,
         onSubmit,
@@ -572,6 +575,33 @@ describe('useVoiceConversation scripted line (host.voice.submitLine)', () => {
 
     await waitFor(() => expect(startSpeechStreamMock).toHaveBeenCalled())
     await waitFor(() => expect(playSpeechTextMock).toHaveBeenCalled())
+  })
+
+  // t_7990b32a: a door line can arrive in the same tick as the start that
+  // turned the call on, before this render's `enabled` flag has reached the
+  // effect that mirrors it. The owner's synchronous gate decides; the render
+  // flag is the fallback for a caller that has no live gate.
+  it('refuses a line when the render flag and the live gate both say off (negative first)', async () => {
+    const { hook, onSubmit } = renderConversation({ enabled: false, enabledNow: () => false })
+
+    await expect(hook.result.current.submitScriptedLine('hello there')).rejects.toThrow(
+      /start the call first/
+    )
+
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('accepts a line the live gate marks on before the render flag lands (happy path)', async () => {
+    const { hook, onSubmit } = renderConversation({ enabled: false, enabledNow: () => true })
+
+    let result: Awaited<ReturnType<typeof hook.result.current.submitScriptedLine>> | undefined
+
+    await act(async () => {
+      result = await hook.result.current.submitScriptedLine('  hello there  ')
+    })
+
+    expect(onSubmit).toHaveBeenCalledWith('hello there')
+    expect(result).toEqual({ submitted: true, text: 'hello there', spokenTurn: true })
   })
 })
 

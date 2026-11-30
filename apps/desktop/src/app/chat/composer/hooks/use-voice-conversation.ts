@@ -31,6 +31,12 @@ export type ConversationStatus = 'idle' | 'listening' | 'transcribing' | 'thinki
 interface VoiceConversationOptions {
   busy: boolean
   enabled: boolean
+  /** Live "call is on" gate for `submitScriptedLine`, owned by the composer.
+   *  A call-pane line can arrive in the same tick as the `start` that turned
+   *  the call on, before this render's `enabled` prop has reached the effect
+   *  that mirrors it into `enabledRef`. The owner's synchronous flag answers
+   *  for that window; without it the render flag is the only gate (#t_7990b32a). */
+  enabledNow?: () => boolean
   onFatalError?: () => void
   /** Interrupt the in-flight agent turn (the same seam as the Stop button).
    *  Fired when the user speaks while the model is still generating. */
@@ -77,6 +83,7 @@ const METER_FAILURE_LIMIT = 2
 export function useVoiceConversation({
   busy,
   enabled,
+  enabledNow,
   onFatalError,
   onInterrupt,
   onStopWord,
@@ -97,6 +104,11 @@ export function useVoiceConversation({
   const { connectionId: ownerConnectionId, profile: ownerProfile } = useComposerScope()
   const ownerRef = useRef({ connectionId: ownerConnectionId, profile: ownerProfile })
   ownerRef.current = { connectionId: ownerConnectionId, profile: ownerProfile }
+  // The composer's live call gate (see `enabledNow`). Refreshed every render so
+  // `submitScriptedLine` — a useCallback that outlives the render — asks the
+  // owner instead of reading the render flag that lands a frame later.
+  const enabledNowRef = useRef(enabledNow)
+  enabledNowRef.current = enabledNow
   const [status, setStatus] = useState<ConversationStatus>('idle')
   const [muted, setMuted] = useState(false)
   const turnTimeoutRef = useRef<number | null>(null)
@@ -1130,8 +1142,9 @@ export function useVoiceConversation({
   const submitScriptedLine = useCallback(
     async (text: string): Promise<VoiceSubmitLineReply> => {
       const line = requireVoiceSubmitLineText(text)
+      const callOn = () => (enabledNowRef.current ? enabledNowRef.current() : enabledRef.current)
 
-      if (!enabledRef.current) {
+      if (!callOn()) {
         throw new Error('voice.submitLine: start the call first')
       }
 
@@ -1148,7 +1161,7 @@ export function useVoiceConversation({
       try {
         await onSubmitRef.current(line)
 
-        if (enabledRef.current) {
+        if (callOn()) {
           setStatus('thinking')
         }
 
