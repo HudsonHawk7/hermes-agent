@@ -207,9 +207,12 @@ def _sync_profile_skills() -> None:
         if (Path(profile.path) / NO_BUNDLED_SKILLS_MARKER).exists():
             continue
         result = seed_profile_skills(profile.path, quiet=True) or {}
-        changed = [*(result.get("copied") or []), *(result.get("updated") or [])]
-        summary = ", ".join(changed) if changed else "up to date"
-        print(f"  {profile.name}: {summary}")
+        parts = []
+        for key in ("copied", "updated"):
+            names = result.get(key) or []
+            if names:
+                parts.append(f"{key} {', '.join(names)}")
+        print(f"  {profile.name}: {'; '.join(parts) if parts else 'up to date'}")
 
 
 def run_carry_merge(args: object | None = None) -> int:
