@@ -13,7 +13,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { type CSSProperties, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
-import { reconcileAgentEnabledDesktopHalves } from '@/app/capabilities/plugins/reconcile-desktop-halves'
+import { reconcileAgentEnabledDesktopHalves, refreshServingMap } from '@/app/capabilities/plugins/reconcile-desktop-halves'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { StartupOverlay } from '@/components/boot-failure-overlay'
 import { ConfirmHost } from '@/components/confirm-host'
@@ -935,11 +935,22 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     }
 
     const reconcile = () => void reconcileAgentEnabledDesktopHalves(requestGateway)
+    // The serving map feeds the plugin REST fallback; it is built per distinct
+    // inventory (its own signature check), so a repeat publish costs nothing.
+    const servingMap = () => void refreshServingMap(requestGateway).catch(() => undefined)
 
     reconcile()
+    servingMap()
 
-    const stopRecords = $pluginRecords.subscribe(reconcile)
-    const stopAgent = $agentPlugins.subscribe(reconcile)
+    const stopRecords = $pluginRecords.subscribe(() => {
+      reconcile()
+      servingMap()
+    })
+
+    const stopAgent = $agentPlugins.subscribe(() => {
+      reconcile()
+      servingMap()
+    })
 
     return () => {
       stopRecords()

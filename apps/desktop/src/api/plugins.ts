@@ -25,11 +25,71 @@ export function getPluginRestOwner(): PluginRestOwner | null {
   return pluginRestOwner
 }
 
-function pluginRestScope(): { connectionId?: string; priority?: 'foreground'; profile?: string } {
+/** Which local profiles serve each plugin's backend, as the reconcile found
+ *  them (`plugins.manage list` per profile). `launch` is the launch profile,
+ *  which the fallback prefers. Null until the first sweep reports. */
+export interface PluginServingMap {
+  /** Plugin id (the namespace under `/api/plugins/`) -> profiles where it is enabled, launch first. */
+  served: Record<string, string[]>
+  launch: string
+}
+
+let pluginServingMap: PluginServingMap | null = null
+
+export function setPluginServingMap(map: PluginServingMap | null): void {
+  pluginServingMap = map
+}
+
+export function getPluginServingMap(): PluginServingMap | null {
+  return pluginServingMap
+}
+
+/** Thrown when no profile serves a plugin's backend. The pane shows this in words;
+ *  no request is sent, so nothing answers with a stale or blank result. */
+export class PluginNotServedError extends Error {
+  constructor(readonly pluginId: string) {
+    super(`The ${pluginId} plugin is not turned on in any profile, so there is no backend to read from.`)
+    this.name = 'PluginNotServedError'
+  }
+}
+
+/** The profile a plugin's REST and socket go to. The chat's profile when it
+ *  serves the plugin (or nothing is mapped yet); otherwise the launch profile
+ *  if it serves it, else the first profile the reconcile found. Never turns the
+ *  plugin on anywhere: it only chooses among profiles that already enabled it.
+ *  Returns null when no profile serves it. */
+export function servingProfileFor(pluginId: string, chatProfile: null | string): null | string {
+  const map = pluginServingMap
+  const served = map?.served[pluginId]
+
+  if (!map || !served) {
+    return chatProfile
+  }
+
+  if (served.length === 0) {
+    return null
+  }
+
+  if (chatProfile && served.includes(chatProfile)) {
+    return chatProfile
+  }
+
+  return served.includes(map.launch) ? map.launch : served[0]
+}
+
+function pluginRestScope(
+  pluginId: string
+): { connectionId?: string; priority?: 'foreground'; profile?: string } {
   const profile = pluginRestOwner?.profile?.trim()
 
   if (!profile) {
     return profileScoped()
+  }
+
+  const serving = servingProfileFor(pluginId, profile)
+
+  if (serving === null) {
+    throw new PluginNotServedError(pluginId)
   }
 
   const ambientConnection = getApiRequestConnection()
@@ -41,7 +101,7 @@ function pluginRestScope(): { connectionId?: string; priority?: 'foreground'; pr
       : {}
 
   return {
-    ...profileScoped(profile),
+    ...profileScoped(serving),
     ...connectionOverride
   }
 }
@@ -125,7 +185,7 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
     body: opts.body,
     upload: opts.upload,
     timeoutMs: opts.timeoutMs,
-    ...pluginRestScope()
+    ...pluginRestScope(pluginId)
   })
 }
 
@@ -160,6 +220,24 @@ async function pluginSocketUrl(connection: HermesConnection, pluginId: string, s
 }
 
 const requestScopeKey = () => `${getApiRequestConnection() ?? ''}\n${getApiRequestProfile() ?? ''}`
+
+/** The host-owned line a plugin pane shows about where its data comes from. Null
+ *  when the chat's own profile serves the plugin (nothing to say). Words only:
+ *  the plugin cannot change it, so every pane says the same thing. */
+export function pluginServedFromLabel(pluginId: string): null | string {
+  const chatProfile = pluginRestOwner?.profile?.trim() || null
+  const serving = servingProfileFor(pluginId, chatProfile)
+
+  if (serving === null) {
+    return `No profile has the ${pluginId} plugin turned on, so this pane has nothing to read from.`
+  }
+
+  if (chatProfile && serving !== chatProfile) {
+    return `Served from ${serving}`
+  }
+
+  return null
+}
 
 /** The plugin WebSocket door — the live twin of `pluginRest`, scoped the same
  *  way: `path` is relative to `/api/plugins/<pluginId>` ('/events' → the
