@@ -1717,16 +1717,25 @@ def _no_live_config_rewrites(request):
     if request.node.get_closest_marker("allow_real_home_io"):
         yield
         return
-    from tests.config_write_guard import blame, failure_message, session_snapshot
+    from tests.config_write_guard import (
+        blame,
+        changed_paths,
+        failure_message,
+        session_snapshot,
+        snapshot,
+    )
 
     # Read the roots once: a test may monkeypatch ``_REAL_HERMES_ROOT_CANDIDATES`` to a
     # disposable home (that is how the guard's own tests exercise it), and comparing
     # against a different set later would report every file as changed.
     roots = tuple(_REAL_HERMES_ROOT_CANDIDATES)
-    before = session_snapshot(roots)
+    # ``_SESSION`` is the baseline for the end-of-run "no test named" check only.
+    session_snapshot(roots)
+    # Compare against THIS test's own starting point, the same shape
+    # ``_no_new_drive_root_folders`` uses. A rewrite fails the test that made it and is
+    # not re-blamed on every later test against the session-start snapshot.
+    before = snapshot(roots)
     yield
-    from tests.config_write_guard import changed_paths, snapshot
-
     changed = changed_paths(before, snapshot(roots))
     if not changed:
         return

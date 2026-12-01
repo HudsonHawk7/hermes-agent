@@ -119,6 +119,10 @@ def test_a_test_that_rewrites_a_live_config_fails_the_run_and_is_named(tmp_path)
 
             def test_rewrites_the_live_profile_config_from_a_child():
                 subprocess.run([sys.executable, "-c", {child!r}, {str(config)!r}], check=True)
+
+
+            def test_a_quiet_test_after_the_culprit_changes_nothing():
+                assert True
             """
         ),
         encoding="utf-8",
@@ -143,5 +147,12 @@ def test_a_test_that_rewrites_a_live_config_fails_the_run_and_is_named(tmp_path)
     )
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
-    assert "test_rewrites_the_live_profile_config_from_a_child" in output
     assert "a live Hermes config.yaml was rewritten during" in output
+    # Only the culprit may be blamed. The blame message puts the nodeid on the same line
+    # as "rewritten during", so an accusation against any other test shows up there too.
+    accused_lines = [line for line in output.splitlines() if "rewritten during" in line]
+    assert any("test_rewrites_the_live_profile_config_from_a_child" in line for line in accused_lines), output
+    assert all(
+        "test_a_quiet_test_after_the_culprit_changes_nothing" not in line
+        for line in accused_lines
+    ), output
