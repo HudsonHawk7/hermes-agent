@@ -200,6 +200,19 @@ describe('transcribeAudioClientDirect', () => {
     expect(await transcribeAudioClientDirect(new Blob(['x']))).toBe('Thank you.')
   })
 
+  it('passes a noise-only openai-multipart transcript through, so the hook can log and hint it', async () => {
+    mockDesktopApi({ ok: true, stt: directStt, tts: relay })
+
+    // The direct wire returns a whisper caption for a cough. It must reach the
+    // hook (which logs and shows the hint) rather than being silently blanked.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('(coughing)', { status: 200 }))
+    )
+
+    expect(await transcribeAudioClientDirect(new Blob(['x'], { type: 'audio/webm' }))).toBe('(coughing)')
+  })
+
   it('isSttSilenceHallucination mirrors the relay contract', () => {
     const filter = {
       phrases: ['thank you', 'bye', 'you'],

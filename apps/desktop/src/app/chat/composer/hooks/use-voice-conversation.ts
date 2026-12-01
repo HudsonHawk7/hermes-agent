@@ -587,6 +587,8 @@ export function useVoiceConversation({
         // Noise-only barge-in line: no submit, no echo-latch change. Dropped
         // with the same log and hint as the normal turn path.
         if (dropNoiseTurn(transcript)) {
+          resumeListening()
+
           return
         }
 

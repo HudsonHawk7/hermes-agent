@@ -1,6 +1,6 @@
 import { hermesApiAs, type OwnerScope, ownerScoped, type ResolvedOwner } from '@/api/client'
 import { getApiRequestConnection, getApiRequestProfile, hermesApi } from '@/hermes'
-import { configureNoiseOnly, isNoiseOnlyTranscript } from '@/lib/voice-noise-only'
+import { configureNoiseOnly } from '@/lib/voice-noise-only'
 
 /**
  * Client-direct voice: call the active profile's STT/TTS providers straight
@@ -306,6 +306,10 @@ export async function transcribeAudioClientDirect(audio: Blob, owner?: ResolvedO
     return null
   }
 
+  // The server's noise-only lists apply to every wire, so the hook's
+  // dropNoiseTurn reads the same list the relay path does.
+  configureNoiseOnly(stt.noise_only)
+
   if (stt.wire === 'openai-multipart') {
     const form = new FormData()
     form.set('file', audio, sttFileName(audio))
@@ -335,12 +339,9 @@ export async function transcribeAudioClientDirect(audio: Blob, owner?: ResolvedO
 
     // Silence hallucination ("thank you" on quiet audio): treat as silence,
     // exactly like the relay endpoint, instead of submitting a phantom turn.
-    // Noise-only (filler, non-speech, lone cough) is dropped the same way.
-    configureNoiseOnly(stt.noise_only)
-
-    return isSttSilenceHallucination(transcript, stt.hallucination_filter) || isNoiseOnlyTranscript(transcript)
-      ? ''
-      : transcript
+    // Noise-only lines are NOT filtered here: they pass through to the hook's
+    // dropNoiseTurn, which logs the length and reason and shows the hint.
+    return isSttSilenceHallucination(transcript, stt.hallucination_filter) ? '' : transcript
   }
 
   if (stt.wire === 'xai-stt') {

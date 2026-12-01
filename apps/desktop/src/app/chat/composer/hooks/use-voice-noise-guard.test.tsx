@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { BargeMonitorCallbacks } from '@/lib/voice-barge-in'
 import { $voiceNoiseHintVisible } from '@/store/voice-noise-hint'
 import { $bargeInEnabled } from '@/store/voice-prefs'
 
@@ -11,8 +12,14 @@ import { useVoiceConversation } from './use-voice-conversation'
 // line must never reach onSubmit (the chat-turn sink), must raise the listening
 // hint, and must be logged. A real short answer must still submit.
 
+const bargeCallbacks: BargeMonitorCallbacks[] = []
+
 vi.mock('@/lib/voice-barge-in', () => ({
-  monitorSpeechDuringPlayback: () => () => undefined
+  monitorSpeechDuringPlayback: (callbacks: BargeMonitorCallbacks) => {
+    bargeCallbacks.push(callbacks)
+
+    return () => undefined
+  }
 }))
 
 vi.mock('@/lib/voice-playback', () => ({
@@ -148,4 +155,71 @@ describe('useVoiceConversation noise-only guard', () => {
       expect(onSubmit.mock.calls[0]?.[0] as unknown).toBe(line)
     }
   )
+
+  it('a noise-only barge-in line re-arms the mic and shows the hint, with no submit', async () => {
+    // Barge is off for the suite; this case needs it armed so the monitor runs.
+    $bargeInEnabled.set(true)
+
+    // Mirrors the real app: submitting a turn makes the agent busy.
+    const onBusyChange: { current: (busy: boolean) => void } = { current: () => undefined }
+
+    const onSubmit = vi.fn<(text: string) => Promise<void>>(async () => {
+      onBusyChange.current(true)
+    })
+
+    const onTranscribeAudio = vi
+      .fn<() => Promise<string>>()
+      .mockResolvedValueOnce('Solara, what time is it?')
+      .mockResolvedValue('Um')
+
+    const hook = renderHook(
+      ({ busy }: { busy: boolean }) =>
+        useVoiceConversation({
+          busy,
+          consumePendingResponse: vi.fn(),
+          enabled: true,
+          onInterrupt: vi.fn(),
+          onStopWord: vi.fn(),
+          onSubmit,
+          onTranscribeAudio,
+          pendingResponse: () => null
+        }),
+      { initialProps: { busy: false } }
+    )
+
+    onBusyChange.current = busy => hook.rerender({ busy })
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    await waitFor(() => expect(hook.result.current.status).toBe('listening'))
+
+    // Enter generation with a real line, so the barge monitor arms the way it
+    // does in the existing barge tests (the turn is in flight, busy is true).
+    micHandle.stop.mockResolvedValueOnce({
+      audio: new Blob(['q'], { type: 'audio/webm' }),
+      durationMs: 900,
+      heardSpeech: true
+    })
+    await act(async () => {
+      hook.result.current.stopTurn()
+    })
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    await waitFor(() => expect(hook.result.current.status).toBe('thinking'))
+    await waitFor(() => expect(bargeCallbacks.length).toBeGreaterThan(0))
+
+    const startsBeforeBarge = micHandle.start.mock.calls.length
+    const monitor = bargeCallbacks.at(-1)
+
+    // The barge monitor captures a clip the user made while the reply played.
+    await act(async () => {
+      await monitor?.onUtterance?.(new Blob(['b'], { type: 'audio/webm' }))
+    })
+
+    await waitFor(() => expect(hook.result.current.status).not.toBe('transcribing'))
+    await waitFor(() => expect($voiceNoiseHintVisible.get()).toBe(true))
+
+    expect(onSubmit).toHaveBeenCalledTimes(1)
+    expect(hook.result.current.status).toBe('idle')
+  })
 })
