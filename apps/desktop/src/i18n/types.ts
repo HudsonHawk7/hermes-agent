@@ -2688,6 +2688,7 @@ export interface Translations extends NoticeTranslations {
     monthlyOnDayAt: (dayOfMonth: string, time: string) => string
     topOfHour: string
     everyHourAt: (minute: string) => string
+    everyMinutes: (minutes: number) => string
     newCron: string
     emptyDescNew: string
     emptyDescSearch: string

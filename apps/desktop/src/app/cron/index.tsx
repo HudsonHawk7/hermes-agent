@@ -91,6 +91,7 @@ import { jobState, jobTitle, nextRunOverdueMs, STATE_DOT, truncateText } from '.
 import { isCronRunRow, openCronRun, reconcileCronRunVerdicts } from './open-cron-run'
 import { catchUpChoice, catchUpValue, jobLastCancelReason, jobRunLive } from './run-control'
 import { LastCancelledNote, RunStopAction } from './run-stop-action'
+import { describeCronSchedule } from './schedule-description'
 import { useCronRunStop } from './use-cron-run-stop'
 
 const DEFAULT_DELIVER = 'local'
@@ -248,6 +249,12 @@ function scheduleOptionForExpr(expr: string): ScheduleOption {
 }
 
 function scheduleSummary(option: ScheduleOption, expr: string, c: Translations['cron']): string {
+  const described = describeCronSchedule(expr, c)
+
+  if (described) {return described}
+
+  if (option.value === 'custom') {return expr || c.scheduleHints.custom || ''}
+
   const parts = cronParts(expr)
 
   if (!parts) {
@@ -255,14 +262,6 @@ function scheduleSummary(option: ScheduleOption, expr: string, c: Translations['
   }
 
   const [minute, hour, dayOfMonth, , dayOfWeek] = parts
-
-  if (option.value === 'daily') {
-    return c.everyDayAt(formatCronTime(minute, hour))
-  }
-
-  if (option.value === 'weekdays') {
-    return c.weekdaysAt(formatCronTime(minute, hour))
-  }
 
   if (option.value === 'weekly') {
     return c.everyDayOfWeekAt(dayName(dayOfWeek, c), formatCronTime(minute, hour))
@@ -943,7 +942,7 @@ function CronJobDetail({
 
         <PanelMeta
           rows={[
-            { label: c.frequencyLabel, value: jobScheduleDisplay(job) },
+            { label: c.frequencyLabel, value: describeCronSchedule(jobScheduleExpr(job), c) ?? jobScheduleDisplay(job) },
             { label: c.last.replace(/:$/, ''), value: formatTime(job.last_run_at) },
             {
               label: (nextRunOverdueMs(job) === null ? c.next : c.overdueSince).replace(/:$/, ''),
