@@ -502,6 +502,7 @@ export interface Translations extends NoticeTranslations {
       sayStopToEnd: (phrase: string) => string
       transcriptionFailed: string
       transcriptionUnavailable: string
+      ignoredBackgroundNoise: string
       tryRecordingAgain: string
       unavailable: string
       liveEnded: string
