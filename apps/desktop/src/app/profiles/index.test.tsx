@@ -1,11 +1,12 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type * as Nanostores from 'nanostores'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { deleteProfile, getProfileSoul, updateProfileSoul } from '@/hermes'
+import { deleteProfile, getCronJobs, getProfileSoul, updateProfileSoul } from '@/hermes'
 import { retireLocalProfileGateways } from '@/store/gateway'
 import { refreshProfiles, selectProfile, setActiveProfile } from '@/store/profile'
-import type { ProfileInfo } from '@/types/hermes'
+import type { CronJob, ProfileInfo } from '@/types/hermes'
 
 import { ProfilesView } from './index'
 
@@ -31,6 +32,7 @@ vi.mock('@/components/chat/code-editor', () => ({
 vi.mock('@/hermes', () => ({
   createProfile: vi.fn(async () => ({ name: 'x', ok: true, path: '/x' })),
   deleteProfile: vi.fn(async () => ({ ok: true, path: '/x' })),
+  getCronJobs: vi.fn(async () => []),
   getProfileSoul: vi.fn(async () => ({ content: '', exists: true })),
   renameProfile: vi.fn(async () => ({ name: 'x', ok: true, path: '/x' })),
   updateProfileSoul: vi.fn(async () => ({ ok: true }))
@@ -102,8 +104,14 @@ function realClick(el: HTMLElement) {
 // that inside act() so the rows exist before anything queries them, and so the
 // mount setState isn't left unwrapped.
 async function renderProfilesView() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+
   await act(async () => {
-    render(<ProfilesView onClose={vi.fn()} />)
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ProfilesView onClose={vi.fn()} />
+      </QueryClientProvider>
+    )
   })
 }
 
@@ -128,6 +136,22 @@ async function deleteTheNamedProfile() {
 }
 
 describe('ProfilesView', () => {
+  it('shows live routine counts per profile and no count for a profile with none', async () => {
+    const job = (id: string, enabled: boolean) => ({ id, enabled }) as CronJob
+    vi.mocked(refreshProfiles).mockResolvedValue([makeProfile('default', true), makeProfile(NAMED_PROFILE)])
+    vi.mocked(getCronJobs).mockImplementation(async profile =>
+      profile === NAMED_PROFILE ? [job('one', true), job('two', false), job('three', true)] : []
+    )
+
+    await renderProfilesView()
+
+    expect(await screen.findByText('3 routines')).toBeTruthy()
+    expect(screen.getByText('· 1 paused')).toBeTruthy()
+    expect(screen.queryByText(/\b\d+ routine\b/)).toBeNull()
+    expect(getCronJobs).toHaveBeenCalledWith('default')
+    expect(getCronJobs).toHaveBeenCalledWith(NAMED_PROFILE)
+  })
+
   it('shows missing-file guidance only until SOUL.md is saved, not for empty files or read errors', async () => {
     vi.mocked(refreshProfiles).mockResolvedValue([makeProfile('default', true), makeProfile(NAMED_PROFILE)])
     vi.mocked(getProfileSoul).mockResolvedValueOnce({ content: '', exists: false })

@@ -2512,6 +2512,8 @@ export interface Translations extends NoticeTranslations {
     nameHint: string
     title: string
     count: (count: number) => string
+    routineCount: (count: number) => string
+    pausedRoutineCount: (count: number) => string
     search: string
     loading: string
     newProfile: string

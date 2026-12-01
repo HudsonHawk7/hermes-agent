@@ -2859,6 +2859,8 @@ export const en: Translations = {
     nameHint: 'Lowercase letters, digits, hyphens, and underscores. Must start with a letter or digit.',
     title: 'Profiles',
     count: count => `${count} ${count === 1 ? 'profile' : 'profiles'}`,
+    routineCount: count => `${count} ${count === 1 ? 'routine' : 'routines'}`,
+    pausedRoutineCount: count => `${count} paused`,
     search: 'Search profiles...',
     loading: 'Loading profiles...',
     newProfile: 'New profile',

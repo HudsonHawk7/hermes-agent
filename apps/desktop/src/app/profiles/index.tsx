@@ -1,4 +1,5 @@
 import { useStore } from '@nanostores/react'
+import { useQuery } from '@tanstack/react-query'
 import type * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
@@ -6,7 +7,7 @@ import { CodeEditor } from '@/components/chat/code-editor'
 import { PageLoader } from '@/components/page-loader'
 import { Button } from '@/components/ui/button'
 import { ProfileGlyph } from '@/components/ui/profile-glyph'
-import { getProfileSoul, type ProfileInfo, updateProfileSoul } from '@/hermes'
+import { getCronJobs, getProfileSoul, type ProfileInfo, updateProfileSoul } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { displayPath } from '@/lib/display-path'
 import { AlertTriangle, Save } from '@/lib/icons'
@@ -201,7 +202,16 @@ function ProfileRow({
   onSelect: () => void
   profile: ProfileInfo
 }) {
+  const { t } = useI18n()
   const colors = useStore($profileColors)
+
+  const routines = useQuery({
+    queryKey: ['cron-jobs', profile.name],
+    queryFn: () => getCronJobs(profile.name)
+  })
+
+  const jobs = routines.data ?? []
+  const pausedCount = jobs.filter(job => !job.enabled).length
 
   return (
     <PanelListRow
@@ -216,6 +226,18 @@ function ProfileRow({
       }
       menuItems={menuItems}
       menuLabel={profileLabel(profile)}
+      meta={
+        jobs.length > 0 ? (
+          <span className="inline-flex items-center gap-1">
+            <span>{t.profiles.routineCount(jobs.length)}</span>
+            {pausedCount > 0 ? (
+              <span className="text-amber-600 dark:text-amber-300">
+                · {t.profiles.pausedRoutineCount(pausedCount)}
+              </span>
+            ) : null}
+          </span>
+        ) : undefined
+      }
       onSelect={onSelect}
       rowKey={profile.name}
       title={profileLabel(profile)}
