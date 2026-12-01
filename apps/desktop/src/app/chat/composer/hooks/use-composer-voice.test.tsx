@@ -356,4 +356,52 @@ describe('useComposerVoice scripted call line (host.voice.submitLine)', () => {
     expect(mocks.onSubmit).not.toHaveBeenCalled()
     expect(reply).toEqual({ submitted: true, text: 'hello there', spokenTurn: true })
   })
+
+  // t_7990b32a: `host.voice.start` immediately followed by
+  // `host.voice.submitLine`. The line must be claimed by the listener that was
+  // already registered — re-subscribing on the call flags left a window where
+  // the submit found no claimant ("voice.submitLine: no composer answered").
+  it('claims a line sent in the same tick as the call start (happy path)', async () => {
+    renderVoice()
+
+    // The listener the door holds BEFORE the call is on. The start door flips
+    // the flag in this same tick, with no render or effect flush in between.
+    const beforeStart = submitLine()
+    const start = mocks.startHandlers.at(-1)!
+
+    let reply: unknown
+
+    await act(async () => {
+      start()
+      reply = await beforeStart('hello there')
+    })
+
+    expect(mocks.submitScriptedLine).toHaveBeenCalledWith('hello there')
+    expect(reply).toEqual({ submitted: true, text: 'hello there', spokenTurn: true })
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('keeps ONE line listener across re-renders and the call-start flip (happy path)', async () => {
+    const hook = renderVoice({ busy: false })
+
+    hook.rerender({ busy: true })
+    hook.rerender({ busy: false })
+
+    // `start` flips the call flags — the old registration deps re-subscribed
+    // the listener here as well.
+    await startCall()
+
+    expect(mocks.submitLineHandlers).toHaveLength(1)
+  })
+
+  it('the stable listener still refuses a line with no call active (negative twin)', async () => {
+    const hook = renderVoice({ busy: false })
+
+    hook.rerender({ busy: true })
+
+    await expect(submitLine()('hello there')).rejects.toThrow(/start the call first/)
+
+    expect(mocks.submitScriptedLine).not.toHaveBeenCalled()
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
+  })
 })
