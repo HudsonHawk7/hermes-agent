@@ -6,6 +6,7 @@ import { IncrementalSpeechSentenceBuffer } from '@/lib/speech-text'
 import { syncSttLease, VOICE_INPUT_LEASE } from '@/lib/stt-lease'
 import { startThinkingSound, stopThinkingSound } from '@/lib/thinking-sound'
 import { monitorSpeechDuringPlayback } from '@/lib/voice-barge-in'
+import { isNoiseOnlyTranscript, noiseOnlyReason } from '@/lib/voice-noise-only'
 import {
   markVoicePlaybackInterrupted,
   playSpeechText,
@@ -17,6 +18,7 @@ import {
 import { isVoiceStopCommand } from '@/lib/voice-stop-word'
 import { isTtsEcho } from '@/lib/voice-tts-echo'
 import { notify, notifyError } from '@/store/notifications'
+import { showVoiceNoiseHint } from '@/store/voice-noise-hint'
 import { $voicePlayback } from '@/store/voice-playback'
 import { $autoSpeakReplies, $bargeInEnabled, $bargeInThresholdMultiplier, $voiceSilenceMs } from '@/store/voice-prefs'
 
@@ -225,6 +227,23 @@ export function useVoiceConversation({
     spokenSourceLengthRef.current = 0
   }
 
+  // Drops a noise-only transcript (breath, cough, "uhhh") instead of sending it
+  // as a chat turn. Never silent: it logs the length and the reason, and shows
+  // the listening hint under one stable id so repeats replace, not stack.
+  // Returns true when the line was dropped.
+  const dropNoiseTurn = (transcript: string): boolean => {
+    if (!isNoiseOnlyTranscript(transcript)) {
+      return false
+    }
+
+    const reason = noiseOnlyReason(transcript) ?? 'non-speech'
+
+    console.info(`[voice] dropped noise-only transcript (${transcript.trim().length} chars, reason=${reason})`)
+    showVoiceNoiseHint()
+
+    return true
+  }
+
   const handleTurn = useCallback(
     async (forceTranscribe = false) => {
       if (turnClosingRef.current) {
@@ -311,6 +330,18 @@ export function useVoiceConversation({
             dropSpeechSession()
             setStatus('idle')
             onStopWordRef.current?.()
+
+            return
+          }
+
+          // Noise-only line (breath, cough, "uhhh"): never a chat turn. Log the
+          // length and reason, show a brief hint, and keep listening.
+          if (dropNoiseTurn(transcript)) {
+            if (enabledRef.current && !mutedRef.current && !busyRef.current) {
+              pendingStartRef.current = true
+            }
+
+            setStatus('idle')
 
             return
           }
@@ -550,6 +581,12 @@ export function useVoiceConversation({
           setStatus('idle')
           onStopWordRef.current?.()
 
+          return
+        }
+
+        // Noise-only barge-in line: no submit, no echo-latch change. Dropped
+        // with the same log and hint as the normal turn path.
+        if (dropNoiseTurn(transcript)) {
           return
         }
 

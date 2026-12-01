@@ -11,6 +11,7 @@ import { Ear, EarOff, iconSize, Layers3, Loader2, Square } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { recordAction } from '@/store/desktop-metrics'
 import { $hudMode, closeHud, resetHudLayout } from '@/store/hud'
+import { $voiceNoiseHintVisible } from '@/store/voice-noise-hint'
 import { $wakeWord, toggleWakeWord } from '@/store/wake-word'
 
 import { ACTIVE_ICON_BTN, GHOST_ICON_BTN, PRIMARY_ICON_BTN } from './control-classes'
@@ -306,6 +307,7 @@ function ConversationPill({
   const c = t.composer
   const speaking = status === 'speaking'
   const listening = status === 'listening' && !muted
+  const noiseHint = useStore($voiceNoiseHintVisible)
 
   const label =
     status === 'speaking'
@@ -316,7 +318,9 @@ function ConversationPill({
           ? c.thinking
           : muted
             ? c.muted
-            : c.listening
+            : noiseHint
+              ? t.notifications.voice.ignoredBackgroundNoise
+              : c.listening
 
   return (
     <div className="ml-auto flex shrink-0 items-center gap-(--composer-control-gap)">

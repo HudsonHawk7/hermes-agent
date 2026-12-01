@@ -1,5 +1,6 @@
 import { hermesApiAs, type OwnerScope, ownerScoped, type ResolvedOwner } from '@/api/client'
 import { getApiRequestConnection, getApiRequestProfile, hermesApi } from '@/hermes'
+import { configureNoiseOnly, isNoiseOnlyTranscript } from '@/lib/voice-noise-only'
 
 /**
  * Client-direct voice: call the active profile's STT/TTS providers straight
@@ -32,6 +33,10 @@ export interface DirectSttConfig {
   /** Silence-hallucination contract the relay path applies (`is_whisper_hallucination`);
    *  absent on older backends — a matching transcript is still returned as-is then. */
   hallucination_filter?: null | { phrases: string[]; repeat_regex: string }
+  /** Noise-only word lists (tools/voice_client_config.noise_only_filter): a line
+   *  that is only filler, a non-speech caption, or a lone cough is not a turn.
+   *  Absent on older backends — the desktop keeps its fallback lists then. */
+  noise_only?: null | { non_speech?: string[]; filler?: string[]; lone_tokens?: string[] }
 }
 
 export interface DirectTtsConfig {
@@ -330,7 +335,12 @@ export async function transcribeAudioClientDirect(audio: Blob, owner?: ResolvedO
 
     // Silence hallucination ("thank you" on quiet audio): treat as silence,
     // exactly like the relay endpoint, instead of submitting a phantom turn.
-    return isSttSilenceHallucination(transcript, stt.hallucination_filter) ? '' : transcript
+    // Noise-only (filler, non-speech, lone cough) is dropped the same way.
+    configureNoiseOnly(stt.noise_only)
+
+    return isSttSilenceHallucination(transcript, stt.hallucination_filter) || isNoiseOnlyTranscript(transcript)
+      ? ''
+      : transcript
   }
 
   if (stt.wire === 'xai-stt') {
