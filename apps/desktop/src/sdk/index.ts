@@ -76,6 +76,7 @@ import {
   setActiveProfile,
   setShowAllProfiles
 } from '@/store/profile'
+import { holdSends } from '@/store/send-hold'
 import {
   $activeSessionId,
   $connection,
@@ -1405,6 +1406,18 @@ const hostBase = {
 
     return retainGatewayForRelay(route.connectionId, route.profile)
   },
+
+  /** Hold every send from this window until the returned release is called,
+   *  and show `label` above the composer while it lasts. A surface that opens
+   *  a chat which does not exist yet claims this BEFORE it starts: the window
+   *  cannot bind to a chat that has not been minted, and a send that leaves in
+   *  that gap used to land on whatever backend the composer was still pointed
+   *  at — the tab said her name, the turn was stored under the previous bot
+   *  (desktop 12/2). Reference-counted; release in a `finally`, once the window
+   *  is actually on the chat you opened (or the open failed). Feature-detect:
+   *  older hosts lack this, and a caller that skips the hold is no worse than
+   *  the old behaviour. */
+  holdSends: (label: string): (() => void) => holdSends(label),
 
   /** Hold a route's pooled socket open across a multi-RPC, session-scoped
    *  sequence (#93602). Each requestProfile call is its own request lease, so
