@@ -103,3 +103,35 @@ def test_c_with_no_fallback_the_turn_ends_as_a_billing_wall_not_malformed(agent)
     assert "malformed" not in text.lower(), text
     assert "quota" in text.lower() or "billing" in text.lower() or "credits" in text.lower(), text
     assert agent.client.chat.completions.create.call_count == 1  # not retried in place against the wall
+
+
+def test_d_with_no_fallback_the_billing_wall_names_the_reset_moment(agent):
+    """The wall's own "Resets in 12m" reaches ``failure_resets_at`` and the text a card quotes.
+
+    Measured 2026-12-02 (probe review, PR 113): the turn ended ``billing``, but
+    ``failure_resets_at`` was None and the card's 300-char detail held no reset moment, because
+    the billing branch returns its result before the shared limit stamp runs. A card blocked on a
+    capped key must say when the key works again — that is the whole point of blocking loud.
+    """
+    import time
+
+    from agent.turn_failure_copy import limit_reset_copy
+
+    agent._fallback_chain = []
+    agent._fallback_index = 0
+    agent.client.chat.completions.create.side_effect = [_quota_error()]
+
+    before = time.time()
+    result = _run(agent)
+    after = time.time()
+
+    assert result["completed"] is False
+    assert result["failure_reason"] == "billing"
+    resets_at = result.get("failure_resets_at")
+    assert resets_at is not None, result.get("final_response")
+    # "Resets in 12m" -> a moment ~12 minutes out, never the text alone or a past moment.
+    assert before + 11.5 * 60 <= resets_at <= after + 12.5 * 60
+    # The card quotes the tail of final_response ([-300:]) — the moment must be in it.
+    tail = result["final_response"][-300:]
+    assert "resets at" in tail.lower(), tail
+    assert limit_reset_copy(resets_at) in tail
