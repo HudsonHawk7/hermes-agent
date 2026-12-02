@@ -88,6 +88,7 @@ import { bumpBotOpenGeneration, getBotOpenGeneration, ID, setPluginCtx } from '.
 import { TeammateWaits } from './teammate-waits'
 import type { GroupChat, RosterRow } from './types'
 import { loadBotSections } from './user-sections'
+import { bindWorkspaceOwnerSync } from './workspace-owner-sync'
 
 // ── plugin ───────────────────────────────────────────────────────────────────
 
@@ -691,6 +692,13 @@ export default {
             })
           : null
 
+      // A Bot Mode open from another surface (a plugin's host.openSession)
+      // names its owner before the chat lands. Select that bot, the way a row
+      // click selects before it opens, so the owner this plugin re-publishes
+      // on the next roster refresh agrees with it instead of stranding the
+      // open as superseded.
+      const stopOwnerSync = bindWorkspaceOwnerSync()
+
       $botsPaneVisible.set(Boolean($sidebarVisible.get()))
       $botChatFocused.set(sessionOwnsWorkspace())
       // A persisted layout can boot directly into Bot Mode. Reconcile now,
@@ -706,6 +714,7 @@ export default {
           stopGroupSync()
           stopFocusSync?.()
           stopReclaimSync?.()
+          stopOwnerSync()
         })
       }
     } else {

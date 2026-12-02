@@ -1396,6 +1396,8 @@ host.state.gateway          // ReadableAtom<string>  socket state ('idle' | 'con
 host.state.model            // ReadableAtom<string>
 host.state.profile          // ReadableAtom<string>
 host.state.viewport         // ReadableAtom<{ width, height, narrow }>
+host.state.workspaceMode    // ReadableAtom<'sessions' | 'bots'>  which surface owns the main workspace
+host.state.workspaceOwnerKey // ReadableAtom<string | null>  opaque Bot Mode owner (a roster bot or a group); null in Sessions
 ```
 
 `gatewayActivationEpoch` is a named SDK export: `import { gatewayActivationEpoch } from '@hermes/plugin-sdk'`.

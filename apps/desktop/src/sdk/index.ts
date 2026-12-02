@@ -610,7 +610,14 @@ const hostBase = {
     /** Profile the live gateway is routed to. */
     profile: readonlyAtom<string>($activeGatewayProfile),
     /** Window geometry ({ width, height, narrow }). */
-    viewport: readonlyAtom<ViewportRect>($viewport)
+    viewport: readonlyAtom<ViewportRect>($viewport),
+    /** Which surface owns the main workspace: 'sessions' or 'bots'. */
+    workspaceMode: readonlyAtom<WorkspaceMode>($workspaceMode),
+    /** Opaque owner key of the Bot Mode workspace (a roster bot or a group);
+     *  null in Sessions. A Bot Mode `openSession` / `newChat` publishes it
+     *  before the chat lands, and the Bots roster follows it so its own owner
+     *  re-publish cannot strand that open as superseded. */
+    workspaceOwnerKey: readonlyAtom<null | string>($workspaceOwnerKey)
   },
 
   /** Read, update, and observe the allowlisted Desktop appearance preferences. */
