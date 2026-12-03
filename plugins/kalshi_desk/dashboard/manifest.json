@@ -1,0 +1,9 @@
+{
+  "name": "kalshi_desk",
+  "label": "Kalshi desk",
+  "description": "Public KXBTC15M read, a local paper book, opening limits, and a locked real ticket.",
+  "icon": "LineChart",
+  "version": "0.1.0",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}

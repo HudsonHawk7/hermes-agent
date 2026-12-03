@@ -1,0 +1,58 @@
+{
+  "schema": "force.style.v1",
+  "id": "his-style",
+  "name": "His Style",
+  "version": 1,
+  "basedOn": null,
+  "status": "saved",
+  "baseRules": {
+    "id": "his-base",
+    "version": 1,
+    "words": "i only like to see cum on you if there is a penis in the same image",
+    "rewrite": "name a penis in the same picture, or leave the fluid out",
+    "negationRefuse": "leave it out completely; don't name it",
+    "negations": ["no", "without", "free of"],
+    "fluidOnHer": ["cum", "cumming", "cumshot", "creampie", "jizz", "semen", "white fluid"],
+    "penisTerms": ["penis", "penises", "cock", "cocks", "dick", "dicks"],
+    "named": [
+      "cum", "cumming", "cumshot", "creampie", "jizz", "semen", "white fluid",
+      "penis", "penises", "cock", "cocks", "dick", "dicks",
+      "standing still", "hands at sides", "hands at their sides", "slow motion",
+      "music", "lyrics", "call-screen UI"
+    ],
+    "picture": {"always": []},
+    "video": {
+      "always": [
+        {"text": "everyone in frame is active, hands busy on their own body or each other's", "source": "GM 11/09", "when": "scene-multi"},
+        {"text": "only our voices and the room", "source": "GM 11/05"},
+        {"text": "natural movement at real speed", "source": "GM 11/09"}
+      ]
+    }
+  },
+  "always": [
+    {"text": "everyone in frame is active, hands busy on their own body or each other's", "source": "GM 11/09", "kind": "video", "when": "scene-multi"},
+    {"text": "natural movement at real speed", "source": "GM 11/09", "kind": "video"},
+    {"text": "only our voices and the room", "source": "GM 11/05", "kind": "video"}
+  ],
+  "avoid": [
+    "standing still",
+    "hands at sides",
+    "slow motion",
+    "music",
+    "lyrics",
+    "call-screen UI"
+  ],
+  "refuseWords": [
+    {"kind": "video", "text": "small"},
+    {"kind": "video", "text": "quiet"},
+    {"kind": "video", "text": "gentle"},
+    {"kind": "video", "text": "softly"}
+  ],
+  "recipeId": "judsons-h3-mix",
+  "look": "photoreal",
+  "reference": "full-cast",
+  "continuity": "last-frame",
+  "feedback": [],
+  "savedAt": "2026-11-09T00:00:00Z",
+  "savedBy": "gm"
+}

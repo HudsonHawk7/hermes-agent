@@ -5,8 +5,11 @@ in ~70 s with rc 75 ("Billing or credits exhausted … deepseek-v4.1-flash:cloud
 re-spawned the same cards about every minute, against the same wall, for as long as it lasted.
 
 The contract: a rate-limited (rc 75) exit whose own reported output is a billing/credits wall parks
-the card — ``blocked`` / ``needs_input`` — with the provider's words and its reset time when the
+the card — ``blocked`` / ``capability`` — with the provider's words and its reset time when the
 worker reported one. A plain throttle keeps today's spaced retry.
+
+A gateway key's usage cap ("This API key reached its daily usage quota (8%). Resets in 12m.") is the
+same wall (2026-11-30 20:48: ForceRoute's $50/day key; every seat crashed as "malformed" instead).
 """
 
 from __future__ import annotations
@@ -27,6 +30,14 @@ HOST = kb._claimer_id().split(":", 1)[0]
 BILLING_OUTPUT = ("Billing or credits exhausted: HTTP 429 usage limit reached for "
                   "deepseek-v4.1-flash:cloud (session). Top up or wait for the reset.")
 THROTTLE_OUTPUT = "HTTP 429 too many requests (rate limit), retry after 30s."
+QUOTA_OUTPUTS = {
+    "daily": "HTTP 400: This API key reached its daily usage quota (8%). Resets in 12m. "
+             "Choose another allowed model after reset.",
+    "weekly": "HTTP 400: This API key reached its weekly usage quota (100%). Resets in 3d. "
+              "Choose another allowed model after reset.",
+    "usd": "HTTP 400: This API key reached its daily USD usage quota ($50.00 of $50.00, 100%). "
+           "Resets in 2h. Choose another allowed model after reset.",
+}
 
 
 def _absent_pid(base: int = 3_700_000) -> int:
@@ -102,7 +113,7 @@ def test_billing_wall_parks_the_card_instead_of_respawning(board):
     kbd.detect_crashed_workers(board.conn)
     row = board.state("t_bill")
     assert row["status"] == "blocked"
-    assert row["block_kind"] == "needs_input"
+    assert row["block_kind"] == "capability"
     assert row["claim_lock"] is None and row["worker_pid"] is None
     assert "billing wall" in row["last_failure_error"]
     assert "credits exhausted" in row["last_failure_error"]
@@ -130,3 +141,34 @@ def test_plain_throttle_still_takes_the_spaced_retry(board):
     assert row["status"] == "ready"
     assert row["block_kind"] is None
     assert "t_throttle" in (getattr(kbd.detect_crashed_workers, "_last_rate_limited", None) or [])
+
+
+@pytest.mark.parametrize("output", QUOTA_OUTPUTS.values(), ids=QUOTA_OUTPUTS.keys())
+def test_d_a_gateway_key_quota_wall_blocks_the_card_loud_instead_of_crashing(board, output):
+    """No fallback left: the card is blocked ``capability`` with the provider's words, not respawned."""
+    run_id = board.dead_rate_limited_run("t_quota", output=output)
+    kbd.detect_crashed_workers(board.conn)
+    row = board.state("t_quota")
+    assert row["status"] == "blocked"
+    assert row["block_kind"] == "capability"
+    assert row["claim_lock"] is None and row["worker_pid"] is None
+    assert "usage quota" in row["last_failure_error"]
+    assert "Resets in" in row["last_failure_error"]  # the provider's own words, reset time included
+    assert "Not retried on a timer" in row["last_failure_error"]
+    assert board.run(run_id)["outcome"] == "rate_limited"  # an honest quota outcome, not a task failure
+    assert row["consecutive_failures"] == 0
+    assert "t_quota" not in (getattr(kbd.detect_crashed_workers, "_last_rate_limited", None) or [])
+
+
+def test_d_the_quota_wall_names_the_moment_the_key_works_again(board):
+    resets = NOW + 12 * 60
+    board.dead_rate_limited_run("t_quota_reset", output=QUOTA_OUTPUTS["daily"], resets_at=resets)
+    kbd.detect_crashed_workers(board.conn)
+    reason = board.state("t_quota_reset")["last_failure_error"]
+    assert time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(resets)) in reason
+
+
+def test_d_a_400_that_only_mentions_a_quota_parameter_is_not_parked_as_a_wall(board):
+    board.dead_rate_limited_run("t_param", output="HTTP 400: the quota parameter is not valid here; retry after 30s.")
+    kbd.detect_crashed_workers(board.conn)
+    assert board.state("t_param")["status"] == "ready"
