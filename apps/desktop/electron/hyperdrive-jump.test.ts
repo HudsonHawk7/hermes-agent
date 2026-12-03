@@ -66,7 +66,6 @@ interface HarnessOptions {
 
 function harness(opts: HarnessOptions = {}) {
   const launches: FakeLaunch[] = []
-  const copies: Array<[string, string]> = []
   const quit = vi.fn<() => void>()
   const unref = vi.fn<() => void>()
   const killed: Array<number | undefined> = []
@@ -75,7 +74,7 @@ function harness(opts: HarnessOptions = {}) {
   let elapsed = 0
   let ended = false
 
-  const files = new Set<string>([paths.launcherSource])
+  const files = new Set<string>([paths.launcher])
 
   if (opts.slots !== false) {
     files.add(paths.stateFile)
@@ -87,9 +86,6 @@ function harness(opts: HarnessOptions = {}) {
     activeChatCount: () => opts.activeChats ?? 0,
     comSpec: 'cmd.exe',
     desktopPid: 4321,
-    ensureHelper: (source, dest) => {
-      copies.push([source, dest])
-    },
     fileExists: file => files.has(file),
     hermesHome: HOME,
     isWindows: true,
@@ -129,17 +125,21 @@ function harness(opts: HarnessOptions = {}) {
     }
   }
 
-  return { copies, deps, fire, killed, launches, quit, runs, unref }
+  return { deps, fire, killed, launches, quit, runs, unref }
 }
 
-const cmdLine = (rest: string) => `""${paths.helper}" ${rest}"`
+const cmdLine = (rest: string) => `""${paths.launcher}" ${rest}"`
 
 describe('jump paths', () => {
-  it('puts the helper under slots\\.jump, outside both slots', () => {
-    expect(paths.helper).toBe(path.join(HOME, 'slots', '.jump', 'hermes-jump.cmd'))
-    expect(paths.helper.startsWith(path.join(HOME, 'slots', 'A'))).toBe(false)
-    expect(paths.helper.startsWith(path.join(HOME, 'slots', 'B'))).toBe(false)
-    expect(paths.helper.startsWith(path.join(HOME, 'hermes-agent'))).toBe(false)
+  it('runs the published launcher in place, outside both slots, with no staged copy', () => {
+    expect(paths.launcher).toBe(path.join(HOME, 'bin', 'hermes.cmd'))
+    expect(paths.launcher.startsWith(path.join(HOME, 'slots'))).toBe(false)
+    expect(paths.launcher.startsWith(path.join(HOME, 'hermes-agent'))).toBe(false)
+    expect('helper' in paths).toBe(false)
+  })
+
+  it('keeps its logs under slots\\.jump', () => {
+    expect(paths.jumpDir).toBe(path.join(HOME, 'slots', '.jump'))
   })
 })
 
@@ -240,7 +240,6 @@ describe('the jump door', () => {
     expect(await door({ action: 'switch' })).toEqual({ kind: 'no-slots' })
     expect(h.runs).toHaveLength(0)
     expect(h.launches).toHaveLength(0)
-    expect(h.copies).toHaveLength(0)
     expect(h.quit).not.toHaveBeenCalled()
   })
 
@@ -249,11 +248,10 @@ describe('the jump door', () => {
     const result = await createJumpDoor(h.deps)({ action: 'status' })
 
     expect(result).toEqual({ kind: 'status', last: null, prepare: { failure: null, running: false }, status: STATUS })
-    expect(h.copies).toEqual([[paths.launcherSource, paths.helper]])
     expect(h.runs).toHaveLength(1)
     expect(h.runs[0].command).toBe('cmd.exe')
     expect(h.runs[0].args).toEqual(['/d', '/s', '/c', cmdLine('jump status --json')])
-    expect(h.runs[0].options).toMatchObject({ cwd: paths.jumpDir, windowsHide: true, windowsVerbatimArguments: true })
+    expect(h.runs[0].options).toMatchObject({ cwd: HOME, windowsHide: true, windowsVerbatimArguments: true })
   })
 
   it('asks the CLI to refresh upstream only when the request says fetch', async () => {
@@ -294,13 +292,12 @@ describe('the jump door', () => {
       expect(launch.command).toBe('cmd.exe')
       expect(launch.args).toEqual(['/d', '/s', '/c', cmdLine('jump prepare --to ccc3333 --apply')])
       expect(launch.options).toMatchObject({
-        cwd: paths.jumpDir,
+        cwd: HOME,
         detached: true,
         stdio: ['ignore', 7, 7],
         windowsHide: true
       })
-      expect(launch.options.cwd.startsWith(path.join(HOME, 'slots', 'A'))).toBe(false)
-      expect(launch.options.cwd.startsWith(path.join(HOME, 'slots', 'B'))).toBe(false)
+      expect(launch.options.cwd.startsWith(path.join(HOME, 'slots'))).toBe(false)
       expect(h.unref).toHaveBeenCalled()
       expect(h.quit).not.toHaveBeenCalled()
     })

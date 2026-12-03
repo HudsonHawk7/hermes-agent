@@ -33,25 +33,14 @@ export function realJumpDeps(hermesHome: string, host: { activeChatCount: () => 
       }
     },
     comSpec: process.env.ComSpec,
-    ensureHelper: (source, dest) => {
-      fs.mkdirSync(path.dirname(dest), { recursive: true })
-
-      const wanted = fs.readFileSync(source)
-
-      try {
-        if (fs.readFileSync(dest).equals(wanted)) {
-          return
-        }
-      } catch {
-        // Missing: copy below.
-      }
-
-      fs.writeFileSync(dest, wanted)
-    },
     fileExists: file => fs.existsSync(file),
     hermesHome,
     isWindows: process.platform === 'win32',
-    openLog: file => fs.openSync(file, 'w'),
+    openLog: file => {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+
+      return fs.openSync(file, 'w')
+    },
     quit: host.quit,
     readLog: file => {
       try {

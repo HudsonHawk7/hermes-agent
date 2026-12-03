@@ -32,9 +32,9 @@ const HANDSHAKE_TIMEOUT_MS = 120_000
 const LOG_TAIL_CHARS = 600
 
 export interface JumpPaths {
-  helper: string
   jumpDir: string
-  launcherSource: string
+  /** The published launcher, run in place: it names absolute paths, so it needs no copy and no slot. */
+  launcher: string
   slotsDir: string
   stateFile: string
 }
@@ -45,9 +45,8 @@ export function jumpPaths(hermesHome: string, isWindows: boolean): JumpPaths {
   const ext = isWindows ? '.cmd' : ''
 
   return {
-    helper: path.join(jumpDir, `hermes-jump${ext}`),
     jumpDir,
-    launcherSource: path.join(hermesHome, 'bin', `hermes${ext}`),
+    launcher: path.join(hermesHome, 'bin', `hermes${ext}`),
     slotsDir,
     stateFile: path.join(slotsDir, 'state.json')
   }
@@ -85,12 +84,10 @@ export interface JumpCaptureResult {
 export interface JumpDeps {
   /** Chats with a turn in flight. A switch stops the gateway, so it never starts over live work. */
   activeChatCount: () => number
-  /** Copy `source` to `dest` when `dest` is missing or differs. Creates the parent directory. */
-  ensureHelper: (source: string, dest: string) => void
   fileExists: (file: string) => boolean
   hermesHome: string
   isWindows: boolean
-  /** Open a fresh log file for a launch's stdout and stderr; returns its descriptor. */
+  /** Open a fresh log file for a launch's stdout and stderr (creating its folder); returns its descriptor. */
   openLog: (file: string) => number
   /** The Electron main pid, handed to the CLI so it waits for exactly this process to exit. */
   desktopPid: number
@@ -264,32 +261,22 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
 
   function invocation(args: string[]): Invocation | null {
     if (!deps.isWindows) {
-      return { args, command: paths.helper, verbatim: false }
+      return { args, command: paths.launcher, verbatim: false }
     }
 
-    if (CMD_UNSAFE_PATH.test(paths.helper)) {
+    if (CMD_UNSAFE_PATH.test(paths.launcher)) {
       return null
     }
 
     return {
-      args: ['/d', '/s', '/c', `""${paths.helper}" ${args.join(' ')}"`],
+      args: ['/d', '/s', '/c', `""${paths.launcher}" ${args.join(' ')}"`],
       command: deps.comSpec ?? 'cmd.exe',
       verbatim: true
     }
   }
 
-  function prepareHelper(): null | string {
-    if (!deps.fileExists(paths.launcherSource)) {
-      return `The Hermes launcher was not found at ${paths.launcherSource}.`
-    }
-
-    try {
-      deps.ensureHelper(paths.launcherSource, paths.helper)
-    } catch (error) {
-      return `Could not stage the update helper under ${paths.jumpDir}: ${error instanceof Error ? error.message : String(error)}`
-    }
-
-    return null
+  function launcherMissing(): null | string {
+    return deps.fileExists(paths.launcher) ? null : `The Hermes launcher was not found at ${paths.launcher}.`
   }
 
   async function status(fetch: boolean): Promise<JumpResult> {
@@ -297,7 +284,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       return { kind: 'no-slots' }
     }
 
-    const failure = prepareHelper()
+    const failure = launcherMissing()
 
     if (failure) {
       return { kind: 'error', message: failure }
@@ -310,7 +297,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
     }
 
     const result = await deps.runCapture(run.command, run.args, {
-      cwd: paths.jumpDir,
+      cwd: deps.hermesHome,
       timeoutMs: fetch ? STATUS_FETCH_TIMEOUT_MS : STATUS_TIMEOUT_MS,
       windowsHide: true,
       ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
@@ -350,7 +337,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
     const fd = deps.openLog(logFile)
 
     const options: JumpSpawnOptions = {
-      cwd: paths.jumpDir,
+      cwd: deps.hermesHome,
       detached: true,
       stdio: ['ignore', fd, fd],
       windowsHide: true,
@@ -369,7 +356,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       return { kind: 'no-slots' }
     }
 
-    const failure = prepareHelper()
+    const failure = launcherMissing()
 
     return failure ? { kind: 'error', message: failure } : null
   }

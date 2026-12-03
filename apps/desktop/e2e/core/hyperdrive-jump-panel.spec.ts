@@ -40,7 +40,7 @@ const status = (over: Record<string, unknown>) => ({
 
 const FAKE_LAUNCHER = [
   '@echo off',
-  String.raw`set "FAKE=%~dp0..\..\fake-jump"`,
+  String.raw`set "FAKE=%~dp0..\fake-jump"`,
   String.raw`if "%1 %2"=="jump status" (echo %* >> "%FAKE%\status-argv.txt" & type "%FAKE%\status.json" & exit /b 0)`,
   'if "%1 %2"=="jump prepare" (',
   String.raw`  echo %* > "%FAKE%\prepare-argv.txt"`,
@@ -123,10 +123,8 @@ test('Hermes updates panel: Get update ready, progress, then a refused and an ac
     expect(statusArgv[0]).toBe('jump status --json --fetch')
     expect(statusArgv.slice(1).every(l => l === 'jump status --json')).toBe(true)
 
-    // The door spawned the staged helper copy with the contract argv.
-    const helper = path.join(sandbox.hermesHome, 'slots', '.jump', 'hermes-jump.cmd')
-
-    expect(fs.existsSync(helper), 'helper staged under slots/.jump, outside both slots').toBe(true)
+    // The door ran the published launcher in place (no staged copy) with the contract argv.
+    expect(fs.existsSync(path.join(sandbox.hermesHome, 'slots', '.jump', 'hermes-jump.cmd')), 'no helper copy').toBe(false)
     expect(fs.readFileSync(path.join(fake, 'prepare-argv.txt'), 'utf8').trim()).toBe('jump prepare --apply')
 
     // Prepare finishes; the poll sees the ready spare and enables Switch now.
