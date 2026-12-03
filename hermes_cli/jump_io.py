@@ -152,6 +152,22 @@ def _describe_unit(unit: dict) -> str:
     return f"{label} {name or '?'}" + (f", running {int(elapsed)}s" if isinstance(elapsed, (int, float)) else "")
 
 
+def lock_holder_label(record: dict | None) -> str | None:
+    """``pid 4242 python.exe`` for a ``gateway.lock`` record, or None when it names no pid.
+
+    The record (``gateway/status.py``) carries the pid and the argv the gateway was started with, so a
+    refusal can name the holder even when the helper runs on a bare interpreter with no psutil: the
+    executable in its own argv is the process name. The kind ("gateway") stands in when argv is absent."""
+    if not isinstance(record, dict):
+        return None
+    pid = record.get("pid")
+    if pid is None:
+        return None
+    argv = record.get("argv") or []
+    name = os.path.basename(str(argv[0])) if isinstance(argv, list) and argv else ""
+    return f"pid {pid} {name or record.get('kind') or 'process'}"
+
+
 class RealJumpIO:
     def __init__(self, layout: Layout, *, run=None, popen=None, sleep=time.sleep, now=None,
                  config: dict | None = None, base_python: str | None = None):
@@ -600,6 +616,34 @@ class RealJumpIO:
     def gateway_running(self) -> bool:
         return self._pid_alive(self.gateway_pid())
 
+    def _process_name(self, pid: int) -> str | None:
+        """The live name of ``pid`` from the process table, or None when it is not listed."""
+        try:
+            for info in self._processes():
+                if info.get("pid") != pid:
+                    continue
+                name = str(info.get("name") or "").strip()
+                return name or os.path.basename(str(info.get("exe") or "")) or None
+        except (JumpRefused, OSError):
+            return None
+        return None
+
+    def gateway_holders(self) -> list[str]:
+        """Who owns the home through ``gateway.lock``: ``pid N name`` from the lock's own record.
+
+        The name is the live process name when the process table lists that pid, else the executable
+        from the argv the gateway published in the lock."""
+        try:
+            record = json.loads((self.layout.home / "gateway.lock").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        label = lock_holder_label(record)
+        if label is None:
+            return []
+        pid = self.gateway_pid()
+        name = self._process_name(pid) if pid is not None else None
+        return [f"pid {pid} {name}" if name else label]
+
     def live_sessions(self) -> list[str]:
         """The live work of the running gateway (turns, cron jobs, delegations), one line each, from
         ``<home>/gateway_state.json``: the record ``hermes gateway stop`` reads when its control socket does
@@ -762,13 +806,19 @@ class RealJumpIO:
             yield {"pid": row.get("ProcessId"), "name": row.get("Name"), "exe": row.get("ExecutablePath"),
                    "cwd": None, "cmdline": [row.get("CommandLine") or ""]}
 
-    def desktop_running(self) -> bool:
+    def _desktop_processes(self):
         home = os.path.normcase(str(self.layout.home))
         for info in self._processes():
             exe = os.path.normcase(str(info.get("exe") or ""))
             if os.path.basename(exe) == "hermes.exe" and "win-unpacked" in exe and exe.startswith(home):
-                return True
-        return False
+                yield info
+
+    def desktop_running(self) -> bool:
+        return next(self._desktop_processes(), None) is not None
+
+    def desktop_holders(self) -> list[str]:
+        """The Desktop processes running out of this home: ``pid N Hermes.exe`` each."""
+        return [f"pid {info.get('pid')} {info.get('name') or 'Hermes.exe'}" for info in self._desktop_processes()]
 
     def tracking(self, path: Path) -> tuple[str, str] | None:
         """The remote and branch the checkout at ``path`` tracks, or None when it tracks nothing."""
