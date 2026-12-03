@@ -26,6 +26,22 @@ def submit_surface_fields(params):
     return {key: params[key] for key in _SUBMIT_FIELDS if key in params}
 
 
+def submit_voice_listener_fields(params):
+    """The listener id a spoken line names (t_c5a41e71).
+
+    Kept OUT of ``surface_v1``: the id is a claim check at admission time, not a
+    fact about the turn, so it is read and dropped rather than committed. The
+    live-listener gate in ``session_authority._submit`` is the only reader.
+    """
+    listener_id = params.get('listener_id')
+    if listener_id is None:
+        return {}
+    if not isinstance(listener_id, str) or not listener_id.strip():
+        raise AuthorityRefusal('invalid_params', field='listener_id',
+                               detail='not a non-empty string')
+    return {'listener_id': listener_id.strip()}
+
+
 def admit_surface(params):
     """Wire ``surface`` / ``voice_context`` / ``interrupted`` / ``voice_turn`` and the owner-stamped
     ``client`` -> committed ``surface_v1`` (``{}`` when absent). ``voice_turn`` marks a spoken voice-mode

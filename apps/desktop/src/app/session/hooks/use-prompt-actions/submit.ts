@@ -7,6 +7,7 @@ import { type ChatMessage, finalizeInterruptedMessages, textPart } from '@/lib/c
 import { optimisticAttachmentRef } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import { setMutableRef } from '@/lib/mutable-ref'
+import { currentVoiceListenerId } from '@/lib/voice-listener'
 import {
   isVoicePlaybackActive,
   markVoicePlaybackInterrupted,
@@ -1264,6 +1265,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           ...(options?.surface && { surface: options.surface }),
           ...(options?.surface && options.voiceContext && { voice_context: options.voiceContext }),
           ...(options?.voiceTurn && { voice_turn: true }),
+          // A spoken line names the listener that heard it (t_c5a41e71). The gateway
+          // refuses a line whose id is not the live listener of the chat it names, so
+          // one chat's mic can never land in another.
+          ...(options?.voiceTurn && currentVoiceListenerId() && {
+            listener_id: currentVoiceListenerId()
+          }),
           // A queue drain is a "run after" message, never a live-turn
           // correction. The flag tells the gateway's busy path to hold it for
           // the next turn untouched — without it, losing the settle race
