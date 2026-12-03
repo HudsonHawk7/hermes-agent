@@ -232,41 +232,7 @@ def test_a_write_is_never_signed_without_the_guarded_paths_clearance(desk, metho
     assert transport.calls == []
 
 
-def _live_functions():
-    """Each function in live.py, by name, with its AST."""
-    import ast
-    tree = ast.parse(open(live.__file__, encoding="utf-8").read())
-    return {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-
-
-def _where(predicate):
-    import ast
-    return {name for name, fn in _live_functions().items()
-            for node in ast.walk(fn) if predicate(node)}
-
-
-def test_only_the_guarded_send_and_cancel_can_sign_a_write():
-    """Static hold over live.py, so a new helper like the old ``_signed_request`` (which could sign and send
-    POST /portfolio/events/orders with no seal, caps or journal) fails here, not in review."""
-    import ast
-
-    def call_to(node, attr):
-        return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == attr
-
-    def names(node, name):
-        return isinstance(node, ast.Name) and node.id == name
-
-    assert _where(lambda n: names(n, "signing")) == {"_prepare"}, "only _prepare may sign"
-    assert _where(lambda n: call_to(n, "_transport")) == {"_exchange"}, "only _exchange may reach the transport"
-    assert _where(lambda n: isinstance(n, ast.Call) and names(n.func, "_Cleared")) == {"_send_gate", "cancel_order"}
-    assert _where(lambda n: call_to(n, "_send_gate")) == {"create_order"}
-
-    def write_prepare(node):
-        if not call_to(node, "_prepare"):
-            return False
-        method = node.args[0] if node.args else None
-        return not (isinstance(method, ast.Constant) and method.value == "GET")
-    assert _where(write_prepare) == {"create_order", "cancel_order"}, "a non-GET _prepare outside send/cancel"
+# (the static no-other-signer hold over the whole package lives in test_kalshi_write_boundary.py)
 
 
 # ---------------------------------------------------------------- send gate

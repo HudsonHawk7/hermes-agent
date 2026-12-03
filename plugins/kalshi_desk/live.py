@@ -217,18 +217,22 @@ class Connector:
         row = {"kind": "create", "client_order_id": cid, "ticker": ticker, "side": side, "price_cents": price,
                "count": count, "contract_cents": contract, "fee_cents": fee, "cost_cents": cost}
         with self._journal.locked():
-            cleared = self._send_gate(row)
-            request = self._prepare("POST", _CREATE_PATH, body=body, cleared=cleared)
-            self._journal.append({**row, "state": "sending", "day": self._today(), "at": self._now().isoformat()})
-            # from here on the order may be at Kalshi: every failure is UNKNOWN, recorded, and never re-sent
+            return self._send_locked(row, body)
+
+    def _send_locked(self, row, body):
+        """The one send. The caller holds the journal lock; every check runs again here, at the moment of sending."""
+        cleared = self._send_gate(row)
+        request = self._prepare("POST", _CREATE_PATH, body=body, cleared=cleared)
+        self._journal.append({**row, "state": "sending", "day": self._today(), "at": self._now().isoformat()})
+        # from here on the order may be at Kalshi: every failure is UNKNOWN, recorded, and never re-sent
+        try:
             try:
-                try:
-                    status, payload = self._exchange(request)
-                except _Outcome as exc:
-                    return self._record(row, "unknown", message=f"No answer from Kalshi ({exc}). {_NOT_RESENT}")
-                return self._create_outcome(row, status, payload)
-            except Exception as exc:
-                return self._unknown_after_send(row, exc)
+                status, payload = self._exchange(request)
+            except _Outcome as exc:
+                return self._record(row, "unknown", message=f"No answer from Kalshi ({exc}). {_NOT_RESENT}")
+            return self._create_outcome(row, status, payload)
+        except Exception as exc:
+            return self._unknown_after_send(row, exc)
 
     def _unknown_after_send(self, row, exc):
         try:
