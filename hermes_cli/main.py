@@ -2187,6 +2187,12 @@ def cmd_update(args):
     # _old_updater.in_historical_update(); historical on-disk updaters do not
     # declare this local, so only they hand off through retired shims.
     _hermes_current_updater_frame = True
+    from hermes_cli.jump import slotted_install_refusal
+
+    _slotted = slotted_install_refusal()
+    if _slotted:
+        print(_slotted, file=sys.stderr)
+        sys.exit(2)
     from hermes_cli.update_owning_install import retarget_to_owning_install
 
     retarget_to_owning_install(PROJECT_ROOT)

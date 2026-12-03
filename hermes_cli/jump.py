@@ -980,6 +980,16 @@ def _user() -> str:
 # --- CLI -----------------------------------------------------------------------------------
 
 
+UPDATE_REFUSAL = "This install updates through `hermes jump` (Desktop: Settings > About > Hermes updates)"
+
+
+def slotted_install_refusal(layout: Layout | None = None) -> str | None:
+    """The message ``hermes update`` prints on a slotted install (``slots/state.json`` exists), else None:
+    an update there would write straight into the running slot."""
+    layout = layout or current_layout()
+    return UPDATE_REFUSAL if layout.state_path.is_file() else None
+
+
 def current_layout() -> Layout:
     from hermes_constants import get_default_hermes_root
 

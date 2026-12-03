@@ -746,3 +746,31 @@ def test_a_failed_adopt_names_the_manual_recovery(live):
     outcome = jump.run_adopt(io, live)
     assert outcome.exit_code == jump.EXIT_ROLLED_BACK
     assert "Manual recovery" in outcome.summary and f"ren {live.slot_path('A')} hermes-agent" in outcome.summary
+
+
+# --- hermes update on a slotted install ------------------------------------------------------
+
+UPDATE_REFUSAL = "This install updates through `hermes jump` (Desktop: Settings > About > Hermes updates)"
+
+
+def test_a_slotted_install_names_hermes_jump_as_its_update_path(layout):
+    assert jump.slotted_install_refusal(layout) == UPDATE_REFUSAL
+
+
+def test_an_install_without_slots_is_not_slotted(tmp_path):
+    assert jump.slotted_install_refusal(jump.Layout(tmp_path / "home")) is None
+
+
+def test_hermes_update_refuses_on_a_slotted_install_with_exit_2_and_touches_nothing(layout, monkeypatch, capsys):
+    import types
+
+    import hermes_cli.main as main_mod
+    import hermes_constants
+
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: layout.home)
+    monkeypatch.setattr(main_mod, "_update_preflight_handled", lambda args: pytest.fail("update ran"))
+    monkeypatch.setattr(main_mod, "_install_hangup_protection", lambda **kw: pytest.fail("update ran"))
+    with pytest.raises(SystemExit) as raised:
+        main_mod.cmd_update(types.SimpleNamespace(gateway=False))
+    assert raised.value.code == 2
+    assert UPDATE_REFUSAL in capsys.readouterr().err

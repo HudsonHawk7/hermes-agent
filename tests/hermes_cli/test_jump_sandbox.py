@@ -216,14 +216,19 @@ def test_adopt_turns_the_live_folder_into_slot_a_and_the_worktrees_follow_it(wor
         assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == f"agent-{name}"
 
 
-def test_adopt_refuses_while_a_process_runs_inside_the_live_folder(world):
+def test_adopt_refuses_safely_while_a_process_runs_inside_the_live_folder(world):
+    """The process scan sees working folders only where psutil exists; on a bare interpreter the guard is the
+    rename itself, which Windows refuses while anything holds the folder. Either way: exit 2, nothing changed."""
     before = tree_digest(world.layout.junction)
     holder = world.hold_open(world.layout.junction)
     refused = world.jump("adopt", "--apply", "--wait-seconds", "0")
     assert refused.returncode == 2, refused.stdout + refused.stderr
-    assert "processes still run from inside" in refused.stdout and f"pid {holder.pid}" in refused.stdout
+    text = refused.stdout + refused.stderr
+    assert "processes still run from inside" in text or "could not rename the live folder, nothing changed" in text, text
+    assert holder.poll() is None
     assert not jump.is_link(world.layout.junction) and tree_digest(world.layout.junction) == before
     assert not world.layout.slot_path("A").exists()
+    assert not world.layout.state_path.exists() and not world.layout.active_slot_file.exists()
 
 
 def test_adopt_refuses_while_the_gateway_runs(world):
