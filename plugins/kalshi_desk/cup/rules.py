@@ -18,9 +18,16 @@ SIDE_VALUES = ("lead", "trail", "above", "yes", "no", "flip")
 AT_KINDS = ("open", "left_s", "left_frac", "scan")
 FILTER_KINDS = ("gap_usd", "ask_c", "last_result")
 EXIT_KINDS = ("take_profit", "stop_ladder")
+FOLLOW_SIDE = "follow_m15"
+FOLLOW_USES = ("first", "majority")
+PRESS_KINDS = ("base", "bet")
+SIZING_PLANS = ("after_loss", "grow", "double_press")
+# The hour's decision comes at least this long after the last 15-minute call it reads, so that call has filled.
+FOLLOW_MARGIN_S = 30
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
-_TOP_KEYS = ("schema", "id", "owner", "control", "family", "market", "entry", "exits", "sizing", "bank")
+_TOP_KEYS = ("schema", "id", "owner", "control", "family", "market", "entry", "hourly_entry", "exits", "sizing",
+             "bank")
 _TOP_REQUIRED = ("schema", "id", "owner", "control", "family", "entry", "sizing")
 
 
@@ -71,24 +78,29 @@ def _check_seconds(problems, where, value, family, low=1):
     return True
 
 
-def _check_at(problems, at, family):
+def _check_at(problems, at, family, where="entry.at", allowed=AT_KINDS):
+    """True when `at` is valid."""
     if not isinstance(at, dict):
-        problems.append("entry.at must be an object")
-        return
-    kinds = [key for key in at if key in AT_KINDS]
-    _unknown(problems, "entry.at", at, AT_KINDS)
+        problems.append(f"{where} must be an object")
+        return False
+    kinds = [key for key in at if key in allowed]
+    _unknown(problems, where, at, allowed)
     if len(kinds) != 1:
-        problems.append("entry.at must hold exactly one of open, left_s, left_frac, scan")
-        return
+        problems.append(f"{where} must hold exactly one of {', '.join(allowed)}")
+        return False
     kind = kinds[0]
     if kind == "open" and at["open"] is not True:
-        problems.append("entry.at.open must be true")
-    elif kind == "left_s":
-        _check_seconds(problems, "entry.at.left_s", at["left_s"], family)
-    elif kind == "left_frac":
-        _check_frac(problems, "entry.at.left_frac", at["left_frac"], family)
-    elif kind == "scan":
+        problems.append(f"{where}.open must be true")
+        return False
+    if kind == "left_s":
+        return _check_seconds(problems, f"{where}.left_s", at["left_s"], family)
+    if kind == "left_frac":
+        return _check_frac(problems, f"{where}.left_frac", at["left_frac"], family)
+    if kind == "scan":
+        before = len(problems)
         _check_scan(problems, at["scan"], family)
+        return len(problems) == before
+    return True
 
 
 def _check_scan(problems, scan, family):
@@ -134,15 +146,15 @@ def _check_bounds(problems, where, item, low=None, high=None):
         problems.append(f"{where}.min is above its max")
 
 
-def _check_when(problems, when):
+def _check_when(problems, when, name="entry.when", allowed=FILTER_KINDS):
     if not isinstance(when, list):
-        problems.append("entry.when must be a list")
+        problems.append(f"{name} must be a list")
         return []
     seen = []
     for index, item in enumerate(when):
-        where = f"entry.when[{index}]"
-        if not isinstance(item, dict) or item.get("f") not in FILTER_KINDS:
-            problems.append(f"{where} must be an object whose f is one of {', '.join(FILTER_KINDS)}")
+        where = f"{name}[{index}]"
+        if not isinstance(item, dict) or item.get("f") not in allowed:
+            problems.append(f"{where} must be an object whose f is one of {', '.join(allowed)}")
             continue
         kind = item["f"]
         if kind in seen:
@@ -170,7 +182,9 @@ def _check_entry(problems, rule, family, brackets):
     else:
         _check_at(problems, entry["at"], family)
     side = entry.get("side")
-    if side not in SIDE_VALUES:
+    if side == FOLLOW_SIDE:
+        problems.append(f"entry.side {FOLLOW_SIDE} is only for hourly_entry")
+    elif side not in SIDE_VALUES:
         problems.append(f"entry.side {side!r} is not one of {', '.join(SIDE_VALUES)}")
     filters = _check_when(problems, entry.get("when", []))
     sides = [side]
@@ -195,6 +209,72 @@ def _check_entry(problems, rule, family, brackets):
             problems.append("a coin-toss side needs a non-empty entry.salt")
     elif "salt" in entry:
         problems.append("entry.salt is only used by a coin-toss side")
+
+
+def _check_follow(problems, follow):
+    """The number of quarters the hour reads (1 for `first`), or None when `follow` is not valid."""
+    where = f"hourly_entry.{FOLLOW_SIDE}"
+    if not isinstance(follow, dict):
+        problems.append(f"hourly_entry side {FOLLOW_SIDE} needs {where} as an object")
+        return None
+    use = follow.get("use")
+    if use == "first":
+        _unknown(problems, where, follow, ("use",))
+        return 1
+    if use != "majority":
+        problems.append(f"{where}.use must be one of {', '.join(FOLLOW_USES)}")
+        return None
+    _unknown(problems, where, follow, ("use", "of_first", "min_calls"))
+    of_first, min_calls = follow.get("of_first"), follow.get("min_calls")
+    if not _whole(of_first) or not 2 <= of_first <= 4:
+        problems.append(f"{where}.of_first must be 2, 3 or 4")
+        return None
+    if not _whole(min_calls) or not 2 <= min_calls <= of_first:
+        problems.append(f"{where}.min_calls must be a whole number from 2 to of_first ({of_first})")
+        return None
+    return of_first
+
+
+def _quarter_call_s(at):
+    """Seconds into a 15-minute market at which an entry at `at` decides."""
+    if "left_s" in at:
+        return M15_S - at["left_s"]
+    return (1 - dec(at["left_frac"])) * M15_S
+
+
+def _hour_left_s(at):
+    return at["left_s"] if "left_s" in at else dec(at["left_frac"]) * HOURLY_S
+
+
+def _check_hourly_entry(problems, rule, family, brackets):
+    item = rule["hourly_entry"]
+    if not isinstance(item, dict):
+        problems.append("hourly_entry must be an object")
+        return
+    _unknown(problems, "hourly_entry", item, ("at", "side", FOLLOW_SIDE, "when"))
+    if family != "both":
+        problems.append("hourly_entry follows the rule's own 15-minute calls, so family must be both")
+    if brackets:
+        problems.append("hourly_entry trades the one hourly strike, so market.hourly cannot be brackets_around_spot")
+    timed = "at" in item and _check_at(problems, item["at"], "hourly", "hourly_entry.at", ("left_s", "left_frac"))
+    if "at" not in item:
+        problems.append("hourly_entry needs at")
+    if item.get("side") != FOLLOW_SIDE:
+        problems.append(f"hourly_entry.side must be {FOLLOW_SIDE}")
+    of_first = _check_follow(problems, item.get(FOLLOW_SIDE))
+    _check_when(problems, item.get("when", []), "hourly_entry.when", ("ask_c",))
+    entry_at = rule["entry"].get("at") if isinstance(rule["entry"], dict) else None
+    if not isinstance(entry_at, dict) or not ("left_s" in entry_at or "left_frac" in entry_at):
+        problems.append("with hourly_entry, entry.at must be left_s or left_frac, so each 15-minute call has a time")
+        return
+    if not timed or of_first is None:
+        return
+    # The hour reads calls up to quarter `of_first`; that call is decided this far into the hour.
+    last_call_s = (of_first - 1) * M15_S + _quarter_call_s(entry_at) + FOLLOW_MARGIN_S
+    decides_s = HOURLY_S - _hour_left_s(item["at"])
+    if decides_s < last_call_s:
+        problems.append(f"hourly_entry.at decides {_plain(dec(decides_s))} s into the hour, before the last call it "
+                        f"reads can be known ({_plain(dec(last_call_s))} s, with {FOLLOW_MARGIN_S} s to fill)")
 
 
 def _check_take_profit(problems, where, item, family):
@@ -256,17 +336,38 @@ def _check_exits(problems, exits, family):
             _check_ladder(problems, where, item, family)
 
 
+def _check_double_press(problems, plan, base):
+    where = "sizing.double_press"
+    if not isinstance(plan, dict):
+        problems.append(f"{where} must be an object")
+        return
+    _unknown(problems, where, plan, ("mult", "win_pct", "press", "cap"))
+    if not _whole(plan.get("mult")) or plan["mult"] < 2:
+        problems.append(f"{where}.mult must be a whole number, 2 or more")
+    if not _whole(plan.get("win_pct")) or not 1 <= plan["win_pct"] <= 100:
+        problems.append(f"{where}.win_pct must be a whole number from 1 to 100")
+    if plan.get("press") not in PRESS_KINDS:
+        problems.append(f"{where}.press must be one of {', '.join(PRESS_KINDS)}")
+    cap = plan.get("cap")
+    if not _whole(cap) or cap < 1:
+        problems.append(f"{where}.cap must be a whole number, 1 or more")
+    elif base is not None and cap < base:
+        problems.append(f"{where} tops out below sizing.contracts")
+
+
 def _check_sizing(problems, sizing):
     if not isinstance(sizing, dict):
         problems.append("sizing must be an object")
         return
-    _unknown(problems, "sizing", sizing, ("contracts", "after_loss", "grow"))
+    _unknown(problems, "sizing", sizing, ("contracts",) + SIZING_PLANS)
     base = sizing.get("contracts")
     if not _whole(base) or base < 1:
         problems.append("sizing.contracts must be a whole number, 1 or more")
         base = None
-    if "after_loss" in sizing and "grow" in sizing:
-        problems.append("sizing can double after a loss or grow after wins, not both")
+    if sum(name in sizing for name in SIZING_PLANS) > 1:
+        problems.append(f"sizing takes at most one of {', '.join(SIZING_PLANS)}")
+    if "double_press" in sizing:
+        _check_double_press(problems, sizing["double_press"], base)
     plans = (("after_loss", ("mult", "cap")), ("grow", ("after_wins", "add", "ceiling")))
     for name, keys in plans:
         if name not in sizing:
@@ -322,6 +423,8 @@ def validate(rule) -> list[str]:
         if brackets and family == "m15":
             problems.append("market.hourly brackets_around_spot needs hourly windows, but family is m15")
     _check_entry(problems, rule, family, brackets)
+    if "hourly_entry" in rule:
+        _check_hourly_entry(problems, rule, family, brackets)
     _check_exits(problems, rule.get("exits", []), family)
     _check_sizing(problems, rule["sizing"])
     if "bank" in rule:
@@ -470,12 +573,21 @@ def _when_text(when, scanning):
     return (", as soon as " if scanning else ", only when ") + " and ".join(conditions)
 
 
+def _strike_text(rule):
+    if (rule.get("market") or {}).get("hourly", HOURLY_KINDS[0]) != "strike_nearest_spot" or rule["family"] == "m15":
+        return ""
+    if rule["family"] == "hourly":
+        return " on the one strike nearest the Bitcoin price at the start of the hour (the lower one on a tie)"
+    return (" (on an hourly market, only the one strike nearest the Bitcoin price at the start of the hour, "
+            "the lower one on a tie)")
+
+
 def _buy_text(rule):
     entry, family = rule["entry"], rule["family"]
     count = _contracts(rule["sizing"]["contracts"])
     brackets = (rule.get("market") or {}).get("hourly") == "brackets_around_spot"
     if not brackets:
-        text = f"buy {count} of {_SIDE_TEXT[entry['side']]}"
+        text = f"buy {count} of {_SIDE_TEXT[entry['side']]}{_strike_text(rule)}"
     elif family == "hourly":
         text = f"buy {count} of {_BRACKETS_TEXT}"
     else:
@@ -496,7 +608,101 @@ def _sizing_text(sizing):
         streak = "after every win" if plan["after_wins"] == 1 else f"after every {plan['after_wins']} wins in a row"
         return (f"adding {_contracts(plan['add'])} {streak} up to {plan['ceiling']} "
                 f"and going back to {base} after a loss")
+    if "double_press" in sizing:
+        plan = sizing["double_press"]
+        verb = {2: "doubling the bet", 3: "tripling the bet"}.get(plan["mult"],
+                                                                  f"multiplying the bet by {plan['mult']}")
+        press = ("making the base bet" if plan["press"] == "base" else "keeping the bet just made and making it")
+        return (f"{verb} after each losing market and {press} {plan['win_pct']}% bigger after each win, never above "
+                f"{plan['cap']} contracts")
     return None
+
+
+_COUNT_WORDS = {2: "two", 3: "three", 4: "four"}
+
+
+def _moment_in(seconds) -> str:
+    seconds = dec(seconds)
+    if seconds % 60 == 0:
+        return f"at minute {int(seconds // 60)}"
+    return f"{_duration(seconds)} in"
+
+
+def _quarter_sentence(entry):
+    moment = _moment_in(_quarter_call_s(entry["at"]))
+    when = entry.get("when", [])
+    gap = when[0] if len(when) == 1 and when[0]["f"] == "gap_usd" else None
+    if entry["side"] == "above" and gap is not None and gap.get("min") is not None and gap.get("max") is None:
+        return f"Each quarter hour, bet the side Bitcoin is {_dollars(gap['min'])} past the line {moment}."
+    return f"Each quarter hour {moment}, buy {_SIDE_TEXT[entry['side']]}{_when_text(when, False)}."
+
+
+def _hour_sentences(item):
+    left_s = _hour_left_s(item["at"])
+    elapsed_s = HOURLY_S - left_s
+    moment = _moment_in(elapsed_s) if elapsed_s <= HOURLY_S // 2 else f"at {_duration(left_s)} left"
+    gate = ""
+    for check in item.get("when", []):
+        lo, hi = check.get("min"), check.get("max")
+        if lo is not None and hi is not None:
+            gate = f" if the price is {_plain(dec(lo))} to {_cents(hi)}"
+        else:
+            gate = f" if the price is {_bounds_text(check, _cents)}"
+    follow = item[FOLLOW_SIDE]
+    if follow["use"] == "first":
+        sentences = [f"For the hour, copy the first quarter's call {moment}{gate}."]
+    else:
+        of_first, min_calls = follow["of_first"], follow["min_calls"]
+        sentences = [f"For the hour, {moment} follow the majority of the first {_COUNT_WORDS[of_first]} "
+                     f"calls{gate}."]
+        skips = ["a split"] if any(count % 2 == 0 for count in range(min_calls, of_first + 1)) else []
+        skips.append(f"fewer than {_COUNT_WORDS[min_calls]} calls")
+        sentences.append(f"Skip {' or '.join(skips)}.")
+    sentences.append("It trades the one strike nearest the Bitcoin price at the start of the hour (the lower one "
+                     "on a tie).")
+    return sentences
+
+
+def _bet_sentences(rule):
+    sizing, bank = rule["sizing"], rule.get("bank")
+    start = _contracts(sizing["contracts"])
+    banked = None
+    if bank:
+        share = dec(bank["save_share"])
+        banked = "half the profit" if share == Decimal("0.5") else f"{_share(share)} of the profit"
+    if "double_press" not in sizing:
+        plan = _sizing_text(sizing)
+        sentences = [f"Start at {start}, {plan}." if plan else f"Bet {start} every time."]
+        if banked:
+            sentences.append(f"After a win, bank {banked}.")
+        return sentences
+    plan = sizing["double_press"]
+    verb = {2: "Double", 3: "Triple"}.get(plan["mult"], f"Multiply the bet by {plan['mult']}")
+    if plan["press"] == "base":
+        press = f"make my base bet {plan['win_pct']}% bigger"
+    else:
+        press = f"make the bet I just made {plan['win_pct']}% bigger and keep it, never snapping back"
+    win = f"After a win, bank {banked} and {press}." if banked else f"After a win, {press}."
+    return [f"Start at {start}.", f"{verb} after a loss.", win, f"Never bet more than {plan['cap']} contracts."]
+
+
+def _exit_sentence(exits):
+    clauses = []
+    if "take_profit" in exits:
+        clauses.append(_take_profit_text(exits["take_profit"]))
+    if "stop_ladder" in exits:
+        clauses.append(_ladder_text(exits["stop_ladder"], "take_profit" in exits))
+    if not clauses:
+        return []
+    text = " and ".join(clauses)
+    return [text[0].upper() + text[1:] + "."]
+
+
+def _follow_says(rule):
+    """A rule whose hour follows its own quarter-hour calls, told the way its owner says it."""
+    exits = {item["kind"]: item for item in rule.get("exits", [])}
+    return " ".join([_quarter_sentence(rule["entry"])] + _hour_sentences(rule["hourly_entry"])
+                    + _bet_sentences(rule) + _exit_sentence(exits))
 
 
 def _part_of_market(frac):
@@ -505,10 +711,11 @@ def _part_of_market(frac):
 
 
 def _take_profit_text(item):
-    text = f"sell when the price is up {_percent(item['pct'])}"
     rebuy = item.get("rebuy")
     if not rebuy:
-        return text
+        return f"sell when the price is up {_percent(item['pct'])}"
+    # After a buy-back the target is measured from that buy, not from the first one.
+    text = f"sell when the price is {_percent(item['pct'])} above the latest buy price"
     times = "once" if rebuy["max"] == 1 else f"up to {rebuy['max']} times"
     text += f" and buy back at or below the first price {times}"
     lock = dec(rebuy["stop_after_left_frac"])
@@ -519,22 +726,26 @@ def _take_profit_text(item):
     return text
 
 
-def _ladder_text(item):
+def _ladder_text(item, cancels_take_profit):
     if "from_left_s" in item:
         period = f"the last {_duration(item['from_left_s'])}"
     else:
         period = _part_of_market(item["from_left_frac"])
     every = "minute" if item["every_s"] == 60 else _duration(item["every_s"])
-    return (f"in {period}, once its selling price is under {_cents(item['bid_below_c'])}, offer it at "
+    cancel = "cancel the take-profit sell, " if cancels_take_profit else ""
+    return (f"in {period}, once its selling price is under {_cents(item['bid_below_c'])}, {cancel}offer it at "
             f"{_percent(item['start_pct'])} of the price paid and lower the offer by {_percent(item['step_pct'])} "
             f"of that price every {every} until it sells")
 
 
 def says(rule) -> str:
-    """The one sentence the widget shows for a rule. Refuses an invalid rule rather than describe a guess."""
+    """The plain words the widget shows for a rule: one sentence, or a few short ones for a rule whose hour follows
+    its quarter-hour calls. Refuses an invalid rule rather than describe a guess."""
     problems = validate(rule)
     if problems:
         raise ValueError(f"cannot describe an invalid rule: {problems[0]}")
+    if "hourly_entry" in rule:
+        return _follow_says(rule)
     clauses = [_buy_text(rule)]
     sizing = _sizing_text(rule["sizing"])
     if sizing:
@@ -543,7 +754,7 @@ def says(rule) -> str:
     if "take_profit" in exits:
         clauses.append(_take_profit_text(exits["take_profit"]))
     if "stop_ladder" in exits:
-        clauses.append(_ladder_text(exits["stop_ladder"]))
+        clauses.append(_ladder_text(exits["stop_ladder"], "take_profit" in exits))
     if not exits:
         clauses.append("hold to the end")
     if "bank" in rule:

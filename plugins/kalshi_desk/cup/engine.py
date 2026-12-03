@@ -5,26 +5,30 @@ replay of the same ticks gives the same events. Events are plain dicts in the CU
 `epoch` (the store adds those). A fill names its decision by the deterministic id `decision_id` builds.
 
 Call order per window: `start` once per taking-part rule, `advance` once per second with that second's ticks,
-`finish` once at the close. `step` is one rule on one leg on one tick; `advance` runs every rule in the rotated
-debit order so they share each tick's book.
+`finish` once at the close. `step` is one rule on one leg on one tick; `advance` runs every rule in the per-tick
+hashed debit order so they share each tick's book.
 """
 from __future__ import annotations
 
 import hashlib
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, Inexact, localcontext
 
 from . import fills
 from ..fees import CENTICENTS_PER_DOLLAR
 from .money import LOWEST_PRICE, fee_cc, price_cc, price_text, round_up_to_tick
-from .rules import dec, validate
+from .rules import FOLLOW_SIDE, dec, validate
 from .types import RESULTS, Known, Leg, LegState, Order, Position, StrategyState, Tick, Window
-from .windows import eligible, hourly_kind, missing_roles, takes_part
+from .windows import M15_MS, eligible, hourly_kind, missing_roles, takes_part, window_id
 
 ONE = Decimal(1)
 HUNDRED = Decimal(100)
 PAYOUT_CC = CENTICENTS_PER_DOLLAR  # a winning contract pays one dollar
 VIEWS = ("taker", "maker", "gross")
+# A pressed bet is carried exactly. Each win adds at most two decimal places, so this holds hundreds of windows;
+# past it the arithmetic raises rather than round.
+EXACT_DIGITS = 1000
+SIZED_BY_RESULTS = ("after_loss", "grow", "double_press")
 
 
 def decision_id(window_id: str, strategy_id: str, n: int) -> str:
@@ -32,11 +36,8 @@ def decision_id(window_id: str, strategy_id: str, n: int) -> str:
     return f"{window_id}|{strategy_id}|decision|{n}"
 
 
-def contracts_for(rule: dict, results) -> int:
-    """Contracts for the next entry, from the strategy's scored window nets (centicents, oldest first).
-
-    A net above 0 is a win and below 0 a loss. A net of exactly 0 is neither: the after-loss size stays where it
-    is, and a grow streak starts over."""
+def _bet(rule, results) -> tuple[Decimal, bool]:
+    """The exact bet for the next entry and whether it sits at the rule's cap."""
     sizing = rule["sizing"]
     base = size = sizing["contracts"]
     for result in results:
@@ -49,7 +50,8 @@ def contracts_for(rule: dict, results) -> int:
                 size = min(size * plan["mult"], plan["cap"])
             elif result > 0:
                 size = base
-    elif "grow" in sizing:
+        return Decimal(size), size == plan["cap"]
+    if "grow" in sizing:
         plan = sizing["grow"]
         streak = 0
         for result in results:
@@ -62,7 +64,57 @@ def contracts_for(rule: dict, results) -> int:
                 size, streak = base, 0
             else:
                 streak = 0
-    return size
+        return Decimal(size), False
+    if "double_press" in sizing:
+        return _double_press(sizing["contracts"], sizing["double_press"], results)
+    return Decimal(size), False
+
+
+def _double_press(contracts, plan, results):
+    cap = Decimal(plan["cap"])
+    with localcontext() as context:
+        context.prec = EXACT_DIGITS
+        context.traps[Inexact] = True
+        press = ONE + Decimal(plan["win_pct"]) / HUNDRED
+        base = bet = Decimal(contracts)
+        try:
+            for result in results:
+                if result < 0:
+                    bet = min(bet * plan["mult"], cap)
+                elif result > 0 and plan["press"] == "bet":
+                    bet = min(bet * press, cap)
+                elif result > 0:
+                    base = min(base * press, cap)
+                    bet = base
+        except Inexact:
+            raise ValueError(f"a pressed bet no longer fits in {EXACT_DIGITS} digits after {len(results)} "
+                             "results, so it cannot be carried exactly") from None
+    return bet, bet == cap
+
+
+def _whole_contracts(bet):
+    return max(1, int(bet.to_integral_value(rounding=ROUND_HALF_UP)))
+
+
+def _exact_text(bet):
+    text = format(bet, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def ladder(rule: dict, results) -> tuple[int, bool]:
+    """(contracts for the next entry, whether the bet sits at the rule's cap), from the strategy's scored window
+    nets in this window's family (centicents, oldest first).
+
+    A net above 0 is a win and below 0 a loss. A net of exactly 0 is neither: the after-loss size and a pressed bet
+    stay where they are, and a grow streak starts over. A pressed bet is carried exactly and rounded half up to
+    whole contracts only here, at the order, and never below 1. Only after_loss and double_press have a cap."""
+    bet, at_cap = _bet(rule, results)
+    return _whole_contracts(bet), at_cap
+
+
+def contracts_for(rule: dict, results) -> int:
+    """Contracts for the next entry; see `ladder`."""
+    return ladder(rule, results)[0]
 
 
 def _exit(rule, kind):
@@ -72,8 +124,15 @@ def _exit(rule, kind):
     return None
 
 
+def _entry_for(rule, window):
+    """The entry this window uses: `hourly_entry` on an hourly window when the rule has one, else `entry`."""
+    if window.family == "hourly" and "hourly_entry" in rule:
+        return rule["hourly_entry"]
+    return rule["entry"]
+
+
 def _entry_side_rule(rule, window):
-    entry = rule["entry"]
+    entry = _entry_for(rule, window)
     if window.family == "m15" and hourly_kind(rule) == "brackets_around_spot":
         return entry.get("m15_side", "lead")
     return entry["side"]
@@ -87,9 +146,10 @@ def _skip_event(ts_ms, window_id, strategy, ticker, reason, why):
 class _Turn:
     """One rule, one leg, one tick: collects the events and numbers the decisions."""
 
-    def __init__(self, rule, state, window, leg, tick, shared, known):
+    def __init__(self, rule, state, window, leg, tick, shared, known, since_last_ms):
         self.rule, self.window, self.leg, self.tick = rule, window, leg, tick
         self.shared, self.known = shared, known
+        self.since_last_ms = since_last_ms   # ms since this leg's previous accepted tick, None on the first
         self.strategy = rule["id"]
         self.decisions = state.decisions
         self.left_ms = window.closes_ms - tick.ts_ms
@@ -159,12 +219,36 @@ def _filter_problem(turn, item, side, price):
     return None if last == side else "not a repeat"
 
 
-def _choose(turn, side_rule):
-    """(side, ask) for a buy now, or (None, skip reason). Checks run in score.py's order."""
+def _follow(turn, follow):
+    """(side, window ids of the calls it used), or (None, skip reason), from the strategy's own quarter calls."""
+    calls = turn.known.m15_calls.get(turn.strategy)
+    if calls is None:
+        raise ValueError(f"strategy {turn.strategy} follows its 15-minute calls, and none were given")
+    by_slot = {call.slot: call for call in calls}
+    if follow["use"] == "first":
+        call = by_slot.get(0)   # never a later quarter's call in its place
+        return (call.call, [call.window_id]) if call else (None, "no call")
+    votes = [by_slot[slot] for slot in range(follow["of_first"]) if slot in by_slot]
+    if len(votes) < follow["min_calls"]:
+        return None, "too few calls"
+    yes = sum(vote.call == "yes" for vote in votes)
+    if 2 * yes == len(votes):
+        return None, "calls split"
+    return ("yes" if 2 * yes > len(votes) else "no"), [vote.window_id for vote in votes]
+
+
+def _choose(turn, entry, side_rule):
+    """(side, ask, calls used) for a buy now, or (None, skip reason, None). Checks run in score.py's order."""
     tick = turn.tick
-    if side_rule in ("lead", "trail"):
+    used = None
+    if side_rule == FOLLOW_SIDE:
+        side, found = _follow(turn, entry[FOLLOW_SIDE])
+        if side is None:
+            return None, found, None
+        used = found
+    elif side_rule in ("lead", "trail"):
         if tick.yes_ask is None or tick.no_ask is None:
-            return None, "empty book"
+            return None, "empty book", None
         if side_rule == "lead":
             side = "yes" if tick.yes_ask > tick.no_ask else "no"
         else:
@@ -172,7 +256,7 @@ def _choose(turn, side_rule):
     elif side_rule == "above":
         problem = _spot_problem(turn)
         if problem:
-            return None, problem
+            return None, problem, None
         side = "yes" if tick.spot > turn.line() else "no"
     elif side_rule == "flip":
         digest = hashlib.sha256((turn.rule["entry"]["salt"] + turn.leg.ticker).encode("utf-8")).hexdigest()
@@ -182,13 +266,14 @@ def _choose(turn, side_rule):
     else:
         raise ValueError(f"side rule {side_rule!r} is not known")
     if fills.empty_book(tick, side):
-        return None, "empty book"
+        return None, "empty book", None
     price = fills.ask_of(tick, side)
-    for item in turn.rule["entry"].get("when", []):
+    for item in entry.get("when", []):
         problem = _filter_problem(turn, item, side, price)
         if problem:
-            return None, problem
-    return side, price
+            # The followed hour's price gate is its check that the market agrees with the call it copies.
+            return None, "ask out of range" if side_rule == FOLLOW_SIDE else problem, None
+    return side, price, used
 
 
 def _frac_ms(frac, window):
@@ -211,26 +296,34 @@ def _entry_skip(turn, ls, reason):
     return replace(ls, entry="skipped", done=True)
 
 
-def _decide_entry(turn, ls, side, price):
+def _decide_entry(turn, ls, entry, side, price, used):
     rule, tick = turn.rule, turn.tick
     state = {"yes_ask": _text(tick.yes_ask), "no_ask": _text(tick.no_ask), "spot": _number(tick.spot),
              "line": _number(turn.line())}
-    if any(item["f"] == "last_result" for item in rule["entry"].get("when", [])):
+    if any(item["f"] == "last_result" for item in entry.get("when", [])):
         state["last_result"] = turn.known.last_result
+    if used is not None:
+        state["m15_calls_used"] = used
     results = ()
-    if "after_loss" in rule["sizing"] or "grow" in rule["sizing"]:
+    sizing = rule["sizing"]
+    if any(name in sizing for name in SIZED_BY_RESULTS):
         if turn.strategy not in turn.known.results:
             raise ValueError(f"strategy {turn.strategy} sizes from its results, and none were given")
         results = turn.known.results[turn.strategy]
         state["results_used"] = len(results)
-    contracts = contracts_for(rule, results)
+    bet, at_cap = _bet(rule, results)
+    if "double_press" in sizing:
+        state["at_cap"] = at_cap
+        state["bet_exact"] = _exact_text(bet)
+    contracts = _whole_contracts(bet)
     did = turn.decide("buy", side, contracts, price, "entry", state)
     return replace(ls, entry="taken", side=side, contracts=contracts,
                    pending=Order("entry", "buy", side, contracts, price, did, tick.ts_ms))
 
 
 def _enter(turn, ls):
-    at = turn.rule["entry"]["at"]
+    entry = _entry_for(turn.rule, turn.window)
+    at = entry["at"]
     side_rule = _entry_side_rule(turn.rule, turn.window)
     if "scan" in at:
         scan = at["scan"]
@@ -242,18 +335,18 @@ def _enter(turn, ls):
             return _entry_skip(turn, ls, "no signal")
         if fills.is_stale(turn.tick):
             return ls
-        side, found = _choose(turn, side_rule)
-        return _decide_entry(turn, ls, side, found) if side else ls
+        side, found, used = _choose(turn, entry, side_rule)
+        return _decide_entry(turn, ls, entry, side, found, used) if side else ls
     target_ms = _entry_target_ms(at, turn.window)
     if turn.left_ms > target_ms:
         return ls
     # The first tick at or past the mark is the mark; one that lands more than the quote limit late missed it.
     if target_ms - turn.left_ms > fills.STALE_MS or fills.is_stale(turn.tick):
         return _entry_skip(turn, ls, "stale")
-    side, found = _choose(turn, side_rule)
+    side, found, used = _choose(turn, entry, side_rule)
     if side is None:
         return _entry_skip(turn, ls, found)
-    return _decide_entry(turn, ls, side, found)
+    return _decide_entry(turn, ls, entry, side, found, used)
 
 
 # ---- after a decision ----
@@ -275,10 +368,14 @@ def _place_take_profit(turn, ls):
 
 def _resolve_pending(turn, ls):
     order = ls.pending
-    price, reason = fills.taker_buy(order.price, order.contracts, turn.tick, order.side, turn.shared)
+    price, reason = fills.taker_buy(order.price, order.contracts, turn.tick, order.side, turn.shared,
+                                    placed_ms=order.placed_ms)
     if reason:
         turn.skip(reason, order.why)
-        return replace(ls, pending=None, done=ls.done or order.why == "entry")
+        if order.why == "entry":
+            return replace(ls, pending=None, done=True)
+        # A rebuy that did not fill leaves the leg flat after its take profit; the attempt still counts to the max.
+        return replace(ls, pending=None, sold_on_target=True)
     turn.fill(order, price)
     first = price if order.why == "entry" else ls.first_price
     ls = replace(ls, pending=None, first_price=first, sold_on_target=False,
@@ -300,11 +397,25 @@ def _ladder_price(item, entry, step):
 
 
 def _hold(turn, ls):
-    """A held position: lower a running ladder on its schedule, let the resting offer meet this tick's bid, and
-    only then start a ladder. An offer that was already resting fills before anything replaces it."""
-    position, tick = ls.position, turn.tick
+    """A held position: the standing offer meets this tick first. Only an offer that did not fill is then lowered
+    on the ladder's schedule, or replaced by a ladder that starts now. A new or lowered offer meets the book from
+    the next tick on, at that tick's bid if the bid already reaches it."""
+    position, tick, offer = ls.position, turn.tick, ls.offer
+    if offer is not None:
+        price = fills.offer_fill(offer.price, offer.contracts, tick, offer.side, turn.shared,
+                                 marketable=not offer.rested, since_last_ms=turn.since_last_ms)
+        if price is not None:
+            turn.fill(offer, price)
+            flat = replace(ls, position=None, offer=None, ladder_ms=None)
+            if offer.why == "take_profit":
+                return replace(flat, sold_on_target=True)
+            return replace(flat, done=True)
+        if not offer.rested:
+            ls = replace(ls, offer=replace(offer, rested=True))
     ladder = _exit(turn.rule, "stop_ladder")
-    if ladder is not None and ls.ladder_ms is not None:
+    if ladder is None:
+        return ls
+    if ls.ladder_ms is not None:
         step = (tick.ts_ms - ls.ladder_ms) // (ladder["every_s"] * 1000)
         price = _ladder_price(ladder, position.entry, step)
         if price != ls.offer.price:
@@ -312,14 +423,8 @@ def _hold(turn, ls):
                               {"entry": price_text(position.entry), "step": step})
             ls = replace(ls, offer=Order("ladder", "sell", position.side, position.contracts, price, did,
                                          tick.ts_ms))
-    offer = ls.offer
-    if offer is not None and fills.resting_sell(offer.price, offer.contracts, tick, offer.side, turn.shared):
-        turn.fill(offer, offer.price)
-        flat = replace(ls, position=None, offer=None, ladder_ms=None)
-        if offer.why == "take_profit":
-            return replace(flat, sold_on_target=True)
-        return replace(flat, done=True)
-    if ladder is None or ls.ladder_ms is not None or not _ladder_due(turn, ladder) or fills.is_stale(tick):
+        return ls
+    if not _ladder_due(turn, ladder) or fills.is_stale(tick):
         return ls
     bid = fills.bid_of(tick, position.side)
     if bid is None or bid * HUNDRED >= dec(ladder["bid_below_c"]):
@@ -379,6 +484,21 @@ def start(rule: dict, window: Window, ts_ms: int) -> tuple[StrategyState, list[d
     return StrategyState(rule["id"], window.id, tuple(LegState(ticker) for ticker in tickers)), events
 
 
+def _check_known(known, strategy, window, tick):
+    """What is known must belong to this window's family and to no moment after this tick."""
+    if known.family != window.family:
+        raise ValueError(f"what is known is for {known.family} windows, and {window.id} is a {window.family} "
+                         "window; each family keeps its own results")
+    for call in known.m15_calls.get(strategy, ()):
+        if call.decided_ms > tick.ts_ms:
+            raise ValueError(f"{strategy}'s call on {call.window_id} was decided at {call.decided_ms}, after the "
+                             f"tick at {tick.ts_ms}")
+        quarter = window_id("m15", window.opens_ms + (call.slot + 1) * M15_MS)
+        if call.window_id != quarter:
+            raise ValueError(f"quarter {call.slot} of {window.id} is {quarter}, but {strategy}'s call names "
+                             f"{call.window_id}")
+
+
 def step(rule: dict, state: StrategyState, window: Window, leg: Leg, tick: Tick, shared: fills.SharedSize,
          known: Known) -> tuple[StrategyState, list[dict]]:
     """One rule on one leg on one tick. A tick no newer than the leg's last one, or outside the window, is ignored."""
@@ -388,6 +508,7 @@ def step(rule: dict, state: StrategyState, window: Window, leg: Leg, tick: Tick,
         raise ValueError(f"state for {state.strategy} on {state.window} handed {rule['id']} on {window.id}")
     if tick.ticker != leg.ticker:
         raise ValueError(f"tick for {tick.ticker} handed to leg {leg.ticker}")
+    _check_known(known, state.strategy, window, tick)
     indexes = [index for index, held in enumerate(state.legs) if held.ticker == leg.ticker]
     if len(indexes) != 1:
         raise ValueError(f"strategy {state.strategy} does not trade {leg.ticker} on {window.id}")
@@ -396,7 +517,8 @@ def step(rule: dict, state: StrategyState, window: Window, leg: Leg, tick: Tick,
     left_ms = window.closes_ms - tick.ts_ms
     if (ls.last_ms is not None and tick.ts_ms <= ls.last_ms) or not 0 < left_ms <= window.length_ms:
         return state, []
-    turn = _Turn(rule, state, window, leg, tick, shared, known)
+    since_last_ms = None if ls.last_ms is None else tick.ts_ms - ls.last_ms
+    turn = _Turn(rule, state, window, leg, tick, shared, known, since_last_ms)
     ls = replace(ls, last_ms=tick.ts_ms)
     if not ls.done:
         if ls.pending is not None:
@@ -441,7 +563,7 @@ def finish(rule: dict, state: StrategyState, window: Window, ts_ms: int) -> tupl
     Positions are held to settlement and resting offers simply expire."""
     if state.finished:
         raise ValueError(f"strategy {state.strategy} has already finished window {state.window}")
-    scanning = "scan" in rule["entry"]["at"]
+    scanning = "scan" in _entry_for(rule, window)["at"]
     events, legs = [], []
     for ls in state.legs:
         if ls.pending is not None:

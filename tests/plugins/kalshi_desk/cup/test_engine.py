@@ -1,11 +1,14 @@
 """The decision engine on whole paths: entries, sizing ladders, take profit with buy-back, the stop ladder,
 brackets, and replay determinism. Every expected number is worked out by hand in the comments."""
+import copy
+import functools
+import inspect
 from decimal import Decimal
 
 import pytest
 
 from plugins.kalshi_desk.cup import engine, fills, rules, windows
-from plugins.kalshi_desk.cup.types import Known, Tick
+from plugins.kalshi_desk.cup.types import Known, M15Call, Tick
 
 D = Decimal
 RATE = D("0.07")
@@ -32,13 +35,15 @@ def quote(left_s, bid, ask, *, window=M15, ticker=TICKER, size="100", bid_size=N
                 spot=None if spot is None else D(spot), spot_age_ms=spot_age, line=None if line is None else D(line))
 
 
-def known_for(contestants, last_result=None, results=None):
-    return Known(rate=RATE, last_result=last_result,
-                 results=results if results is not None else {rule["id"]: () for rule in contestants})
+def known_for(contestants, last_result=None, results=None, family="m15", calls=None):
+    return Known(rate=RATE, last_result=last_result, family=family,
+                 results=results if results is not None else {rule["id"]: () for rule in contestants},
+                 m15_calls=calls if calls is not None else {})
 
 
-def run(contestants, path, *, known=None, window=M15):
-    known = known or known_for(contestants)
+def run(contestants, path, *, known=None, window=M15, known_at=None):
+    """`known_at(ts_ms)`, when given, is what is known at each second; otherwise `known` holds for the window."""
+    known = known or known_for(contestants, family=window.family)
     states, events = {}, []
     for rule in contestants:
         states[rule["id"]], more = engine.start(rule, window, window.opens_ms)
@@ -46,7 +51,8 @@ def run(contestants, path, *, known=None, window=M15):
     for ticks in path:
         if isinstance(ticks, Tick):
             ticks = {ticks.ticker: ticks}
-        states, more = engine.advance(window, contestants, states, ticks, known)
+        now = next(iter(ticks.values())).ts_ms
+        states, more = engine.advance(window, contestants, states, ticks, known_at(now) if known_at else known)
         events += more
     for rule in contestants:
         states[rule["id"]], more = engine.finish(rule, states[rule["id"]], window, window.closes_ms)
@@ -134,6 +140,13 @@ def test_an_entry_whose_price_ran_is_skipped_and_not_retried():
                                             ("skip", "entry", "price ran", None, 719)]
 
 
+@pytest.mark.parametrize("bid, ask", [("0.54", "0.55"), ("0.69", "0.70")], ids=["fell", "rose"])
+def test_an_entry_whose_next_tick_comes_12_s_late_is_stale_whichever_way_the_price_went(bid, ask):
+    path = [quote(720, "0.61", "0.62"), quote(708, bid, ask), quote(707, bid, ask)]
+    assert brief(run([EARLY], path)[1]) == [("decision", "entry", "buy", "0.6200", 720),
+                                            ("skip", "entry", "stale", None, 708)]
+
+
 def test_a_buy_with_no_next_tick_before_the_close_is_stale():
     rule = custom("last-second", at={"left_s": 1})
     assert brief(run([rule], [quote(1, "0.61", "0.62")])[1]) == [("decision", "entry", "buy", "0.6200", 1),
@@ -162,14 +175,14 @@ def test_double_after_loss_goes_10_20_40_80_80_then_resets_on_a_win():
     assert engine.contracts_for(rule, (-5, 0)) == 20
 
 
-def test_the_engine_sizes_from_the_results_known_at_the_decision():
+def test_the_engine_sizes_from_the_results_the_caller_supplies():
     rule = DEFAULTS["gm-double-or-nothing-v1"]
     known = known_for([rule], results={rule["id"]: (-100, -100, -100)})
     events = run([rule], [quote(720, "0.61", "0.62"), quote(719, "0.61", "0.62")], known=known)[1]
     decision, fill = events
     assert (decision["contracts"], decision["state"]["results_used"], fill["contracts"]) == (80, 3, 80)
     with pytest.raises(ValueError, match="sizes from its results"):
-        run([rule], [quote(720, "0.61", "0.62")], known=Known(rate=RATE, last_result=None, results={}))
+        run([rule], [quote(720, "0.61", "0.62")], known=Known(rate=RATE, last_result=None, family="m15", results={}))
 
 
 def test_grow_adds_after_three_wins_in_a_row_and_resets_on_a_loss():
@@ -212,11 +225,11 @@ TP_PATH = [
     quote(899, "0.49", "0.50"),                  # filled at 0.50; take profit rests at 0.60
     quote(898, "0.55", "0.56"),
     quote(897, "0.62", "0.63", bid_size="9"),    # bid reaches it but only 9 contracts stand there
-    quote(896, "0.62", "0.63", bid_size="10"),   # sold at the limit 0.60, not the 0.62 bid
+    quote(896, "0.62", "0.63", bid_size="10"),   # the offer rested since 898, so it sells at its limit 0.60
     quote(895, "0.51", "0.52"),                  # ask above the first entry: no buy back
     quote(894, "0.49", "0.50"),                  # buy back 1 decided at 0.50
     quote(893, "0.50", "0.51"),                  # filled at 0.51 (within a cent); limit 0.612 -> 0.62
-    quote(892, "0.62", "0.63"),
+    quote(892, "0.62", "0.63"),                  # marketable on its first tick: sold at the 0.62 bid
     quote(891, "0.48", "0.49"),                  # buy back 2 at 0.49
     quote(890, "0.48", "0.49"),                  # limit 0.588 -> 0.59
     quote(889, "0.59", "0.60"),
@@ -262,7 +275,62 @@ def test_take_profit_at_20_percent_then_buy_back_three_times_and_no_more():
 
 
 def _sold_on_target_at(left):
-    return [quote(900, "0.49", "0.50"), quote(899, "0.49", "0.50"), quote(left, "0.60", "0.61")]
+    # left + 1 is the first tick after the hole from 899: nothing sells there, and the offer has rested from then on
+    return [quote(900, "0.49", "0.50"), quote(899, "0.49", "0.50"), quote(left + 1, "0.55", "0.56"),
+            quote(left, "0.60", "0.61")]
+
+
+def test_a_buy_back_that_does_not_fill_leaves_the_leg_free_to_buy_back_again():
+    path = [quote(900, "0.49", "0.50"),     # entry decided at 0.50
+            quote(899, "0.49", "0.50"),     # filled; take profit rests at 0.60
+            quote(898, "0.55", "0.56"),
+            quote(897, "0.60", "0.61"),     # sold at 0.60
+            quote(896, "0.49", "0.50"),     # buy back 1 decided at 0.50
+            quote(895, "0.51", "0.52"),     # 0.52 is more than a cent above: price ran
+            quote(894, "0.48", "0.49"),     # buy back 2 decided at 0.49
+            quote(893, "0.48", "0.49")]     # filled at 0.49; limit 0.588 -> 0.59
+    states, events = run([TP_RULE], path)
+    assert brief(events)[3:] == [
+        ("fill", "take_profit", "sell", "0.6000", 897),
+        ("decision", "rebuy", "buy", "0.5000", 896),
+        ("skip", "rebuy", "price ran", None, 895),
+        ("decision", "rebuy", "buy", "0.4900", 894),
+        ("fill", "rebuy", "buy", "0.4900", 893),
+        ("decision", "take_profit", "sell", "0.5900", 893),
+    ]
+    assert states["tp-buy-back"].legs[0].rebuys == 2, "the attempt that did not fill still counts"
+
+
+def test_a_buy_back_whose_next_tick_comes_12_s_late_is_stale_and_may_be_tried_again():
+    path = [quote(900, "0.49", "0.50"), quote(899, "0.49", "0.50"), quote(898, "0.55", "0.56"),
+            quote(897, "0.60", "0.61"),     # sold at 0.60
+            quote(896, "0.49", "0.50"),     # buy back 1 decided at 0.50
+            quote(884, "0.44", "0.45"),     # 12 s later, and cheaper: still stale
+            quote(883, "0.44", "0.45"),     # buy back 2 decided at 0.45
+            quote(882, "0.44", "0.45")]
+    states, events = run([TP_RULE], path)
+    assert brief(events)[4:7] == [("decision", "rebuy", "buy", "0.5000", 896),
+                                  ("skip", "rebuy", "stale", None, 884),
+                                  ("decision", "rebuy", "buy", "0.4500", 883)]
+    assert brief(events)[7] == ("fill", "rebuy", "buy", "0.4500", 882)
+    assert states["tp-buy-back"].legs[0].rebuys == 2
+
+
+def test_a_take_profit_does_not_sell_on_the_first_tick_after_a_12_s_hole():
+    path = [quote(900, "0.49", "0.50"), quote(899, "0.49", "0.50"),
+            quote(898, "0.55", "0.56"),     # the 0.60 offer rests
+            quote(886, "0.62", "0.63"),     # 12 s hole: the bid is past the offer, but nothing sells here
+            quote(885, "0.62", "0.63")]     # a rested offer sells at its own price
+    assert brief(run([TP_RULE], path)[1])[3:] == [("fill", "take_profit", "sell", "0.6000", 885)]
+
+
+def test_a_take_profit_the_bid_already_passes_on_its_first_tick_sells_at_that_bid():
+    path = [quote(900, "0.49", "0.50"), quote(899, "0.49", "0.50"), quote(898, "0.62", "0.63")]
+    events = run([TP_RULE], path)[1]
+    assert brief(events)[2:] == [("decision", "take_profit", "sell", "0.6000", 899),
+                                 ("fill", "take_profit", "sell", "0.6200", 898)]
+    # the taker fee on the price it really sold at: ceil(0.07 x 10 x 0.62 x 0.38 x 10000) = 1650
+    assert only(events, "fill")[-1]["fee_cc"] == 1650
 
 
 def test_no_buy_back_in_the_second_half():
@@ -297,8 +365,8 @@ def test_the_ladder_steps_90_80_70_percent_of_entry_every_60_s_and_fills_at_its_
             quote(166, "0.35", "0.36"),     # 59 s on: still 0.45
             quote(165, "0.35", "0.36"),     # 60 s on: 0.40
             quote(106, "0.37", "0.38"),
-            quote(105, "0.35", "0.36"),     # 120 s on: 0.35, and the bid is there
-            quote(104, "0.35", "0.36")]
+            quote(105, "0.35", "0.36"),     # 120 s on: 0.35, placed now and met from the next tick
+            quote(104, "0.35", "0.36")]     # the bid is there on its first tick: sold at that bid
     events = run([rule], path)[1]
     assert brief(events) == [
         ("decision", "entry", "buy", "0.5000", 900),
@@ -306,7 +374,7 @@ def test_the_ladder_steps_90_80_70_percent_of_entry_every_60_s_and_fills_at_its_
         ("decision", "ladder", "sell", "0.4500", 225),
         ("decision", "ladder", "sell", "0.4000", 165),
         ("decision", "ladder", "sell", "0.3500", 105),
-        ("fill", "ladder", "sell", "0.3500", 105),
+        ("fill", "ladder", "sell", "0.3500", 104),
     ]
     ladder = only(events, "decision")[1:]
     assert [d["state"] for d in ladder] == [
@@ -325,7 +393,8 @@ def test_the_ladder_never_offers_under_one_tick():
     path = [quote(900, "0.04", "0.05"), quote(899, "0.04", "0.05"), quote(601, "0.01", "0.02"),
             quote(600, "0.01", "0.02")]
     path += [quote(left, None, "0.02") for left in range(550, 50, -50)]
-    path += [quote(50, "0.001", "0.002")]
+    # 51 ends the 49 s hole, so the 0.001 offer can sell on the tick after it
+    path += [quote(51, None, "0.02"), quote(50, "0.001", "0.002")]
     events = run([rule], path)[1]
     offers = [(d["price"], (M15.closes_ms - d["ts_ms"]) // 1000) for d in only(events, "decision")[1:]]
     assert offers == [("0.0450", 600), ("0.0400", 550), ("0.0350", 500), ("0.0300", 450), ("0.0250", 400),
@@ -339,20 +408,49 @@ def test_the_ladder_replaces_the_take_profit_offer():
             quote(899, "0.55", "0.56"),     # take profit at 0.672 -> 0.68
             quote(500, "0.60", "0.61"),
             quote(225, "0.30", "0.31"),     # the ladder starts at 0.504 -> 0.51 and the 0.68 offer is gone
-            quote(224, "0.69", "0.70")]     # the bid jumps past both: it fills the ladder offer, 0.51
+            quote(224, "0.30", "0.31"),     # the 0.51 offer rests
+            quote(223, "0.69", "0.70")]     # the bid jumps past both: the rested ladder offer sells at 0.51
     assert brief(run([rule], path)[1]) == [
         ("decision", "entry", "buy", "0.5600", 900),
         ("fill", "entry", "buy", "0.5600", 899),
         ("decision", "take_profit", "sell", "0.6800", 899),
         ("decision", "ladder", "sell", "0.5100", 225),
-        ("fill", "ladder", "sell", "0.5100", 224),
+        ("fill", "ladder", "sell", "0.5100", 223),
     ]
+
+
+def test_a_ladder_offer_the_bid_already_passes_on_its_first_tick_sells_at_that_bid():
+    rule = custom("late-stop", exits=[LADDER])
+    path = [quote(900, "0.29", "0.30"), quote(899, "0.29", "0.30"),     # bought at 0.30
+            quote(226, "0.33", "0.34"),
+            quote(225, "0.33", "0.34"),     # under 40 cents: offer 0.9 x 0.30 = 0.27
+            quote(224, "0.33", "0.34")]     # an honest seller crossing a 0.33 bid gets 0.33, not 0.27
+    events = run([rule], path)[1]
+    assert brief(events)[2:] == [("decision", "ladder", "sell", "0.2700", 225),
+                                 ("fill", "ladder", "sell", "0.3300", 224)]
+
+
+def test_on_a_step_tick_the_standing_offer_meets_the_bid_before_it_is_lowered():
+    rule = custom("late-stop", exits=[LADDER])
+    start = [quote(900, "0.49", "0.50"), quote(899, "0.49", "0.50"),     # bought at 0.50
+             quote(226, "0.35", "0.36"),
+             quote(225, "0.35", "0.36"),     # offer 0.45
+             quote(224, "0.35", "0.36"),     # it rests
+             quote(166, "0.35", "0.36")]
+    reached = run([rule], start + [quote(165, "0.46", "0.47")])[1]
+    assert brief(reached)[2:] == [("decision", "ladder", "sell", "0.4500", 225),
+                                  ("fill", "ladder", "sell", "0.4500", 165)], "no step-1 decision, no 0.40 sale"
+    short = run([rule], start + [quote(165, "0.44", "0.45"), quote(164, "0.44", "0.45")])[1]
+    assert brief(short)[2:] == [("decision", "ladder", "sell", "0.4500", 225),
+                                ("decision", "ladder", "sell", "0.4000", 165),     # lowered, not sold on 165
+                                ("fill", "ladder", "sell", "0.4400", 164)]         # first tick: at the bid
 
 
 def test_a_resting_take_profit_the_bid_already_reached_fills_before_a_ladder_can_start():
     rule = custom("cheap-entry", exits=[TP, LADDER])
     path = [quote(900, "0.24", "0.25"),     # bought at 0.25, take profit at 0.30
             quote(899, "0.24", "0.25"),
+            quote(226, "0.24", "0.25"),     # ends the hole; the offer rests
             quote(225, "0.35", "0.36")]     # in the ladder's quarter and under 40 cents, but 0.35 meets 0.30
     assert brief(run([rule], path)[1]) == [
         ("decision", "entry", "buy", "0.2500", 900),
@@ -460,7 +558,98 @@ def test_the_same_ticks_replayed_give_the_same_events_in_any_rule_order():
     assert len(only(first[1], "fill")) > 10
 
 
-def test_shared_size_is_split_by_the_rotation_inside_advance():
+LOOK_PATH = TP_PATH + FULL_PATH[17:]
+LOOK_RULES = list(DEFAULTS.values())
+# Seconds left at each cut: an entry's fill, a take profit, a buy back, the 12-minute mark and its fill, the
+# ladder's start, a lowered offer's sale, and the last-20-seconds fill.
+CUTS = (899, 896, 893, 720, 719, 225, 104, 19)
+
+
+def _replay(states, ticks, known):
+    events = []
+    for tick in ticks:
+        states, more = engine.advance(M15, LOOK_RULES, states, {tick.ticker: tick}, known)
+        events += more
+    for rule in LOOK_RULES:
+        states[rule["id"]], more = engine.finish(rule, states[rule["id"]], M15, M15.closes_ms)
+        events += more
+    return events
+
+
+@functools.cache
+def _look_base():
+    return run(LOOK_RULES, LOOK_PATH)[1]
+
+
+def _changed_later(later, how):
+    left = [(M15.closes_ms - tick.ts_ms) // 1000 for tick in later]
+    if how == "crash":
+        return [quote(s, "0.20", "0.21") for s in left]
+    if how == "spike":   # with a stale quote every 7 s
+        return [quote(s, "0.90", "0.91", age=5000 if s % 7 == 0 else 100) for s in left]
+    if how == "holes":
+        return [quote(s, "0.45", "0.46", size="5") for s in left[::3]]
+    return []
+
+
+def _play_to(cut_ms, known):
+    """The states after every tick up to the cut, the events so far, and the ticks after the cut."""
+    states, played = {}, []
+    for rule in LOOK_RULES:
+        states[rule["id"]], more = engine.start(rule, M15, M15.opens_ms)
+        played += more
+    later = [tick for tick in LOOK_PATH if tick.ts_ms > cut_ms]
+    for tick in LOOK_PATH[:len(LOOK_PATH) - len(later)]:
+        states, more = engine.advance(M15, LOOK_RULES, states, {tick.ticker: tick}, known)
+        played += more
+    return states, played, later
+
+
+def test_playing_to_a_cut_and_then_on_gives_the_full_run():
+    known = known_for(LOOK_RULES)
+    states, played, later = _play_to(M15.closes_ms - 720_000, known)
+    assert played + _replay(dict(states), later, known) == _look_base()
+
+
+@pytest.mark.parametrize("cut_left", CUTS)
+def test_events_up_to_a_tick_never_depend_on_any_later_tick_or_later_knowledge(cut_left):
+    # The engine is pure over frozen state, so the ticks up to the cut are played once and every changed future
+    # goes on from the same states. An event that a later tick back-dates to the cut or before still shows up.
+    cut_ms = M15.closes_ms - cut_left * 1000
+    base = _look_base()
+    before = [event for event in base if event["ts_ms"] <= cut_ms]
+    assert before, "a cut with nothing before it proves nothing"
+    known = known_for(LOOK_RULES)
+    states, played, later = _play_to(cut_ms, known)
+    assert played == before
+    later_known = Known(rate=RATE, last_result="yes", family="m15",
+                        results={rule["id"]: (-100, -100, -100) for rule in LOOK_RULES})
+    futures = {how: _replay(dict(states), _changed_later(later, how), known)
+               for how in ("crash", "spike", "holes", "gone")}
+    futures["known later"] = _replay(dict(states), later, later_known)
+    for how, events in futures.items():
+        assert [event for event in events if event["ts_ms"] <= cut_ms] == [], how
+    if cut_left > 720:
+        assert futures["known later"] != base[len(before):], "the 12-minute sizing comes later and must see it"
+    if cut_left > 20:
+        assert any(events != base[len(before):] for events in futures.values()), "this cut tests nothing"
+
+
+def test_a_windows_own_settle_reaches_no_event():
+    # Events come from start, step, advance and finish alone; none takes a settle or a result of this window.
+    for entry in (engine.start, engine.step, engine.advance, engine.finish):
+        names = set(inspect.signature(entry).parameters)
+        assert not names & {"settle", "settles", "result", "results"}, entry.__name__
+    events = _look_base()
+    untouched = copy.deepcopy(events)
+    fills_seen = only(events, "fill")
+    held = {fill["ticker"] for fill in fills_seen}
+    assert engine.score_window(fills_seen, [settle("yes", t) for t in held]) != \
+        engine.score_window(fills_seen, [settle("no", t) for t in held])
+    assert events == untouched, "scoring a settle changed no event"
+
+
+def test_shared_size_is_split_by_the_debit_order_inside_advance():
     rules_ = [custom("one", at={"left_s": 20}), custom("two", at={"left_s": 20})]
     _states, events = run(rules_, [quote(20, "0.61", "0.62", size="15"), quote(19, "0.61", "0.62", size="15")])
     first, second = fills.debit_order(WID, M15.closes_ms - 19_000, ["one", "two"])
@@ -497,3 +686,207 @@ def test_score_window_refuses_what_it_cannot_score():
     with pytest.raises(TypeError):
         engine.score_window([dict(buy, price=0.5)], [settle("yes")])
     assert engine.score_window([], []) == 0
+
+
+# ---- the owner's blackjack: double after a loss, press after a win, the hour follows the quarter calls ----
+
+A_EARLY, A_WAIT = DEFAULTS["gm-blackjack-a-early"], DEFAULTS["gm-blackjack-a-wait"]
+B_EARLY, B_WAIT = DEFAULTS["gm-blackjack-b-early"], DEFAULTS["gm-blackjack-b-wait"]
+LOSS, WIN = -100, 100
+LLWWLW = (LOSS, LOSS, WIN, WIN, LOSS, WIN)
+
+
+def _sizes(rule, nets):
+    """The contracts of each bet along `nets`, and of the next one."""
+    return [engine.contracts_for(rule, nets[:n]) for n in range(len(nets) + 1)]
+
+
+def _uncapped(rule):
+    return dict(rule, sizing={"contracts": 10, "double_press": dict(rule["sizing"]["double_press"], cap=1000)})
+
+
+def test_double_press_b_sequence():
+    assert _sizes(B_EARLY, LLWWLW) == [10, 20, 40, 50, 63, 80, 80]
+    # exact: 62.5 rounds half up to 63; 125 and 156.25 uncapped
+    assert _sizes(_uncapped(B_EARLY), LLWWLW) == [10, 20, 40, 50, 63, 125, 156]
+
+
+def test_double_press_a_sequence():
+    assert _sizes(A_EARLY, LLWWLW) == [10, 20, 40, 13, 16, 31, 20]
+    # The exact bets behind those: 12.5, 15.625, 31.25 and 19.53125, never rounded along the way.
+    known = known_for([A_EARLY], results={A_EARLY["id"]: LLWWLW})
+    decision = run([A_EARLY], [quote(720, "0.61", "0.62")], known=known)[1][0]
+    assert decision["contracts"] == 20
+    assert decision["state"]["bet_exact"] == "19.53125" and decision["state"]["results_used"] == 6
+    for n, exact in ((3, "12.5"), (4, "15.625"), (5, "31.25")):
+        known = known_for([A_EARLY], results={A_EARLY["id"]: LLWWLW[:n]})
+        assert run([A_EARLY], [quote(720, "0.61", "0.62")], known=known)[1][0]["state"]["bet_exact"] == exact
+
+
+def test_double_press_zero_net_neutral():
+    for rule in (A_EARLY, B_EARLY):
+        assert engine.ladder(rule, (LOSS, 0)) == engine.ladder(rule, (LOSS,)) == (20, False)
+        assert engine.ladder(rule, (WIN, 0, 0)) == engine.ladder(rule, (WIN,))
+        assert engine.ladder(rule, (0, 0, 0)) == (10, False)
+
+
+def test_double_press_at_cap_flag_and_stays():
+    assert engine.ladder(A_EARLY, (LOSS, LOSS)) == (40, False)
+    assert engine.ladder(A_EARLY, (LOSS,) * 3) == (80, True), "10 x 2 x 2 x 2 reaches the cap exactly"
+    assert engine.ladder(A_EARLY, (LOSS,) * 6) == (80, True), "at the cap the bet stays and trading goes on"
+    assert engine.ladder(A_EARLY, (LOSS,) * 6 + (WIN,)) == (13, False), "a win snaps A back to its pressed base"
+    assert engine.ladder(B_EARLY, (LOSS,) * 3 + (WIN,)) == (80, True), "B presses 80 x 1.25 and the cap holds it"
+    known = known_for([A_EARLY], results={A_EARLY["id"]: (LOSS,) * 4})
+    events = run([A_EARLY], [quote(720, "0.61", "0.62"), quote(719, "0.61", "0.62")], known=known)[1]
+    assert (events[0]["state"]["at_cap"], events[0]["contracts"], events[1]["contracts"]) == (True, 80, 80)
+    with pytest.raises(TypeError, match="whole centicents"):
+        engine.ladder(A_EARLY, (LOSS, 0.5))
+
+
+HOUR = windows.hourly_window([_strike("60099.99"), _strike("60199.99")], [], D("60150"))
+STRIKE = HOUR.legs[0]
+
+
+def hour_quote(left, bid, ask, spot="60150"):
+    return quote(left, bid, ask, window=HOUR, ticker=STRIKE.ticker, line=None, spot=spot)
+
+
+def quarter(slot):
+    return windows.window_id("m15", HOUR.opens_ms + (slot + 1) * windows.M15_MS)
+
+
+def calls(*votes):
+    """One call per (slot, side); each was decided 180 s into its quarter."""
+    return tuple(M15Call(slot, quarter(slot), side, HOUR.opens_ms + slot * windows.M15_MS + 180_000)
+                 for slot, side in votes)
+
+
+def hour_known(rule_calls, results=None):
+    ids = list(rule_calls)
+    return known_for([], family="hourly", calls=rule_calls,
+                     results=results if results is not None else {rid: () for rid in ids})
+
+
+def run_hour(rule, votes, left, bid="0.54", ask="0.55", results=None):
+    known = hour_known({rule["id"]: calls(*votes)}, results=results)
+    return run([rule], [hour_quote(left, bid, ask), hour_quote(left - 1, bid, ask)], known=known, window=HOUR)[1]
+
+
+def test_follow_first_yes_buys_yes_no_buys_no():
+    assert STRIKE.role == "strike" and STRIKE.ticker.endswith("T60199.99")
+    bought = run_hour(A_EARLY, [(0, "yes")], 3300)
+    # YES ask 0.55 is inside 40 to 70 cents
+    assert brief(bought, HOUR) == [("decision", "entry", "buy", "0.5500", 3300), ("fill", "entry", "buy", "0.5500",
+                                                                                  3299)]
+    assert bought[0]["side"] == "yes" and bought[0]["state"]["m15_calls_used"] == [quarter(0)]
+    sold = run_hour(A_EARLY, [(0, "no")], 3300)
+    # NO ask = 1 - YES bid = 0.46
+    assert sold[0]["side"] == "no" and sold[0]["price"] == "0.4600"
+
+
+def test_follow_first_missing_slot0_skips_no_call_even_if_slot1_has_call():
+    late_first = dict(A_WAIT, id="late-first",
+                      hourly_entry=dict(A_WAIT["hourly_entry"], follow_m15={"use": "first"}))
+    assert brief(run_hour(late_first, [(1, "yes"), (2, "yes")], 1200), HOUR) == [
+        ("skip", "entry", "no call", None, 1200)]
+    assert brief(run_hour(A_EARLY, [], 3300), HOUR) == [("skip", "entry", "no call", None, 3300)]
+
+
+def test_follow_majority_2of3_follows():
+    events = run_hour(A_WAIT, [(0, "yes"), (1, "no"), (2, "yes")], 1200)
+    assert events[0]["side"] == "yes" and events[0]["state"]["m15_calls_used"] == [quarter(0), quarter(1),
+                                                                                   quarter(2)]
+    events = run_hour(A_WAIT, [(0, "no"), (2, "no")], 1200, bid="0.39", ask="0.40")
+    # two calls of three are enough; NO costs 1 - 0.39 = 0.61, inside 40 to 80 cents
+    assert (events[0]["side"], events[0]["price"], events[0]["state"]["m15_calls_used"]) == (
+        "no", "0.6100", [quarter(0), quarter(2)])
+    # a 2 to 1 majority for NO buys NO
+    events = run_hour(A_WAIT, [(0, "no"), (1, "no"), (2, "yes")], 1200)
+    assert events[0]["side"] == "no"
+
+
+def test_follow_majority_1v1_skips_calls_split():
+    assert brief(run_hour(A_WAIT, [(0, "yes"), (2, "no")], 1200), HOUR) == [
+        ("skip", "entry", "calls split", None, 1200)]
+
+
+def test_follow_majority_one_call_skips():
+    assert brief(run_hour(A_WAIT, [(1, "yes")], 1200), HOUR) == [("skip", "entry", "too few calls", None, 1200)]
+    assert brief(run_hour(A_WAIT, [], 1200), HOUR) == [("skip", "entry", "too few calls", None, 1200)]
+
+
+def test_follow_ask_gate_skip_leaves_ladder_unmoved():
+    after_loss = {A_EARLY["id"]: (LOSS,)}
+    high = run_hour(A_EARLY, [(0, "yes")], 3300, bid="0.70", ask="0.71", results=after_loss)
+    low = run_hour(A_EARLY, [(0, "yes")], 3300, bid="0.38", ask="0.39", results=after_loss)
+    assert brief(high, HOUR) == brief(low, HOUR) == [("skip", "entry", "ask out of range", None, 3300)]
+    # A skipped hour has no net, so the next hour is sized from the same results: still the doubled 20.
+    nxt = run_hour(A_EARLY, [(0, "yes")], 3300, results=after_loss)
+    assert nxt[0]["contracts"] == 20 and nxt[0]["state"]["results_used"] == 1
+
+
+def test_m15_call_after_tick_raises():
+    tick_ms = HOUR.closes_ms - 3_300_000
+    early = (M15Call(0, quarter(0), "yes", tick_ms + 1),)
+    with pytest.raises(ValueError, match="after the tick"):
+        run([A_EARLY], [hour_quote(3300, "0.54", "0.55")], known=hour_known({A_EARLY["id"]: early}), window=HOUR)
+    misplaced = (M15Call(0, quarter(1), "yes", HOUR.opens_ms + 180_000),)
+    with pytest.raises(ValueError, match="quarter 0 of hourly:20261203T1600Z is m15:20261203T1515Z"):
+        run([A_EARLY], [hour_quote(3300, "0.54", "0.55")], known=hour_known({A_EARLY["id"]: misplaced}),
+            window=HOUR)
+    with pytest.raises(ValueError, match="follows its 15-minute calls, and none were given"):
+        run([A_EARLY], [hour_quote(3300, "0.54", "0.55")], known=hour_known({}), window=HOUR)
+
+
+def test_hourly_ladder_ignores_m15_nets():
+    # Two quarter-hour losses in this hour would double an m15 bet twice; the hour only reads hourly nets.
+    hourly_win = {A_EARLY["id"]: (WIN,)}
+    events = run_hour(A_EARLY, [(0, "yes")], 3300, results=hourly_win)
+    assert events[0]["contracts"] == 13 and events[0]["state"]["bet_exact"] == "12.5"
+    m15_known = known_for([A_EARLY], results={A_EARLY["id"]: (LOSS, LOSS)})
+    with pytest.raises(ValueError, match="each family keeps its own results"):
+        run([A_EARLY], [hour_quote(3300, "0.54", "0.55")], known=m15_known, window=HOUR)
+    with pytest.raises(ValueError, match="each family keeps its own results"):
+        run([A_EARLY], [quote(720, "0.61", "0.62")], known=hour_known({A_EARLY["id"]: ()}))
+
+
+def test_result_settled_after_tick_not_in_known_size_unchanged():
+    decided_ms = M15.closes_ms - 720_000
+    loss_known = known_for([A_EARLY], results={A_EARLY["id"]: (LOSS,)})
+    events = run([A_EARLY], [quote(720, "0.61", "0.62"), quote(719, "0.61", "0.62")],
+                 known_at=lambda ts: loss_known if ts > decided_ms else known_for([A_EARLY]))[1]
+    assert [(e["kind"], e["contracts"]) for e in events] == [("decision", 10), ("fill", 10)]
+    assert events[0]["state"]["results_used"] == 0 and events[0]["state"]["bet_exact"] == "10"
+
+
+FOUR = [A_EARLY, A_WAIT, B_EARLY, B_WAIT]
+BLACKJACK = FOUR + [DEFAULTS["gm-blackjack-flat-early"], DEFAULTS["gm-blackjack-flat-wait"],
+                    DEFAULTS["control-coinflip-ladder-a"]]
+
+
+def test_replay_deterministic_and_decision_state_fields():
+    votes = calls((0, "yes"), (1, "no"), (2, "yes"))
+    results = {rule["id"]: (LOSS, WIN, LOSS) for rule in BLACKJACK}
+
+    def known_at(ts):
+        return hour_known({rule["id"]: tuple(c for c in votes if c.decided_ms <= ts) for rule in BLACKJACK},
+                          results=results)
+
+    path = [hour_quote(left, "0.54", "0.55") for left in range(3600, 1150, -1)]
+    first = run(BLACKJACK, path, window=HOUR, known_at=known_at)
+    assert first == run(BLACKJACK, path, window=HOUR, known_at=known_at)
+    assert first[1] == run(list(reversed(BLACKJACK)), path, window=HOUR, known_at=known_at)[1]
+    decisions = {e["strategy"]: e for e in first[1] if e["kind"] == "decision"}
+    assert sorted(decisions) == sorted(rule["id"] for rule in BLACKJACK)
+    a_early = decisions[A_EARLY["id"]]
+    assert a_early["state"] == {"yes_ask": "0.5500", "no_ask": "0.4600", "spot": "60150", "line": "60199.99",
+                                "m15_calls_used": [quarter(0)], "results_used": 3, "at_cap": False,
+                                # L W L: 20, then base 12.5, then 25
+                                "bet_exact": "25", "left_ms": 3_300_000}
+    assert a_early["contracts"] == 25 and decisions[B_EARLY["id"]]["contracts"] == 50
+    assert decisions[A_WAIT["id"]]["state"]["m15_calls_used"] == [quarter(0), quarter(1), quarter(2)]
+    assert (decisions[A_WAIT["id"]]["ts_ms"], decisions[A_WAIT["id"]]["side"]) == (HOUR.closes_ms - 1_200_000, "yes")
+    flat = decisions["gm-blackjack-flat-early"]
+    assert flat["contracts"] == 10 and "at_cap" not in flat["state"] and "results_used" not in flat["state"]
+    coin = decisions["control-coinflip-ladder-a"]
+    assert coin["contracts"] == 25 and coin["state"]["m15_calls_used"] == [quarter(0)]

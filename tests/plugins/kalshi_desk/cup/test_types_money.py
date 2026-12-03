@@ -5,7 +5,7 @@ import pytest
 
 from plugins.kalshi_desk import fees
 from plugins.kalshi_desk.cup import money
-from plugins.kalshi_desk.cup.types import Known, Leg, Tick, Window
+from plugins.kalshi_desk.cup.types import Known, Leg, M15Call, Tick, Window
 
 RATE = fees.SCHEDULE_TAKER_RATE
 D = Decimal
@@ -129,7 +129,36 @@ def test_leg_window_and_known_refuse_impossible_values():
     with pytest.raises(ValueError, match="m15 or hourly"):
         Window("x", "daily", 0, 10, (), None)
     with pytest.raises(ValueError, match="rate"):
-        Known(rate=None, last_result=None)
+        Known(rate=None, last_result=None, family="m15")
     with pytest.raises(ValueError, match="last_result"):
-        Known(rate=RATE, last_result="scalar")
+        Known(rate=RATE, last_result="scalar", family="m15")
+    with pytest.raises(ValueError, match="Known.family"):
+        Known(rate=RATE, last_result=None, family="both")
     assert Window("w", "m15", 0, 900_000, (), None).length_ms == 900_000
+
+
+def call(slot, verdict="yes", decided_ms=1_000, window_id="m15:20261203T1515Z"):
+    return M15Call(slot=slot, window_id=window_id, call=verdict, decided_ms=decided_ms)
+
+
+def test_a_15_minute_call_names_a_quarter_a_side_and_a_whole_ms():
+    assert call(3, "no").call == "no"
+    with pytest.raises(ValueError, match="quarter of the hour"):
+        call(4)
+    with pytest.raises(ValueError, match="yes or no"):
+        call(0, "up")
+    with pytest.raises(TypeError, match="whole number"):
+        call(0, decided_ms=1.5)
+    with pytest.raises(ValueError, match="window_id"):
+        call(0, window_id="")
+
+
+def test_known_keeps_calls_per_strategy_one_per_quarter_and_only_for_an_hour():
+    known = Known(rate=RATE, last_result=None, family="hourly", m15_calls={"a": (call(0), call(1)), "b": ()})
+    assert [c.slot for c in known.m15_calls["a"]] == [0, 1]
+    with pytest.raises(ValueError, match="names one quarter twice"):
+        Known(rate=RATE, last_result=None, family="hourly", m15_calls={"a": (call(0), call(0, "no"))})
+    with pytest.raises(TypeError, match="tuple of M15Call"):
+        Known(rate=RATE, last_result=None, family="hourly", m15_calls={"a": [call(0)]})
+    with pytest.raises(ValueError, match="only known on an hourly window"):
+        Known(rate=RATE, last_result=None, family="m15", m15_calls={"a": (call(0),)})

@@ -1,21 +1,26 @@
-"""The Cup store: deterministic event ids, torn and corrupt lines, the frozen cup, atomic window
-writes, gzipped paths, the disk guard and the control channel."""
+"""The Cup store: deterministic event ids, replay without double counting, torn and corrupt lines,
+the frozen cup and its archive, atomic window writes, gzipped paths, the fence, the disk guard and
+the control channel."""
 from __future__ import annotations
 
+import errno
 import gzip
 import hashlib
 import json
 import os
+from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 import pm.filesystem
-from plugins.kalshi_desk.cup.lock import cup_dir
+from plugins.kalshi_desk.cup.lock import RunnerLock, cup_dir
 from plugins.kalshi_desk.cup.store import (
     FOLDER_CAP_BYTES,
     MIN_FREE_BYTES,
     CupExists,
+    CupFileCorrupt,
     CupHalted,
     CupMissing,
     CupRulesChanged,
@@ -56,8 +61,17 @@ def folder(tmp_path):
     return cup_dir(tmp_path)
 
 
-def _store(folder, epoch=1, *, free=10 * GB, clock=None, fd_write=os.write):
-    return CupStore(folder, epoch, clock=clock or _Clock(), disk_usage=_disk(free), fd_write=fd_write)
+def _start(folder) -> dict:
+    return CupStore(folder, 1, clock=_Clock(), disk_usage=_disk(10 * GB)).start(
+        RULES, "0.07", 100, T0, "cup-1", "abc1234")
+
+
+def _store(folder, epoch=1, *, free=10 * GB, clock=None, fd_write=os.write, fence=None, start=True):
+    """A runner's store; with *start* the folder holds a running cup first (writes need one)."""
+    if start and not (folder / "cup.json").exists():
+        _start(folder)
+    return CupStore(folder, epoch, clock=clock or _Clock(), fence=fence, disk_usage=_disk(free),
+                    fd_write=fd_write)
 
 
 def _open_event():
@@ -71,11 +85,15 @@ def _decision(tick_ts_ms: int, price: str = "0.6000"):
             "tick_ts_ms": tick_ts_ms, "state": {"last_result": None}}
 
 
+def _skip(reason: str = "stale"):
+    return {"kind": "skip", "window": WINDOW, "strategy": "alpha", "ticker": None, "reason": reason, "why": "entry"}
+
+
 def _lines(folder):
     return (folder / "events.jsonl").read_bytes().splitlines(keepends=True)
 
 
-# --- event ids and dedupe --------------------------------------------------------------------
+# --- event ids and replay --------------------------------------------------------------------
 
 
 def test_ids_are_deterministic_per_window_strategy_and_kind(folder):
@@ -96,30 +114,49 @@ def test_ids_are_deterministic_per_window_strategy_and_kind(folder):
     assert store.events()[1] == first
 
 
-def test_the_same_event_appended_twice_is_stored_once_even_after_a_restart(folder):
-    store = _store(folder, epoch=1)
-    stored = store.append(_decision(T0 + 180_000))
+def test_without_n_an_identical_event_is_written_again(folder):
+    store = _store(folder)
 
-    assert store.append(_decision(T0 + 180_000)) == stored
+    first = store.append(_skip())
+    again = store.append(_skip())
+
+    assert (first["id"], again["id"]) == ("m15:20261203T0015Z|alpha|skip|0", "m15:20261203T0015Z|alpha|skip|1")
+    assert len(_lines(folder)) == 2
+    assert [event["reason"] for event in CupStore(folder, None).events()] == ["stale", "stale"]
+
+
+def test_an_append_naming_its_occurrence_is_stored_once_even_after_a_restart(folder):
+    store = _store(folder, epoch=1)
+    stored = store.append(_decision(T0 + 180_000), n=0)
+
+    assert store.append(_decision(T0 + 180_000), n=0) == stored
     assert store.append(stored) == stored
     restarted = _store(folder, epoch=2, clock=_Clock(T0 + 60_000))
-    assert restarted.append(_decision(T0 + 180_000)) == stored
+    assert restarted.append(_decision(T0 + 180_000), n=0) == stored
     assert len(_lines(folder)) == 1
 
     later = restarted.append(_decision(T0 + 240_000))
     assert later["id"] == "m15:20261203T0015Z|alpha|decision|1"
     assert later["epoch"] == 2
+    assert restarted.append(_decision(T0 + 240_000), n=1) == later
     assert len(_lines(folder)) == 2
 
 
-def test_an_event_claiming_a_taken_or_wrong_id_is_refused(folder):
+def test_an_occurrence_stored_with_other_fields_is_a_conflict(folder):
     store = _store(folder)
-    stored = store.append(_decision(T0 + 180_000))
+    stored = store.append(_decision(T0 + 180_000), n=0)
 
+    with pytest.raises(EventConflict, match=r"event m15:20261203T0015Z\|alpha\|decision\|0 is already stored"):
+        store.append(_decision(T0 + 999_000), n=0)
     with pytest.raises(EventConflict, match="already stored with other fields"):
         store.append({**_decision(T0 + 999_000), "id": stored["id"]})
-    with pytest.raises(EventConflict, match="next decision here is"):
-        store.append({**_decision(T0 + 200_000), "id": "m15:20261203T0015Z|alpha|decision|5"})
+    with pytest.raises(EventConflict, match="does not fit its fields"):
+        store.append({**_decision(T0 + 200_000), "id": "m15:20261203T0015Z|beta|decision|1"})
+    with pytest.raises(EventConflict, match="does not fit its fields and n=3"):
+        store.append({**_decision(T0 + 200_000), "id": "m15:20261203T0015Z|alpha|decision|1"}, n=3)
+    for bad in (-1, True, "0"):
+        with pytest.raises(ValueError, match="occurrence number from 0"):
+            store.append(_decision(T0 + 200_000), n=bad)
     assert len(_lines(folder)) == 1
 
 
@@ -138,14 +175,16 @@ def test_events_must_be_plain_json_with_a_known_kind_and_window(folder):
     assert not (folder / "events.jsonl").exists()
 
 
-def test_a_reader_store_reads_but_never_appends(folder):
+def test_a_reader_store_reads_but_never_writes(folder):
     writer = _store(folder)
     stored = writer.append(_open_event())
     reader = CupStore(folder, None)
 
     assert reader.events() == [stored]
-    with pytest.raises(RuntimeError, match="no epoch"):
-        reader.append(_decision(T0))
+    for write in (lambda: reader.append(_decision(T0)), lambda: reader.write_window(WINDOW, {}),
+                  reader.archive):
+        with pytest.raises(RuntimeError, match="no epoch"):
+            write()
 
 
 # --- torn and corrupt lines ------------------------------------------------------------------
@@ -161,9 +200,8 @@ def test_a_torn_last_line_is_ignored_and_cut_off_by_the_next_append(folder):
     assert CupStore(folder, None).events() == [opened, decided]
 
     restarted = _store(folder, epoch=2)
-    filled = restarted.append({"kind": "skip", "window": WINDOW, "strategy": "alpha", "ticker": None,
-                               "reason": "stale", "why": "entry"})
-    assert restarted.events() == [opened, decided, filled]
+    skipped = restarted.append(_skip())
+    assert restarted.events() == [opened, decided, skipped]
     raw = (folder / "events.jsonl").read_bytes()
     assert raw.endswith(b"\n")
     assert b'"kind":"fi' not in raw
@@ -183,11 +221,21 @@ def test_a_corrupt_middle_line_raises_a_named_error(folder):
         _store(folder, epoch=2).append(_decision(T0 + 180_000))
 
 
-# --- the frozen cup --------------------------------------------------------------------------
+def test_a_stored_id_that_does_not_fit_its_fields_is_corrupt(folder):
+    store = _store(folder)
+    store.append(_open_event())
+    with open(folder / "events.jsonl", "ab") as handle:
+        handle.write(json.dumps({"id": "y|-|window_close|0", "kind": "window_close", "window": "x"}).encode() + b"\n")
+
+    with pytest.raises(EventsCorrupt, match=r"line 2 has id 'y\|-\|window_close\|0', which does not fit"):
+        _store(folder, epoch=2).append(_decision(T0 + 180_000))
+
+
+# --- the frozen cup and its archive ----------------------------------------------------------
 
 
 def test_start_freezes_the_cup_once(tmp_path, folder):
-    store = _store(folder, clock=_Clock(T0 + 61_000))
+    store = _store(folder, clock=_Clock(T0 + 61_000), start=False)
 
     cup = store.start(RULES, "0.07", 100, T0 + 120_000, "cup-1", "abc1234")
 
@@ -206,18 +254,25 @@ def test_start_freezes_the_cup_once(tmp_path, folder):
         store.start(RULES, "0.07", 100, T0 + 120_000, "cup-1", "abc1234")
 
 
-def test_start_refuses_a_float_fee_and_a_stray_event_log(folder):
-    store = _store(folder)
+def test_nothing_is_written_without_a_cup_and_start_refuses_a_stray_log(folder):
+    store = _store(folder, start=False)
     with pytest.raises(TypeError, match="never a float"):
         store.start(RULES, 0.07, 100, T0, "cup-1", "abc1234")
-    store.append(_open_event())
+    for write in (lambda: store.append(_open_event()), lambda: store.write_window(WINDOW, {}),
+                  lambda: store.append_path(WINDOW, {}), lambda: store.close_path(WINDOW)):
+        with pytest.raises(CupMissing, match="no cup is running here"):
+            write()
+    assert not folder.exists() or sorted(path.name for path in folder.iterdir()) == []
+
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "events.jsonl").write_bytes(b"")
     with pytest.raises(CupExists, match="without a cup.json"):
         store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
     assert store.load_cup() is None
 
 
 def test_verify_catches_a_changed_rule_and_a_hand_edited_cup(folder):
-    store = _store(folder)
+    store = _store(folder, start=False)
     with pytest.raises(CupMissing):
         store.verify(RULES)
     store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
@@ -235,25 +290,96 @@ def test_verify_catches_a_changed_rule_and_a_hand_edited_cup(folder):
         store.verify(changed)
 
 
-def test_archive_moves_the_cup_away_so_a_new_one_can_start(folder):
-    store = _store(folder)
-    cup = store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
+def _fill_cup(store):
     store.append(_open_event())
     store.write_window(WINDOW, {"window": WINDOW})
     store.append_path(WINDOW, {"ts_ms": T0, "yes_bid": "0.50"})
-    store.write_control("start", 1)
+
+
+def test_archive_moves_the_cup_away_so_a_new_one_can_start(folder):
+    store = _store(folder, start=False)
+    cup = store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
+    _fill_cup(store)
+    store.write_control("start")
 
     target = store.archive()
 
     assert target == folder / "archive" / cup["id"]
     assert sorted(path.name for path in target.iterdir()) == ["cup.json", "events.jsonl", "paths", "windows"]
+    assert sorted(path.name for path in (folder / "archive").iterdir()) == [cup["id"]]
     assert store.load_cup() is None
     assert store.events() == []
-    assert store.read_control()["seq"] == 1
+    with pytest.raises(CupMissing):
+        store.append(_open_event())
+    with pytest.raises(CupMissing, match="no cup to archive"):
+        store.archive()
+    # The control log stays, so its seqs keep rising across cups and a runner never re-applies one.
+    assert [record["seq"] for record in store.read_controls()] == [1]
+
     fresh = store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
     assert fresh["id"] == cup["id"]
     with pytest.raises(FileExistsError, match="never overwritten"):
         store.archive()
+    assert store.load_cup() == fresh
+
+
+def _fail_moving(monkeypatch, name):
+    real = os.replace
+
+    def replace(src, dst):
+        if Path(src).name == name:
+            raise OSError(errno.EIO, "I/O error")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def test_an_interrupted_archive_leaves_no_live_cup_and_finishes_on_the_next_run(folder, monkeypatch):
+    store = _store(folder, start=False)
+    cup = store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
+    _fill_cup(store)
+    events = store.events()
+
+    with monkeypatch.context() as patch:
+        _fail_moving(patch, "windows")
+        with pytest.raises(OSError, match="I/O error"):
+            store.archive()
+
+    staging = folder / "archive" / f"{cup['id']}.moving"
+    assert sorted(path.name for path in staging.iterdir()) == ["cup.json", "events.jsonl"]
+    assert store.load_cup() is None
+    for write in (lambda: store.append(_decision(T0 + 180_000)), lambda: store.write_window(WINDOW, {})):
+        with pytest.raises(CupMissing):
+            write()
+    with pytest.raises(CupExists, match=f"archiving {cup['id']} is unfinished"):
+        store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
+
+    target = store.archive()
+
+    assert target == folder / "archive" / cup["id"]
+    assert sorted(path.name for path in (folder / "archive").iterdir()) == [cup["id"]]
+    assert sorted(path.name for path in target.iterdir()) == ["cup.json", "events.jsonl", "paths", "windows"]
+    assert CupStore(target, None).events() == events
+    assert json.loads((target / "cup.json").read_bytes()) == cup
+    assert store.start(RULES, "0.07", 100, T0 + 1, "cup-1", "abc1234")["id"] == cup["id"]
+
+
+def test_an_archive_cut_before_its_first_move_keeps_the_cup_live_and_reruns(folder, monkeypatch):
+    store = _store(folder, start=False)
+    cup = store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
+    _fill_cup(store)
+
+    with monkeypatch.context() as patch:
+        _fail_moving(patch, "cup.json")
+        with pytest.raises(OSError, match="I/O error"):
+            store.archive()
+
+    assert store.load_cup() == cup
+    assert store.append(_skip())["id"] == "m15:20261203T0015Z|alpha|skip|0"
+
+    target = store.archive()
+    assert sorted(path.name for path in (folder / "archive").iterdir()) == [cup["id"]]
+    assert len(CupStore(target, None).events()) == 2
 
 
 # --- windows and paths -----------------------------------------------------------------------
@@ -300,6 +426,65 @@ def test_a_finished_path_is_gzipped_and_the_plain_file_removed(folder):
     assert store.close_path("m15:20261203T0030Z") is None
 
 
+def test_a_torn_path_line_is_cut_before_the_next_row_and_before_gzip(folder):
+    rows = [{"ts_ms": T0 + i * 1000, "spot": "97000.10"} for i in range(4)]
+    _store(folder).append_path(WINDOW, rows[0])
+    plain = folder / "paths" / "m15_20261203T0015Z.jsonl"
+    with open(plain, "ab") as handle:
+        handle.write(b'{"ts_ms":17962560')
+
+    restarted = _store(folder, epoch=2)
+    restarted.append_path(WINDOW, rows[1])
+    restarted.append_path(WINDOW, rows[2])
+    assert [json.loads(line) for line in plain.read_bytes().splitlines()] == rows[:3]
+
+    with open(plain, "ab") as handle:
+        handle.write(b'{"ts_ms":1796')
+    packed = restarted.close_path(WINDOW)
+    assert [json.loads(line) for line in gzip.decompress(packed.read_bytes()).splitlines()] == rows[:3]
+
+
+# --- the fence -------------------------------------------------------------------------------
+
+
+def test_a_fence_that_says_stop_blocks_every_write_and_writes_nothing(folder):
+    stop = [False]
+    store = _store(folder, fence=lambda: stop[0])
+    store.append(_open_event())
+    before = (folder / "events.jsonl").read_bytes()
+
+    stop[0] = True
+    writes = (lambda: store.append(_decision(T0 + 180_000)), lambda: store.write_window(WINDOW, {}),
+              lambda: store.append_path(WINDOW, {}), lambda: store.close_path(WINDOW), store.archive,
+              lambda: store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234"))
+    for write in writes:
+        with pytest.raises(CupHalted) as halted:
+            write()
+        assert halted.value.reason == "fenced"
+    assert (folder / "events.jsonl").read_bytes() == before
+    assert not (folder / "windows").exists() and not (folder / "paths").exists()
+    assert store.load_cup() is not None
+
+    stop[0] = False
+    assert store.halted_reason is None
+    assert store.append(_decision(T0 + 180_000))["id"] == "m15:20261203T0015Z|alpha|decision|0"
+
+
+def test_a_runner_that_lost_its_lock_is_fenced_out_of_the_log(folder):
+    clock = _Clock()
+    lock = RunnerLock(folder, clock=clock)
+    assert lock.try_acquire()
+    lock.write_owner(1, 100, folder.parent)
+    store = _store(folder, clock=clock, fence=lambda: lock.fenced(1))
+    store.append(_open_event())
+
+    lock.release()
+
+    with pytest.raises(CupHalted, match="fenced"):
+        store.append(_decision(T0 + 180_000))
+    assert len(_lines(folder)) == 1
+
+
 # --- disk guard ------------------------------------------------------------------------------
 
 
@@ -316,7 +501,7 @@ def test_under_500_mb_free_halts_and_appends_nothing(folder):
                   lambda: store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")):
         with pytest.raises(CupHalted):
             write()
-    assert not (folder / "windows").exists() and not (folder / "cup.json").exists()
+    assert sorted(path.name for path in folder.iterdir()) == ["cup.json"]
 
     assert _store(folder, free=MIN_FREE_BYTES).disk_ok() == (True, "disk has 500 MB free")
 
@@ -365,7 +550,7 @@ def test_the_folder_cap_counts_replay_but_not_archived_cups(folder):
     (folder / "archive" / "old" / "events.jsonl").write_bytes(b"y" * 5000)
 
     size = store.folder_bytes()
-    assert size == (folder / "events.jsonl").stat().st_size + 1000
+    assert size == (folder / "events.jsonl").stat().st_size + (folder / "cup.json").stat().st_size + 1000
     assert store.over_cap() is False
     assert store.over_cap(cap_bytes=size) is False
     assert store.over_cap(cap_bytes=size - 1) is True
@@ -374,16 +559,59 @@ def test_the_folder_cap_counts_replay_but_not_archived_cups(folder):
 # --- control channel -------------------------------------------------------------------------
 
 
-def test_control_commands_need_a_rising_sequence(folder):
+def test_control_commands_append_with_rising_seqs(folder):
     route = CupStore(folder, None, clock=_Clock(T0 + 5))
-    assert route.read_control() is None
+    assert route.read_controls() == []
 
-    assert route.write_control("start", 1) == {"command": "start", "seq": 1, "ts_ms": T0 + 5}
-    route.write_control("pause", 2)
-    assert route.read_control() == {"command": "pause", "seq": 2, "ts_ms": T0 + 5}
+    assert route.write_control("start") == {"seq": 1, "command": "start", "ts_ms": T0 + 5}
+    route.write_control("pause")
+    route.write_control("pause")
+    assert [(r["seq"], r["command"]) for r in route.read_controls()] == [(1, "start"), (2, "pause"), (3, "pause")]
+    assert route.read_controls(after=2) == [{"seq": 3, "command": "pause", "ts_ms": T0 + 5}]
+    assert route.read_controls(after=3) == []
 
-    with pytest.raises(ValueError, match="not after the current 2"):
-        route.write_control("resume", 2)
     with pytest.raises(ValueError, match="not one of start, pause, resume"):
-        route.write_control("stop", 3)
-    assert route.read_control()["command"] == "pause"
+        route.write_control("stop")
+    halted = _store(folder, free=MIN_FREE_BYTES - 1)
+    with pytest.raises(CupHalted):
+        halted.append(_open_event())
+    assert halted.write_control("resume")["seq"] == 4
+
+
+def test_routes_posting_at_once_get_every_seq_exactly_once(folder):
+    posted: list[int] = []
+    failures: list[BaseException] = []
+
+    def post(command):
+        route = CupStore(folder, None)
+        try:
+            for _ in range(5):
+                posted.append(route.write_control(command)["seq"])
+        except Exception as exc:  # a thread cannot raise into the test; the assert below reports it
+            failures.append(exc)
+
+    threads = [threading.Thread(target=post, args=(("pause", "resume")[i % 2],)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert failures == []
+    assert sorted(posted) == list(range(1, 41))
+    assert [record["seq"] for record in CupStore(folder, None).read_controls()] == list(range(1, 41))
+
+
+def test_a_torn_control_line_is_cut_and_a_corrupt_one_is_named(folder):
+    route = CupStore(folder, None, clock=_Clock(T0))
+    route.write_control("start")
+    with open(folder / "control.jsonl", "ab") as handle:
+        handle.write(b'{"seq":2,"comm')
+
+    assert [record["seq"] for record in route.read_controls()] == [1]
+    assert route.write_control("pause")["seq"] == 2
+    assert len((folder / "control.jsonl").read_bytes().splitlines()) == 2
+
+    with open(folder / "control.jsonl", "ab") as handle:
+        handle.write(b'{"seq":9,"command":"pause","ts_ms":1}\n')
+    with pytest.raises(CupFileCorrupt, match="line 3 is not control command 3"):
+        route.read_controls()

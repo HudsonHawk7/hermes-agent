@@ -66,8 +66,8 @@ BY_ID = {rule["id"]: rule for rule in DEFAULTS}
 
 
 def test_every_default_rule_validates_and_ids_are_unique():
-    assert len(DEFAULTS) == 26
-    assert len(BY_ID) == 26
+    assert len(DEFAULTS) == 33
+    assert len(BY_ID) == 33
     for rule in DEFAULTS:
         assert rules.validate(rule) == [], rule["id"]
 
@@ -85,8 +85,9 @@ def test_owners_follow_the_id_prefix_and_controls_are_flagged():
     assert all(len(found) == 1 for found in owners.values()), owners
     assert owners["gm"] == {"GM"} and owners["control"] == {"control"} and owners["probe"] == {"probe"}
     controls = sorted(rule["id"] for rule in DEFAULTS if rule["control"])
-    assert controls == ["control-always-no", "control-always-yes", "control-coinflip", "control-fade-the-leader",
-                        "control-lead-early-no-gate", "gm-hold-three-brackets"]
+    assert controls == ["control-always-no", "control-always-yes", "control-coinflip", "control-coinflip-ladder-a",
+                        "control-fade-the-leader", "control-lead-early-no-gate", "gm-blackjack-flat-early",
+                        "gm-blackjack-flat-wait", "gm-hold-three-brackets"]
 
 
 def test_the_six_owner_ideas_are_written_as_the_build_rulings_say():
@@ -106,6 +107,36 @@ def test_the_six_owner_ideas_are_written_as_the_build_rulings_say():
     jump = BY_ID["gm-late-jump-in"]
     assert jump["entry"] == {"at": {"scan": {"from_left_frac": 0.25, "to_left_s": 20}}, "side": "lead",
                              "when": [{"f": "ask_c", "min": 80}]}
+
+
+def test_the_blackjack_four_and_their_luck_controls_are_written_as_the_combo_spec_says():
+    early = BY_ID["gm-blackjack-a-early"]
+    assert early == {
+        "schema": 1, "id": "gm-blackjack-a-early", "owner": "GM", "control": False, "family": "both",
+        "market": {"hourly": "strike_nearest_spot"},
+        "entry": {"at": {"left_frac": 0.8}, "side": "above", "when": [{"f": "gap_usd", "min": 10}]},
+        "hourly_entry": {"at": {"left_s": 3300}, "side": "follow_m15", "follow_m15": {"use": "first"},
+                         "when": [{"f": "ask_c", "min": 40, "max": 70}]},
+        "exits": [], "sizing": {"contracts": 10, "double_press": {"mult": 2, "win_pct": 25, "press": "base",
+                                                                   "cap": 80}},
+        "bank": {"save_share": 0.5}}
+    wait_entry = {"at": {"left_s": 1200}, "side": "follow_m15",
+                  "follow_m15": {"use": "majority", "of_first": 3, "min_calls": 2},
+                  "when": [{"f": "ask_c", "min": 40, "max": 80}]}
+    assert BY_ID["gm-blackjack-a-wait"] == dict(early, id="gm-blackjack-a-wait", hourly_entry=wait_entry)
+    press_bet = {"contracts": 10, "double_press": {"mult": 2, "win_pct": 25, "press": "bet", "cap": 80}}
+    assert BY_ID["gm-blackjack-b-early"] == dict(early, id="gm-blackjack-b-early", sizing=press_bet)
+    assert BY_ID["gm-blackjack-b-wait"] == dict(early, id="gm-blackjack-b-wait", hourly_entry=wait_entry,
+                                                sizing=press_bet)
+    # The luck controls change one thing each: flat size, or a coin in place of the signal.
+    assert BY_ID["gm-blackjack-flat-early"] == dict(early, id="gm-blackjack-flat-early", control=True,
+                                                    sizing={"contracts": 10})
+    assert BY_ID["gm-blackjack-flat-wait"] == dict(early, id="gm-blackjack-flat-wait", control=True,
+                                                   hourly_entry=wait_entry, sizing={"contracts": 10})
+    coin = BY_ID["control-coinflip-ladder-a"]
+    assert coin == dict(early, id="control-coinflip-ladder-a", owner="control", control=True,
+                        entry={"at": {"left_frac": 0.8}, "side": "flip", "salt": coin["entry"]["salt"], "when": []})
+    assert coin["entry"]["salt"] != BY_ID["control-coinflip"]["entry"]["salt"], "a second, independent coin"
 
 
 # ---- parity with the old scorer ----
@@ -199,7 +230,8 @@ def run_engine(contestants, fixture):
     """One 15-minute window whose quote holds still: each rule decides at its own mark and fills a second later."""
     window = windows.m15_window({"ticker": TICKER, "close_time": "2026-12-03T15:00:00Z",
                                  "line": str(fixture["strike"]), "strike_type": "greater_or_equal"})
-    known = Known(rate=D("0.07"), last_result=fixture["last"], results={r["id"]: () for r in contestants})
+    known = Known(rate=D("0.07"), last_result=fixture["last"], family="m15",
+                  results={r["id"]: () for r in contestants})
     states, events = {}, []
     for rule in contestants:
         states[rule["id"]], more = engine.start(rule, window, window.opens_ms)
@@ -244,61 +276,77 @@ def test_repeat_last_skips_when_no_result_is_known_yet():
 
 # ---- one plain sentence ----
 
+NEAREST = ("(on an hourly market, only the one strike nearest the Bitcoin price at the start of the hour, the lower "
+           "one on a tie)")
 SAYS = {
     "gm-early-signal-v1":
         "3 minutes into a 15-minute market (12 minutes into an hourly one), buy 10 contracts of YES if Bitcoin is "
-        "above the price to beat or NO if it is below, only when Bitcoin is at least $10 past the price to beat on "
-        "the chosen side, and hold to the end.",
+        f"above the price to beat or NO if it is below {NEAREST}, only when Bitcoin is at least $10 past the price "
+        "to beat on the chosen side, and hold to the end.",
     "control-coinflip":
-        "20 seconds before a 15-minute or hourly market closes, buy 10 contracts of YES or NO by a fixed coin toss, "
-        "and hold to the end.",
+        "20 seconds before a 15-minute or hourly market closes, buy 10 contracts of YES or NO by a fixed coin toss "
+        f"{NEAREST}, and hold to the end.",
     "probe-gap33-price85":
         "3 minutes into a 15-minute market (12 minutes into an hourly one), buy 10 contracts of YES if Bitcoin is "
-        "above the price to beat or NO if it is below, only when Bitcoin is at least $33 past the price to beat on "
-        "the chosen side and the chosen side costs at least 85 cents, and hold to the end.",
+        f"above the price to beat or NO if it is below {NEAREST}, only when Bitcoin is at least $33 past the price "
+        "to beat on the chosen side and the chosen side costs at least 85 cents, and hold to the end.",
     "control-fade-the-leader":
-        "20 seconds before a 15-minute or hourly market closes, buy 10 contracts of the side that costs less, only "
-        "when the chosen side costs at most 25 cents, and hold to the end.",
+        f"20 seconds before a 15-minute or hourly market closes, buy 10 contracts of the side that costs less {NEAREST}, "
+        "only when the chosen side costs at most 25 cents, and hold to the end.",
     "gm-double-or-nothing-v1":
         "3 minutes into a 15-minute market (12 minutes into an hourly one), buy 10 contracts of YES if Bitcoin is "
-        "above the price to beat or NO if it is below, only when Bitcoin is at least $10 past the price to beat on "
-        "the chosen side, doubling the contracts after each losing market up to 80 and going back to 10 after a "
-        "win, and hold to the end.",
+        f"above the price to beat or NO if it is below {NEAREST}, only when Bitcoin is at least $10 past the price "
+        "to beat on the chosen side, doubling the contracts after each losing market up to 80 and going back to 10 "
+        "after a win, and hold to the end.",
     "gm-take-profit-buy-back":
         "At the open of each 15-minute and hourly market, buy 10 contracts of the side that costs more on a "
         "15-minute market and 10 contracts of YES on the hourly price range Bitcoin is in at the open and on each "
-        "range next to it, sell when the price is up 20% and buy back at or below the first price up to 3 times but "
-        "never after half-time, and set aside half of each winning market's profit.",
+        "range next to it, sell when the price is 20% above the latest buy price and buy back at or below the first "
+        "price up to 3 times but never after half-time, and set aside half of each winning market's profit.",
     "gm-take-profit-with-late-stop":
         "At the open of each 15-minute and hourly market, buy 10 contracts of the side that costs more on a "
         "15-minute market and 10 contracts of YES on the hourly price range Bitcoin is in at the open and on each "
-        "range next to it, sell when the price is up 20% and buy back at or below the first price up to 3 times but "
-        "never after half-time, in the last quarter of the market, once its selling price is under 40 cents, offer "
-        "it at 90% of the price paid and lower the offer by 10% of that price every minute until it sells, and set "
-        "aside half of each winning market's profit.",
+        "range next to it, sell when the price is 20% above the latest buy price and buy back at or below the first "
+        "price up to 3 times but never after half-time, in the last quarter of the market, once its selling price "
+        "is under 40 cents, cancel the take-profit sell, offer it at 90% of the price paid and lower the offer by "
+        "10% of that price every minute until it sells, and set aside half of each winning market's profit.",
     "gm-hold-three-brackets":
         "At the open of each 15-minute and hourly market, buy 10 contracts of the side that costs more on a "
         "15-minute market and 10 contracts of YES on the hourly price range Bitcoin is in at the open and on each "
         "range next to it, and hold to the end.",
     "gm-late-jump-in":
         "Watching every second from 3 minutes 45 seconds before a 15-minute market closes (15 minutes before an "
-        "hourly one) until 20 seconds before the close, buy 10 contracts of the side that costs more, as soon as "
-        "the chosen side costs at least 80 cents, and hold to the end.",
+        f"hourly one) until 20 seconds before the close, buy 10 contracts of the side that costs more {NEAREST}, as "
+        "soon as the chosen side costs at least 80 cents, and hold to the end.",
     "gm-early-signal-save-half":
         "3 minutes into a 15-minute market (12 minutes into an hourly one), buy 10 contracts of YES if Bitcoin is "
-        "above the price to beat or NO if it is below, only when Bitcoin is at least $10 past the price to beat on "
-        "the chosen side, hold to the end, and set aside half of each winning market's profit.",
+        f"above the price to beat or NO if it is below {NEAREST}, only when Bitcoin is at least $10 past the price "
+        "to beat on the chosen side, hold to the end, and set aside half of each winning market's profit.",
     "gm-early-signal-grow-slowly":
         "3 minutes into a 15-minute market (12 minutes into an hourly one), buy 10 contracts of YES if Bitcoin is "
-        "above the price to beat or NO if it is below, only when Bitcoin is at least $10 past the price to beat on "
-        "the chosen side, adding 2 contracts after every 3 wins in a row up to 20 and going back to 10 after a "
-        "loss, and hold to the end.",
+        f"above the price to beat or NO if it is below {NEAREST}, only when Bitcoin is at least $10 past the price "
+        "to beat on the chosen side, adding 2 contracts after every 3 wins in a row up to 20 and going back to 10 "
+        "after a loss, and hold to the end.",
 }
 
 
 @pytest.mark.parametrize("rule_id", sorted(SAYS))
 def test_says_snapshot(rule_id):
     assert rules.says(BY_ID[rule_id]) == SAYS[rule_id]
+
+
+def test_says_names_the_one_hourly_strike_a_strike_rule_trades():
+    for rule in DEFAULTS:
+        text = rules.says(rule)
+        strike = rule["market"]["hourly"] == "strike_nearest_spot"
+        assert ("strike nearest the Bitcoin price at the start of the hour" in text) == strike, rule["id"]
+
+
+def test_says_tells_that_the_late_stop_cancels_the_take_profit_and_the_target_follows_the_latest_buy():
+    with_stop = rules.says(BY_ID["gm-take-profit-with-late-stop"])
+    assert "cancel the take-profit sell" in with_stop
+    assert "20% above the latest buy price" in with_stop
+    assert "cancel" not in rules.says(BY_ID["gm-take-profit-buy-back"])
 
 
 def _base(**changes):
@@ -337,19 +385,94 @@ VARIED = [
 ]
 
 
-@pytest.mark.parametrize("rule", DEFAULTS + VARIED, ids=lambda rule: rule["id"])
-def test_says_renders_any_valid_rule_as_one_plain_sentence(rule):
-    assert rules.validate(rule) == []
-    text = rules.says(rule)
+FOLLOWING = [
+    _base(family="both", entry={"at": {"left_s": 870}, "side": "lead", "when": [{"f": "ask_c", "min": 60}]},
+          hourly_entry={"at": {"left_frac": 0.25}, "side": "follow_m15",
+                        "follow_m15": {"use": "majority", "of_first": 2, "min_calls": 2},
+                        "when": [{"f": "ask_c", "max": 90}]},
+          exits=[{"kind": "take_profit", "pct": 20}],
+          sizing={"contracts": 4, "double_press": {"mult": 3, "win_pct": 10, "press": "bet", "cap": 50}}),
+    _base(family="both", entry={"at": {"left_frac": 0.5}, "side": "yes"},
+          hourly_entry={"at": {"left_s": 60}, "side": "follow_m15",
+                        "follow_m15": {"use": "majority", "of_first": 3, "min_calls": 3}},
+          sizing={"contracts": 2, "after_loss": {"mult": 2, "cap": 8}}, bank={"save_share": 0.25}),
+]
+ONE_SENTENCE_PRESS = _base(sizing={"contracts": 10, "double_press": {"mult": 2, "win_pct": 25, "press": "base",
+                                                                     "cap": 80}})
+
+
+def _check_plain(text):
     assert text[0].isupper() or text[0].isdigit()
-    assert text.endswith(".") and text.count(". ") == 0
-    for jargon in ("_", "None", "t720", "t20", "left", "frac", "{", "salt"):
+    assert text.endswith(".")
+    for jargon in ("_", "None", "t720", "t20", "frac", "{", "salt", "slot", "m15"):
         assert jargon not in text, (jargon, text)
 
 
+@pytest.mark.parametrize("rule", [r for r in DEFAULTS if "hourly_entry" not in r] + VARIED + [ONE_SENTENCE_PRESS],
+                         ids=lambda rule: rule["id"])
+def test_says_renders_any_valid_rule_as_one_plain_sentence(rule):
+    assert rules.validate(rule) == []
+    text = rules.says(rule)
+    _check_plain(text)
+    assert text.count(". ") == 0
+    assert "left" not in text
+
+
+@pytest.mark.parametrize("rule", [r for r in DEFAULTS if "hourly_entry" in r] + FOLLOWING,
+                         ids=lambda rule: rule["id"])
+def test_says_tells_a_following_rule_in_a_few_short_plain_sentences(rule):
+    assert rules.validate(rule) == []
+    text = rules.says(rule)
+    _check_plain(text)
+    assert 4 <= text.count(". ") + 1 <= 9
+    assert "strike nearest the Bitcoin price at the start of the hour" in text
+
+
+def test_says_outputs_four_sentences():
+    quarter = "Each quarter hour, bet the side Bitcoin is $10 past the line at minute 3."
+    strike = "It trades the one strike nearest the Bitcoin price at the start of the hour (the lower one on a tie)."
+    early = "For the hour, copy the first quarter's call at minute 5 if the price is 40 to 70 cents."
+    wait = ("For the hour, at 20 minutes left follow the majority of the first three calls if the price is 40 to 80 "
+            "cents. Skip a split or fewer than two calls.")
+    double = "Start at 10 contracts. Double after a loss."
+    press_base = "After a win, bank half the profit and make my base bet 25% bigger."
+    press_bet = ("After a win, bank half the profit and make the bet I just made 25% bigger and keep it, never "
+                 "snapping back.")
+    cap = "Never bet more than 80 contracts."
+    assert rules.says(BY_ID["gm-blackjack-a-early"]) == " ".join([quarter, early, strike, double, press_base, cap])
+    assert rules.says(BY_ID["gm-blackjack-a-wait"]) == " ".join([quarter, wait, strike, double, press_base, cap])
+    assert rules.says(BY_ID["gm-blackjack-b-early"]) == " ".join([quarter, early, strike, double, press_bet, cap])
+    assert rules.says(BY_ID["gm-blackjack-b-wait"]) == " ".join([quarter, wait, strike, double, press_bet, cap])
+    flat = "Bet 10 contracts every time. After a win, bank half the profit."
+    assert rules.says(BY_ID["gm-blackjack-flat-early"]) == " ".join([quarter, early, strike, flat])
+    assert rules.says(BY_ID["control-coinflip-ladder-a"]).startswith(
+        "Each quarter hour at minute 3, buy YES or NO by a fixed coin toss. For the hour, copy")
+
+
+def test_says_reads_other_following_rules_and_a_pressed_bet_plainly():
+    assert rules.says(FOLLOWING[0]) == (
+        "Each quarter hour 30 seconds in, buy the side that costs more, only when the chosen side costs at least 60 "
+        "cents. For the hour, at 15 minutes left follow the majority of the first two calls if the price is at most "
+        "90 cents. Skip a split or fewer than two calls. It trades the one strike nearest the Bitcoin price at the "
+        "start of the hour (the lower one on a tie). Start at 4 contracts. Triple after a loss. After a win, make "
+        "the bet I just made 10% bigger and keep it, never snapping back. Never bet more than 50 contracts. Sell "
+        "when the price is up 20%.")
+    assert rules.says(FOLLOWING[1]) == (
+        "Each quarter hour 7 minutes 30 seconds in, buy YES. For the hour, at 1 minute left follow the majority of "
+        "the first three calls. Skip fewer than three calls. It trades the one strike nearest the Bitcoin price at "
+        "the start of the hour (the lower one on a tie). Start at 2 contracts, doubling the contracts after each "
+        "losing market up to 8 and going back to 2 after a win. After a win, bank a quarter of the profit."), \
+        "three calls out of three cannot split, so no split is mentioned"
+    assert rules.says(ONE_SENTENCE_PRESS) == (
+        "At the open of each 15-minute market, buy 10 contracts of YES, doubling the bet after each losing market "
+        "and making the base bet 25% bigger after each win, never above 80 contracts, and hold to the end.")
+
+
 def test_says_reads_the_varied_rules_plainly():
-    assert rules.says(VARIED[1]) == ("59 minutes 59 seconds before an hourly market closes, buy 1 contract of NO, "
-                                     "and hold to the end.")
+    assert rules.says(VARIED[1]) == ("59 minutes 59 seconds before an hourly market closes, buy 1 contract of NO "
+                                     "on the one strike nearest the Bitcoin price at the start of the hour (the "
+                                     "lower one on a tie), and hold to the end.")
+    assert "strike" not in rules.says(VARIED[0]), "a 15-minute rule has no hourly strike to name"
     assert rules.says(VARIED[4]) == ("Watching every second from 1 minute before the close until 1 second before "
                                      "the close, buy 1 contract of the side that costs more at the first chance, "
                                      "and hold to the end.")
@@ -400,7 +523,9 @@ INVALID = [
     (_set(["entry", "when"], [{"f": "gap_usd", "min": 1}, {"f": "gap_usd", "min": 2}]), "repeats the gap_usd"),
     (_set(["entry", "when"], [{"f": "fair_value", "min": 1}]), "whose f is one of"),
     (_set(["sizing"], {"contracts": 10, "after_loss": {"mult": 2, "cap": 80},
-                       "grow": {"after_wins": 3, "add": 2, "ceiling": 20}}), "not both"),
+                       "grow": {"after_wins": 3, "add": 2, "ceiling": 20}}),
+     "at most one of after_loss, grow, double_press"),
+    (_set(["entry", "side"], "follow_m15"), "follow_m15 is only for hourly_entry"),
     (_set(["sizing"], {"contracts": 10, "after_loss": {"mult": 2, "cap": 5}}), "tops out below"),
     (_set(["sizing"], {"contracts": 10, "after_loss": {"mult": 1, "cap": 80}}), "2 or more"),
     (_set(["sizing"], {"contracts": 0}), "sizing.contracts must be"),
@@ -425,6 +550,96 @@ def test_an_invalid_rule_names_its_problem(change, problem):
     assert any(problem in sentence for sentence in found), found
     with pytest.raises(ValueError, match="cannot describe an invalid rule"):
         rules.says(rule)
+
+
+PRESS = {"mult": 2, "win_pct": 25, "press": "base", "cap": 80}
+
+
+@pytest.mark.parametrize("sizing, problem", [
+    ({"contracts": 10, "double_press": PRESS, "after_loss": {"mult": 2, "cap": 80}}, "at most one of"),
+    ({"contracts": 10, "double_press": PRESS, "grow": {"after_wins": 3, "add": 2, "ceiling": 20}}, "at most one of"),
+    ({"contracts": 10, "double_press": dict(PRESS, mult=1)}, "double_press.mult must be a whole number, 2 or more"),
+    ({"contracts": 10, "double_press": dict(PRESS, mult=2.0)}, "double_press.mult must be a whole number"),
+    ({"contracts": 10, "double_press": dict(PRESS, win_pct=0)}, "win_pct must be a whole number from 1 to 100"),
+    ({"contracts": 10, "double_press": dict(PRESS, win_pct=101)}, "win_pct must be a whole number from 1 to 100"),
+    ({"contracts": 10, "double_press": dict(PRESS, win_pct=12.5)}, "win_pct must be a whole number from 1 to 100"),
+    ({"contracts": 10, "double_press": dict(PRESS, press="pot")}, "press must be one of base, bet"),
+    ({"contracts": 10, "double_press": dict(PRESS, cap=9)}, "double_press tops out below sizing.contracts"),
+    ({"contracts": 10, "double_press": dict(PRESS, cap=None)}, "double_press.cap must be a whole number"),
+    ({"contracts": 10, "double_press": dict(PRESS, reset="never")}, "double_press has an unknown key 'reset'"),
+    ({"contracts": 10, "double_press": [2, 25]}, "double_press must be an object"),
+])
+def test_double_press_validation_exclusive_and_ranges(sizing, problem):
+    rule = dict(BY_ID["gm-blackjack-a-early"], sizing=sizing)
+    found = rules.validate(rule)
+    assert any(problem in sentence for sentence in found), found
+    assert rules.validate(dict(rule, sizing={"contracts": 10, "double_press": dict(PRESS, cap=10, mult=3,
+                                                                                   win_pct=100)})) == []
+
+
+def _follower(name, **changes):
+    rule = copy.deepcopy(BY_ID[name])
+    for path, value in changes.items():
+        target = rule
+        keys = path.split(".")
+        for key in keys[:-1]:
+            target = target[key]
+        if value is None:
+            del target[keys[-1]]
+        else:
+            target[keys[-1]] = value
+    return rule
+
+
+FOLLOW_INVALID = [
+    ({"family": "m15"}, "hourly_entry follows the rule's own 15-minute calls, so family must be both"),
+    ({"family": "hourly"}, "hourly_entry follows the rule's own 15-minute calls, so family must be both"),
+    ({"market": {"hourly": "brackets_around_spot"}}, "market.hourly cannot be brackets_around_spot"),
+    ({"hourly_entry.at": {"open": True}}, "hourly_entry.at must hold exactly one of left_s, left_frac"),
+    ({"hourly_entry.at": {"scan": {"from_left_s": 600, "to_left_s": 0}}}, "exactly one of left_s, left_frac"),
+    ({"hourly_entry.at": {"left_s": 3600}}, "hourly_entry.at.left_s must be a whole number of seconds from 1"),
+    ({"hourly_entry.at": {"left_frac": 0.33333}}, "hourly_entry.at.left_frac must land on a whole second"),
+    ({"hourly_entry.side": "lead"}, "hourly_entry.side must be follow_m15"),
+    ({"hourly_entry.follow_m15": None}, "needs hourly_entry.follow_m15 as an object"),
+    ({"hourly_entry.follow_m15": {"use": "last"}}, "follow_m15.use must be one of first, majority"),
+    ({"hourly_entry.follow_m15": {"use": "first", "of_first": 2}}, "follow_m15 has an unknown key 'of_first'"),
+    ({"hourly_entry.follow_m15": {"use": "majority", "of_first": 5, "min_calls": 2}}, "of_first must be 2, 3 or 4"),
+    ({"hourly_entry.follow_m15": {"use": "majority", "of_first": 1, "min_calls": 1}}, "of_first must be 2, 3 or 4"),
+    ({"hourly_entry.follow_m15": {"use": "majority", "of_first": 3, "min_calls": 4}},
+     "min_calls must be a whole number from 2 to of_first (3)"),
+    ({"hourly_entry.follow_m15": {"use": "majority", "of_first": 3, "min_calls": 1}},
+     "min_calls must be a whole number from 2 to of_first (3)"),
+    ({"hourly_entry.when": [{"f": "gap_usd", "min": 10}]}, "hourly_entry.when[0] must be an object whose f is one "
+                                                           "of ask_c"),
+    ({"hourly_entry.when": [{"f": "ask_c", "min": 90, "max": 80}]}, "hourly_entry.when[0].min is above its max"),
+    ({"hourly_entry.salt": "x"}, "hourly_entry has an unknown key 'salt'"),
+    ({"hourly_entry": None, "entry.side": "follow_m15"}, "follow_m15 is only for hourly_entry"),
+    ({"entry.at": {"scan": {"from_left_frac": 0.25, "to_left_s": 20}}},
+     "with hourly_entry, entry.at must be left_s or left_frac"),
+    ({"entry.at": {"open": True}}, "with hourly_entry, entry.at must be left_s or left_frac"),
+    # The first quarter's call is decided 180 s in; the hour may read it from 210 s in.
+    ({"hourly_entry.at": {"left_s": 3391}}, "decides 209 s into the hour, before the last call it reads can be "
+                                            "known (210 s, with 30 s to fill)"),
+]
+
+
+@pytest.mark.parametrize("changes, problem", FOLLOW_INVALID, ids=[want[:50] for _c, want in FOLLOW_INVALID])
+def test_follow_validation_timing_and_placement(changes, problem):
+    found = rules.validate(_follower("gm-blackjack-a-early", **changes))
+    assert any(problem in sentence for sentence in found), found
+
+
+def test_follow_timing_boundaries_for_the_first_and_the_third_call():
+    assert rules.validate(_follower("gm-blackjack-a-early", **{"hourly_entry.at": {"left_s": 3390}})) == []
+    # The third quarter's call is decided 2 x 900 + 180 = 1980 s in, so the hour may read it from 2010 s in.
+    assert rules.validate(_follower("gm-blackjack-a-wait", **{"hourly_entry.at": {"left_s": 1590}})) == []
+    late = rules.validate(_follower("gm-blackjack-a-wait", **{"hourly_entry.at": {"left_s": 1591}}))
+    assert any("decides 2009 s into the hour" in sentence and "(2010 s" in sentence for sentence in late), late
+    # An entry 720 s before its quarter closes decides 180 s in, the same moment as left_frac 0.8.
+    same = _follower("gm-blackjack-a-early", **{"entry.at": {"left_s": 720}, "hourly_entry.at": {"left_s": 3390}})
+    assert rules.validate(same) == []
+    early = _follower("gm-blackjack-a-early", **{"entry.at": {"left_s": 719}, "hourly_entry.at": {"left_s": 3390}})
+    assert any("(211 s" in sentence for sentence in rules.validate(early))
 
 
 def test_bracket_rules_are_checked_for_their_family_and_filters():

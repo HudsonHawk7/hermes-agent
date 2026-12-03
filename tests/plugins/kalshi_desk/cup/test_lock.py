@@ -125,18 +125,31 @@ def test_owner_record_round_trips_and_only_the_holder_writes_it(tmp_path):
 
 
 def test_fenced_on_an_epoch_change(tmp_path):
+    lock = RunnerLock(cup_dir(tmp_path), clock=_Clock(5_000_000))
+    assert lock.try_acquire()
+    lock.write_owner(1, 100, tmp_path)
+    assert lock.fenced(1) is False
+
+    lock.write_owner(2, 200, tmp_path)
+
+    assert lock.fenced(1) is True
+    assert lock.fenced(2) is False
+    lock.release()
+
+
+def test_fenced_when_this_object_does_not_hold_the_lock(tmp_path):
     clock = _Clock(5_000_000)
     old, new = RunnerLock(cup_dir(tmp_path), clock=clock), RunnerLock(cup_dir(tmp_path), clock=clock)
     assert old.try_acquire()
     old.write_owner(1, 100, tmp_path)
-    assert old.fenced(1) is False
-
     old.release()
-    assert new.try_acquire()
-    new.write_owner(2, 200, tmp_path)
 
     assert old.fenced(1) is True
-    assert new.fenced(2) is False
+
+    assert new.try_acquire()
+    new.write_owner(1, 100, tmp_path)
+    assert new.fenced(1) is False
+    assert old.fenced(1) is True
     new.release()
 
 

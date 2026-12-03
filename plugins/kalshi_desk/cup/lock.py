@@ -120,10 +120,10 @@ class RunnerLock:
         return record
 
     def fenced(self, epoch: int) -> bool:
-        """True when the owner of *epoch* must stop writing: ``owner.json`` is missing, unreadable or
-        names another epoch, this owner's last heartbeat write failed, or its heartbeat is older than
-        15 s."""
-        if self._heartbeat_failed:
+        """True when the owner of *epoch* must stop writing: this object does not hold the lock,
+        ``owner.json`` is missing, unreadable or names another epoch, this owner's last heartbeat
+        write failed, or its heartbeat is older than 15 s."""
+        if self._fd is None or self._heartbeat_failed:
             return True
         try:
             owner = self.read_owner()

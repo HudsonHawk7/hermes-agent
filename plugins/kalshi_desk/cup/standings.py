@@ -9,7 +9,17 @@ strategy did not trade is a skip and scores 0.
 Ranking is net per contract per eligible window: the mean, over every counted window the rule plays,
 of the window's net divided by the contracts bought in it (0 for a skip). Dividing by contracts keeps
 martingale sizing from looking good by luck; averaging over every eligible window keeps skipping from
-looking good. ``ci90`` is a block bootstrap of that same mean over UTC clock hours.
+looking good. A rule that never traded is listed after every rule that did, as "did not trade", with
+no rank. ``ci90`` is a block bootstrap of the mean over UTC clock hours; under 8 hours there is no
+range.
+
+After ``target`` windows a table names a leader only when the best rule that qualifies (30 traded
+windows, its own 99% range above 0) beats the best control in a paired 99% range above 0 over at least
+8 shared clock hours, and its lead over the best control survives White's reality check: in every
+resample of whole hours each rule's mean is recentred on its own observed mean (no rule better than the
+null) and the best control's on the observed best, and the observed lead must exceed the 99% quantile
+of the best recentred rule minus the best control. That is what keeps the luckiest of many rules from
+being crowned.
 """
 from __future__ import annotations
 
@@ -27,11 +37,20 @@ BOOTSTRAP_SEED = 20_261_203
 BOOTSTRAP_RESAMPLES = 2000
 ROW_LEVEL = 0.90
 VERDICT_LEVEL = 0.99
+MIN_HOURS = 8
+LEADER_MIN_TRADES = 30
 HOURLY_VERDICT_MIN_WINDOWS = 50
+FOUR_LOSS_MIN_TRADES = 20
+LOSSES_BEFORE_SKIP = 2
 TABLES = ("overall", "m15", "hourly")
 FAMILIES = ("m15", "hourly")
 RULE_FAMILIES = ("both", *FAMILIES)
 NO_REASON = "no reason logged"
+NO_RANGE = "too few hours for a range"
+TRADED, DID_NOT_TRADE = "traded", "did not trade"
+THIN_BOOK = "book too thin"
+# The engine's entry gate on ``ask_c`` says under/over; the hourly entry's gate says out of range.
+ASK_GATE_REASONS = frozenset({"ask out of range", "price under gate", "price over gate"})
 
 
 class StandingsError(ValueError):
@@ -72,6 +91,8 @@ class _Play:
     peak: int = 0
     held: dict[tuple[str, str], int] = field(default_factory=dict)
     skip_reasons: set[str] = field(default_factory=set)
+    bets: dict[str, tuple[int, int]] = field(default_factory=dict)
+    at_cap: set[str] = field(default_factory=set)
 
     def payoff(self, settles: Mapping[str, str]) -> int | None:
         """Settlement cc for what is still held; None while a held ticker has not settled."""
@@ -177,7 +198,7 @@ def _collect(events: Iterable[Mapping], rules: Mapping[str, Mapping] | None
     plays: dict[tuple[str, str], _Play] = {}
     for event in unique:
         kind = event.get("kind")
-        if kind not in ("settle", "void", "fill", "skip"):
+        if kind not in ("settle", "void", "fill", "skip", "decision"):
             continue
         window = windows.get(event.get("window"))
         if window is None:
@@ -197,6 +218,8 @@ def _collect(events: Iterable[Mapping], rules: Mapping[str, Mapping] | None
             play = plays.setdefault((window.id, strategy), _Play())
             if kind == "skip":
                 play.skip_reasons.add(_text(event, "reason"))
+            elif kind == "decision":
+                _note_decision(play, event)
             else:
                 _apply_fill(play, event, window.id, strategy)
     if rules is not None:
@@ -205,6 +228,17 @@ def _collect(events: Iterable[Mapping], rules: Mapping[str, Mapping] | None
             if play.fills and not _plays(rules[strategy], window):
                 raise StandingsError(f"{strategy} traded {window_id}, a {window.family} window its rule does not play")
     return windows, plays
+
+
+def _note_decision(play: _Play, event: Mapping) -> None:
+    state = event.get("state", {})
+    if not isinstance(state, Mapping):
+        raise _fail(event, "state", state)
+    at_cap = state.get("at_cap", False)
+    if not isinstance(at_cap, bool):
+        raise _fail(event, "state.at_cap", at_cap)
+    if at_cap and _text(event, "action", ("buy", "sell")) == "buy":
+        play.at_cap.add(_text(event, "id"))
 
 
 def _apply_fill(play: _Play, event: Mapping, window_id: str, strategy: str) -> None:
@@ -217,6 +251,9 @@ def _apply_fill(play: _Play, event: Mapping, window_id: str, strategy: str) -> N
     key = (ticker, side)
     held = play.held.get(key, 0)
     if action == "buy":
+        decision = _text(event, "decision")
+        bet_contracts, bet_cc = play.bets.get(decision, (0, 0))
+        play.bets[decision] = (bet_contracts + contracts, bet_cc + price * contracts + fee)
         play.cash -= price * contracts + fee
         play.bought += contracts
         play.held[key] = held + contracts
@@ -249,19 +286,24 @@ def _score(rule_id: str, window: _Window, plays: Mapping[tuple[str, str], _Play]
 def _quantile(ordered: Sequence[float], q: float) -> float:
     position = q * (len(ordered) - 1)
     below = math.floor(position)
-    above = min(below + 1, len(ordered) - 1)
-    low, high = ordered[below], ordered[above]
-    if low == high or math.isinf(low):
+    fraction = position - below
+    low = ordered[below]
+    if fraction == 0:
         return low
-    return low + (high - low) * (position - below)
+    high = ordered[below + 1]
+    if low == high or math.isinf(high):
+        return high
+    return low + (high - low) * fraction
 
 
 def block_bootstrap(blocks: Sequence[Sequence[float]], *, level: float, seed: int = BOOTSTRAP_SEED,
-                    resamples: int = BOOTSTRAP_RESAMPLES) -> tuple[float, float] | None:
+                    resamples: int = BOOTSTRAP_RESAMPLES, min_blocks: int = MIN_HOURS
+                    ) -> tuple[float, float] | None:
     """Percentile interval at *level* of the mean, resampling whole blocks (one per UTC clock hour) with
-    replacement from a fixed seed; None without data."""
+    replacement from a fixed seed; None under *min_blocks* non-empty blocks, where a range would claim a
+    certainty the data cannot give."""
     blocks = [block for block in blocks if block]
-    if not blocks:
+    if not blocks or len(blocks) < min_blocks:
         return None
     sums = [math.fsum(block) for block in blocks]
     counts = [len(block) for block in blocks]
@@ -281,6 +323,10 @@ def _hour_blocks(scores: Iterable[_Score]) -> list[list[float]]:
     for score in scores:
         blocks.setdefault(score.window.hour, []).append(float(score.value))
     return [blocks[hour] for hour in sorted(blocks)]
+
+
+def _mean(scores: Sequence[_Score]) -> Fraction | None:
+    return sum((score.value for score in scores), Fraction(0)) / len(scores) if scores else None
 
 
 def _round_float(value: float) -> float:
@@ -307,7 +353,69 @@ def _sentence(says: Callable[[Mapping], str] | Mapping[str, str], rule: Mapping)
         raise StandingsError(f"no sentence for rule {rule['id']}") from None
 
 
-def _row(rule: Mapping, scores: Sequence[_Score], says, seed: int, resamples: int) -> tuple[dict, Fraction | None]:
+def _ladder_columns(scores: Sequence[_Score], kept: Sequence[int], *, pooled: bool, target: int) -> dict:
+    """What a doubling ladder risks, in the table's window order.
+
+    A losing run counts traded windows with net < 0 and only a win ends it: a skip or a flat window
+    does not move a ladder, so it neither adds to a run nor ends one. A skip "after losses" is one taken
+    while its own family's ladder had lost ``LOSSES_BEFORE_SKIP`` or more in a row; skip events carry no
+    ladder size, so that is the size signal the log can give.
+    """
+    traded = [score for score in scores if score.traded]
+    peak_contracts, peak_cc = max((bet for score in traded for bet in score.play.bets.values()), default=(0, 0))
+    run = longest = after_losses = at_cap_bets = at_cap_losses = 0
+    family_runs = dict.fromkeys(FAMILIES, 0)
+    running_net = running_kept = lowest_at_risk = 0
+    hours_played = hours_won = 0
+    hour_nets: dict[int, int] = {}
+    for score, saved in zip(scores, kept, strict=True):
+        family = score.window.family
+        if score.traded:
+            capped = len(score.play.at_cap & score.play.bets.keys())
+            at_cap_bets += capped
+            at_cap_losses += bool(capped and score.net < 0)
+            if score.net < 0:
+                run += 1
+                family_runs[family] += 1
+                longest = max(longest, run)
+            elif score.net > 0:
+                run = family_runs[family] = 0
+            if family == "hourly":
+                hours_played += 1
+                hours_won += score.net > 0
+            hour_nets[score.window.hour] = hour_nets.get(score.window.hour, 0) + score.net
+        elif family_runs[family] >= LOSSES_BEFORE_SKIP:
+            after_losses += 1
+        running_net += score.net
+        running_kept += saved
+        lowest_at_risk = min(lowest_at_risk, running_net - running_kept)
+    losses = sum(1 for score in traded if score.net < 0)
+    chance = None
+    if len(traded) >= FOUR_LOSS_MIN_TRADES:
+        q = losses / len(traded)
+        chance = round(1 - math.exp(-target * (1 - q) * q ** 4), 4)
+    skipped = [score.play.skip_reasons for score in scores if not score.traded]
+    return {
+        "peak_stake": peak_contracts,
+        "peak_stake_cc": peak_cc,
+        "longest_losing_run": longest,
+        "at_cap_bets": at_cap_bets,
+        "at_cap_losses": at_cap_losses,
+        "four_loss_run_chance": chance,
+        "skips_thin_book": sum(1 for reasons in skipped if THIN_BOOK in reasons),
+        "skips_ask_out_of_range": sum(1 for reasons in skipped if reasons & ASK_GATE_REASONS),
+        "skips_after_losses": after_losses,
+        "lowest_at_risk_cc": lowest_at_risk,
+        "hours_played": hours_played,
+        "hours_won": hours_won,
+        "pooled_hours": len(hour_nets) if pooled else None,
+        "pooled_hours_won": sum(1 for net in hour_nets.values() if net > 0) if pooled else None,
+        "pooled_net_cc": sum(hour_nets.values()) if pooled else None,
+    }
+
+
+def _row(rule: Mapping, scores: Sequence[_Score], *, pooled: bool, says, target: int, seed: int,
+         resamples: int) -> dict:
     traded = [score for score in scores if score.traded]
     reasons: dict[str, int] = {}
     for score in scores:
@@ -317,19 +425,20 @@ def _row(rule: Mapping, scores: Sequence[_Score], says, seed: int, resamples: in
             reasons[reason] = reasons.get(reason, 0) + 1
     net = sum(score.net for score in scores)
     share = _save_share(rule)
-    saved = 0
-    if share is not None:
-        saved = sum(int((Decimal(score.net) * share).to_integral_value(rounding=ROUND_FLOOR))
-                    for score in traded if score.net > 0)
-    mean = sum((score.value for score in scores), Fraction(0)) / len(scores) if scores else None
+    kept = [int((Decimal(score.net) * share).to_integral_value(rounding=ROUND_FLOOR))
+            if share is not None and score.traded and score.net > 0 else 0 for score in scores]
+    saved = sum(kept)
+    mean = _mean(scores)
     interval = block_bootstrap(_hour_blocks(scores), level=ROW_LEVEL, seed=seed, resamples=resamples)
     cumulative = peak = worst = 0
     for score in scores:
         cumulative += score.net
         peak = max(peak, cumulative)
         worst = min(worst, cumulative - peak)
-    row = {
-        "rank": 0,
+    ladder = _ladder_columns(scores, kept, pooled=pooled, target=target)
+    return {
+        "rank": None,
+        "status": TRADED if traded else DID_NOT_TRADE,
         "id": rule["id"],
         "owner": rule.get("owner"),
         "says": _sentence(says, rule),
@@ -346,121 +455,159 @@ def _row(rule: Mapping, scores: Sequence[_Score], says, seed: int, resamples: in
         "fees_cc": sum(score.play.fees for score in traded),
         "maker_view_net_cc": net + sum(score.play.sell_fees for score in traded),
         "saved_cc": saved,
+        "at_risk_cc": net - saved,
         "ci90": None if interval is None else [_round_float(interval[0]), _round_float(interval[1])],
+        "ci90_note": NO_RANGE if interval is None else None,
         "max_stake": max((score.play.peak for score in traded), default=0),
         "worst_run_cc": worst,
+        "net_without_worst_run_cc": net - worst,
+        **ladder,
     }
-    return row, mean
+
+
+@dataclass(frozen=True)
+class _Ranked:
+    row: dict
+    scores: list[_Score]
+    mean: Fraction | None
 
 
 def _table(name: str, rules: Mapping[str, Mapping], windows: Mapping[str, _Window],
-           plays: Mapping[tuple[str, str], _Play], says, seed: int, resamples: int
-           ) -> tuple[list[tuple[dict, list[_Score]]], int]:
+           plays: Mapping[tuple[str, str], _Play], says, target: int, seed: int, resamples: int
+           ) -> tuple[list[_Ranked], list[_Window]]:
     family = None if name == "overall" else name
     table_windows = sorted((window for window in windows.values()
                             if window.counted and family in (None, window.family)), key=_Window.order)
-    ranked = []
+    traders, idle = [], []
     for rule_id, rule in rules.items():
         if family is not None and rule["family"] not in ("both", family):
             continue
         scores = [score for window in table_windows
                   if _plays(rule, window) and (score := _score(rule_id, window, plays)) is not None]
-        row, mean = _row(rule, scores, says, seed, resamples)
-        ranked.append(((mean is None, -(mean or 0), row["losses"], rule_id), row, scores))
-    ranked.sort(key=lambda entry: entry[0])
-    for rank, (_, row, _) in enumerate(ranked, start=1):
-        row["rank"] = rank
-    return [(row, scores) for _, row, scores in ranked], len(table_windows)
+        row = _row(rule, scores, pooled=name == "overall" and rule["family"] == "both", says=says,
+                   target=target, seed=seed, resamples=resamples)
+        entry = _Ranked(row, scores, _mean(scores))
+        if row["trades"]:
+            traders.append(((-(entry.mean or 0), row["losses"], rule_id), entry))
+        else:
+            idle.append(((rule_id,), entry))
+    traders.sort(key=lambda pair: pair[0])
+    idle.sort(key=lambda pair: pair[0])
+    for rank, (_, entry) in enumerate(traders, start=1):
+        entry.row["rank"] = rank
+    return [entry for _, entry in (*traders, *idle)], table_windows
 
 
-def _best_mean(per_hour: Sequence[Mapping[int, tuple[float, int]]], chosen: Sequence[int]) -> float:
-    best = -math.inf
-    for sums in per_hour:
-        total, count = 0.0, 0
-        for hour in chosen:
-            entry = sums.get(hour)
-            if entry is not None:
-                total += entry[0]
-                count += entry[1]
-        if count:
-            best = max(best, total / count)
-    return best
+def _hour_sums(scores: Iterable[_Score]) -> dict[int, tuple[float, int]]:
+    sums: dict[int, tuple[float, int]] = {}
+    for score in scores:
+        total, count = sums.get(score.window.hour, (0.0, 0))
+        sums[score.window.hour] = (total + float(score.value), count + 1)
+    return sums
 
 
-def _max_gap_low(contenders: Sequence[Sequence[_Score]], controls: Sequence[Sequence[_Score]], *,
-                 seed: int, resamples: int) -> float:
-    """Lower 99% bound of (best rule - best control), both picked again inside every resample, so the
-    leader is not just the luckiest of many rules."""
-    def per_hour(scores: Sequence[_Score]) -> dict[int, tuple[float, int]]:
-        sums: dict[int, tuple[float, int]] = {}
-        for score in scores:
-            total, count = sums.get(score.window.hour, (0.0, 0))
-            sums[score.window.hour] = (total + float(score.value), count + 1)
-        return sums
+def _mean_over(sums: Mapping[int, tuple[float, int]], hours: Iterable[int]) -> float | None:
+    total, count = 0.0, 0
+    for hour in hours:
+        entry = sums.get(hour)
+        if entry is not None:
+            total += entry[0]
+            count += entry[1]
+    return total / count if count else None
 
-    rule_hours = [per_hour(scores) for scores in contenders]
-    control_hours = [per_hour(scores) for scores in controls]
-    hours = sorted({hour for sums in (*rule_hours, *control_hours) for hour in sums})
+
+def _observed(sums: Mapping[int, tuple[float, int]]) -> float:
+    return math.fsum(total for total, _ in sums.values()) / sum(count for _, count in sums.values())
+
+
+def _reality_check(rules: Sequence[Sequence[_Score]], controls: Sequence[Sequence[_Score]], *,
+                   seed: int, resamples: int) -> float:
+    """The 99% quantile, over resamples of whole hours shared by every rule, of the best rule's mean
+    recentred on its own observed mean minus the best control's mean recentred on the observed best
+    control (White's reality check). Under the null that no rule beats the best control, the observed
+    lead of the best rule exceeds it 1% of the time. A resample in which no rule or no control has a
+    window counts against a leader."""
+    rule_sums = [_hour_sums(scores) for scores in rules]
+    control_sums = [_hour_sums(scores) for scores in controls]
+    observed = [_observed(sums) for sums in rule_sums]
+    best_control = max(_observed(sums) for sums in control_sums)
+    hours = sorted({hour for sums in (*rule_sums, *control_sums) for hour in sums})
     rng = random.Random(seed)
     stats = []
     for _ in range(resamples):
         chosen = rng.choices(hours, k=len(hours))
-        best_rule, best_control = _best_mean(rule_hours, chosen), _best_mean(control_hours, chosen)
-        stats.append(best_rule - best_control if math.isfinite(best_rule) and math.isfinite(best_control)
-                     else -math.inf)
+        rule_gaps = [mean - centre for sums, centre in zip(rule_sums, observed, strict=True)
+                     if (mean := _mean_over(sums, chosen)) is not None]
+        control_means = [mean for sums in control_sums if (mean := _mean_over(sums, chosen)) is not None]
+        if not rule_gaps or not control_means:
+            stats.append(math.inf)
+            continue
+        stats.append(max(rule_gaps) - (max(control_means) - best_control))
     stats.sort()
-    return _quantile(stats, (1 - VERDICT_LEVEL) / 2)
+    return _quantile(stats, VERDICT_LEVEL)
 
 
 def _cents(cc: float) -> str:
     return f"{cc / 100:.2f}"
 
 
-def _windows_text(count: int) -> str:
-    return f"{count} window" if count == 1 else f"{count} windows"
+def _count(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def _verdict(name: str, ranked: Sequence[tuple[dict, list[_Score]]], counted: int, table_windows: int,
+def _no_winner(text: str) -> dict:
+    return {"state": "no_winner", "leader": None, "text": text}
+
+
+def _verdict(name: str, ranked: Sequence[_Ranked], table_windows: Sequence[_Window], counted: int,
              target: int, seed: int, resamples: int) -> dict:
-    short = name == "hourly" and table_windows < HOURLY_VERDICT_MIN_WINDOWS
+    short = name == "hourly" and len(table_windows) < HOURLY_VERDICT_MIN_WINDOWS
     if counted < target:
         text = f"No winner yet: {counted} of {target} windows"
         if short:
-            text += (f"; the hourly table has {_windows_text(table_windows)} and needs "
+            text += (f"; the hourly table has {_count(len(table_windows), 'window')} and needs "
                      f"{HOURLY_VERDICT_MIN_WINDOWS} for a verdict")
         return {"state": "running", "text": text, "leader": None}
+    hours = len({window.hour for window in table_windows})
+    if hours < MIN_HOURS:
+        return _no_winner(f"No winner yet: the {name} table's counted windows fall in {_count(hours, 'clock hour')}; "
+                          f"a verdict needs {MIN_HOURS}")
     if short:
-        return {"state": "no_winner", "leader": None,
-                "text": f"No verdict: the hourly table has {_windows_text(table_windows)} and needs "
-                        f"{HOURLY_VERDICT_MIN_WINDOWS}"}
-    contenders = [(row, scores) for row, scores in ranked if not row["control"] and row["trades"]]
-    controls = [(row, scores) for row, scores in ranked if row["control"] and row["windows"]]
+        return _no_winner(f"No verdict: the hourly table has {_count(len(table_windows), 'window')} and needs "
+                          f"{HOURLY_VERDICT_MIN_WINDOWS}")
+    contenders = [entry for entry in ranked if not entry.row["control"] and entry.row["trades"]]
+    controls = [entry for entry in ranked if entry.row["control"] and entry.row["windows"]]
     if not contenders or not controls:
-        return {"state": "no_winner", "leader": None,
-                "text": "No verdict: the table needs a rule that traded and a control with counted windows"}
-    (top, top_scores), (best, best_scores) = contenders[0], controls[0]
-    control_values = {score.window.id: score.value for score in best_scores}
+        return _no_winner("No verdict: the table needs a rule that traded and a control with counted windows")
+    top = next((entry for entry in contenders if entry.row["trades"] >= LEADER_MIN_TRADES
+                and (own := block_bootstrap(_hour_blocks(entry.scores), level=VERDICT_LEVEL, seed=seed,
+                                            resamples=resamples)) is not None and own[0] > 0), None)
+    if top is None:
+        return _no_winner(f"No winner: no rule has shown a profit after fees yet (a leader needs "
+                          f"{LEADER_MIN_TRADES} traded windows and its own 99% range above 0)")
+    best = max(controls, key=lambda entry: (entry.mean, entry.row["id"]))
+    control_values = {score.window.id: score.value for score in best.scores}
     paired: dict[int, list[float]] = {}
-    for score in top_scores:
+    for score in top.scores:
         if score.window.id in control_values:
             paired.setdefault(score.window.hour, []).append(float(score.value - control_values[score.window.id]))
     interval = block_bootstrap(list(paired.values()), level=VERDICT_LEVEL, seed=seed, resamples=resamples)
     if interval is None:
-        return {"state": "no_winner", "leader": None,
-                "text": f"No verdict: {top['id']} and the best control, {best['id']}, share no counted window"}
+        return _no_winner(f"No winner yet: {top.row['id']} and the best control, {best.row['id']}, share windows "
+                          f"in only {_count(len(paired), 'clock hour')}; a verdict needs {MIN_HOURS}")
     low, high = interval
-    gap_low = _max_gap_low([scores for _, scores in contenders], [scores for _, scores in controls],
-                           seed=seed, resamples=resamples)
-    if low > 0 and gap_low > 0:
+    threshold = _reality_check([entry.scores for entry in contenders], [entry.scores for entry in controls],
+                               seed=seed, resamples=resamples)
+    lead = float((top.mean or 0) - (best.mean or 0))
+    if low > 0 and lead > threshold:
         gaps = [gap for block in paired.values() for gap in block]
-        return {"state": "leader", "leader": top["id"],
-                "text": f"{top['id']} leads: it beat the best control, {best['id']}, by "
+        return {"state": "leader", "leader": top.row["id"],
+                "text": f"{top.row['id']} leads: it beat the best control, {best.row['id']}, by "
                         f"{_cents(math.fsum(gaps) / len(gaps))} cents per contract per window "
                         f"(99% range {_cents(low)} to {_cents(high)})"}
-    return {"state": "no_winner", "leader": None,
-            "text": f"No winner: the top rule, {top['id']}, is not distinguishable from the controls "
-                    f"(against {best['id']}: 99% range {_cents(low)} to {_cents(high)} cents per contract "
-                    f"per window)"}
+    return _no_winner(f"No winner: the top rule, {top.row['id']}, is not distinguishable from the controls "
+                      f"(against {best.row['id']}: 99% range {_cents(low)} to {_cents(high)} cents per contract "
+                      f"per window)")
 
 
 def _void_rates(windows: Mapping[str, _Window]) -> list[dict]:
@@ -490,9 +637,10 @@ def standings(events: Iterable[Mapping], rules: Sequence[Mapping], *,
     counted = sum(1 for window in windows.values() if window.counted)
     tables, verdicts, sizes = {}, {}, {}
     for name in TABLES:
-        ranked, sizes[name] = _table(name, by_id, windows, plays, says, seed, resamples)
-        tables[name] = [row for row, _ in ranked]
-        verdicts[name] = _verdict(name, ranked, counted, sizes[name], target, seed, resamples)
+        ranked, table_windows = _table(name, by_id, windows, plays, says, target, seed, resamples)
+        sizes[name] = len(table_windows)
+        tables[name] = [entry.row for entry in ranked]
+        verdicts[name] = _verdict(name, ranked, table_windows, counted, target, seed, resamples)
     return {
         "target": target,
         "valid_windows": counted,

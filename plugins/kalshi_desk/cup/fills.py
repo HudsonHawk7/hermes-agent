@@ -1,9 +1,11 @@
 """Honest paper fills (CUP-BUILD ruling 7).
 
 A taker buy (entry, rebuy) is decided on tick t and fills on the next tick at that tick's ask, or skips with one of
-`price ran`, `stale`, `empty book`, `book too thin`. A resting sell (take profit, ladder) fills at its own offer
-price on the first fresh tick whose bid reaches it with enough size. Every fill on one tick of one ticker draws on
-one shared remaining-size counter, debited in an order rotated per window and tick.
+`price ran`, `stale`, `empty book`, `book too thin`; a next tick more than STALE_MS after the decision is `stale`.
+A sell offer (take profit, ladder) that is marketable on the first tick after it is placed fills at that tick's bid,
+as a taker would; once it has rested through a tick without filling, it fills at its own offer price when a fresh
+bid reaches it with enough size. No sell fills on the first tick after a hole longer than STALE_MS. Every fill on
+one tick of one ticker draws on one shared remaining-size counter, debited in a per-tick hashed order.
 """
 from __future__ import annotations
 
@@ -61,17 +63,14 @@ def _sellable_bid(tick, side):
 
 
 def debit_order(window_id: str, tick_ts_ms: int, strategy_ids) -> list[str]:
-    """Strategy ids in the order they draw on a tick's shared size: sorted, then rotated by
-    sha256(window_id + tick_ts_ms), so no strategy always gets first call."""
+    """Strategy ids in the order they draw on a tick's shared size: sorted by
+    sha256(window_id | tick_ts_ms | strategy_id). Each pair of strategies swaps places about half the time, so
+    no rule is favoured by its name (a rotation would keep alphabetical neighbours in one order)."""
     ids = list(strategy_ids)
-    base = sorted(ids)
-    if len(set(base)) != len(base):
+    if len(set(ids)) != len(ids):
         raise ValueError("strategy ids must be unique to share a book")
-    if not base:
-        return []
-    digest = hashlib.sha256(f"{window_id}{int(tick_ts_ms)}".encode()).hexdigest()
-    turn = int(digest, 16) % len(base)
-    return base[turn:] + base[:turn]
+    stamp = f"{window_id}|{int(tick_ts_ms)}|"
+    return sorted(ids, key=lambda sid: hashlib.sha256((stamp + sid).encode()).digest())
 
 
 class SharedSize:
@@ -103,10 +102,13 @@ class SharedSize:
         return True
 
 
-def taker_buy(decision_price: Decimal, contracts: int, tick: Tick, side: str,
-              shared: SharedSize) -> tuple[Decimal | None, str | None]:
-    """Fill a buy decided on the previous tick: (price, None), or (None, skip reason)."""
-    if is_stale(tick):
+def taker_buy(decision_price: Decimal, contracts: int, tick: Tick, side: str, shared: SharedSize, *,
+              placed_ms: int) -> tuple[Decimal | None, str | None]:
+    """Fill a buy decided on the previous tick: (price, None), or (None, skip reason).
+
+    The fill tick must come within STALE_MS of the decision: after a longer hole the price the buyer would have
+    paid is unknown, and accepting only the falls would be a free option."""
+    if tick.ts_ms - placed_ms > STALE_MS or is_stale(tick):
         return None, "stale"
     if empty_book(tick, side):
         return None, "empty book"
@@ -118,11 +120,16 @@ def taker_buy(decision_price: Decimal, contracts: int, tick: Tick, side: str,
     return ask, None
 
 
-def resting_sell(offer: Decimal, contracts: int, tick: Tick, side: str, shared: SharedSize) -> bool:
-    """A resting sell at `offer` fills at `offer` when a fresh bid reaches it with the whole position's size."""
-    if is_stale(tick):
-        return False
+def offer_fill(offer: Decimal, contracts: int, tick: Tick, side: str, shared: SharedSize, *, marketable: bool,
+               since_last_ms: int | None) -> Decimal | None:
+    """The price a sell offer fills at on this tick, or None.
+
+    `marketable`: this is the first tick after the offer was placed, so a bid already at or above it is taken at
+    the bid. Otherwise the offer rested and fills at its own price. `since_last_ms`: time since the leg's previous
+    accepted tick; after a longer hole than STALE_MS nothing fills on this tick."""
+    if is_stale(tick) or (since_last_ms is not None and since_last_ms > STALE_MS):
+        return None
     bid = _sellable_bid(tick, side)
-    if bid is None or bid < offer:
-        return False
-    return shared.take(tick, "sell", side, contracts)
+    if bid is None or bid < offer or not shared.take(tick, "sell", side, contracts):
+        return None
+    return bid if marketable else offer

@@ -1,4 +1,4 @@
-"""Cup standings against a hand-computed fixture.
+"""Cup standings against hand-computed fixtures.
 
 Six windows, three strategies (``coin`` is the control). Fees are ``ceil(0.07 * C * P * (1 - P) * 10000)``
 centicents per fill. Per window, net (cc) and net per contract:
@@ -16,11 +16,12 @@ centicents per fill. Per window, net (cc) and net per contract:
     W5 m15       voided for everyone: excluded
     W6 m15       never settled: excluded
 
-Hours (UTC, by window open): W1 and W2 in hour 0, W3 and W4 in hour 1, so each 90% interval over two
-equally likely blocks is [mean of the worse hour, mean of the better hour].
+Hours (UTC, by window open): W1 and W2 in hour 0, W3 and W4 in hour 1. Two hours are under the eight a
+range needs, so no row has a ``ci90``.
 """
 from __future__ import annotations
 
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -49,6 +50,7 @@ RULES = [
      "sizing": {"contracts": 10}},
 ]
 SAYS = {"alpha": "Alpha sentence.", "beta": "Beta sentence.", "coin": "Coin sentence."}
+GB = 1024 ** 3
 
 
 def _open(window, family, opens_min, closes_min, ticker):
@@ -112,39 +114,65 @@ FIXTURE = [
     {"kind": "runner_gap", "from_ms": T0 + 100 * MINUTE, "to_ms": T0 + 101 * MINUTE},
 ]
 
+NO_RANGE = {"ci90": None, "ci90_note": "too few hours for a range"}
+NO_POOL = {"pooled_hours": None, "pooled_hours_won": None, "pooled_net_cc": None}
+NO_LADDER = {"at_cap_bets": 0, "at_cap_losses": 0, "four_loss_run_chance": None, "skips_thin_book": 0,
+             "skips_ask_out_of_range": 0, "skips_after_losses": 0}
 
-def _row(rank, rule_id, family, control, **numbers):
-    return {"rank": rank, "id": rule_id, "owner": {"alpha": "GM", "beta": "probe", "coin": "control"}[rule_id],
+
+def _row(rank, status, rule_id, family, control, **numbers):
+    return {"rank": rank, "status": status, "id": rule_id,
+            "owner": {"alpha": "GM", "beta": "probe", "coin": "control"}[rule_id],
             "says": SAYS[rule_id], "family": family, "control": control, **numbers}
 
 
-ALPHA_OVERALL = _row(1, "alpha", "both", False, windows=4, trades=3, wins=2, losses=1, skips=1,
+ALPHA_OVERALL = _row(1, "traded", "alpha", "both", False, windows=4, trades=3, wins=2, losses=1, skips=1,
                      skip_reasons={"price ran": 1}, net_cc=11422, net_per_contract_cc=285.55, fees_cc=6578,
-                     maker_view_net_cc=13170, saved_cc=21446, ci90=[-1573.5, 2144.6], max_stake=10,
-                     worst_run_cc=-31470)
-BETA = _row(2, "beta", "m15", False, windows=2, trades=2, wins=1, losses=1, skips=0, skip_reasons={},
+                     maker_view_net_cc=13170, saved_cc=21446, at_risk_cc=-10024, **NO_RANGE, max_stake=10,
+                     worst_run_cc=-31470, net_without_worst_run_cc=42892, peak_stake=10, peak_stake_cc=61680,
+                     longest_losing_run=1, **NO_LADDER, lowest_at_risk_cc=-10024, hours_played=0, hours_won=0,
+                     pooled_hours=2, pooled_hours_won=1, pooled_net_cc=11422)
+BETA = _row(2, "traded", "beta", "m15", False, windows=2, trades=2, wins=1, losses=1, skips=0, skip_reasons={},
             net_cc=72218, net_per_contract_cc=-12.09, fees_cc=9782, maker_view_net_cc=72218, saved_cc=0,
-            ci90=[-12.09, -12.09], max_stake=40, worst_run_cc=-73185)
-COIN_OVERALL = _row(3, "coin", "both", True, windows=4, trades=3, wins=1, losses=2, skips=1,
+            at_risk_cc=72218, **NO_RANGE, max_stake=40, worst_run_cc=-73185, net_without_worst_run_cc=145403,
+            peak_stake=40, peak_stake_cc=254597, longest_losing_run=1, **NO_LADDER, lowest_at_risk_cc=-73185,
+            hours_played=0, hours_won=0, **NO_POOL)
+COIN_OVERALL = _row(3, "traded", "coin", "both", True, windows=4, trades=3, wins=1, losses=2, skips=1,
                     skip_reasons={"no line": 1, "stale": 1}, net_cc=-24620, net_per_contract_cc=-615.5,
-                    fees_cc=4620, maker_view_net_cc=-24620, saved_cc=0, ci90=[-1056.0, -175.0], max_stake=10,
-                    worst_run_cc=-72870)
-ALPHA_M15 = _row(1, "alpha", "both", False, windows=3, trades=3, wins=2, losses=1, skips=0, skip_reasons={},
-                 net_cc=11422, net_per_contract_cc=380.73, fees_cc=6578, maker_view_net_cc=13170, saved_cc=21446,
-                 ci90=[-3147.0, 2144.6], max_stake=10, worst_run_cc=-31470)
-COIN_M15 = _row(3, "coin", "both", True, windows=3, trades=2, wins=1, losses=1, skips=1,
+                    fees_cc=4620, maker_view_net_cc=-24620, saved_cc=0, at_risk_cc=-24620, **NO_RANGE,
+                    max_stake=10, worst_run_cc=-72870, net_without_worst_run_cc=48250, peak_stake=10,
+                    peak_stake_cc=51750, longest_losing_run=2, **NO_LADDER, lowest_at_risk_cc=-24620,
+                    hours_played=1, hours_won=0, pooled_hours=2, pooled_hours_won=0, pooled_net_cc=-24620)
+ALPHA_M15 = _row(1, "traded", "alpha", "both", False, windows=3, trades=3, wins=2, losses=1, skips=0,
+                 skip_reasons={}, net_cc=11422, net_per_contract_cc=380.73, fees_cc=6578, maker_view_net_cc=13170,
+                 saved_cc=21446, at_risk_cc=-10024, **NO_RANGE, max_stake=10, worst_run_cc=-31470,
+                 net_without_worst_run_cc=42892, peak_stake=10, peak_stake_cc=61680, longest_losing_run=1,
+                 **NO_LADDER, lowest_at_risk_cc=-10024, hours_played=0, hours_won=0, **NO_POOL)
+COIN_M15 = _row(3, "traded", "coin", "both", True, windows=3, trades=2, wins=1, losses=1, skips=1,
                 skip_reasons={"no line": 1, "stale": 1}, net_cc=-3500, net_per_contract_cc=-116.67, fees_cc=3500,
-                maker_view_net_cc=-3500, saved_cc=0, ci90=[-175.0, 0.0], max_stake=10, worst_run_cc=-51750)
-ALPHA_HOURLY = _row(1, "alpha", "both", False, windows=1, trades=0, wins=0, losses=0, skips=1,
-                    skip_reasons={"price ran": 1}, net_cc=0, net_per_contract_cc=0.0, fees_cc=0,
-                    maker_view_net_cc=0, saved_cc=0, ci90=[0.0, 0.0], max_stake=0, worst_run_cc=0)
-COIN_HOURLY = _row(2, "coin", "both", True, windows=1, trades=1, wins=0, losses=1, skips=0, skip_reasons={},
-                   net_cc=-21120, net_per_contract_cc=-2112.0, fees_cc=1120, maker_view_net_cc=-21120, saved_cc=0,
-                   ci90=[-2112.0, -2112.0], max_stake=10, worst_run_cc=-21120)
+                maker_view_net_cc=-3500, saved_cc=0, at_risk_cc=-3500, **NO_RANGE, max_stake=10,
+                worst_run_cc=-51750, net_without_worst_run_cc=48250, peak_stake=10, peak_stake_cc=51750,
+                longest_losing_run=1, **NO_LADDER, lowest_at_risk_cc=-3500, hours_played=0, hours_won=0,
+                **NO_POOL)
+COIN_HOURLY = _row(1, "traded", "coin", "both", True, windows=1, trades=1, wins=0, losses=1, skips=0,
+                   skip_reasons={}, net_cc=-21120, net_per_contract_cc=-2112.0, fees_cc=1120,
+                   maker_view_net_cc=-21120, saved_cc=0, at_risk_cc=-21120, **NO_RANGE, max_stake=10,
+                   worst_run_cc=-21120, net_without_worst_run_cc=0, peak_stake=10, peak_stake_cc=21120,
+                   longest_losing_run=1, **NO_LADDER, lowest_at_risk_cc=-21120, hours_played=1, hours_won=0,
+                   **NO_POOL)
+ALPHA_HOURLY = _row(None, "did not trade", "alpha", "both", False, windows=1, trades=0, wins=0, losses=0,
+                    skips=1, skip_reasons={"price ran": 1}, net_cc=0, net_per_contract_cc=0.0, fees_cc=0,
+                    maker_view_net_cc=0, saved_cc=0, at_risk_cc=0, **NO_RANGE, max_stake=0, worst_run_cc=0,
+                    net_without_worst_run_cc=0, peak_stake=0, peak_stake_cc=0, longest_losing_run=0,
+                    **NO_LADDER, lowest_at_risk_cc=0, hours_played=0, hours_won=0, **NO_POOL)
 
 
 def _standings(events, rules=RULES, target=100):
     return standings(events, rules, says=SAYS, target=target)
+
+
+def _by_id(rows):
+    return {row["id"]: row for row in rows}
 
 
 def test_every_row_number_matches_the_hand_computation():
@@ -152,7 +180,7 @@ def test_every_row_number_matches_the_hand_computation():
 
     assert result["tables"]["overall"] == [ALPHA_OVERALL, BETA, COIN_OVERALL]
     assert result["tables"]["m15"] == [ALPHA_M15, BETA, COIN_M15]
-    assert result["tables"]["hourly"] == [ALPHA_HOURLY, COIN_HOURLY]
+    assert result["tables"]["hourly"] == [COIN_HOURLY, ALPHA_HOURLY]
     assert result["valid_windows"] == 4
     assert result["table_windows"] == {"overall": 4, "m15": 3, "hourly": 1}
     assert result["void_rate_by_hour"] == [
@@ -179,7 +207,7 @@ def test_a_window_voided_for_everyone_is_excluded():
 
 def test_a_window_voided_for_one_strategy_is_excluded_for_that_one_only():
     unvoided = [event for event in FIXTURE if not (event["kind"] == "void" and event.get("strategy") == "beta")]
-    beta = next(row for row in _standings(unvoided)["tables"]["overall"] if row["id"] == "beta")
+    beta = _by_id(_standings(unvoided)["tables"]["overall"])["beta"]
     assert (beta["windows"], beta["net_cc"]) == (3, 72218 + 100000 - 50000 - 1750)
 
 
@@ -193,14 +221,15 @@ def test_a_window_counts_only_once_every_held_ticker_has_settled():
             _fill("hourly:20261203T0400Z", "alpha", "KXD-A", "buy", "yes", 10, "0.5000", 1750),
             _fill("hourly:20261203T0400Z", "alpha", "KXD-B", "buy", "yes", 10, "0.5000", 1750),
             _settle("hourly:20261203T0400Z", "KXD-A", "yes")]
-    hourly = {row["id"]: row for row in _standings(legs)["tables"]["hourly"]}
+    hourly = _by_id(_standings(legs)["tables"]["hourly"])
     assert (hourly["alpha"]["windows"], hourly["coin"]["windows"]) == (0, 1)
     assert hourly["alpha"]["net_per_contract_cc"] is None and hourly["alpha"]["ci90"] is None
-    assert hourly["alpha"]["rank"] == 2
+    assert (hourly["alpha"]["rank"], hourly["alpha"]["status"]) == (None, "did not trade")
 
-    settled = _standings([*legs, _settle("hourly:20261203T0400Z", "KXD-B", "no")])["tables"]["hourly"]
-    alpha = next(row for row in settled if row["id"] == "alpha")
+    settled = _by_id(_standings([*legs, _settle("hourly:20261203T0400Z", "KXD-B", "no")])["tables"]["hourly"])
+    alpha = settled["alpha"]
     assert (alpha["windows"], alpha["net_cc"], alpha["max_stake"]) == (1, 100000 - 100000 - 3500, 20)
+    assert (alpha["peak_stake"], alpha["peak_stake_cc"]) == (20, 100000 + 3500)
 
 
 def test_saved_share_floors_each_winning_window_and_maker_view_drops_exit_fees():
@@ -213,20 +242,34 @@ def test_saved_share_floors_each_winning_window_and_maker_view_drops_exit_fees()
     net = -55000 - 1733 + 4 * 6700 - 620 + 6 * 10000
     assert net == 29447
     assert alpha["net_cc"] == net
-    assert alpha["saved_cc"] == 14723
+    assert (alpha["saved_cc"], alpha["at_risk_cc"]) == (14723, net - 14723)
     assert alpha["maker_view_net_cc"] == net + 620
     assert alpha["fees_cc"] == 1733 + 620
 
 
-def test_the_same_event_id_twice_counts_once_and_the_store_round_trip_scores_the_same(tmp_path):
-    store = CupStore(cup_dir(tmp_path), 1, clock=lambda: T0,
-                     disk_usage=lambda path: SimpleNamespace(free=10 * 1024 ** 3))
-    for event in FIXTURE:
-        store.append(event)
-    restarted = CupStore(cup_dir(tmp_path), 2, clock=lambda: T0 + MINUTE,
-                         disk_usage=lambda path: SimpleNamespace(free=10 * 1024 ** 3))
-    for event in FIXTURE:
-        restarted.append(event)
+def _numbered(events):
+    """Each event with the occurrence n a runner names for it: its count so far for that window,
+    strategy and kind."""
+    seen: dict[tuple, int] = {}
+    for event in events:
+        key = (event.get("window"), event.get("strategy"), event["kind"])
+        seen[key] = seen.get(key, -1) + 1
+        yield event, seen[key]
+
+
+def _cup_store(tmp_path, epoch, clock_ms):
+    return CupStore(cup_dir(tmp_path), epoch, clock=lambda: clock_ms,
+                    disk_usage=lambda path: SimpleNamespace(free=10 * GB))
+
+
+def test_a_replayed_log_counts_each_event_once_and_scores_the_same(tmp_path):
+    store = _cup_store(tmp_path, 1, T0)
+    store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
+    for event, n in _numbered(FIXTURE):
+        store.append(event, n=n)
+    restarted = _cup_store(tmp_path, 2, T0 + MINUTE)
+    for event, n in _numbered(FIXTURE):
+        restarted.append(event, n=n)
 
     stored = store.events()
     assert len(stored) == len(FIXTURE)
@@ -234,18 +277,90 @@ def test_the_same_event_id_twice_counts_once_and_the_store_round_trip_scores_the
     assert _standings([*stored, *stored]) == _standings(FIXTURE)
 
 
-def test_the_bootstrap_is_deterministic():
+def test_hand_written_events_round_trip_through_the_store_into_the_table(tmp_path):
+    a, b = "m15:20261203T0315Z", "m15:20261203T0330Z"
+    store = _cup_store(tmp_path, 1, T0)
+    store.start(RULES, "0.07", 100, T0, "cup-1", "abc1234")
+
+    def decision(window, strategy, ticker, side, price, minute):
+        return {"kind": "decision", "window": window, "strategy": strategy, "ticker": ticker, "action": "buy",
+                "side": side, "contracts": 10, "price": price, "why": "entry",
+                "tick_ts_ms": T0 + minute * MINUTE, "state": {"at_cap": False}}
+
+    def fill(decided, side, price, fee_cc):
+        return {"kind": "fill", "window": decided["window"], "strategy": decided["strategy"],
+                "ticker": decided["ticker"], "action": "buy", "side": side, "contracts": 10, "price": price,
+                "fee_cc": fee_cc, "why": "entry", "tick_ts_ms": decided["tick_ts_ms"] + 1000,
+                "decision": decided["id"]}
+
+    script = []
+
+    def put(event, n):
+        script.append((event, n))
+        return store.append(event, n=n)
+
+    put(_open(a, "m15", 180, 195, "KX-A"), 0)
+    alpha_a = put(decision(a, "alpha", "KX-A", "yes", "0.4600", 183), 0)
+    alpha_fill = put(fill(alpha_a, "yes", "0.4600", 1739), 0)
+    coin_a = put(decision(a, "coin", "KX-A", "no", "0.5400", 180), 0)
+    put(fill(coin_a, "no", "0.5400", 1739), 0)
+    put({"kind": "window_close", "window": a}, 0)
+    put(_settle(a, "KX-A", "yes"), 0)
+    put(_open(b, "m15", 195, 210, "KX-B"), 0)
+    put(decision(b, "alpha", "KX-B", "yes", "0.5000", 198), 0)
+    first_skip = put(_skip(b, "alpha", "price ran"), 0)
+    put(decision(b, "alpha", "KX-B", "yes", "0.5000", 199), 1)
+    second_skip = put(_skip(b, "alpha", "price ran"), 1)
+    put(_skip(b, "coin", "stale"), 0)
+    put(_settle(b, "KX-B", "no"), 0)
+
+    assert alpha_a["id"] == "m15:20261203T0315Z|alpha|decision|0"
+    assert alpha_fill["decision"] == alpha_a["id"] and alpha_fill["id"] == "m15:20261203T0315Z|alpha|fill|0"
+    assert (first_skip["id"], second_skip["id"]) == ("m15:20261203T0330Z|alpha|skip|0",
+                                                     "m15:20261203T0330Z|alpha|skip|1")
+    lines = len(store.events())
+    assert lines == 14
+
+    restarted = _cup_store(tmp_path, 2, T0 + MINUTE)
+    assert [restarted.append(event, n=n) for event, n in script] == store.events()
+    assert len(store.events()) == lines
+
+    result = _standings(store.events())
+    overall = result["tables"]["overall"]
+    assert [(row["id"], row["rank"], row["status"]) for row in overall] == [
+        ("alpha", 1, "traded"), ("coin", 2, "traded"), ("beta", None, "did not trade")]
+    alpha, coin, beta = overall
+    assert {key: alpha[key] for key in ("windows", "trades", "wins", "skips", "skip_reasons", "net_cc",
+                                        "net_per_contract_cc", "fees_cc", "saved_cc", "peak_stake",
+                                        "peak_stake_cc", "worst_run_cc")} == {
+        "windows": 2, "trades": 1, "wins": 1, "skips": 1, "skip_reasons": {"price ran": 1}, "net_cc": 52261,
+        "net_per_contract_cc": 2613.05, "fees_cc": 1739, "saved_cc": 26130, "peak_stake": 10,
+        "peak_stake_cc": 47739, "worst_run_cc": 0}
+    assert {key: coin[key] for key in ("windows", "trades", "losses", "skip_reasons", "net_cc",
+                                       "net_per_contract_cc", "fees_cc", "worst_run_cc")} == {
+        "windows": 2, "trades": 1, "losses": 1, "skip_reasons": {"stale": 1}, "net_cc": -55739,
+        "net_per_contract_cc": -2786.95, "fees_cc": 1739, "worst_run_cc": -55739}
+    assert beta["skip_reasons"] == {"no reason logged": 2}
+
+
+def test_the_bootstrap_is_deterministic_and_needs_eight_hours():
     assert _standings(FIXTURE) == _standings(FIXTURE)
 
     blocks = [[float(value) for value in range(hour, hour + 4)] for hour in range(0, 60, 3)]
     first = block_bootstrap(blocks, level=0.90)
     assert first == block_bootstrap(blocks, level=0.90)
     assert first != block_bootstrap(blocks, level=0.90, seed=7)
+    assert first is not None
     low, high = first
     assert low < sum(map(sum, blocks)) / 80 < high
-    assert block_bootstrap([[2.5, 4.5]], level=0.99) == (3.5, 3.5)
-    assert block_bootstrap([[], []], level=0.90) is None
     assert BOOTSTRAP_RESAMPLES == 2000
+
+    assert block_bootstrap([[2.5, 4.5]], level=0.99) is None
+    assert block_bootstrap([[], []], level=0.90) is None
+    eight = [[1000.0], [-1000.0]] * 4
+    assert block_bootstrap(eight, level=0.90) == (-500.0, 500.0)
+    assert block_bootstrap(eight[:7], level=0.90) is None
+    assert block_bootstrap([*eight[:7], []], level=0.90) is None
 
 
 def test_the_verdict_waits_for_the_target():
@@ -257,42 +372,167 @@ def test_the_verdict_waits_for_the_target():
         "text": "No winner yet: 4 of 100 windows; the hourly table has 1 window and needs 50 for a verdict"}
 
 
-def _hundred_windows(alpha_side, settle_of):
+# --- the verdict after the target ------------------------------------------------------------
+
+
+def _rule(rule_id, *, control=False):
+    return {"schema": 1, "id": rule_id, "owner": "control" if control else "probe", "family": "m15",
+            "control": control, "entry": {"at": {"open": True}, "side": "yes", "when": []}, "exits": [],
+            "sizing": {"contracts": 10}}
+
+
+def _result(i):
+    return "yes" if i % 2 == 0 else "no"
+
+
+def _other(side):
+    return "no" if side == "yes" else "yes"
+
+
+def _quarters(sides, *, hours=25, prices=None):
+    """Four m15 windows per clock hour for *hours* hours; the market settles yes in slots 0 and 2 of
+    each hour and no in slots 1 and 3. ``sides[rule](i)`` is the side the rule buys 10 of in window i
+    (None: it skips), at ``prices[rule]`` (price, fee_cc), 0.50 and 1750 by default."""
+    prices = prices or {}
     events = []
-    for i in range(100):
-        window, ticker = f"m15:w{i:03d}", f"KX-{i:03d}"
-        events += [_open(window, "m15", 15 * i, 15 * i + 15, ticker),
-                   _fill(window, "alpha", ticker, "buy", alpha_side, 10, "0.5000", 1750),
-                   _fill(window, "coin", ticker, "buy", "yes", 10, "0.5000", 1750),
-                   _settle(window, ticker, settle_of(i))]
+    for i in range(hours * 4):
+        window, ticker = f"m15:q{i:03d}", f"KQ-{i:03d}"
+        events.append(_open(window, "m15", 15 * i, 15 * i + 15, ticker))
+        for rule_id, side_of in sides.items():
+            side = side_of(i)
+            if side is None:
+                events.append(_skip(window, rule_id, "no signal"))
+            else:
+                price, fee = prices.get(rule_id, ("0.5000", 1750))
+                events.append(_fill(window, rule_id, ticker, "buy", side, 10, price, fee))
+        events.append(_settle(window, ticker, _result(i)))
     return events
 
 
-def test_after_the_target_a_leader_must_clear_the_best_control():
-    result = _standings(_hundred_windows("no", lambda i: "no"))
+def _lucky(i):
+    """Wins three of four windows in each of hours 0-11 and two of four in hours 12-24: 1025 cc per
+    contract per window, against the coin control's -175 in every hour."""
+    hour, slot = divmod(i, 4)
+    return _result(i) if slot < (3 if hour < 12 else 2) else _other(_result(i))
 
-    assert result["valid_windows"] == 100
-    assert [(row["id"], row["net_per_contract_cc"]) for row in result["tables"]["overall"]] == [
-        ("alpha", 4825.0), ("beta", 0.0), ("coin", -5175.0)]
+
+def _verdicts(sides, rules, *, hours=25, prices=None, extra=()):
+    events = [*_quarters(sides, hours=hours, prices=prices), *extra]
+    return standings(events, rules, says=lambda rule: rule["id"], target=hours * 4)
+
+
+def _always_yes(i):
+    return "yes"
+
+
+def test_a_lucky_rule_against_the_control_alone_leads_with_a_real_range():
+    result = _verdicts({"lucky": _lucky, "coin": _always_yes}, [_rule("lucky"), _rule("coin", control=True)])
+
+    lucky = result["tables"]["overall"][0]
+    assert (lucky["id"], lucky["net_per_contract_cc"], lucky["trades"]) == ("lucky", 1025.0, 100)
+    assert lucky["ci90"][0] < 1025.0 < lucky["ci90"][1]
     assert result["verdict"] == {
-        "state": "leader", "leader": "alpha",
-        "text": "alpha leads: it beat the best control, coin, by 100.00 cents per contract per window "
-                "(99% range 100.00 to 100.00)"}
-    assert result["verdicts"]["hourly"] == {
-        "state": "no_winner", "leader": None, "text": "No verdict: the hourly table has 0 windows and needs 50"}
+        "state": "leader", "leader": "lucky",
+        "text": "lucky leads: it beat the best control, coin, by 12.00 cents per contract per window "
+                "(99% range 6.00 to 19.00)"}
 
 
-def test_after_the_target_a_rule_no_better_than_the_control_is_not_a_winner():
-    result = _standings(_hundred_windows("yes", lambda i: "yes" if i % 2 else "no"))
+def test_the_same_lucky_rule_among_thirty_no_edge_rules_does_not_lead():
+    rng = random.Random(11)
+    noise = {f"noise-{k:02d}": [rng.choice(("yes", "no")) for _ in range(100)] for k in range(30)}
+    sides = {"lucky": _lucky, "coin": _always_yes, **{rule_id: picks.__getitem__ for rule_id, picks in noise.items()}}
+    rules = [_rule("lucky"), _rule("coin", control=True), *(_rule(rule_id) for rule_id in noise)]
+
+    result = _verdicts(sides, rules)
 
     overall = result["tables"]["overall"]
-    assert [(row["id"], row["net_per_contract_cc"]) for row in overall] == [
-        ("beta", 0.0), ("alpha", -175.0), ("coin", -175.0)]
-    assert overall[0]["skip_reasons"] == {"no reason logged": 100}
+    assert overall[0]["id"] == "lucky"
     assert result["verdict"] == {
         "state": "no_winner", "leader": None,
-        "text": "No winner: the top rule, alpha, is not distinguishable from the controls "
-                "(against coin: 99% range 0.00 to 0.00 cents per contract per window)"}
+        "text": "No winner: the top rule, lucky, is not distinguishable from the controls "
+                "(against coin: 99% range 6.00 to 19.00 cents per contract per window)"}
+
+
+def test_a_rule_that_traded_once_is_not_a_leader():
+    result = _verdicts({"once": lambda i: "yes" if i == 0 else None, "coin": _always_yes},
+                       [_rule("once"), _rule("coin", control=True)])
+
+    once = result["tables"]["overall"][0]
+    assert (once["id"], once["rank"], once["trades"], once["net_per_contract_cc"]) == ("once", 1, 1, 48.25)
+    assert result["verdict"] == {
+        "state": "no_winner", "leader": None,
+        "text": "No winner: no rule has shown a profit after fees yet (a leader needs 30 traded windows and "
+                "its own 99% range above 0)"}
+
+
+def test_a_rule_that_only_loses_less_than_the_controls_is_not_a_leader():
+    result = _verdicts({"cheap": _always_yes, "dear": _always_yes}, [_rule("cheap"), _rule("dear", control=True)],
+                       prices={"dear": ("0.6000", 1680)})
+
+    assert [(row["id"], row["net_per_contract_cc"]) for row in result["tables"]["overall"]] == [
+        ("cheap", -175.0), ("dear", -1168.0)]
+    assert result["verdict"]["state"] == "no_winner"
+    assert result["verdict"]["text"].startswith("No winner: no rule has shown a profit after fees yet")
+
+
+def test_no_verdict_until_the_windows_cover_eight_clock_hours():
+    def always_right(i):
+        return _result(i)
+
+    rules = [_rule("right"), _rule("coin", control=True)]
+    seven = _verdicts({"right": always_right, "coin": _always_yes}, rules, hours=7)
+
+    assert seven["valid_windows"] == 28
+    assert seven["verdicts"] == {
+        "overall": {"state": "no_winner", "leader": None,
+                    "text": "No winner yet: the overall table's counted windows fall in 7 clock hours; "
+                            "a verdict needs 8"},
+        "m15": {"state": "no_winner", "leader": None,
+                "text": "No winner yet: the m15 table's counted windows fall in 7 clock hours; a verdict needs 8"},
+        "hourly": {"state": "no_winner", "leader": None,
+                   "text": "No winner yet: the hourly table's counted windows fall in 0 clock hours; "
+                           "a verdict needs 8"},
+    }
+    assert [(row["ci90"], row["ci90_note"]) for row in seven["tables"]["overall"]] == [
+        (None, "too few hours for a range")] * 2
+
+    eight = _verdicts({"right": always_right, "coin": _always_yes}, rules, hours=8)
+    assert [(row["id"], row["ci90"], row["ci90_note"]) for row in eight["tables"]["overall"]] == [
+        ("right", [4825.0, 4825.0], None), ("coin", [-175.0, -175.0], None)]
+    assert eight["verdict"] == {
+        "state": "leader", "leader": "right",
+        "text": "right leads: it beat the best control, coin, by 50.00 cents per contract per window "
+                "(99% range 50.00 to 50.00)"}
+
+
+def test_no_verdict_without_a_rule_that_traded_or_enough_shared_hours():
+    nobody = _verdicts({"idle": lambda i: None, "coin": _always_yes}, [_rule("idle"), _rule("coin", control=True)])
+    assert nobody["verdict"] == {
+        "state": "no_winner", "leader": None,
+        "text": "No verdict: the table needs a rule that traded and a control with counted windows"}
+
+    late = [_void(f"m15:q{i:03d}", "coin", "runner joined late for this rule") for i in range(20, 100)]
+    apart = _verdicts({"lucky": _lucky, "coin": _always_yes}, [_rule("lucky"), _rule("coin", control=True)],
+                      extra=late)
+    assert _by_id(apart["tables"]["overall"])["coin"]["windows"] == 20
+    assert apart["verdict"] == {
+        "state": "no_winner", "leader": None,
+        "text": "No winner yet: lucky and the best control, coin, share windows in only 5 clock hours; "
+                "a verdict needs 8"}
+
+
+def test_a_rule_that_never_traded_is_listed_last_with_no_rank():
+    idle = {**RULES[0], "id": "idle"}
+    result = standings(FIXTURE, [*RULES, idle], says=lambda rule: rule["id"], target=100)
+
+    assert [(row["id"], row["rank"], row["status"]) for row in result["tables"]["overall"]] == [
+        ("alpha", 1, "traded"), ("beta", 2, "traded"), ("coin", 3, "traded"), ("idle", None, "did not trade")]
+    assert result["tables"]["overall"][3]["skip_reasons"] == {"no reason logged": 4}
+
+    quiet = [_open(W1, "m15", 0, 15, K1), _skip(W1, "coin", "stale"), _settle(W1, K1, "yes")]
+    rows = _standings(quiet)["tables"]["overall"]
+    assert [(row["id"], row["rank"], row["status"]) for row in rows] == [
+        ("alpha", None, "did not trade"), ("beta", None, "did not trade"), ("coin", None, "did not trade")]
 
 
 def test_events_that_would_lose_or_double_count_are_refused():
@@ -308,3 +548,102 @@ def test_events_that_would_lose_or_double_count_are_refused():
         _standings([*FIXTURE, _fill(W4, "beta", K4, "buy", "yes", 10, "0.2000", 1120)])
     with pytest.raises(StandingsError, match="price"):
         _standings([*FIXTURE, _fill(W1, "coin", K1, "buy", "yes", 10, "0.50005", 1750)])
+    with pytest.raises(StandingsError, match="has decision None"):
+        _standings([*FIXTURE, {**_fill(W1, "coin", K1, "buy", "yes", 1, "0.5000", 18), "decision": None}])
+    with pytest.raises(StandingsError, match=r"has state.at_cap 'yes'"):
+        _standings([*FIXTURE, {"id": f"{W1}|coin|decision|0", "kind": "decision", "window": W1, "strategy": "coin",
+                               "action": "buy", "state": {"at_cap": "yes"}}])
+
+
+# --- what a doubling ladder risks ------------------------------------------------------------
+
+LADDER = {"schema": 1, "id": "ladder", "owner": "GM", "family": "both", "control": False,
+          "entry": {"at": {"left_frac": 0.8}, "side": "above", "when": [{"f": "gap_usd", "min": 10}]},
+          "exits": [], "sizing": {"contracts": 10, "double_press": {"mult": 2, "win_pct": 25, "press": "bet", "cap": 80}},
+          "bank": {"save_share": 0.5}}
+
+
+def _ladder_window(window, family, opens_min, closes_min, ticker, result, *, bet=None, at_cap=False,
+                   skip=None):
+    """One window of the ladder rule: *bet* contracts of yes at 0.50 (fee 175 a contract) decided with
+    *at_cap*, or a skip for *skip*; a thin-book skip still has its decision."""
+    events = [_open(window, family, opens_min, closes_min, ticker)]
+    if bet is not None:
+        decision_id = f"{window}|ladder|decision|0"
+        events.append({"id": decision_id, "kind": "decision", "window": window, "strategy": "ladder",
+                       "ticker": ticker, "action": "buy", "side": "yes", "contracts": bet, "price": "0.5000",
+                       "why": "entry", "tick_ts_ms": T0, "state": {"at_cap": at_cap, "bet_exact": str(bet)}})
+        if skip is None:
+            events.append({**_fill(window, "ladder", ticker, "buy", "yes", bet, "0.5000", 175 * bet),
+                           "decision": decision_id})
+    if skip is not None:
+        events.append(_skip(window, "ladder", skip))
+    events.append(_settle(window, ticker, result))
+    return events
+
+
+# Hour 0: the m15 ladder loses 10 and 20, wins at 40 (doubled twice), loses 50; the hourly ladder loses 10.
+# Hour 1: the m15 ladder loses 80 at the cap, skips a thin book at the cap after two losses, wins 80 at the
+# cap, then skips a price over its gate; the hourly ladder wins 20. Hour 2: the hourly skips its ask gate.
+LADDER_EVENTS = [
+    *_ladder_window("m15:20261203T0015Z", "m15", 0, 15, "KL-1", "no", bet=10),
+    *_ladder_window("m15:20261203T0030Z", "m15", 15, 30, "KL-2", "no", bet=20),
+    *_ladder_window("m15:20261203T0045Z", "m15", 30, 45, "KL-3", "yes", bet=40),
+    *_ladder_window("m15:20261203T0100Z", "m15", 45, 60, "KL-4", "no", bet=50),
+    *_ladder_window("hourly:20261203T0100Z", "hourly", 0, 60, "KLH-1", "no", bet=10),
+    *_ladder_window("m15:20261203T0115Z", "m15", 60, 75, "KL-5", "no", bet=80, at_cap=True),
+    *_ladder_window("m15:20261203T0130Z", "m15", 75, 90, "KL-6", "yes", bet=80, at_cap=True, skip="book too thin"),
+    *_ladder_window("m15:20261203T0145Z", "m15", 90, 105, "KL-7", "yes", bet=80, at_cap=True),
+    *_ladder_window("m15:20261203T0200Z", "m15", 105, 120, "KL-8", "no", skip="price over gate"),
+    *_ladder_window("hourly:20261203T0200Z", "hourly", 60, 120, "KLH-2", "yes", bet=20),
+    *_ladder_window("hourly:20261203T0300Z", "hourly", 120, 180, "KLH-3", "yes", skip="ask out of range"),
+]
+
+
+def test_standings_ladder_columns():
+    result = standings(LADDER_EVENTS, [LADDER], says={"ladder": "Ladder."}, target=100)
+    base = {"rank": 1, "status": "traded", "id": "ladder", "owner": "GM", "says": "Ladder.", "family": "both",
+            "control": False, **NO_RANGE}
+
+    assert result["tables"]["overall"] == [{
+        **base, "windows": 11, "trades": 8, "wins": 3, "losses": 5, "skips": 3,
+        "skip_reasons": {"ask out of range": 1, "book too thin": 1, "price over gate": 1},
+        "net_cc": -204250, "net_per_contract_cc": -1036.36, "fees_cc": 54250, "maker_view_net_cc": -204250,
+        "saved_cc": 337750, "at_risk_cc": -542000, "max_stake": 80, "worst_run_cc": -724500,
+        "net_without_worst_run_cc": 520250, "peak_stake": 80, "peak_stake_cc": 414000, "longest_losing_run": 3,
+        "at_cap_bets": 2, "at_cap_losses": 1, "four_loss_run_chance": None, "skips_thin_book": 1,
+        "skips_ask_out_of_range": 2, "skips_after_losses": 1, "lowest_at_risk_cc": -783250, "hours_played": 2,
+        "hours_won": 1, "pooled_hours": 2, "pooled_hours_won": 1, "pooled_net_cc": -204250}]
+    assert result["tables"]["m15"] == [{
+        **base, "windows": 8, "trades": 6, "wins": 2, "losses": 4, "skips": 2,
+        "skip_reasons": {"book too thin": 1, "price over gate": 1},
+        "net_cc": -249000, "net_per_contract_cc": -1381.25, "fees_cc": 49000, "maker_view_net_cc": -249000,
+        "saved_cc": 289500, "at_risk_cc": -538500, "max_stake": 80, "worst_run_cc": -672750,
+        "net_without_worst_run_cc": 423750, "peak_stake": 80, "peak_stake_cc": 414000, "longest_losing_run": 2,
+        "at_cap_bets": 2, "at_cap_losses": 1, "four_loss_run_chance": None, "skips_thin_book": 1,
+        "skips_ask_out_of_range": 1, "skips_after_losses": 1, "lowest_at_risk_cc": -731500, "hours_played": 0,
+        "hours_won": 0, **NO_POOL}]
+    assert result["tables"]["hourly"] == [{
+        **base, "windows": 3, "trades": 2, "wins": 1, "losses": 1, "skips": 1,
+        "skip_reasons": {"ask out of range": 1},
+        "net_cc": 44750, "net_per_contract_cc": -116.67, "fees_cc": 5250, "maker_view_net_cc": 44750,
+        "saved_cc": 48250, "at_risk_cc": -3500, "max_stake": 20, "worst_run_cc": -51750,
+        "net_without_worst_run_cc": 96500, "peak_stake": 20, "peak_stake_cc": 103500, "longest_losing_run": 1,
+        "at_cap_bets": 0, "at_cap_losses": 0, "four_loss_run_chance": None, "skips_thin_book": 0,
+        "skips_ask_out_of_range": 1, "skips_after_losses": 0, "lowest_at_risk_cc": -51750, "hours_played": 2,
+        "hours_won": 1, **NO_POOL}]
+
+
+def test_the_four_loss_run_chance_uses_the_observed_loss_rate_from_twenty_trades():
+    def twelve_then_eight(i):
+        return _result(i) if i < 12 else _other(_result(i))
+
+    rules = [_rule("steady"), _rule("coin", control=True)]
+    twenty = _quarters({"steady": twelve_then_eight, "coin": _always_yes}, hours=5)
+    steady = standings(twenty, rules, says=lambda rule: rule["id"], target=100)["tables"]["overall"][0]
+    # q = 8/20: 1 - exp(-100 * 0.6 * 0.4 ** 4) = 1 - exp(-1.536)
+    assert (steady["id"], steady["trades"], steady["losses"], steady["four_loss_run_chance"]) == ("steady", 20, 8, 0.7848)
+
+    nineteen = [event for event in twenty if not (event.get("strategy") == "steady" and event["window"] == "m15:q019")]
+    steady = _by_id(standings(nineteen, rules, says=lambda rule: rule["id"], target=100)["tables"]["overall"])["steady"]
+    assert (steady["trades"], steady["four_loss_run_chance"]) == (19, None)

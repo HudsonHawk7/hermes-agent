@@ -1,16 +1,20 @@
 """The Cup's files in its folder (:func:`cup.lock.cup_dir`).
 
-- ``cup.json``: the frozen cup, written once at Start.
-- ``events.jsonl``: append-only, one ``os.write`` of one line per event, then fsync. Ids are
-  deterministic, so re-appending an event already stored writes nothing and a restart cannot double
-  count. A torn last line (a crash mid-write) is ignored and, by the writer, cut off.
+- ``cup.json``: the frozen cup, written once at Start. Every other runner write needs it present, so
+  nothing can land in a folder whose cup is being archived.
+- ``events.jsonl``: append-only, one ``os.write`` of one line per event, then fsync. An event's id is
+  ``<window>|<strategy or ->|<kind>|<n>``. A caller that names the occurrence ``n`` makes the append
+  idempotent: a replay after a restart finds the stored line and writes nothing, so it cannot double
+  count. Without ``n`` the store takes the next one and always writes, so a real repeat is never
+  lost. A torn last line (a crash mid-write) is ignored and, by the writer, cut off.
 - ``windows/<id>.json``: window summaries, replaced atomically.
 - ``paths/<id>.jsonl``: the 1 Hz path, gzipped to ``.jsonl.gz`` once the window is over.
-- ``control.json``: the command channel from the routes to the runner.
+- ``control.jsonl``: commands from the routes, one ``{seq, command, ts_ms}`` line each.
 
-Every runner write first checks the disk. Under 500 MB free, or any OSError while writing, the store
-halts: it remembers a plain reason (``halted_reason``), raises :class:`CupHalted` and leaves no
-partial line or file behind. The old collector died on exactly that disk-full write.
+Every runner write first asks the fence (when given) and checks the disk. Under 500 MB free, or any
+OSError while writing, the store halts: it remembers a plain reason (``halted_reason``), raises
+:class:`CupHalted` and leaves no partial line or file behind. The old collector died on exactly that
+disk-full write.
 """
 from __future__ import annotations
 
@@ -29,13 +33,15 @@ import shutil
 from typing import NoReturn
 
 from hermes_constants import mkdir_under_hermes_home
-from pm.filesystem import durable_write_bytes, retry_held
+from pm.filesystem import durable_write_bytes, lock_fd, retry_held, unlock_fd
 
 from .lock import now_ms, root_of
 
 CUP_FILE = "cup.json"
 EVENTS_FILE = "events.jsonl"
-CONTROL_FILE = "control.json"
+CONTROL_FILE = "control.jsonl"
+CONTROL_LOCK = "control.lock"
+CONTROL_LOCK_WAIT_S = 5.0
 WINDOWS_DIR = "windows"
 PATHS_DIR = "paths"
 ARCHIVE_DIR = "archive"
@@ -48,10 +54,12 @@ EVENT_KINDS = frozenset({
 })
 _UNWINDOWED_KINDS = frozenset({"runner_gap", "problem"})
 _STORE_OWNED = ("id", "epoch", "ts_ms")
+_MOVING = ".moving"
 _MB = 1024 * 1024
 # ':' cannot appear in a Windows file name, so it becomes '_', which ids may not contain.
 _WINDOW_ID = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.:-]{0,126}[A-Za-z0-9])?")
 _CUP_ID = re.compile(r"\d{8}T\d{6}Z-[0-9a-f]{8}")
+_DIGITS = re.compile(r"[0-9]+")
 _O_BINARY = getattr(os, "O_BINARY", 0)
 
 
@@ -64,11 +72,11 @@ class CupHalted(RuntimeError):
 
 
 class CupExists(RuntimeError):
-    """Start was asked for while a cup is already in the folder."""
+    """Start was asked for while a cup, an unfinished archive or a stray event log is in the folder."""
 
 
 class CupMissing(RuntimeError):
-    """No cup has been started in the folder."""
+    """No cup is running in the folder."""
 
 
 class CupRulesChanged(RuntimeError):
@@ -76,7 +84,7 @@ class CupRulesChanged(RuntimeError):
 
 
 class CupFileCorrupt(ValueError):
-    """``cup.json`` or ``control.json`` is not what the store wrote."""
+    """``cup.json`` or ``control.jsonl`` is not what the store wrote."""
 
 
 class EventsCorrupt(ValueError):
@@ -84,7 +92,11 @@ class EventsCorrupt(ValueError):
 
 
 class EventConflict(ValueError):
-    """An event carries an id the store has with other fields, or one the store would not assign."""
+    """An event names an occurrence the store already has with other fields, or an id that does not fit it."""
+
+
+class _ShortWrite(OSError):
+    """The disk took fewer bytes than one write asked for."""
 
 
 def rules_sha256(rules: list[dict]) -> str:
@@ -103,12 +115,17 @@ def _file_stem(window_id: str) -> str:
     return window_id.replace(":", "_")
 
 
-def _parse_events(data: bytes) -> tuple[list[dict], int]:
-    """The events on complete lines and the byte length those lines cover; bytes after the last
-    newline are a torn write and are not an event."""
+def _complete_lines(data: bytes) -> tuple[list[bytes], int]:
+    """The newline-terminated lines of *data* and the bytes they cover; what follows the last newline is
+    a torn write."""
     complete = data.rfind(b"\n") + 1
+    return data[:complete].split(b"\n")[:-1], complete
+
+
+def _parse_events(data: bytes) -> tuple[list[dict], int]:
+    lines, complete = _complete_lines(data)
     events = []
-    for number, raw in enumerate(data[:complete].split(b"\n")[:-1], start=1):
+    for number, raw in enumerate(lines, start=1):
         try:
             event = json.loads(raw)
         except ValueError as exc:
@@ -119,12 +136,67 @@ def _parse_events(data: bytes) -> tuple[list[dict], int]:
     return events, complete
 
 
+def _parse_controls(data: bytes) -> list[dict]:
+    records = []
+    for number, raw in enumerate(_complete_lines(data)[0], start=1):
+        try:
+            record = json.loads(raw)
+        except ValueError as exc:
+            raise CupFileCorrupt(f"{CONTROL_FILE} line {number} is corrupt: {exc}") from exc
+        if (not isinstance(record, dict) or record.get("command") not in CONTROL_COMMANDS
+                or record.get("seq") != number):
+            raise CupFileCorrupt(f"{CONTROL_FILE} line {number} is not control command {number}")
+        records.append(record)
+    return records
+
+
+def _cut_torn_tail(path: Path) -> None:
+    """Truncate *path* back to its last newline when a crash left a line without one."""
+    try:
+        with open(path, "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            if size == 0:
+                return
+            handle.seek(size - 1)
+            if handle.read(1) == b"\n":
+                return
+            handle.seek(0)
+            complete = handle.read().rfind(b"\n") + 1
+    except FileNotFoundError:
+        return
+    os.truncate(path, complete)
+
+
+def _append_raw(path: Path, data: bytes, fd_write: Callable[[int, bytes], int]) -> int:
+    """One write of *data* at the end of *path*, then fsync; the file's new size. A failed or short write
+    is cut back to the old size before it raises, so no partial line stays."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_BINARY, 0o600)
+    try:
+        start = os.fstat(fd).st_size
+        try:
+            written = fd_write(fd, data)
+            if written != len(data):
+                raise _ShortWrite(errno.EIO, f"disk took only {written} of {len(data)} bytes")
+            os.fsync(fd)
+        except OSError:
+            with suppress(OSError):
+                os.ftruncate(fd, start)
+            raise
+        return start + written
+    finally:
+        os.close(fd)
+
+
 def _payload(event: dict) -> dict:
     return {key: value for key, value in event.items() if key not in _STORE_OWNED}
 
 
 def _event_key(payload: dict) -> tuple[str, str, str]:
     return payload.get("window") or "-", payload.get("strategy") or "-", payload["kind"]
+
+
+def _id_prefix(key: tuple[str, str, str]) -> str:
+    return f"{key[0]}|{key[1]}|{key[2]}|"
 
 
 def _checked_payload(event: dict) -> dict:
@@ -150,24 +222,27 @@ def _checked_payload(event: dict) -> dict:
 
 class CupStore:
     """The cup folder *directory*. *epoch* is the runner's epoch from its lock; a store without one
-    (a route) reads files and writes ``control.json`` only.
+    (a route) reads files and posts control commands only.
 
-    *disk_usage* and *fd_write* stand in for ``shutil.disk_usage`` and ``os.write`` so tests can
-    produce a full disk.
+    *fence* is asked before every runner write; True raises ``CupHalted("fenced")`` (the runner
+    passes ``lambda: lock.fenced(epoch)``). *disk_usage* and *fd_write* stand in for
+    ``shutil.disk_usage`` and ``os.write`` so tests can produce a full disk.
     """
 
     def __init__(self, directory: Path, epoch: int | None, *, clock: Callable[[], int] = now_ms,
-                 disk_usage: Callable = shutil.disk_usage,
+                 fence: Callable[[], bool] | None = None, disk_usage: Callable = shutil.disk_usage,
                  fd_write: Callable[[int, bytes], int] = os.write) -> None:
         self.dir = Path(directory)
         self.epoch = epoch
         self.halted_reason: str | None = None
         self._clock = clock
+        self._fence = fence
         self._disk_usage = disk_usage
         self._fd_write = fd_write
         self._by_id: dict[str, dict] | None = None
-        self._by_key: dict[tuple[str, str, str], list[dict]] = {}
+        self._next_n: dict[tuple[str, str, str], int] = {}
         self._indexed_size = 0
+        self._checked_paths: set[Path] = set()
 
     @property
     def cup_path(self) -> Path:
@@ -187,7 +262,7 @@ class CupStore:
     def path_file(self, window_id: str, *, packed: bool = False) -> Path:
         return self.dir / PATHS_DIR / f"{_file_stem(window_id)}.jsonl{'.gz' if packed else ''}"
 
-    # --- disk guard -------------------------------------------------------------------------
+    # --- disk guard and fence ---------------------------------------------------------------
 
     def disk_ok(self) -> tuple[bool, str]:
         anchor = self.dir
@@ -224,18 +299,29 @@ class CupStore:
         raise CupHalted(reason) from cause
 
     def _write_failed(self, exc: OSError, what: str) -> NoReturn:
+        if isinstance(exc, _ShortWrite):
+            self._halt(f"halted: {exc.strerror} for {what}", exc)
         if exc.errno == errno.ENOSPC:
             self._halt(f"halted: disk full while writing {what} ({exc})", exc)
         self._halt(f"halted: disk write failed on {what} ({exc})", exc)
 
-    def _guard(self) -> None:
+    def _writer(self) -> None:
         if self.epoch is None:
             raise RuntimeError("this store has no epoch: only the runner that holds the lock writes the cup")
+        if self._fence is not None and self._fence():
+            raise CupHalted("fenced")
+
+    def _guard(self) -> None:
+        self._writer()
         if self.halted_reason is not None:
             raise CupHalted(self.halted_reason)
         ok, reason = self.disk_ok()
         if not ok:
             self._halt(reason)
+
+    def _require_cup(self) -> None:
+        if not self.cup_path.exists():
+            raise CupMissing("no cup is running here: start one (or finish archiving the last) before writing")
 
     def _write_atomic(self, path: Path, obj, what: str) -> None:
         data = _dumps(obj)
@@ -246,41 +332,26 @@ class CupStore:
             self._write_failed(exc, what)
 
     def _append_bytes(self, path: Path, data: bytes, what: str) -> int:
-        """One ``os.write`` of *data* at the end of *path*, then fsync; the file's new size. On a
-        failed or short write the file is cut back to its old size before the store halts."""
         try:
             mkdir_under_hermes_home(path.parent)
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_BINARY, 0o600)
+            return _append_raw(path, data, self._fd_write)
         except OSError as exc:
             self._write_failed(exc, what)
-        try:
-            start = None
-            try:
-                start = os.fstat(fd).st_size
-                written = self._fd_write(fd, data)
-                if written == len(data):
-                    os.fsync(fd)
-                    return start + written
-            except OSError as exc:
-                if start is not None:
-                    with suppress(OSError):
-                        os.ftruncate(fd, start)
-                self._write_failed(exc, what)
-            with suppress(OSError):
-                os.ftruncate(fd, start)
-            self._halt(f"halted: disk took only {written} of {len(data)} bytes for {what}")
-        finally:
-            os.close(fd)
 
     # --- the frozen cup ---------------------------------------------------------------------
 
     def start(self, rules: list[dict], fee_rate: Decimal | str, target: int, starts_ms: int,
               engine_version: str, git_sha: str) -> dict:
-        """Freeze the cup into ``cup.json``; refuses when a cup (or a stray event log) is here."""
+        """Freeze the cup into ``cup.json``; refuses while a cup, an unfinished archive or a stray event
+        log is here."""
         self._guard()
         existing = self.load_cup()
         if existing is not None:
             raise CupExists(f"a cup is already here ({existing['id']}); archive it before starting a new one")
+        unfinished = self._unfinished_archives()
+        if unfinished:
+            raise CupExists(f"archiving {unfinished[0].name.removesuffix(_MOVING)} is unfinished; "
+                            "run archive again before starting a new cup")
         if self.events_path.exists():
             raise CupExists(f"{EVENTS_FILE} is here without a {CUP_FILE}; move it away before starting a cup")
         if not isinstance(rules, list) or not rules or not all(isinstance(rule, dict) for rule in rules):
@@ -341,25 +412,57 @@ class CupStore:
                 "a change of rules means a new cup")
         return cup
 
+    def _unfinished_archives(self) -> list[Path]:
+        root = self.dir / ARCHIVE_DIR
+        if not root.is_dir():
+            return []
+        return sorted(path for path in root.iterdir()
+                      if path.is_dir() and path.name.endswith(_MOVING)
+                      and _CUP_ID.fullmatch(path.name.removesuffix(_MOVING)))
+
     def archive(self) -> Path:
-        """Move this cup's files into ``archive/<cup id>/`` so a new cup can start. ``cup.json`` moves
-        last, so an interrupted archive still shows a cup and simply runs again."""
-        if self.epoch is None:
-            raise RuntimeError("this store has no epoch: only the runner that holds the lock archives the cup")
+        """Move this cup's files into ``archive/<cup id>/`` so a new cup can start.
+
+        ``cup.json`` moves first, into ``archive/<cup id>.moving/``, so the folder stops being a running
+        cup at once and nothing more can be written to it. The event log, windows and paths follow, and
+        the staging folder takes its final name last. Interrupted anywhere, archive simply runs again
+        and finishes the move; a cup is never live without its events.
+        """
+        self._writer()
+        root = self.dir / ARCHIVE_DIR
+        unfinished = self._unfinished_archives()
         cup = self.load_cup()
-        if cup is None:
+        if cup is not None:
+            staging = root / f"{cup['id']}{_MOVING}"
+            final = root / cup["id"]
+            # A staging folder of this same cup without a cup.json is a run cut before its first move.
+            others = [path for path in unfinished if path != staging]
+            if others or (staging / CUP_FILE).exists():
+                raise CupExists(f"a cup is running while archiving {(others or [staging])[0].name} is unfinished")
+            if final.exists():
+                raise FileExistsError(f"{final} already exists; an archived cup is never overwritten")
+            mkdir_under_hermes_home(staging)
+            retry_held(lambda: os.replace(self.cup_path, staging / CUP_FILE))
+        elif unfinished:
+            if len(unfinished) > 1:
+                raise RuntimeError(f"more than one unfinished archive: {', '.join(p.name for p in unfinished)}")
+            staging = unfinished[0]
+            final = root / staging.name.removesuffix(_MOVING)
+            if final.exists():
+                raise FileExistsError(f"{final} already exists; an archived cup is never overwritten")
+        else:
             raise CupMissing("no cup to archive")
-        target = self.dir / ARCHIVE_DIR / cup["id"]
-        mkdir_under_hermes_home(target)
-        for name in (EVENTS_FILE, WINDOWS_DIR, PATHS_DIR, CUP_FILE):
-            source, destination = self.dir / name, target / name
+        for name in (EVENTS_FILE, WINDOWS_DIR, PATHS_DIR):
+            source, destination = self.dir / name, staging / name
             if not source.exists():
                 continue
             if destination.exists():
-                raise FileExistsError(f"{destination} already exists; an archived cup is never overwritten")
+                raise FileExistsError(f"{destination} already exists; {source} was written after archiving began")
             retry_held(lambda: os.replace(source, destination))
-        self._by_id, self._by_key, self._indexed_size = None, {}, 0
-        return target
+        retry_held(lambda: os.replace(staging, final))
+        self._by_id, self._next_n, self._indexed_size = None, {}, 0
+        self._checked_paths.clear()
+        return final
 
     # --- events -----------------------------------------------------------------------------
 
@@ -390,39 +493,53 @@ class CupStore:
             except OSError as exc:
                 self._write_failed(exc, EVENTS_FILE)
         by_id: dict[str, dict] = {}
-        self._by_key = {}
-        for event in events:
+        next_n: dict[tuple[str, str, str], int] = {}
+        for number, event in enumerate(events, start=1):
+            key = _event_key(event)
+            prefix = _id_prefix(key)
+            occurrence = event["id"].removeprefix(prefix) if event["id"].startswith(prefix) else ""
+            if not _DIGITS.fullmatch(occurrence):
+                raise EventsCorrupt(f"{EVENTS_FILE} line {number} has id {event['id']!r}, which does not fit its fields")
             by_id.setdefault(event["id"], event)
-            self._by_key.setdefault(_event_key(event), []).append(event)
-        self._by_id, self._indexed_size = by_id, complete
+            next_n[key] = max(next_n.get(key, 0), int(occurrence) + 1)
+        self._by_id, self._next_n, self._indexed_size = by_id, next_n, complete
         return by_id
 
-    def append(self, event: dict) -> dict:
+    def append(self, event: dict, n: int | None = None) -> dict:
         """Store *event* with ``id``, ``epoch`` and (when absent) ``ts_ms``; returns the stored event.
 
-        The id is ``<window>|<strategy or ->|<kind>|<n>``, n counting the events of that kind already
-        stored for the window and strategy. An event whose fields equal one already stored under the
-        same window, strategy and kind IS that event: nothing is written and the stored one returns.
+        *n* says which occurrence of this kind, for this window and strategy, the event is (from 0); an
+        event that carries its ``id`` says the same. When that occurrence is already stored, nothing is
+        written and the stored event returns, or :class:`EventConflict` is raised if its fields differ.
+        Without *n* the store takes the next occurrence and always writes.
         """
         payload = _checked_payload(event)
+        if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n < 0):
+            raise ValueError(f"n is an occurrence number from 0, not {n!r}")
         self._guard()
+        self._require_cup()
         by_id = self._sync_index()
         key = _event_key(payload)
-        siblings = self._by_key.get(key, [])
+        prefix = _id_prefix(key)
         claimed = event.get("id")
-        if claimed is not None and claimed in by_id and _payload(by_id[claimed]) != payload:
-            raise EventConflict(f"event {claimed} is already stored with other fields")
-        for stored in siblings:
-            if _payload(stored) == payload:
-                return dict(stored)
-        event_id = f"{key[0]}|{key[1]}|{key[2]}|{len(siblings)}"
-        if claimed is not None and claimed != event_id:
-            raise EventConflict(f"event claims id {claimed} but the next {key[2]} here is {event_id}")
+        if claimed is not None:
+            occurrence = claimed.removeprefix(prefix) if isinstance(claimed, str) and claimed.startswith(prefix) else ""
+            if not _DIGITS.fullmatch(occurrence) or (n is not None and int(occurrence) != n):
+                raise EventConflict(f"event claims id {claimed!r}, which does not fit its fields and n={n}")
+            n = int(occurrence)
+        if n is None:
+            n = self._next_n.get(key, 0)
+        event_id = f"{prefix}{n}"
+        stored = by_id.get(event_id)
+        if stored is not None:
+            if _payload(stored) != payload:
+                raise EventConflict(f"event {event_id} is already stored with other fields")
+            return dict(stored)
         ts_ms = event.get("ts_ms")
         stored = {"id": event_id, **payload, "epoch": self.epoch, "ts_ms": self._clock() if ts_ms is None else ts_ms}
         self._indexed_size = self._append_bytes(self.events_path, _dumps(stored) + b"\n", EVENTS_FILE)
         by_id[event_id] = stored
-        self._by_key.setdefault(key, []).append(stored)
+        self._next_n[key] = max(self._next_n.get(key, 0), n + 1)
         return dict(stored)
 
     # --- windows and paths ------------------------------------------------------------------
@@ -430,6 +547,7 @@ class CupStore:
     def write_window(self, window_id: str, summary: dict) -> Path:
         path = self.window_path(window_id)
         self._guard()
+        self._require_cup()
         self._write_atomic(path, summary, f"{WINDOWS_DIR}/{path.name}")
         return path
 
@@ -438,50 +556,64 @@ class CupStore:
         if self.path_file(window_id, packed=True).exists():
             raise ValueError(f"the path of {window_id} is already closed")
         self._guard()
-        self._append_bytes(plain, _dumps(row) + b"\n", f"{PATHS_DIR}/{plain.name}")
+        self._require_cup()
+        what = f"{PATHS_DIR}/{plain.name}"
+        if plain not in self._checked_paths:
+            try:
+                _cut_torn_tail(plain)
+            except OSError as exc:
+                self._write_failed(exc, what)
+            self._checked_paths.add(plain)
+        self._append_bytes(plain, _dumps(row) + b"\n", what)
 
     def close_path(self, window_id: str) -> Path | None:
-        """Gzip the finished path and remove the plain file; the ``.gz`` path, or None when the window
-        never had a path row."""
+        """Gzip the finished path (complete rows only) and remove the plain file; the ``.gz`` path, or
+        None when the window never had a path row."""
         plain, packed = self.path_file(window_id), self.path_file(window_id, packed=True)
         self._guard()
+        self._require_cup()
         if not plain.exists():
             return packed if packed.exists() else None
         try:
+            _cut_torn_tail(plain)
             durable_write_bytes(packed, gzip.compress(plain.read_bytes(), mtime=0))
             retry_held(plain.unlink)
         except OSError as exc:
             self._write_failed(exc, f"{PATHS_DIR}/{packed.name}")
+        self._checked_paths.discard(plain)
         return packed
 
     # --- control channel --------------------------------------------------------------------
 
-    def read_control(self) -> dict | None:
+    def read_controls(self, after: int = 0) -> list[dict]:
+        """Every posted command with ``seq`` above *after*, oldest first; the runner applies each seq
+        above the last one it applied."""
         try:
             data = retry_held(self.control_path.read_bytes)
         except FileNotFoundError:
-            return None
-        try:
-            control = json.loads(data)
-        except ValueError as exc:
-            raise CupFileCorrupt(f"{self.control_path} is not JSON: {exc}") from exc
-        if (not isinstance(control, dict) or control.get("command") not in CONTROL_COMMANDS
-                or not isinstance(control.get("seq"), int)):
-            raise CupFileCorrupt(f"{self.control_path} is not a control record")
-        return control
+            return []
+        return [record for record in _parse_controls(data) if record["seq"] > after]
 
-    def write_control(self, command: str, seq: int) -> dict:
-        """Post *command* for the runner. *seq* must be past the current one so the runner, which acts
-        on each new seq once, never misses or repeats a command. Not halted by the disk guard: pause
-        must reach a runner that has halted."""
+    def write_control(self, command: str) -> dict:
+        """Post *command* as the next line of ``control.jsonl``; returns ``{seq, command, ts_ms}``.
+
+        Routes in several processes may post at once, and Windows emulates ``O_APPEND`` as a seek then
+        a write, so the seq is taken and the line written under a byte lock on ``control.lock``. Not
+        held back by a halted store: a pause must reach a runner that has halted.
+        """
         if command not in CONTROL_COMMANDS:
             raise ValueError(f"control command {command!r} is not one of {', '.join(CONTROL_COMMANDS)}")
-        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
-            raise ValueError(f"control seq must be a positive integer, not {seq!r}")
-        current = self.read_control()
-        if current is not None and seq <= current["seq"]:
-            raise ValueError(f"control seq {seq} is not after the current {current['seq']}")
-        record = {"command": command, "seq": seq, "ts_ms": self._clock()}
         mkdir_under_hermes_home(self.dir)
-        durable_write_bytes(self.control_path, _dumps(record))
+        fd = os.open(self.dir / CONTROL_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if not lock_fd(fd, wait=True, timeout=CONTROL_LOCK_WAIT_S):
+                raise TimeoutError(f"{CONTROL_LOCK} stayed locked for {CONTROL_LOCK_WAIT_S:.0f} s")
+            try:
+                _cut_torn_tail(self.control_path)
+                record = {"seq": len(self.read_controls()) + 1, "command": command, "ts_ms": self._clock()}
+                _append_raw(self.control_path, _dumps(record) + b"\n", self._fd_write)
+            finally:
+                unlock_fd(fd)
+        finally:
+            os.close(fd)
         return record

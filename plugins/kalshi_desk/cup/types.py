@@ -120,6 +120,7 @@ class Order:
     price: Decimal
     decision: str                 # the id of the decision event that placed it
     placed_ms: int
+    rested: bool = False          # a sell offer that met a tick without filling; it now fills at its own price
 
 
 @dataclass(frozen=True)
@@ -149,15 +150,40 @@ class StrategyState:
 
 
 @dataclass(frozen=True)
-class Known:
-    """What a trader knows at the decision moment. The runner rebuilds it from settles stamped before then.
+class M15Call:
+    """A strategy's own 15-minute entry decision inside an hour. `slot` 0..3 is the quarter: 0 closes at :15."""
+    slot: int
+    window_id: str
+    call: str                     # the side it bought: yes | no
+    decided_ms: int               # ts_ms of the decision event
 
+    def __post_init__(self):
+        _whole("M15Call", "slot", self.slot)
+        _whole("M15Call", "decided_ms", self.decided_ms)
+        if not 0 <= self.slot <= 3:
+            raise ValueError(f"M15Call.slot {self.slot} is not a quarter of the hour, 0 to 3")
+        if not isinstance(self.window_id, str) or not self.window_id:
+            raise ValueError("M15Call.window_id must be a non-empty string")
+        if self.call not in RESULTS:
+            raise ValueError(f"M15Call.call {self.call!r} is not yes or no")
+
+
+@dataclass(frozen=True)
+class Known:
+    """What a trader knows at the decision moment. The runner rebuilds it from events stamped at or before the tick.
+
+    `family`: the family of the window this is for. Each family keeps its own sizing ladder, so a Known for one
+    family handed to the other's window is refused.
     `last_result`: the newest settled result ("yes"/"no") of this window's family, None when none is known.
-    `results`: per strategy id, its scored window nets in this window's family in centicents, oldest first.
-    Skipped and voided windows are not in it."""
+    `results`: per strategy id, its scored window nets in this window's family in centicents, oldest first, from
+    windows settled at or before the tick. Skipped and voided windows are not in it.
+    `m15_calls`: per strategy id, its own 15-minute calls inside this hour decided at or before the tick (hourly
+    windows only). A quarter with no decision has no call."""
     rate: Decimal
     last_result: str | None
+    family: str
     results: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
+    m15_calls: Mapping[str, tuple[M15Call, ...]] = field(default_factory=dict)
 
     def __post_init__(self):
         _decimal_or_none("Known", "rate", self.rate)
@@ -165,3 +191,13 @@ class Known:
             raise ValueError("Known.rate is the frozen fee rate and cannot be None")
         if self.last_result is not None and self.last_result not in RESULTS:
             raise ValueError(f"Known.last_result {self.last_result!r} is not yes, no or None")
+        if self.family not in FAMILIES:
+            raise ValueError(f"Known.family {self.family!r} is not m15 or hourly")
+        if self.family == "m15" and any(self.m15_calls.values()):
+            raise ValueError("15-minute calls are only known on an hourly window")
+        for strategy, calls in self.m15_calls.items():
+            if not isinstance(calls, tuple) or not all(isinstance(call, M15Call) for call in calls):
+                raise TypeError(f"Known.m15_calls[{strategy!r}] must be a tuple of M15Call")
+            slots = [call.slot for call in calls]
+            if len(set(slots)) != len(slots):
+                raise ValueError(f"Known.m15_calls[{strategy!r}] names one quarter twice: {sorted(slots)}")
