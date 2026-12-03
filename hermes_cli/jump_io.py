@@ -383,9 +383,27 @@ class RealJumpIO:
                           cwd=str(self.layout.slots_root), env=self._env())
         if cloned.returncode != 0:
             raise JumpRefused(f"git clone of the active slot failed: {(cloned.stderr or '').strip()[-300:]}")
-        url = self._git(active, "remote", "get-url", "origin")
-        if url.returncode == 0 and url.stdout.strip():
-            self._git(path, "remote", "set-url", "origin", url.stdout.strip())
+        self._copy_remotes(active, path)
+
+    def _copy_remotes(self, source: Path, target: Path) -> None:
+        """Give the new slot the active slot's remotes, not the clone's ``origin = <active folder>``.
+
+        The tracking remote is often not ``origin`` (the live install tracks ``hyperdrive`` while ``origin`` is
+        the public fork), and the live checkout is a blob:none partial clone: without its ``promisor`` /
+        ``partialclonefilter`` / ``extensions.partialclone`` settings a blob the clone lacks fails the checkout
+        instead of being fetched lazily."""
+        listing = self._git(source, "config", "--local", "--get-regexp", r"^(remote\..*|extensions\.partialclone)$")
+        if listing.returncode not in (0, 1):
+            raise JumpRefused(f"cannot read the remotes of {source}: {(listing.stderr or '').strip()[-300:]}")
+        entries = [line.split(" ", 1) for line in (listing.stdout or "").splitlines() if " " in line]
+        self._git(target, "config", "--local", "--remove-section", "remote.origin")
+        for key, value in entries:
+            mode = "--replace-all" if key == "extensions.partialclone" else "--add"
+            if key == "extensions.partialclone":
+                self._git(target, "config", "--local", "core.repositoryformatversion", "1")
+            added = self._git(target, "config", "--local", mode, key, value)
+            if added.returncode != 0:
+                raise JumpRefused(f"cannot copy {key} into slot {target.name}: {(added.stderr or '').strip()[-300:]}")
 
     def fetch(self, slot: str, remote: str, branch: str, timeout: float | None = None) -> None:
         argv = ["git", *GIT_NO_DETACH, "-C", str(self.layout.slot_path(slot)), "fetch", "--quiet", remote, branch]
