@@ -9,6 +9,8 @@ from decimal import Decimal, InvalidOperation
 
 from .types import Leg, Window
 
+# The series the Cup trades, by part: series.py lists the desk's series for the screen and names no roles.
+CUP_SERIES = {"m15": "KXBTC15M", "strike": "KXBTCD", "bracket": "KXBTC"}
 M15_MS = 900_000
 HOURLY_MS = 3_600_000
 DEFAULT_HOURLY = "strike_nearest_spot"

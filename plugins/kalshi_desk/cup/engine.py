@@ -21,6 +21,7 @@ from .rules import FOLLOW_SIDE, dec, validate
 from .types import RESULTS, Known, Leg, LegState, Order, Position, StrategyState, Tick, Window
 from .windows import M15_MS, eligible, hourly_kind, missing_roles, takes_part, window_id
 
+ENGINE_VERSION = "cup-engine-1"
 ONE = Decimal(1)
 HUNDRED = Decimal(100)
 PAYOUT_CC = CENTICENTS_PER_DOLLAR  # a winning contract pays one dollar
@@ -172,11 +173,15 @@ class _Turn:
         return did
 
     def fill(self, order, price):
-        self.events.append({
+        event = {
             "kind": "fill", "ts_ms": self.tick.ts_ms, "window": self.window.id, "strategy": self.strategy,
             "ticker": self.leg.ticker, "action": order.action, "side": order.side, "contracts": order.contracts,
             "price": price_text(price), "fee_cc": fee_cc(order.contracts, price, self.known.rate),
-            "why": order.why, "tick_ts_ms": self.tick.ts_ms, "decision": order.decision})
+            "why": order.why, "tick_ts_ms": self.tick.ts_ms, "decision": order.decision}
+        if order.action == "sell":
+            # A rested sell filled as a maker; one taken on its first tick paid the taker fee.
+            event["rested"] = order.rested
+        self.events.append(event)
 
     def skip(self, reason, why):
         self.events.append(_skip_event(self.tick.ts_ms, self.window.id, self.strategy, self.leg.ticker, reason, why))
@@ -577,10 +582,95 @@ def finish(rule: dict, state: StrategyState, window: Window, ts_ms: int) -> tupl
     return replace(state, legs=tuple(legs), finished=True), events
 
 
+def _replayed(ls, event):
+    """One logged event of one leg applied to its state the way `step` changed it when the event was made."""
+    kind, why = event["kind"], event["why"]
+    seen = max(ls.last_ms or 0, event["ts_ms"])
+    if kind == "decision":
+        order = Order(why, event["action"], event["side"], event["contracts"], Decimal(event["price"]), event["id"],
+                      event["tick_ts_ms"])
+        if why == "entry":
+            ls = replace(ls, entry="taken", side=order.side, contracts=order.contracts, pending=order)
+        elif why == "rebuy":
+            ls = replace(ls, rebuys=ls.rebuys + 1, sold_on_target=False, pending=order)
+        elif why == "take_profit":
+            ls = replace(ls, offer=order)
+        elif why == "ladder":
+            ls = replace(ls, offer=order, ladder_ms=event["tick_ts_ms"] if ls.ladder_ms is None else ls.ladder_ms)
+        else:
+            raise ValueError(f"decision {event['id']} has why {why!r}")
+    elif kind == "fill" and event["action"] == "buy":
+        price = Decimal(event["price"])
+        ls = replace(ls, pending=None, first_price=price if why == "entry" else ls.first_price, sold_on_target=False,
+                     position=Position(event["side"], event["contracts"], price, event["tick_ts_ms"]))
+    elif kind == "fill":
+        flat = replace(ls, position=None, offer=None, ladder_ms=None)
+        ls = replace(flat, sold_on_target=True) if why == "take_profit" else replace(flat, done=True)
+    elif why == "entry":
+        if ls.pending is not None:
+            ls = replace(ls, pending=None, done=True)
+        else:
+            ls = replace(ls, entry="skipped", done=True)
+    elif why == "rebuy":
+        ls = replace(ls, pending=None, sold_on_target=True)
+    return replace(ls, last_ms=seen)
+
+
+def restore(rule: dict, window: Window, logged, last_ms: int) -> tuple[StrategyState, list[dict]]:
+    """A rule's state on a window that is still open, rebuilt from its own logged events (store dicts carrying
+    `id`, in log order), plus any event a tick cut short still owed.
+
+    `last_ms` is the newest tick the logging runner saw. Every leg resumes from there, so the first tick after a
+    restart meets a hole: a pending buy skips `stale` and a resting offer does not fill on it, so nothing fills
+    across a gap. The one event a tick can owe is the take profit a buy fill places on that same tick; when a
+    runner died between the two lines it is placed here at the fill's tick time, the same event the dead runner
+    would have written."""
+    state, _skips = start(rule, window, window.opens_ms)
+    legs = {ls.ticker: ls for ls in state.legs}
+    decisions, last_seen = 0, {}
+    for event in logged:
+        if event.get("window") != window.id or event.get("strategy") != rule["id"]:
+            continue
+        kind = event["kind"]
+        decisions += kind == "decision"
+        ticker = event.get("ticker")
+        if kind not in ("decision", "fill", "skip") or ticker is None:
+            continue
+        if ticker not in legs:
+            raise ValueError(f"{rule['id']} logged {kind} {event['id']} on {ticker}, which it does not trade")
+        legs[ticker] = _replayed(legs[ticker], event)
+        last_seen[ticker] = event
+    rebuilt = []
+    for ls in state.legs:
+        ls = legs[ls.ticker]
+        ls = replace(ls, last_ms=max(last_ms, ls.last_ms or last_ms))
+        if ls.offer is not None and ls.offer.placed_ms < ls.last_ms:
+            ls = replace(ls, offer=replace(ls.offer, rested=True))
+        rebuilt.append(ls)
+    state = replace(state, legs=tuple(rebuilt), decisions=decisions)
+    owed = []
+    for index, ls in enumerate(state.legs):
+        event = last_seen.get(ls.ticker)
+        if event is None or event["kind"] != "fill" or event["action"] != "buy" or ls.offer is not None:
+            continue
+        leg = next(leg for leg in window.legs if leg.ticker == ls.ticker)
+        at = event["tick_ts_ms"]
+        bare = Tick(ts_ms=at, left_s=(window.closes_ms - at) / 1000, ticker=ls.ticker, yes_bid=None, yes_ask=None,
+                    no_bid=None, no_ask=None, yes_bid_size=None, yes_ask_size=None, no_bid_size=None,
+                    no_ask_size=None, quote_age_ms=None, spot=None, spot_age_ms=None, line=None)
+        turn = _Turn(rule, state, window, leg, bare, fills.SharedSize(), None, None)
+        placed = _place_take_profit(turn, ls)
+        if turn.events:
+            state = replace(state, legs=state.legs[:index] + (placed,) + state.legs[index + 1:],
+                            decisions=turn.decisions)
+            owed.extend(turn.events)
+    return state, owed
+
+
 def score_window(fills_seen, settles, *, view: str = "taker") -> int:
     """A strategy's result on a window in centicents: each buy costs price * contracts plus its fee, each sell
     brings price * contracts less its fee, and every contract still held on the side that settled true pays
-    10000. `view`: taker (every fee), maker (resting exits pay no fee), gross (no fees).
+    10000. `view`: taker (every fee), maker (a sell that rested pays no fee), gross (no fees).
     A held market with no settle cannot be scored and raises."""
     if view not in VIEWS:
         raise ValueError(f"view {view!r} is not one of {', '.join(VIEWS)}")
@@ -599,7 +689,9 @@ def score_window(fills_seen, settles, *, view: str = "taker") -> int:
             raise TypeError("a fill price is a Decimal string, never a float")
         cash = price_cc(Decimal(fill["price"])) * fill["contracts"]
         fee = fill["fee_cc"]
-        if view == "gross" or (view == "maker" and fill["action"] == "sell"):
+        if fill["action"] == "sell" and not isinstance(fill.get("rested"), bool):
+            raise ValueError(f"a sell fill says whether it rested (true or false), got {fill.get('rested')!r}")
+        if view == "gross" or (view == "maker" and fill["action"] == "sell" and fill["rested"]):
             fee = 0
         key = (fill["ticker"], fill["side"])
         if fill["action"] == "buy":

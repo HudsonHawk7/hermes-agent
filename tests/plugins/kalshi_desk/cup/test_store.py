@@ -615,3 +615,13 @@ def test_a_torn_control_line_is_cut_and_a_corrupt_one_is_named(folder):
         handle.write(b'{"seq":9,"command":"pause","ts_ms":1}\n')
     with pytest.raises(CupFileCorrupt, match="line 3 is not control command 3"):
         route.read_controls()
+
+
+def test_start_keeps_the_runners_extra_fields_and_an_unread_git_sha(folder):
+    store = _store(folder, start=False)
+    with pytest.raises(ValueError, match="extra fields rules_sha256 would replace"):
+        store.start(RULES, "0.07", 100, T0, "cup-1", None, extra={"rules_sha256": "x"})
+    cup = store.start(RULES, "0.07", 100, T0, "cup-1", None,
+                      extra={"primary": "alpha", "primary_group": ["alpha"], "control_seq": 3})
+    assert (cup["git_sha"], cup["primary"], cup["primary_group"], cup["control_seq"]) == (None, "alpha", ["alpha"], 3)
+    assert store.load_cup() == cup

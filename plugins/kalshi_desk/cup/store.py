@@ -341,9 +341,10 @@ class CupStore:
     # --- the frozen cup ---------------------------------------------------------------------
 
     def start(self, rules: list[dict], fee_rate: Decimal | str, target: int, starts_ms: int,
-              engine_version: str, git_sha: str) -> dict:
+              engine_version: str, git_sha: str | None, *, extra: dict | None = None) -> dict:
         """Freeze the cup into ``cup.json``; refuses while a cup, an unfinished archive or a stray event
-        log is here."""
+        log is here. *git_sha* is None when the code's commit could not be read. *extra* holds the
+        runner's own frozen fields (plain JSON); it cannot replace a field the store writes."""
         self._guard()
         existing = self.load_cup()
         if existing is not None:
@@ -370,9 +371,10 @@ class CupStore:
         for name, value in (("target", target), ("starts_ms", starts_ms)):
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer, not {value!r}")
-        for name, value in (("engine_version", engine_version), ("git_sha", git_sha)):
-            if not isinstance(value, str) or not value:
-                raise ValueError(f"{name} must be a non-empty string")
+        if not isinstance(engine_version, str) or not engine_version:
+            raise ValueError("engine_version must be a non-empty string")
+        if git_sha is not None and (not isinstance(git_sha, str) or not git_sha):
+            raise ValueError("git_sha must be a non-empty string, or None when it could not be read")
         frozen_ms = self._clock()
         sha = rules_sha256(rules)
         stamp = datetime.fromtimestamp(frozen_ms / 1000, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -381,6 +383,10 @@ class CupStore:
             "rules_sha256": sha, "fee_rate": str(rate), "target": target, "starts_ms": starts_ms,
             "engine_version": engine_version, "git_sha": git_sha, "root": str(root_of(self.dir)),
         }
+        clash = sorted(set(extra or {}) & set(cup))
+        if clash:
+            raise ValueError(f"extra fields {', '.join(clash)} would replace fields the store writes")
+        cup.update(extra or {})
         self._write_atomic(self.cup_path, cup, CUP_FILE)
         return cup
 

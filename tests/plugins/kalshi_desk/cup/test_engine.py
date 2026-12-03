@@ -269,7 +269,9 @@ def test_take_profit_at_20_percent_then_buy_back_three_times_and_no_more():
     # fees: buys 1750 x 4 = 7000; sells 1680 + 1650 + 1694 + 1680 = 6704
     assert engine.score_window(fills_seen, [settle("yes")], view="gross") == 41_000
     assert engine.score_window(fills_seen, [settle("yes")]) == 41_000 - 7000 - 6704
-    assert engine.score_window(fills_seen, [settle("no")], view="maker") == 41_000 - 7000
+    # only the 896 sale rested; 892, 889 and 886 were marketable on their first tick and paid the taker fee
+    assert [fill.get("rested") for fill in fills_seen if fill["action"] == "sell"] == [True, False, False, False]
+    assert engine.score_window(fills_seen, [settle("no")], view="maker") == 41_000 - 7000 - (1650 + 1694 + 1680)
     # flat at the close, so the window scores without a settle
     assert engine.score_window(fills_seen, []) == 27_296
 
@@ -674,7 +676,9 @@ def test_guard_rails_raise_with_a_plain_message():
 def test_score_window_refuses_what_it_cannot_score():
     buy = {"kind": "fill", "ticker": TICKER, "action": "buy", "side": "yes", "contracts": 10, "price": "0.5000",
            "fee_cc": 1750}
-    sell = dict(buy, action="sell", contracts=20)
+    sell = dict(buy, action="sell", contracts=20, rested=True)
+    with pytest.raises(ValueError, match="says whether it rested"):
+        engine.score_window([buy, dict(buy, action="sell")], [settle("yes")])
     with pytest.raises(ValueError, match="no settle"):
         engine.score_window([buy], [])
     with pytest.raises(ValueError, match="more yes contracts than it bought"):
@@ -890,3 +894,65 @@ def test_replay_deterministic_and_decision_state_fields():
     assert flat["contracts"] == 10 and "at_cap" not in flat["state"] and "results_used" not in flat["state"]
     coin = decisions["control-coinflip-ladder-a"]
     assert coin["contracts"] == 25 and coin["state"]["m15_calls_used"] == [quarter(0)]
+
+
+# ---- restore: a state rebuilt from the log is the state the ticks left ----
+
+def _logged(events):
+    """The events as the store keeps them: each with its deterministic id."""
+    seen, out = {}, []
+    for event in events:
+        key = (event["window"], event.get("strategy") or "-", event["kind"])
+        n = seen.get(key, 0)
+        seen[key] = n + 1
+        out.append(dict(event, id=f"{key[0]}|{key[1]}|{key[2]}|{n}"))
+    return out
+
+
+def _live_prefixes(rule, path):
+    """(state, logged events) after each tick of *path*, never finished."""
+    known = known_for([rule])
+    state, events = engine.start(rule, M15, M15.opens_ms)
+    for tick in path:
+        states, more = engine.advance(M15, [rule], {rule["id"]: state}, {tick.ticker: tick}, known)
+        state = states[rule["id"]]
+        events = events + more
+        yield state, _logged(events)
+
+
+@pytest.mark.parametrize("rule, path", [
+    (TP_RULE, TP_PATH),
+    (custom("late-stop", exits=[LADDER]),
+     [quote(900, "0.49", "0.50"), quote(899, "0.49", "0.50"), quote(225, "0.35", "0.36"),
+      quote(224, "0.35", "0.36"), quote(165, "0.35", "0.36"), quote(105, "0.35", "0.36"), quote(104, "0.35", "0.36")]),
+    (EARLY, [quote(left, "0.61", "0.62") for left in range(722, 715, -1)]),
+    (custom("never-fills", at={"left_s": 800}), [quote(800, "0.61", "0.62"), quote(799, "0.70", "0.71")]),
+], ids=["take-profit-and-buy-back", "stop-ladder", "early-signal", "entry-price-ran"])
+def test_restore_rebuilds_the_state_the_ticks_left_after_every_tick(rule, path):
+    for live, logged in _live_prefixes(rule, path):
+        rebuilt, owed = engine.restore(rule, M15, logged, live.legs[0].last_ms)
+        assert owed == []
+        assert rebuilt == live
+
+
+def test_restore_owes_the_take_profit_a_fill_placed_on_the_tick_a_runner_died_in():
+    *_, (live, logged) = _live_prefixes(TP_RULE, TP_PATH[:2])
+    assert [event["kind"] for event in logged] == ["decision", "fill", "decision"]
+    cut = logged[:2]   # the runner died between the fill line and the take-profit line
+    rebuilt, owed = engine.restore(TP_RULE, M15, cut, live.legs[0].last_ms)
+    assert owed == [{key: value for key, value in logged[2].items() if key != "id"}]
+    assert rebuilt.legs[0].offer.decision == logged[2]["id"]
+    assert rebuilt == live
+
+
+def test_restore_after_a_gap_lets_nothing_fill_across_it():
+    *_, (live, logged) = _live_prefixes(TP_RULE, TP_PATH[:3])   # the 0.60 offer rests
+    rebuilt, _owed = engine.restore(TP_RULE, M15, logged, live.legs[0].last_ms)
+    after_gap = quote(880, "0.65", "0.66")
+    states, events = engine.advance(M15, [TP_RULE], {TP_RULE["id"]: rebuilt}, {TICKER: after_gap},
+                                    known_for([TP_RULE]))
+    assert events == [], "the first tick after a 17 s hole sells nothing"
+    states, events = engine.advance(M15, [TP_RULE], states, {TICKER: quote(879, "0.65", "0.66")},
+                                    known_for([TP_RULE]))
+    assert brief(events) == [("fill", "take_profit", "sell", "0.6000", 879)]
+    assert events[0]["rested"] is True

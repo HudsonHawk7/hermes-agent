@@ -42,6 +42,7 @@ LEADER_MIN_TRADES = 30
 HOURLY_VERDICT_MIN_WINDOWS = 50
 FOUR_LOSS_MIN_TRADES = 20
 LOSSES_BEFORE_SKIP = 2
+STAKE_HIGH = 40
 TABLES = ("overall", "m15", "hourly")
 FAMILIES = ("m15", "hourly")
 RULE_FAMILIES = ("both", *FAMILIES)
@@ -85,7 +86,7 @@ class _Play:
     cash: int = 0
     bought: int = 0
     fees: int = 0
-    sell_fees: int = 0
+    maker_fees: int = 0
     fills: int = 0
     open: int = 0
     peak: int = 0
@@ -93,6 +94,10 @@ class _Play:
     skip_reasons: set[str] = field(default_factory=set)
     bets: dict[str, tuple[int, int]] = field(default_factory=dict)
     at_cap: set[str] = field(default_factory=set)
+    skip_stake: int | None = None
+    stale_ladder_bets: int = 0
+    held_cost: dict[tuple[str, str], int] = field(default_factory=dict)
+    moves: list[tuple[int, int, int]] = field(default_factory=list)
 
     def payoff(self, settles: Mapping[str, str]) -> int | None:
         """Settlement cc for what is still held; None while a held ticker has not settled."""
@@ -218,6 +223,9 @@ def _collect(events: Iterable[Mapping], rules: Mapping[str, Mapping] | None
             play = plays.setdefault((window.id, strategy), _Play())
             if kind == "skip":
                 play.skip_reasons.add(_text(event, "reason"))
+                if event.get("ladder_contracts") is not None:
+                    stake = _int(event, "ladder_contracts", minimum=1)
+                    play.skip_stake = max(play.skip_stake or 0, stake)
             elif kind == "decision":
                 _note_decision(play, event)
             else:
@@ -239,6 +247,8 @@ def _note_decision(play: _Play, event: Mapping) -> None:
         raise _fail(event, "state.at_cap", at_cap)
     if at_cap and _text(event, "action", ("buy", "sell")) == "buy":
         play.at_cap.add(_text(event, "id"))
+    if event.get("unscored_own_windows") is not None and event.get("why") == "entry":
+        play.stale_ladder_bets += _int(event, "unscored_own_windows", minimum=0) > 0
 
 
 def _apply_fill(play: _Play, event: Mapping, window_id: str, strategy: str) -> None:
@@ -248,6 +258,7 @@ def _apply_fill(play: _Play, event: Mapping, window_id: str, strategy: str) -> N
     contracts = _int(event, "contracts", minimum=1)
     fee = _int(event, "fee_cc", minimum=0)
     price = _price_cc(event)
+    at_ms = _int(event, "tick_ts_ms")
     key = (ticker, side)
     held = play.held.get(key, 0)
     if action == "buy":
@@ -257,14 +268,23 @@ def _apply_fill(play: _Play, event: Mapping, window_id: str, strategy: str) -> N
         play.cash -= price * contracts + fee
         play.bought += contracts
         play.held[key] = held + contracts
+        play.held_cost[key] = play.held_cost.get(key, 0) + price * contracts + fee
+        play.moves.append((at_ms, contracts, price * contracts + fee))
         play.open += contracts
         play.peak = max(play.peak, play.open)
     else:
+        rested = event.get("rested")
+        if not isinstance(rested, bool):
+            raise _fail(event, "rested", rested)
         if contracts > held:
             raise StandingsError(f"{strategy} sells {contracts} {side} of {ticker} in {window_id} holding {held}")
+        released = play.held_cost[key] * contracts // held
         play.held[key] = held - contracts
+        play.held_cost[key] -= released
+        play.moves.append((at_ms, -contracts, -released))
         play.cash += price * contracts - fee
-        play.sell_fees += fee
+        if rested:
+            play.maker_fees += fee
         play.open -= contracts
     play.fees += fee
     play.fills += 1
@@ -353,13 +373,42 @@ def _sentence(says: Callable[[Mapping], str] | Mapping[str, str], rule: Mapping)
         raise StandingsError(f"no sentence for rule {rule['id']}") from None
 
 
+def _peak_hourly_exposure(traded: Sequence[_Score]) -> tuple[int, int]:
+    """(contracts, cc) at stake at the worst moment an hourly position was open: the hourly stake plus every
+    quarter-hour stake open at the same moment. A position is at stake from its buy until it is sold or its
+    window closes; cc is what the contracts cost with fees."""
+    marks = []
+    for score in traded:
+        hourly = score.window.family == "hourly"
+        open_contracts = open_cc = 0
+        for at_ms, contracts, cost in score.play.moves:
+            marks.append((at_ms, contracts > 0, hourly, contracts, cost))
+            open_contracts += contracts
+            open_cc += cost
+        marks.append((score.window.closes_ms, False, hourly, -open_contracts, -open_cc))
+    marks.sort(key=lambda mark: (mark[0], mark[1]))   # at one moment, releases before new stakes
+    hourly_open = total = total_cc = 0
+    peak = (0, 0)
+    for _at, _adds, hourly, contracts, cost in marks:
+        total += contracts
+        total_cc += cost
+        if hourly:
+            hourly_open += contracts
+        if hourly_open > 0:
+            peak = max(peak, (total, total_cc))
+    return peak
+
+
 def _ladder_columns(scores: Sequence[_Score], kept: Sequence[int], *, pooled: bool, target: int) -> dict:
     """What a doubling ladder risks, in the table's window order.
 
     A losing run counts traded windows with net < 0 and only a win ends it: a skip or a flat window
     does not move a ladder, so it neither adds to a run nor ends one. A skip "after losses" is one taken
-    while its own family's ladder had lost ``LOSSES_BEFORE_SKIP`` or more in a row; skip events carry no
-    ladder size, so that is the size signal the log can give.
+    while its own family's ladder had lost ``LOSSES_BEFORE_SKIP`` or more in a row. A skip "while the stake
+    was high" is a skipped window whose skip events name a ladder size (``ladder_contracts``) of
+    ``STAKE_HIGH`` or more. A stale-ladder bet is an entry decided while the rule had windows of its own
+    family closed but not yet scored (``unscored_own_windows`` above 0), so the size used old results.
+    The peak hourly exposure is kept only in the overall table of a rule that plays both families.
     """
     traded = [score for score in scores if score.traded]
     peak_contracts, peak_cc = max((bet for score in traded for bet in score.play.bets.values()), default=(0, 0))
@@ -395,6 +444,7 @@ def _ladder_columns(scores: Sequence[_Score], kept: Sequence[int], *, pooled: bo
         q = losses / len(traded)
         chance = round(1 - math.exp(-target * (1 - q) * q ** 4), 4)
     skipped = [score.play.skip_reasons for score in scores if not score.traded]
+    exposure = _peak_hourly_exposure(traded) if pooled else (None, None)
     return {
         "peak_stake": peak_contracts,
         "peak_stake_cc": peak_cc,
@@ -405,6 +455,11 @@ def _ladder_columns(scores: Sequence[_Score], kept: Sequence[int], *, pooled: bo
         "skips_thin_book": sum(1 for reasons in skipped if THIN_BOOK in reasons),
         "skips_ask_out_of_range": sum(1 for reasons in skipped if reasons & ASK_GATE_REASONS),
         "skips_after_losses": after_losses,
+        "skips_while_stake_high": sum(1 for score in scores if not score.traded
+                                      and (score.play.skip_stake or 0) >= STAKE_HIGH),
+        "stale_ladder_bets": sum(score.play.stale_ladder_bets for score in scores),
+        "peak_hourly_exposure": exposure[0],
+        "peak_hourly_exposure_cc": exposure[1],
         "lowest_at_risk_cc": lowest_at_risk,
         "hours_played": hours_played,
         "hours_won": hours_won,
@@ -453,7 +508,7 @@ def _row(rule: Mapping, scores: Sequence[_Score], *, pooled: bool, says, target:
         "net_cc": net,
         "net_per_contract_cc": None if mean is None else float(round(mean, 2)),
         "fees_cc": sum(score.play.fees for score in traded),
-        "maker_view_net_cc": net + sum(score.play.sell_fees for score in traded),
+        "maker_view_net_cc": net + sum(score.play.maker_fees for score in traded),
         "saved_cc": saved,
         "at_risk_cc": net - saved,
         "ci90": None if interval is None else [_round_float(interval[0]), _round_float(interval[1])],

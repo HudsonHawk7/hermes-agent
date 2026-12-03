@@ -87,7 +87,11 @@ def market_row(ticker, yes_bid="0.5200", yes_ask="0.5400", no_bid="0.4600", no_a
 
 
 @pytest.fixture
-def api():
+def api(monkeypatch):
+    # loading plugin_api starts the Cup runner's thread; here it is made and never started
+    import agent.memory_provider
+    monkeypatch.setattr(agent.memory_provider, "spawn_context_thread",
+                        lambda target, name, daemon: Threads()(target, name))
     for name in [n for n in sys.modules if n.startswith("hermes_plugins_kalshi_desk_api")]:
         sys.modules.pop(name)
     spec = importlib.util.spec_from_file_location("kalshi_desk_plugin_api_under_test", API_FILE)
