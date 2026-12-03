@@ -48,6 +48,7 @@ EXIT_REFUSED = 2
 DEFAULT_DESKTOP_WAIT = 600.0
 EXIT_ROLLED_BACK = 4
 EXIT_RESUME_FAILED = 5
+EXIT_ROLLBACK_FAILED = 6
 
 
 class JumpRefused(Exception):
@@ -459,13 +460,32 @@ def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop
         if outcome.exit_code == EXIT_OK:
             outcome.exit_code = EXIT_RESUME_FAILED
             outcome.summary = f"jump {kind} done but {resumed.line}"
-    if outcome.exit_code == EXIT_OK and relaunch_desktop:
-        relaunch = io.relaunch_desktop(target)
+    if relaunch_desktop and outcome.exit_code in RELAUNCH_EXITS:
+        landed = _slot_at_the_end(io, layout, outcome.exit_code, active, target)
+        relaunch = io.relaunch_desktop(landed)
         outcome.notes.append(relaunch.line)
-        if relaunch.ok:
+        if relaunch.ok and outcome.exit_code in (EXIT_OK, EXIT_RESUME_FAILED):
             with contextlib.suppress(Exception):
                 io.clear_restart_pending()
     return outcome
+
+
+#: Outcomes reached only after Desktop was told to close (and did): it has to come back, whatever happened.
+RELAUNCH_EXITS = (EXIT_OK, EXIT_RESUME_FAILED, EXIT_ROLLED_BACK, EXIT_ROLLBACK_FAILED)
+
+
+def _slot_at_the_end(io, layout: Layout, exit_code: int, active: str, target: str) -> str:
+    """The slot hermes-agent points at when the switch is over: the target after a switch, the old one after
+    a rollback, and whatever the junction says when the rollback itself failed."""
+    if exit_code in (EXIT_OK, EXIT_RESUME_FAILED):
+        return target
+    if exit_code == EXIT_ROLLED_BACK:
+        return active
+    linked = io.junction_target()
+    for name in SLOT_NAMES:
+        if linked is not None and same_path(linked, layout.slot_path(name)):
+            return name
+    return active
 
 
 def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *, kind: str,
@@ -528,7 +548,7 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
         state.pop("last_failure", None)
         state["history"].append({
             "at": stamp(io), "kind": kind, "by": by or "unknown",
-            "from_slot": active, "to_slot": target, "from_sha": from_sha, "to_sha": to_sha,
+            "from_slot": active, "to_slot": target, "from_sha": from_sha, "to_sha": to_sha, "outcome": "ok",
         })
         save_state(layout, state)
         write_active_file(layout, target)
@@ -544,12 +564,29 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
     except Exception as exc:
         reason = f"{type(exc).__name__}: {exc}" if not isinstance(exc, RuntimeError) else str(exc)
         notes.append(f"FAILED: {reason}")
-        notes.extend(_rollback(io, layout, active, from_sha, old_pid, stopped=stopped, repointed=repointed, swapped=swapped))
+        rollback_notes, broken = _rollback(
+            io, layout, active, from_sha, old_pid, stopped=stopped, repointed=repointed, swapped=swapped)
+        notes.extend(rollback_notes)
+        outcome_name = "rollback_failed" if broken else "rolled_back"
         with contextlib.suppress(Exception):
             failed = load_state(layout)
             failed["last_failure"] = {"at": stamp(io), "kind": kind, "error": reason}
+            failed["history"] = (failed["history"] + [{
+                "at": stamp(io), "kind": kind, "by": by or "unknown", "from_slot": active, "to_slot": target,
+                "from_sha": from_sha, "to_sha": to_sha, "outcome": outcome_name, "error": reason,
+            }])[-HISTORY_LIMIT:]
             save_state(layout, failed)
-        append_publish_log(layout, io, {"step": kind, "slot": target, "outcome": "rolled-back", "error": reason})
+        append_publish_log(layout, io, {
+            "step": kind, "slot": target, "outcome": outcome_name.replace("_", "-"), "error": reason,
+            **({"rollback_failed_steps": broken} if broken else {}),
+        })
+        if broken:
+            return JumpOutcome(
+                EXIT_ROLLBACK_FAILED,
+                f"jump {kind} FAILED and rollback FAILED: {reason}. Steps that did not undo: {', '.join(broken)}. "
+                + manual_recovery(layout, active),
+                notes, from_sha=from_sha, to_sha=to_sha,
+            )
         return JumpOutcome(
             EXIT_ROLLED_BACK, f"jump {kind} FAILED and rolled back: {reason}", notes,
             rolled_back=True, from_sha=from_sha, to_sha=to_sha,
@@ -560,22 +597,37 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
     )
 
 
-def _rollback(io, layout: Layout, active: str, from_sha: str, old_pid, *, stopped: bool, repointed: bool, swapped: bool) -> list[str]:
-    """Undo in reverse: plugins, junction, then bring the old gateway back. Each step is attempted."""
-    notes: list[str] = []
+def manual_recovery(layout: Layout, slot: str) -> str:
+    return (
+        f"Manual recovery: make `{layout.junction.name}` a junction to `{layout.slot_path(slot)}` "
+        f"(`rmdir {layout.junction}` then `mklink /J {layout.junction} {layout.slot_path(slot)}`), "
+        "then run `hermes gateway restart --yes`."
+    )
 
-    def attempt(label: str, call):
+
+def _rollback(io, layout: Layout, active: str, from_sha: str, old_pid, *, stopped: bool, repointed: bool,
+              swapped: bool) -> tuple[list[str], list[str]]:
+    """Undo in reverse: plugins, junction, then bring the old gateway back. Each step is attempted.
+    Returns the notes and the labels of the steps that did not undo."""
+    notes: list[str] = []
+    broken: list[str] = []
+
+    def attempt(label: str, call, *, essential: bool = True):
         try:
             result = call()
         except Exception as exc:
             notes.append(f"rollback {label} failed: {exc}")
+            if essential:
+                broken.append(label)
             return None
         if isinstance(result, flu.StepResult):
             notes.append(f"rollback {label}: {result.line}")
+            if essential and not result.ok:
+                broken.append(label)
         return result
 
     if stopped:
-        attempt("stop half-started gateway", io.stop_gateway)
+        attempt("stop half-started gateway", io.stop_gateway, essential=False)
     if swapped:
         attempt("desktop-plugins restore", lambda: io.restore_desktop_plugins() or flu.StepResult(True, "restored"))
     if repointed:
@@ -583,7 +635,7 @@ def _rollback(io, layout: Layout, active: str, from_sha: str, old_pid, *, stoppe
     if stopped:
         attempt("start old gateway", io.start_gateway)
         attempt("prove old gateway", lambda: io.prove_gateway(old_pid, from_sha))
-    return notes
+    return notes, broken
 
 
 

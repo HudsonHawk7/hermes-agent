@@ -294,6 +294,55 @@ def test_a_failed_pause_refuses_before_touching_anything(layout, io):
     assert not {"stop_gateway", "repoint", "resume"} & set(io.names())
 
 
+def test_a_successful_switch_records_outcome_ok_in_the_history(layout, io):
+    prepared(layout, io)
+    assert jump.run_switch(io, layout, by="t").exit_code == jump.EXIT_OK
+    assert jump.load_state(layout)["history"][-1]["outcome"] == "ok"
+
+
+def test_a_rollback_that_fails_is_its_own_outcome_with_the_manual_recovery_line(layout, io):
+    prepared(layout, io)
+    cause = flu.StepResult(False, "forced")
+    io.fail["start_gateway"] = [cause, flu.StepResult(False, "old gateway would not start")]
+    io.fail["repoint"] = [None, OSError("junction busy")]
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_ROLLBACK_FAILED and not outcome.rolled_back
+    assert "rollback FAILED" in outcome.summary and "rolled back" not in outcome.summary
+    assert "junction" in outcome.summary and "start old gateway" in outcome.summary
+    assert "Manual recovery" in outcome.summary and "hermes-agent" in outcome.summary
+    state = jump.load_state(layout)
+    assert state["history"][-1]["outcome"] == "rollback_failed" and state["last_failure"]["error"]
+    last = json.loads(layout.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["outcome"] == "rollback-failed"
+    assert core(io)[-2:] == ["resume", "unlock"]
+
+
+@pytest.mark.parametrize("scenario", ["ok", "rolled_back", "rollback_failed"])
+def test_every_outcome_after_desktop_closed_relaunches_it_from_the_slot_active_at_the_end(layout, io, scenario):
+    prepared(layout, io)
+    if scenario == "rolled_back":
+        io.fail["start_gateway"] = [flu.StepResult(False, "forced")]
+    if scenario == "rollback_failed":
+        io.fail["start_gateway"] = [flu.StepResult(False, "forced"), flu.StepResult(False, "still down")]
+        io.fail["repoint"] = [None, OSError("junction busy")]
+    outcome = jump.run_switch(io, layout, relaunch_desktop=True, desktop_pid=7, accepted=lambda: None)
+    expected_slot = {"ok": "B", "rolled_back": "A", "rollback_failed": "B"}[scenario]
+    assert ("relaunch_desktop", expected_slot) in io.calls, (scenario, outcome.summary, io.calls)
+    assert io.calls.index(("relaunch_desktop", expected_slot)) > io.names().index("resume")
+    assert core(io)[-1] == "unlock" or core(io)[-2:] == ["clear_restart_pending", "unlock"] or "relaunch_desktop" in core(io)
+
+
+@pytest.mark.parametrize("fault", ["cards", "timeout"])
+def test_a_refusal_leaves_desktop_open_so_nothing_is_relaunched(layout, io, fault):
+    prepared(layout, io)
+    if fault == "cards":
+        io.cards = [flu.RunningCard("default", "t_1", "card one")]
+    else:
+        io.desktop_exits = False
+    outcome = jump.run_switch(io, layout, relaunch_desktop=True, desktop_pid=7, accepted=lambda: None)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "relaunch_desktop" not in io.names()
+
+
 def test_a_failed_smoke_test_refuses_with_the_live_slot_unchanged(layout, io):
     prepared(layout, io)
     io.fail["run_check:version"] = flu.StepResult(False, "version FAILED")
@@ -319,7 +368,7 @@ def test_switch_rolls_back_in_reverse_when_a_step_fails(layout, io, failing, exp
     prepared(layout, io)
     failure = flu.StepResult(False, "forced") if failing in ("stop_gateway", "start_gateway", "prove_gateway") \
         else OSError("forced")
-    io.fail[failing] = failure
+    io.fail[failing] = [failure] if failing in ("start_gateway", "prove_gateway") else failure  # the undo succeeds
     outcome = jump.run_switch(io, layout)
     assert outcome.exit_code == jump.EXIT_ROLLED_BACK and outcome.rolled_back
     assert "forced" in outcome.summary
@@ -333,7 +382,9 @@ def test_switch_rolls_back_in_reverse_when_a_step_fails(layout, io, failing, exp
     assert io.gateway_up and not io.swapped
     state = jump.load_state(layout)
     assert state["active"] == "A" and jump.read_active_file(layout) == "A"
-    assert state["last_failure"]["error"].endswith("forced") and state["history"] == []
+    assert state["last_failure"]["error"].endswith("forced")
+    assert [(h["kind"], h["outcome"], h["from_slot"], h["to_slot"]) for h in state["history"]] == [
+        ("switch", "rolled_back", "A", "B")]
     assert json.loads(layout.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])["outcome"] == "rolled-back"
     assert not layout.restart_pending_path.exists()
 

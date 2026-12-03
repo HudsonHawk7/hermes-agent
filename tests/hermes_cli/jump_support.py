@@ -78,6 +78,8 @@ class FakeIO:
     def _do(self, name: str, *args, result=None):
         self.calls.append((name, *args))
         failure = self.fail.get(name)
+        if isinstance(failure, list):
+            failure = failure.pop(0) if failure else None
         if isinstance(failure, BaseException):
             raise failure
         if isinstance(failure, flu.StepResult):
