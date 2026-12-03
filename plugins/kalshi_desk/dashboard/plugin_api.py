@@ -1,7 +1,8 @@
 """Hermes imports this file by path and mounts router at /api/plugins/kalshi_desk/.
 
-Key values are never read into a response and never logged. ``/live/key`` is the one route that accepts them,
-write-only: it answers "set" / "not set" and nothing else.
+Key values are never read into a response and never logged. No route accepts a private key: the desk makes its own
+key pair (``/live/key/generate``) and answers only the public half. ``/live/key/id`` is the one route that accepts
+a key value, the Key ID Kalshi shows, write-only.
 """
 import importlib
 import importlib.util
@@ -21,8 +22,6 @@ REFUSED_BODY_KEYS = frozenset({
     "api_key_id", "private_key", "kalshi.api_key_id", "kalshi.private_key",
     "KALSHI_API_KEY_ID", "KALSHI_PRIVATE_KEY",
 })
-KEY_BODY_KEYS = frozenset({"api_key_id", "private_key"})
-MAX_KEY_BODY_BYTES = 16 * 1024
 
 
 def load_package():
@@ -112,61 +111,58 @@ def live_key(environment: str = "production"):
     return _key_answer(lambda: _key_store(environment=environment).presence())
 
 
+PASTE_REFUSED = ("This desk only uses a key it made itself. Create one in the Account widget and register its public "
+                 "key on Kalshi; a private key is never pasted in.")
+
+
 @router.post("/live/key", dependencies=[Depends(require_dashboard_session)])
-async def live_key_save(request: Request, environment: str = "production"):
-    """Save the owner's Kalshi key id and private key for one Kalshi environment (``?environment=demo`` for the
-    demo key, kept apart from the production one). The body is read here, not by FastAPI's validator, so a
-    malformed body is refused in words that never repeat what was sent."""
-    raw = await request.body()
-    if len(raw) > MAX_KEY_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="the key body is too large")
-    try:
-        body = json.loads(raw)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="the key body must be a JSON object") from None
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="the key body must be a JSON object")
-    if set(body) != KEY_BODY_KEYS:
-        raise HTTPException(status_code=400, detail="the key body takes exactly api_key_id and private_key")
-    home = profile_home()  # resolved on the request's own scope, before the save moves to a worker thread
-    return await run_in_threadpool(
-        _key_answer, lambda: _key_store(home, environment).save(body["api_key_id"], body["private_key"]))
-
-
-@router.post("/live/key/clear", dependencies=[Depends(require_dashboard_session)])
-def live_key_clear(environment: str = "production"):
-    return _key_answer(lambda: _key_store(environment=environment).clear())
+def live_key_paste():
+    """The old paste route, kept only to refuse in words. The body is never read, so a pasted key is not parsed,
+    stored or logged."""
+    raise HTTPException(status_code=410, detail=PASTE_REFUSED)
 
 
 def _settled_config():
     """The config this snapshot shows. On the owner's desk it is read inside the seal lock, and a live seal that
     config no longer matches (switched off, cap changed) is revoked in the same step, so a config-only OFF followed
     by a config-only ON stays OFF and a read taken before an arm can never undo it. A bot's desk has no seal.
-    A revoke that cannot finish is logged, not shown: the next send refuses in words."""
+    A revoke that cannot finish is logged, not shown: the next send refuses in words.
+
+    Returns ``(cfg, live_mode)``: ``live_mode`` is whether this desk can choose Live (``live_desk.live_mode``), or
+    None on a desk that is not the owner's."""
     home = profile_home()
-    errors = _part("errors")
+    if not _is_owner(home):
+        return config_reader(), None
+    desk = _part("live_desk")
     try:
-        _part("owner").require_owner_home(home)
-    except errors.KalshiError:
-        return config_reader()
-    try:
-        cfg, _revoked = _part("live_desk").settled_config(home, config_reader)
-        return cfg
+        cfg, _revoked = desk.settled_config(home, config_reader)
     except Exception as exc:
         logger.warning("kalshi desk: the live seal could not be settled on snapshot: %s", exc)
-        return config_reader()
+        cfg = config_reader()
+    try:
+        return cfg, desk.live_mode(home, cfg)
+    except Exception as exc:
+        return cfg, {"available": False, "reason": f"The desk could not read its key store ({type(exc).__name__})."}
+
+
+def _is_owner(home):
+    try:
+        _part("owner").require_owner_home(home)
+    except _part("errors").KalshiError:
+        return False
+    return True
 
 
 @router.get("/snapshot")
 def snapshot():
     try:
         writer, _unsetter = settings_writers()
-        cfg = _settled_config()
+        cfg, live_mode = _settled_config()
         feed = shared_feed()
         # a resting paper limit fills only from a book the feed read in the last 2 s, never the listed quote
         return _part("desk").snapshot(cfg, client=public_client(), writable=writer is not None,
                                       key_presence=_owner_key_presence(), books=feed.fresh_book,
-                                      endpoints=feed.endpoints)
+                                      endpoints=feed.endpoints, live_mode=live_mode)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
 
@@ -235,15 +231,25 @@ def paper_close(body: dict):
     return {"placement": row}
 
 
-@router.post("/mode")
-def mode(body: dict):
-    """The desk's one mode, paper or live. Live is refused in words while this build has no live trading."""
-    _refuse_secrets(body)
-    writer, _unsetter = settings_writers()
+MODE_BODIES = {"paper": ("mode",), "live": ("mode", "environment", "order_cap_usd", "daily_cap_usd")}
+
+
+@router.post("/mode", dependencies=[Depends(require_dashboard_session)])
+async def mode(request: Request):
+    """The desk's one mode control. On the owner's desk choosing Live is the arming click and choosing Paper the off
+    (``live_desk.set_mode``); a Live click names the environment and both caps the desk showed. Any other desk is
+    paper only. Behind the dashboard session guard like every live route."""
+    raw = await request.body()
     try:
-        return _part("desk").set_mode(config_reader(), body, writer)
-    except Exception as exc:
-        raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
+        wanted = json.loads(raw).get("mode") if raw.strip() else None
+    except (ValueError, AttributeError):
+        wanted = None
+    body = await _live_body(request, MODE_BODIES.get(wanted, ("mode",)))
+    writer, _unsetter = settings_writers()
+    home = profile_home()
+    if _is_owner(home):
+        return await run_in_threadpool(_live_answer, lambda: _desk().set_mode(home, config_reader, writer, body))
+    return _live_answer(lambda: _part("desk").set_mode(config_reader(), body, writer))
 
 
 @router.post("/opening/rule")
@@ -264,8 +270,9 @@ def opening_rule(body: dict):
 MAX_LIVE_BODY_BYTES = 4 * 1024
 
 
-async def _live_body(request, keys):
-    """The JSON object a live route takes, exactly ``keys``; refused in words that never repeat what was sent."""
+async def _live_body(request, keys, allow=frozenset()):
+    """The JSON object a live route takes, exactly ``keys``; refused in words that never repeat what was sent. A key
+    field is refused unless the route names it in ``allow`` (only the Key ID route does)."""
     raw = await request.body()
     if len(raw) > MAX_LIVE_BODY_BYTES:
         raise HTTPException(status_code=413, detail="the body is too large")
@@ -275,7 +282,7 @@ async def _live_body(request, keys):
         raise HTTPException(status_code=400, detail="the body must be a JSON object") from None
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="the body must be a JSON object")
-    if REFUSED_BODY_KEYS.intersection(body):
+    if REFUSED_BODY_KEYS.difference(allow).intersection(body):
         raise HTTPException(status_code=400, detail="key fields are not accepted on this desk")
     if set(body) != set(keys):
         takes = ", ".join(sorted(keys)) or "no fields"
@@ -321,11 +328,28 @@ async def live_arm(request: Request):
     return await _owner_work(lambda home: _desk().arm(home, config_reader, writer, body))
 
 
-@router.post("/live/disarm", dependencies=[Depends(require_dashboard_session)])
-async def live_disarm(request: Request):
-    await _live_body(request, ())
-    writer, _unsetter = settings_writers()
-    return await _owner_work(lambda home: _desk().disarm(home, config_reader, writer))
+@router.post("/live/key/generate", dependencies=[Depends(require_dashboard_session)])
+async def live_key_generate(request: Request):
+    body = await _live_body(request, ("environment", "replace"))
+    return await _owner_work(lambda home: _desk().generate_key(home, body))
+
+
+@router.post("/live/key/id", dependencies=[Depends(require_dashboard_session)])
+async def live_key_id(request: Request):
+    body = await _live_body(request, ("environment", "api_key_id"), allow=frozenset({"api_key_id"}))
+    return await _owner_work(lambda home: _desk().save_key_id(home, body))
+
+
+@router.post("/live/key/test", dependencies=[Depends(require_dashboard_session)])
+async def live_key_test(request: Request):
+    body = await _live_body(request, ("environment",))
+    return await _owner_work(lambda home: _desk().test_key(home, body))
+
+
+@router.post("/live/key/clear", dependencies=[Depends(require_dashboard_session)])
+async def live_key_clear(request: Request):
+    body = await _live_body(request, ("environment",))
+    return await _owner_work(lambda home: _desk().disconnect(home, body))
 
 
 @router.get("/live/balance", dependencies=[Depends(require_dashboard_session)])

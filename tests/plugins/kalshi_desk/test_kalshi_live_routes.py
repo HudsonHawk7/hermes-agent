@@ -805,7 +805,8 @@ def test_the_snapshot_says_the_mode_the_modes_and_where_it_reads_from_and_writes
     body = client.get(PREFIX + "/snapshot").json()
     assert (body["mode"], body["notes"]) == ("paper", [])
     assert body["modes"] == {"paper": {"available": True, "reason": None},
-                             "live": {"available": False, "reason": "Live trading is not installed in this build."}}
+                             "live": {"available": False, "reason": "Connect your Kalshi account first.",
+                                      "environment": "production", "order_cap_usd": None, "daily_cap_usd": None}}
     assert body["endpoints"]["test_data"] is False
     paper = body["paper"]
     assert (paper["on"], paper["cash_cents"], paper["in_use"]["max_contracts"], paper["in_use"]["starting"]) == (
@@ -824,7 +825,7 @@ def test_the_snapshot_names_a_refused_address_and_a_saved_one_that_waits_for_a_r
     body = client.get(PREFIX + "/snapshot").json()
     assert body["mode"] == "paper"
     assert body["notes"] == [
-        "kalshi.mode is live, but Live trading is not installed in this build. The desk is on paper.",
+        "kalshi.mode is live, but Connect your Kalshi account first. The desk is on paper.",
         "kalshi.public_base_url is 'http://192.168.1.5:8765/trade-api/v2': only https:// addresses, or http:// on "
         "127.0.0.1 or localhost, are read from; the desk reads from https://external-api.kalshi.com/trade-api/v2.",
         "kalshi.spot_rest_url is saved as http://127.0.0.1:9/spot, but the desk reads from " + SPOT_URL
@@ -832,21 +833,31 @@ def test_the_snapshot_names_a_refused_address_and_a_saved_one_that_waits_for_a_r
     ]
 
 
-def test_post_mode_keeps_paper_refuses_live_in_words_and_writes_only_a_change(api, monkeypatch):
+def test_post_mode_on_a_bot_desk_keeps_paper_refuses_live_in_words_and_writes_only_a_change(api, monkeypatch,
+                                                                                            homes):
+    """A desk that is not the owner's is paper only. The owner's desk (Live arms, Paper disarms) is in
+    test_kalshi_one_mode.py. Every call carries the dashboard session: without it /mode is 401."""
+    from hermes_cli import web_server
+    session = {web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN}
+    _root, bot = homes
+    monkeypatch.setenv("HERMES_HOME", str(bot))
     module, client = api
     written = []
     monkeypatch.setattr(module, "settings_writers", lambda: (lambda name, text: written.append((name, text)), None))
     monkeypatch.setattr(module, "config_reader", dict)
-    assert client.post(PREFIX + "/mode", json={"mode": "paper"}).json() == {"mode": "paper", "written": []}
-    live = client.post(PREFIX + "/mode", json={"mode": "live"})
+    assert client.post(PREFIX + "/mode", json={"mode": "paper"}).status_code == 401
+    assert client.post(PREFIX + "/mode", json={"mode": "paper"}, headers=session).json() == {"mode": "paper",
+                                                                                             "written": []}
+    live = client.post(PREFIX + "/mode", json={"mode": "live", "environment": "production", "order_cap_usd": None,
+                                               "daily_cap_usd": None}, headers=session)
     assert (live.status_code, live.json()["detail"]) == (
-        409, "Live trading is not installed in this build. The desk stays on paper.")
-    bad = client.post(PREFIX + "/mode", json={"mode": "off"})
+        403, "Live trading is only on the owner's desk. The desk stays on paper.")
+    bad = client.post(PREFIX + "/mode", json={"mode": "off"}, headers=session)
     assert (bad.status_code, bad.json()["detail"]) == (400, "mode must be paper or live")
     assert written == []
     monkeypatch.setattr(module, "config_reader", lambda: {"kalshi": {"mode": "live"}})
-    assert client.post(PREFIX + "/mode", json={"mode": "paper"}).json() == {"mode": "paper",
-                                                                           "written": ["kalshi.mode"]}
+    assert client.post(PREFIX + "/mode", json={"mode": "paper"}, headers=session).json() == {
+        "mode": "paper", "written": ["kalshi.mode"]}
     assert written == [("kalshi.mode", "paper")]
-    refused = client.post(PREFIX + "/mode", json={"mode": "paper", "private_key": "x"})
+    refused = client.post(PREFIX + "/mode", json={"mode": "paper", "private_key": "x"}, headers=session)
     assert refused.status_code == 400

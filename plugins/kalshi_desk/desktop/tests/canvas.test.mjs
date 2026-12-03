@@ -418,18 +418,22 @@ test('a snapshot that names another owner re-reads the markets without reading t
   assert.deepEqual(run.desk.state.live.spot_tail, [[SERVER_MS + 5000, 53060]], 'nothing of the last bot\'s spot tail is kept')
 })
 
-test('I: setMode posts the one mode and re-reads; the backend\'s refusal of live comes back as its sentence, and nothing changes', async () => {
-  const run = harness()
+test('I: setMode posts the one mode and re-reads; Live echoes the environment and caps the desk showed; the backend\'s refusal comes back as its sentence, and nothing changes', async () => {
+  const live = { available: false, reason: 'Connect your Kalshi account first.', environment: 'demo', order_cap_usd: '5.00', daily_cap_usd: '20.00' }
+  const run = harness({ shot: shotOf({ modes: { paper: { available: true, reason: null }, live } }) })
   run.desk.arm()
   await run.settle()
+  const bodies = []
   run.world.write = (path, body) => {
-    if (path === '/mode' && body.mode === 'live') throw new Error('409: {"detail":"Live trading is not installed in this build."}')
+    bodies.push(body)
+    if (path === '/mode' && body.mode === 'live') throw new Error('409: {"detail":"Connect your Kalshi account first. The desk stays on Paper."}')
     return { mode: body.mode, written: ['kalshi.mode'] }
   }
   const reads = run.calls.filter(path => path === '/snapshot').length
-  await assert.rejects(run.desk.setMode('live'), error => error.message.includes('Live trading is not installed in this build.'))
+  await assert.rejects(run.desk.setMode('live'), error => error.message.includes('Connect your Kalshi account first. The desk stays on Paper.'))
   assert.equal(run.calls.filter(path => path === '/snapshot').length, reads, 'a refused write re-reads nothing')
   assert.deepEqual(await run.desk.setMode('paper'), { mode: 'paper', written: ['kalshi.mode'] })
+  assert.deepEqual(bodies, [{ mode: 'live', environment: 'demo', order_cap_usd: '5.00', daily_cap_usd: '20.00' }, { mode: 'paper' }], 'Live sends back exactly the terms shown; Paper sends the mode alone')
   assert.deepEqual(run.calls.filter(path => path.startsWith('POST')), ['POST /mode', 'POST /mode'])
   assert.equal(run.calls.filter(path => path === '/snapshot').length, reads + 1, 'a saved mode re-reads the desk')
 })

@@ -30,6 +30,17 @@ class MemoryKeychain:
             raise KeyError("no such entry")
 
 
+@pytest.fixture(autouse=True)
+def no_real_keychain(monkeypatch):
+    """No test reaches the machine's own credential store: without ``keychain`` (an in-memory one) the keychain is
+    unreachable, whatever the test venv has installed."""
+    from agent import vault_keychain
+
+    def unreachable():
+        raise vault_keychain.KeychainUnavailable("the real OS keychain is not used in tests")
+    monkeypatch.setattr(vault_keychain, "os_keyring", unreachable)
+
+
 @pytest.fixture
 def keychain(monkeypatch):
     from agent import vault_keychain
@@ -78,3 +89,17 @@ def rsa_pem():
 @pytest.fixture
 def key_id():
     return "a952bcbe-ec3b-4b5b-b8f9-11dae589608c"
+
+
+@pytest.fixture
+def connect(keychain, key_id):
+    """Connects an owner's desk the only way the desk allows: it makes its own key pair, then stores the Key ID
+    Kalshi would show. Returns the public key, to check signatures with. Needs the in-memory keychain."""
+    from plugins.kalshi_desk import keystore
+
+    def connected(home, environment="production", api_key_id=None):
+        store = keystore.KeyStore(home, environment)
+        made = store.generate(replace=True)
+        store.set_key_id(api_key_id or key_id)
+        return serialization.load_pem_public_key(made["public_key_pem"].encode("ascii"))
+    return connected

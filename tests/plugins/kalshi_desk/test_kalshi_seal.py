@@ -21,9 +21,9 @@ from tests.plugins.kalshi_desk.test_kalshi_connector import LIVE_ON, T0, TICKER,
 
 
 @pytest.fixture
-def owner(homes, keychain, ed25519_pem, key_id):
+def owner(homes, keychain, connect):
     root, _bot = homes
-    keystore.KeyStore(root).save(key_id, ed25519_pem[1])
+    connect(root)
     write_config(root, LIVE_ON)
 
     def connector(*answers):
@@ -56,7 +56,8 @@ def test_hermes_config_set_cannot_arm_live_orders(owner):
     """The same writer ``hermes config set`` runs."""
     from hermes_cli.config import set_config_value
     write_config(owner.root, {})
-    for key, text in ((settings.LIVE_ORDERS, "true"), (settings.LIVE_ORDER_CAP, "5"), (settings.LIVE_DAILY_CAP, "8")):
+    for key, text in ((settings.MODE, "live"), (settings.LIVE_ORDERS, "true"), (settings.LIVE_ORDER_CAP, "5"),
+                      (settings.LIVE_DAILY_CAP, "8")):
         settings.write_setting(set_config_value, settings.setting_name(key), text)
     conn, transport = owner()
     assert "Live orders are OFF" in _refused_off(conn, transport)
@@ -110,13 +111,13 @@ def test_a_damaged_seal_file_is_off(owner):
     assert "Live orders are OFF" in _refused_off(conn, transport)
 
 
-def test_a_seal_copied_into_another_home_is_off(owner, tmp_path, monkeypatch, ed25519_pem, key_id):
+def test_a_seal_copied_into_another_home_is_off(owner, tmp_path, monkeypatch, connect):
     seal.seal_from_desk(owner.root, True, 500, 800)
     other = tmp_path / "other-root"
     (other / "kalshi_desk" / "live").mkdir(parents=True)
     write_config(other, LIVE_ON)
     monkeypatch.setenv("HERMES_HOME", str(other))
-    keystore.KeyStore(other).save(key_id, ed25519_pem[1])
+    connect(other)
     shutil.copy(owner.root / "kalshi_desk" / "live" / "seal.json", other / "kalshi_desk" / "live" / "seal.json")
     conn, transport = owner()
     assert "Live orders are OFF" in _refused_off(conn, transport)
@@ -199,7 +200,7 @@ def test_scenario_a_config_off_read_by_the_connector_then_config_on_stays_off(ow
 
 def test_scenario_a_config_off_read_by_the_desk_snapshot_then_config_on_stays_off(owner, keychain, monkeypatch):
     """The same, when the read that sees OFF is the owner's desk pane polling its snapshot."""
-    from tests.plugins.kalshi_desk.test_kalshi_key_route import API_FILE, PREFIX
+    from tests.plugins.kalshi_desk.test_kalshi_desk_routes import API_FILE, PREFIX
     import importlib.util
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -328,7 +329,9 @@ def test_the_desks_own_off_revokes_so_config_on_with_no_read_in_between_stays_of
     assert answer["armed"] is False
     assert settings.live_orders_on(_read(owner.root)) is False
     assert not owner.root.joinpath(*SEAL_PATH).exists() and _seal_secrets(keychain) == {}
-    _set(settings.LIVE_ORDERS, "true")  # no read between the desk's OFF and this
+    assert settings.mode_is_live(_read(owner.root)) is False, "the desk's off is Paper"
+    _set(settings.MODE, "live")  # no read between the desk's OFF and these
+    _set(settings.LIVE_ORDERS, "true")
     conn, transport = owner()
     assert "Live orders are OFF" in _refused_off(conn, transport)
 

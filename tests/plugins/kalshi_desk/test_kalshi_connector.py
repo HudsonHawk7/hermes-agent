@@ -19,8 +19,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
+from cryptography.exceptions import InvalidSignature
 
 from plugins.kalshi_desk import keystore, live
 from plugins.kalshi_desk.errors import KalshiError
@@ -56,7 +55,7 @@ def created(order_id="ord-1", client_order_id="cid-1"):
                  "remaining_count": "3.00", "ts_ms": 1}
 
 
-LIVE_ON = {"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": 5, "live_daily_cap_usd": 8}}
+LIVE_ON = {"kalshi": {"mode": "live", "live_orders_enabled": True, "live_order_cap_usd": 5, "live_daily_cap_usd": 8}}
 
 
 def write_config(home, cfg):
@@ -66,10 +65,10 @@ def write_config(home, cfg):
 
 
 @pytest.fixture
-def desk(homes, keychain, ed25519_pem, key_id):
+def desk(homes, keychain, connect):
     from plugins.kalshi_desk import seal
     root, _bot = homes
-    keystore.KeyStore(root).save(key_id, ed25519_pem[1])
+    public_key = connect(root)
     write_config(root, LIVE_ON)
     seal.seal_from_desk(root, True, 500, 800)  # what the owner's desk does when a person arms it ($5 / $8)
     state = {"now": T0}
@@ -82,7 +81,7 @@ def desk(homes, keychain, ed25519_pem, key_id):
         return conn, transport
     make.state = state
     make.set_config = lambda cfg: write_config(root, cfg)
-    make.public_key = ed25519_pem[0].public_key()
+    make.public_key = public_key
     make.root = root
     return make
 
@@ -109,19 +108,19 @@ def test_balance_is_a_signed_get_to_the_production_trade_api(desk, key_id):
     assert call["body"] is None
 
 
-def test_demo_environment_uses_the_demo_server_with_the_demo_key_only(desk, homes, key_id):
+def test_demo_environment_uses_the_demo_server_with_the_demo_key_only(desk, homes, connect):
     transport = FakeTransport((200, {"balance": 1, "balance_dollars": "0.01", "portfolio_value": 0,
                                      "updated_ts": 1}))
     conn = live.Connector(transport=transport, now=lambda: T0, environment="demo")
     with pytest.raises(KalshiError) as exc:  # only the production key is saved: demo never borrows it
         conn.balance()
     assert exc.value.status == 409 and transport.calls == []
-    demo_key = ed25519.Ed25519PrivateKey.generate()
-    keystore.KeyStore(homes[0], "demo").save(key_id, demo_key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode("ascii"))
+    demo_public = connect(homes[0], "demo")
     conn.balance()
     assert transport.calls[0]["url"] == "https://external-api.demo.kalshi.co/trade-api/v2/portfolio/balance"
-    _verify_signature(demo_key.public_key(), transport.calls[0], "/trade-api/v2/portfolio/balance")
+    _verify_signature(demo_public, transport.calls[0], "/trade-api/v2/portfolio/balance")
+    with pytest.raises(InvalidSignature):
+        _verify_signature(desk.public_key, transport.calls[0], "/trade-api/v2/portfolio/balance")
 
 
 def test_an_unknown_environment_is_refused(desk, homes):
@@ -171,9 +170,9 @@ def test_a_read_timeout_is_an_error_not_a_retry(desk):
     assert len(transport.calls) == 1
 
 
-def test_a_bot_profile_home_never_reaches_the_transport(homes, keychain, ed25519_pem, key_id, monkeypatch):
+def test_a_bot_profile_home_never_reaches_the_transport(homes, connect, monkeypatch):
     root, bot = homes
-    keystore.KeyStore(root).save(key_id, ed25519_pem[1])
+    connect(root)
     write_config(bot, LIVE_ON)
     monkeypatch.setenv("HERMES_HOME", str(bot))  # served for the bot's profile
     transport = FakeTransport()
@@ -195,7 +194,7 @@ def test_the_connector_reads_only_its_own_homes_config(desk, homes):
     conn, transport = desk(cfg={"kalshi": {}})  # ... the owner's says nothing
     with pytest.raises(KalshiError) as exc:
         _order(conn)
-    assert "live_orders_enabled" in str(exc.value)
+    assert "Paper mode (kalshi.mode)" in str(exc.value)
     assert transport.calls == []
 
 
@@ -277,17 +276,26 @@ def test_a_no_buy_is_an_ask_at_one_minus_the_no_price(desk):
 
 
 @pytest.mark.parametrize("cfg,why", [
-    ({"kalshi": {"live_order_cap_usd": 5, "live_daily_cap_usd": 8}}, "live_orders_enabled"),
-    ({"kalshi": {"live_orders_enabled": False, "live_order_cap_usd": 5, "live_daily_cap_usd": 8}}, "live_orders_enabled"),
-    ({"kalshi": {"live_orders_enabled": "yes", "live_order_cap_usd": 5, "live_daily_cap_usd": 8}}, "live_orders_enabled"),
-    ({"kalshi": {"live_orders_enabled": True, "live_daily_cap_usd": 8}}, "live_order_cap_usd"),
-    ({"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": 5}}, "live_daily_cap_usd"),
-    ({"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": 0, "live_daily_cap_usd": 8}}, "live_order_cap_usd"),
-    ({"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": 5, "live_daily_cap_usd": -1}}, "live_daily_cap_usd"),
-    ({"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": "lots", "live_daily_cap_usd": 8}}, "live_order_cap_usd"),
-    ({"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": "nan", "live_daily_cap_usd": 8}}, "live_order_cap_usd"),
+    ({"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": 5, "live_daily_cap_usd": 8}}, "Paper mode"),
+    ({"kalshi": {"mode": "paper", "live_orders_enabled": True, "live_order_cap_usd": 5, "live_daily_cap_usd": 8}},
+     "Paper mode"),
+    ({"kalshi": {"mode": "live", "live_order_cap_usd": 5, "live_daily_cap_usd": 8}}, "live_orders_enabled"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": False, "live_order_cap_usd": 5, "live_daily_cap_usd": 8}},
+     "live_orders_enabled"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": "yes", "live_order_cap_usd": 5, "live_daily_cap_usd": 8}},
+     "live_orders_enabled"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": True, "live_daily_cap_usd": 8}}, "live_order_cap_usd"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": True, "live_order_cap_usd": 5}}, "live_daily_cap_usd"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": True, "live_order_cap_usd": 0, "live_daily_cap_usd": 8}},
+     "live_order_cap_usd"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": True, "live_order_cap_usd": 5, "live_daily_cap_usd": -1}},
+     "live_daily_cap_usd"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": True, "live_order_cap_usd": "lots",
+                 "live_daily_cap_usd": 8}}, "live_order_cap_usd"),
+    ({"kalshi": {"mode": "live", "live_orders_enabled": True, "live_order_cap_usd": "nan",
+                 "live_daily_cap_usd": 8}}, "live_order_cap_usd"),
 ])
-def test_send_is_refused_without_the_switch_and_both_caps(desk, cfg, why):
+def test_send_is_refused_without_live_mode_the_switch_and_both_caps(desk, cfg, why):
     conn, transport = desk(cfg=cfg)
     with pytest.raises(KalshiError) as exc:
         _order(conn)
@@ -715,6 +723,73 @@ def test_an_outcome_that_cannot_be_journaled_is_a_named_unknown(desk, monkeypatc
     assert "UNKNOWN" in text and "not re-sent" in text and "still counted" in text
     assert len(transport.calls) == 1
     assert [row["state"] for row in conn.journal_rows()] == ["sending"]
+
+
+def test_send_is_refused_while_the_key_id_is_not_saved(desk):
+    conn, transport = desk()
+    keystore.KeyStore(desk.root).generate(replace=True)  # a new pair, not yet registered: no Key ID
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    assert exc.value.status == 403 and str(exc.value) == "Connect your Kalshi account first. Nothing was sent."
+    assert transport.calls == [] and conn.journal_rows() == []
+
+
+def test_send_is_refused_for_a_key_the_last_test_found_read_only(desk):
+    store = keystore.KeyStore(desk.root)
+    assert store.record_test(True, "Connected. Cash $1.00.", ["read"], store.identity()) is True
+    conn, transport = desk()
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    assert exc.value.status == 403 and str(exc.value) == "This key is read-only. Nothing was sent."
+    assert transport.calls == [] and conn.journal_rows() == []
+    assert store.record_test(True, "Connected. Cash $1.00.", ["read", "write::trade"], store.identity()) is True
+    conn, transport = desk(created())
+    assert _order(conn)["state"] == "accepted", "a key that may trade sends"
+
+
+BALANCE = (200, {"balance": 1879212, "portfolio_value": 0, "updated_ts": 1})
+
+
+def test_the_key_test_is_a_signed_balance_read_then_the_key_list_and_never_an_order(desk, key_id):
+    keys = (200, {"api_keys": [{"api_key_id": "someone-else", "name": "x", "scopes": ["read", "write"]},
+                               {"api_key_id": key_id, "name": "desk", "scopes": ["read"]}]})
+    conn, transport = desk(BALANCE, keys)
+    assert conn.test_key() == {"ok": True, "message": "Connected. Cash $18,792.12.", "scopes": ["read"]}
+    assert [(call["method"], urlsplit(call["url"]).path) for call in transport.calls] == [
+        ("GET", "/trade-api/v2/portfolio/balance"), ("GET", "/trade-api/v2/api_keys")]
+    for call, path in zip(transport.calls, ("/trade-api/v2/portfolio/balance", "/trade-api/v2/api_keys")):
+        _verify_signature(desk.public_key, call, path)
+        assert call["body"] is None
+    assert conn.journal_rows() == []
+
+
+@pytest.mark.parametrize("answers,message", [
+    (((404, {"error": {"code": "not_found", "message": "not found"}}),),
+     "Kalshi production does not know this Key ID. A key registered on Kalshi demo works only there; register the "
+     "public key on Kalshi production, or switch the desk to demo."),
+    (((401, {"error": {"code": "authentication_error"}}),),
+     "Kalshi production did not accept the signature for this Key ID. Check that the Key ID is the one Kalshi showed "
+     "for the public key this desk made."),
+    (((403, {"error": {"code": "forbidden"}}),),
+     "Kalshi production says this key may not read your balance. Give the key read access on Kalshi's API keys "
+     "page, then test again."),
+    ((TimeoutError("timed out"),),
+     "Kalshi production did not answer within 10 seconds. Nothing changed; test again."),
+    (((503, {"error": {"code": "service_unavailable"}}),),
+     "Kalshi production answered 503 service_unavailable. Nothing changed; test again."),
+])
+def test_a_failed_key_test_answers_in_one_sentence_and_reads_nothing_more(desk, key_id, answers, message):
+    conn, transport = desk(*answers)
+    answer = conn.test_key()
+    assert answer == {"ok": False, "message": message, "scopes": None}
+    assert len(transport.calls) == 1 and key_id not in message
+
+
+def test_a_key_list_kalshi_refuses_leaves_the_scopes_unknown(desk):
+    conn, _transport = desk(BALANCE, (403, {"error": {"code": "forbidden"}}))
+    assert conn.test_key() == {"ok": True, "message": "Connected. Cash $18,792.12.", "scopes": None}
+    conn, _transport = desk(BALANCE, TimeoutError("timed out"))
+    assert conn.test_key()["scopes"] is None
 
 
 def test_a_damaged_key_file_is_named_damaged_not_missing(desk):

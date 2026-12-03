@@ -2,7 +2,8 @@
 
 Contract: https://docs.kalshi.com/openapi.yaml (Trade API v3.39.0) and its order-errors and API-key pages.
 - Reads: GET /portfolio/balance, /portfolio/orders?status=resting, /portfolio/fills,
-  /portfolio/positions?count_filter=position.
+  /portfolio/positions?count_filter=position, and /api_keys (the key test learns its scopes there, never by
+  ordering).
 - Create: POST /portfolio/events/orders, V2 body. ``side`` is the YES book: ``bid`` buys YES at ``price``;
   ``ask`` sells YES, which Kalshi defines as buying NO at 1 - price. Count and price are fixed-point strings.
 - Cancel: DELETE /portfolio/events/orders/{order_id}?market_ticker=... (routed to the right shard by ticker).
@@ -13,8 +14,9 @@ A connector is made for one Kalshi environment (production, or demo at the demo 
 environment's folder: its key, journal, confirms and seal. A demo key is never used for production or the reverse.
 
 Send is refused, inside this module, unless ALL hold at the moment of sending: this is the owner's default home,
-``kalshi.live_environment`` still names this connector's environment,
-``kalshi.live_orders_enabled`` is on, a key is stored, ``kalshi.live_order_cap_usd`` and
+``kalshi.live_environment`` still names this connector's environment, ``kalshi.mode`` is live,
+``kalshi.live_orders_enabled`` is on, the desk's own key and its Key ID are stored and the last test did not find
+the key read-only, ``kalshi.live_order_cap_usd`` and
 ``kalshi.live_daily_cap_usd`` are both set (there are no default caps), the desk seal (``seal.py``) matches that
 switch and those caps exactly (so a config edit cannot arm the desk or raise a cap), the order fits both, and its
 client order id has never been journaled. A cap counts contract cost plus the worst-case taker fee (Kalshi's
@@ -59,7 +61,8 @@ CONFIRM_SECONDS = 120  # a confirm the person has not clicked within two minutes
 _CLIENT_ORDER_ID = re.compile(r"^[A-Za-z0-9_\-:+=/]{1,64}$")  # Kalshi's documented client_order_id alphabet
 _TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ORDER_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
-_READS = frozenset({"/portfolio/balance", "/portfolio/orders", "/portfolio/fills", "/portfolio/positions"})
+_READS = frozenset({"/portfolio/balance", "/portfolio/orders", "/portfolio/fills", "/portfolio/positions",
+                    "/api_keys"})
 _CREATE_PATH = "/portfolio/events/orders"
 _CANCEL_PATH = re.compile(r"^/portfolio/events/orders/[A-Za-z0-9-]{1,64}$")
 # Kalshi's order-errors page: on these statuses an unknown code is still a rejection; 408 and 5xx are not.
@@ -225,6 +228,51 @@ class Connector:
     @property
     def environment(self):
         return self._environment
+
+    def test_key(self):
+        """The Account widget's test: one signed GET /portfolio/balance, then GET /api_keys to learn what the key may
+        do. Reads only; it never orders. Answers ``{ok, message, scopes}``; the message is one plain sentence."""
+        where = f"Kalshi {self._environment}"
+        try:
+            status, payload = self._exchange(self._prepare("GET", "/portfolio/balance"))
+        except _Outcome:
+            return {"ok": False, "scopes": None,
+                    "message": f"{where} did not answer within {self._timeout} seconds. Nothing changed; test again."}
+        code, _details = _error_fields(payload)
+        if status == 200 and isinstance(payload, dict) and type(payload.get("balance")) is int:
+            cents = payload["balance"]
+            return {"ok": True, "scopes": self._key_scopes(),
+                    "message": f"Connected. Cash ${cents // 100:,}.{cents % 100:02d}."}
+        if status == 404 or (code or "").lower() == "not_found":
+            other = "demo" if self._environment == "production" else "production"
+            return {"ok": False, "scopes": None,
+                    "message": f"{where} does not know this Key ID. A key registered on Kalshi {other} works only "
+                               f"there; register the public key on Kalshi {self._environment}, or switch the desk "
+                               f"to {other}."}
+        if status == 401:
+            return {"ok": False, "scopes": None,
+                    "message": f"{where} did not accept the signature for this Key ID. Check that the Key ID is the "
+                               "one Kalshi showed for the public key this desk made."}
+        if status == 403:
+            return {"ok": False, "scopes": None,
+                    "message": f"{where} says this key may not read your balance. Give the key read access on "
+                               "Kalshi's API keys page, then test again."}
+        return {"ok": False, "scopes": None,
+                "message": f"{where} answered {_said(status, code)}. Nothing changed; test again."}
+
+    def _key_scopes(self):
+        """This key's scopes as GET /api_keys lists them, or None when Kalshi does not say."""
+        try:
+            status, payload = self._exchange(self._prepare("GET", "/api_keys"))
+        except _Outcome:
+            return None
+        if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get("api_keys"), list):
+            return None
+        key_id = self._store.credentials().api_key_id
+        mine = next((row for row in payload["api_keys"] if isinstance(row, dict) and row.get("api_key_id") == key_id),
+                    None)
+        scopes = mine.get("scopes") if mine else None
+        return [scope for scope in scopes if isinstance(scope, str)] if isinstance(scopes, list) else None
 
     # ------------------------------------------------------------------ send
 
@@ -419,6 +467,9 @@ class Connector:
         if configured != self._environment:
             raise KalshiError(409, f"{env_name} now says {configured}, but this desk was opened for Kalshi "
                                    f"{self._environment}. Nothing was sent.", field=env_name)
+        if not settings.mode_is_live(cfg):
+            mode = settings.setting_name(settings.MODE)
+            raise KalshiError(403, f"the desk is in Paper mode ({mode}). Nothing was sent.", field=mode)
         if not settings.live_orders_on(cfg):
             raise KalshiError(403, f"{settings.setting_name(settings.LIVE_ORDERS)} is off. Nothing was sent.",
                               field=settings.setting_name(settings.LIVE_ORDERS))
@@ -435,12 +486,14 @@ class Connector:
             raise KalshiError(403, revoked, field="seal")
         seal.verify(self._home, caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP],
                     environment=self._environment)
-        presence = self._store.presence()["private_key"]
-        if presence == keystore.NOT_SET:
-            raise KalshiError(403, "no Kalshi key is saved on this desk. Nothing was sent.", field="api_key_id")
-        if presence != keystore.SET:
-            raise KalshiError(409, "the saved Kalshi key file is damaged; enter the key again from the desk. "
-                                   "Nothing was sent.", field="keystore")
+        presence = self._store.presence()
+        if keystore.DAMAGED in presence.values():
+            raise KalshiError(409, "the saved Kalshi key is damaged or was not made by this desk; Disconnect it and "
+                                   "create a new one in the Account widget. Nothing was sent.", field="keystore")
+        if presence["private_key"] != keystore.SET or presence["api_key_id"] != keystore.SET:
+            raise KalshiError(403, "Connect your Kalshi account first. Nothing was sent.", field="api_key_id")
+        if self._store.can_trade() is False:
+            raise KalshiError(403, "This key is read-only. Nothing was sent.", field="scopes")
         if cost > caps[settings.LIVE_ORDER_CAP]:
             name = settings.setting_name(settings.LIVE_ORDER_CAP)
             raise KalshiError(403, f"this order counts {counted}, over {name} "

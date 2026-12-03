@@ -29,8 +29,8 @@ def load_private_key(pem):
     try:
         key = serialization.load_pem_private_key(data, password=None)
     except TypeError:
-        raise KalshiError(400, "the private key is password-protected; paste the unencrypted key Kalshi gave you",
-                          field="private_key") from None
+        raise KalshiError(400, "the private key is password-protected; the desk uses only an unencrypted key it "
+                               "made itself", field="private_key") from None
     except Exception:  # ValueError / UnsupportedAlgorithm; their message can quote the input, so never pass it on
         raise KalshiError(400, "the private key is not a PEM private key", field="private_key") from None
     if isinstance(key, ed25519.Ed25519PrivateKey):

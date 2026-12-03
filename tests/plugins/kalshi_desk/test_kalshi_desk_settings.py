@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from plugins.kalshi_desk import desk_settings, keystore, opening, seal, settings
+from plugins.kalshi_desk import desk_settings, opening, seal, settings
 from plugins.kalshi_desk.errors import KalshiError
 from tests.plugins.kalshi_desk.test_kalshi_connector import write_config
 
@@ -52,12 +52,15 @@ def test_the_view_lists_every_card_setting_and_never_a_key(homes, keychain):
     text = json.dumps(shown)
     assert "LEAKED-ID-123" not in text and "LEAKED-PEM-456" not in text
     key_row = _row(root, "kalshi.api_key_id", {"api_key_id": "not set", "private_key": "not set"})
-    assert key_row["value"] == "not set" and key_row["editable"] is False and key_row["edited_in"] == "key_form"
+    assert key_row["value"] == "not set" and key_row["editable"] is False and key_row["edited_in"] == "account"
+    assert "made on this computer" in key_row["where"] and "never pasted" in key_row["where"]
     assert key_row["config_value_ignored"] is True
     armed = _row(root, "kalshi.opening_live_armed")
     assert armed["available"] is False and armed["editable"] is False and "not available" in armed["where"]
-    for name in ("kalshi.live_orders_enabled", "kalshi.live_order_cap_usd", "kalshi.live_daily_cap_usd"):
-        assert _row(root, name)["edited_in"] == "live_switch" and _row(root, name)["editable"] is False
+    switch = _row(root, "kalshi.live_orders_enabled")
+    assert switch["edited_in"] == "mode" and switch["editable"] is False and "not a switch of its own" in switch["where"]
+    for name in ("kalshi.live_order_cap_usd", "kalshi.live_daily_cap_usd"):
+        assert _row(root, name)["edited_in"] == "account_caps" and _row(root, name)["editable"] is False
 
 
 @pytest.mark.parametrize("name,value,stored,shown", [
@@ -162,12 +165,12 @@ def test_a_stored_value_the_desk_would_not_write_is_named(homes):
     assert _row(root, "kalshi.opening_side")["problem"] is not None
 
 
-def test_the_environment_switches_only_while_nothing_is_armed(homes, keychain, ed25519_pem, key_id):
+def test_the_environment_switches_only_while_nothing_is_armed(homes, keychain, connect):
     root, _bot = homes
     assert _write(root, "kalshi.live_environment", "demo") == {"setting": "kalshi.live_environment",
                                                                 "environment": "demo"}
     assert settings.live_environment(_cfg()) == "demo"
-    keystore.KeyStore(root, "demo").save(key_id, ed25519_pem[1])
+    connect(root, "demo")
     writer, _unsetter = _writers()
     seal.arm_from_desk(root, writer, 500, 800, environment="demo")
     with pytest.raises(KalshiError) as exc:

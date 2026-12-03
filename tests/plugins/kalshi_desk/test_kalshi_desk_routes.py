@@ -18,6 +18,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -30,10 +31,12 @@ ARM = {"order_cap_usd": "5.00", "daily_cap_usd": "8.00", "environment": "product
 TICKET = {"ticker": TICKER, "side": "yes", "price_cents": 56, "count": 3, "environment": "production"}
 DIGEST = "0" * 64
 
+GO_LIVE = {"mode": "live", "environment": "production", "order_cap_usd": None, "daily_cap_usd": None}
+PAPER = {"mode": "paper"}
+
 ROUTES = [
     ("get", "/live/status", None),
     ("post", "/live/arm", ARM),
-    ("post", "/live/disarm", {}),
     ("get", "/live/balance", None),
     ("get", "/live/orders", None),
     ("get", "/live/fills", None),
@@ -44,8 +47,16 @@ ROUTES = [
     ("post", "/live/orders/reconcile", {"client_order_id": "desk-0123456789abcdef", "environment": "production"}),
     ("get", "/settings", None),
     ("post", "/settings", {"setting": "kalshi.poll_seconds", "value": 5}),
+    ("post", "/live/key/generate", {"environment": "production", "replace": True}),
+    ("post", "/live/key/id", {"environment": "production", "api_key_id": "a952bcbe-ec3b-4b5b-b8f9-11dae589608c"}),
+    ("post", "/live/key/test", {"environment": "production"}),
+    ("post", "/live/key/clear", {"environment": "production"}),
 ]
+KEY_WRITES = ("/live/key/generate", "/live/key/id", "/live/key/test", "/live/key/clear")
 ROUTE_IDS = [f"{method} {path}" for method, path, _body in ROUTES]
+# the mode control is behind the same session guard; on a bot's desk it is paper only, so it is not in ROUTES' 403
+GUARDED = ROUTES + [("post", "/mode", GO_LIVE), ("post", "/mode", PAPER)]
+GUARDED_IDS = ROUTE_IDS + ["post /mode live", "post /mode paper"]
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +95,7 @@ def _app(module, scope_home=None):
 
 
 @pytest.fixture
-def desk(homes, keychain, monkeypatch, ed25519_pem, key_id):
+def desk(homes, keychain, monkeypatch, key_id):
     root, bot = homes
     module = _load()
     state = {"transport": FakeTransport()}
@@ -97,7 +108,7 @@ def desk(homes, keychain, monkeypatch, ed25519_pem, key_id):
     desk_api = type("Desk", (), {})()
     desk_api.module, desk_api.client, desk_api.root, desk_api.bot = module, _app(module), root, bot
     desk_api.answers, desk_api.state = answers, state
-    desk_api.key_id, desk_api.pem = key_id, ed25519_pem[1]
+    desk_api.key_id, desk_api.pems = key_id, []
     return desk_api
 
 
@@ -122,18 +133,39 @@ def _config(root):
 
 
 def _save_key(desk, token, environment=None):
-    params = {"environment": environment} if environment else None
-    saved = _call(desk.client, "post", "/live/key", {"api_key_id": desk.key_id, "private_key": desk.pem}, token,
-                  params)
+    """Connect through the desk's own routes: it makes the key pair, then takes the Key ID. Keeps the private key's
+    PEM lines (read back from the key store) so tests can prove no answer or log line carries them."""
+    environment = environment or "production"
+    made = _call(desk.client, "post", "/live/key/generate", {"environment": environment, "replace": True}, token)
+    assert made.status_code == 200, made.text
+    saved = _call(desk.client, "post", "/live/key/id", {"environment": environment, "api_key_id": desk.key_id},
+                  token)
     assert saved.status_code == 200, saved.text
+    key = desk.module._part("keystore").KeyStore(desk.root, environment).credentials().key
+    desk.pems.append(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                       serialization.NoEncryption()).decode("ascii"))
+    return made.json()
+
+
+def _pem_lines(desk):
+    assert desk.pems, "no key was made, so there is nothing to look for"
+    return [line for pem in desk.pems for line in pem.splitlines()[1:-1]]
 
 
 def _send_body(confirm):
     return {"client_order_id": confirm["client_order_id"], "terms_digest": confirm["terms_digest"]}
 
 
+def _go_live(desk, token):
+    live = _call(desk.client, "post", "/mode", GO_LIVE, token)
+    assert live.status_code == 200, live.text
+    return live.json()
+
+
 def _arm(desk, token):
+    """The owner's flow: connect, choose Live (no caps yet), save both caps."""
     _save_key(desk, token)
+    _go_live(desk, token)
     armed = _call(desk.client, "post", "/live/arm", ARM, token)
     assert armed.status_code == 200, armed.text
     return armed.json()
@@ -143,7 +175,7 @@ def _no_secret(desk, *responses):
     for response in responses:
         text = response.text
         assert desk.key_id not in text
-        for line in desk.pem.splitlines()[1:-1]:
+        for line in _pem_lines(desk):
             assert line not in text
 
 
@@ -154,7 +186,7 @@ def _live_files(root):
 
 # ---------------------------------------------------------------- who may call
 
-@pytest.mark.parametrize("method,path,body", ROUTES, ids=ROUTE_IDS)
+@pytest.mark.parametrize("method,path,body", GUARDED, ids=GUARDED_IDS)
 @pytest.mark.parametrize("headers", [{}, "wrong"], ids=["no-session", "wrong-token"])
 def test_without_the_dashboard_session_every_route_is_401_and_touches_nothing(desk, method, path, body, headers):
     """What an agent, a bot's tool or a script on this machine has: the route, no dashboard session."""
@@ -174,10 +206,13 @@ def test_an_agent_without_the_session_cannot_confirm_an_order_the_owner_prepared
     confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
     transport = desk.answers(created())
     for path, body in (("/live/ticket/send", _send_body(confirm)),
-                       ("/live/arm", {**ARM, "order_cap_usd": "500.00", "daily_cap_usd": "800.00"})):
+                       ("/live/arm", {**ARM, "order_cap_usd": "500.00", "daily_cap_usd": "800.00"}),
+                       ("/mode", {**GO_LIVE, "order_cap_usd": "500.00", "daily_cap_usd": "800.00"}),
+                       ("/mode", PAPER)):
         assert _call(desk.client, "post", path, body).status_code == 401
     assert transport.calls == []
     assert _config(desk.root)["kalshi"]["live_order_cap_usd"] == 5
+    assert _call(desk.client, "get", "/live/status", headers=token).json()["armed"] is True
 
 
 @pytest.mark.parametrize("method,path,body", ROUTES, ids=ROUTE_IDS)
@@ -227,18 +262,29 @@ def test_arm_writes_config_then_seals_and_off_revokes(desk, token):
     assert (status["spent_today_cents"], status["remaining_today_cents"]) == (0, 800)
     assert status["key"] == {"production": "set", "demo": "not set"}
     kalshi = _config(desk.root)["kalshi"]
-    assert (kalshi["live_orders_enabled"], kalshi["live_order_cap_usd"], kalshi["live_daily_cap_usd"]) == (True, 5, 8)
+    assert (kalshi["mode"], kalshi["live_orders_enabled"], kalshi["live_order_cap_usd"],
+            kalshi["live_daily_cap_usd"]) == ("live", True, 5, 8)
     assert (desk.root / "kalshi_desk" / "live" / "seal.json").exists()
-    off = _call(desk.client, "post", "/live/disarm", {}, token)
+    off = _call(desk.client, "post", "/mode", PAPER, token)
     assert off.status_code == 200, off.text
-    assert off.json()["armed"] is False and off.json()["live_orders_enabled"] is False
-    assert _config(desk.root)["kalshi"]["live_orders_enabled"] is False
+    assert (off.json()["mode"], off.json()["armed"], off.json()["live_orders_enabled"]) == ("paper", False, False)
+    assert (_config(desk.root)["kalshi"]["mode"], _config(desk.root)["kalshi"]["live_orders_enabled"]) == (
+        "paper", False)
     assert not (desk.root / "kalshi_desk" / "live" / "seal.json").exists()
+
+
+def test_there_is_no_separate_live_off_route(desk, token):
+    """Paper is the off; a second off would be a second switch for one either/or choice."""
+    _arm(desk, token)
+    response = _call(desk.client, "post", "/live/disarm", {}, token)
+    assert response.status_code in (404, 405)
+    assert (desk.root / "kalshi_desk" / "live" / "seal.json").exists()
 
 
 def test_status_says_why_it_is_not_armed(desk, token):
     first = _call(desk.client, "get", "/live/status", headers=token).json()
-    assert first["armed"] is False and "is off" in first["armed_reason"] and first["key"]["production"] == "not set"
+    assert first["armed"] is False and first["armed_reason"] == "The desk is in Paper mode. Paper sends nothing."
+    assert first["send_reason"] == first["armed_reason"] and first["key"]["production"] == "not set"
     _arm(desk, token)
     write_config(desk.root, {"kalshi": {**_config(desk.root)["kalshi"], "live_order_cap_usd": 50}})
     raised = _call(desk.client, "get", "/live/status", headers=token).json()
@@ -374,7 +420,8 @@ def test_balance_orders_fills_and_positions_are_signed_reads_with_the_environmen
 
 def test_a_read_without_a_key_is_refused_in_words(desk, token):
     response = _call(desk.client, "get", "/live/balance", headers=token)
-    assert response.status_code == 409 and "no Kalshi key" in response.json()["detail"]
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Connect your Kalshi account first: no key is saved on this desk."
 
 
 # ---------------------------------------------------------------- demo vs production keys
@@ -430,10 +477,11 @@ def test_no_answer_or_log_line_carries_the_key(desk, token, caplog):
     _arm(desk, token)
     responses = [_call(desk.client, method, path, body, token) for method, path, body in ROUTES
                  if path not in ("/live/arm", "/live/ticket/send", "/live/orders/cancel", "/live/balance",
-                                 "/live/orders", "/live/fills", "/live/positions", "/live/ticket/prepare")]
+                                 "/live/orders", "/live/fills", "/live/positions", "/live/ticket/prepare",
+                                 *KEY_WRITES)]
     _no_secret(desk, *responses)
     assert desk.key_id not in caplog.text
-    for line in desk.pem.splitlines()[1:-1]:
+    for line in _pem_lines(desk):
         assert line not in caplog.text
 
 

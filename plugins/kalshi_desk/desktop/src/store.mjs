@@ -655,10 +655,25 @@ export function createDesk({
       // the write is done; a re-read that fails is a read error on the pane, not a failed setup
       return afterWrite(await rest('/paper/setup', { method: 'POST', body: form }))
     },
-    // The desk's one mode. The backend refuses live in words while this build has no live trading.
+    // The desk's one mode. Live is the owner's arming click: it names the environment and both caps the desk showed
+    // (shot.modes.live), and the backend refuses it when config says otherwise now. Paper is the off.
     async setMode(mode) {
       checkOwner()
-      return afterWrite(await rest('/mode', { method: 'POST', body: { mode } }))
+      const live = (state.shot && state.shot.modes && state.shot.modes.live) || {}
+      const body = mode === 'live'
+        ? { mode, environment: live.environment ?? null, order_cap_usd: live.order_cap_usd ?? null, daily_cap_usd: live.daily_cap_usd ?? null }
+        : { mode }
+      return afterWrite(await rest('/mode', { method: 'POST', body }))
+    },
+    // A live-desk write the Account widget makes (key, caps, test). It POSTs, then re-reads the snapshot so the mode
+    // control sees a newly connected key; the answer is the route's own.
+    async liveWrite(path, body) {
+      checkOwner()
+      return afterWrite(await rest(path, { method: 'POST', body }))
+    },
+    async liveRead(path) {
+      checkOwner()
+      return rest(path)
     },
     async addPaperFill(body) {
       checkOwner()

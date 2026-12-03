@@ -1941,10 +1941,25 @@ function createDesk({
       // the write is done; a re-read that fails is a read error on the pane, not a failed setup
       return afterWrite(await rest('/paper/setup', { method: 'POST', body: form }))
     },
-    // The desk's one mode. The backend refuses live in words while this build has no live trading.
+    // The desk's one mode. Live is the owner's arming click: it names the environment and both caps the desk showed
+    // (shot.modes.live), and the backend refuses it when config says otherwise now. Paper is the off.
     async setMode(mode) {
       checkOwner()
-      return afterWrite(await rest('/mode', { method: 'POST', body: { mode } }))
+      const live = (state.shot && state.shot.modes && state.shot.modes.live) || {}
+      const body = mode === 'live'
+        ? { mode, environment: live.environment ?? null, order_cap_usd: live.order_cap_usd ?? null, daily_cap_usd: live.daily_cap_usd ?? null }
+        : { mode }
+      return afterWrite(await rest('/mode', { method: 'POST', body }))
+    },
+    // A live-desk write the Account widget makes (key, caps, test). It POSTs, then re-reads the snapshot so the mode
+    // control sees a newly connected key; the answer is the route's own.
+    async liveWrite(path, body) {
+      checkOwner()
+      return afterWrite(await rest(path, { method: 'POST', body }))
+    },
+    async liveRead(path) {
+      checkOwner()
+      return rest(path)
     },
     async addPaperFill(body) {
       checkOwner()
@@ -2225,6 +2240,27 @@ const CANVAS_CSS = `
 @media (prefers-reduced-motion: reduce){
 .kd-live.fresh .dot,.kd-dot{animation:none}
 }
+.kd-acct{display:flex;flex-direction:column;gap:10px;min-width:0;overflow-wrap:anywhere}
+.kd-acct h4{margin:0 0 6px;font-size:14.5px;font-weight:650;color:var(--ui-text-primary)}
+.kd-acct-steps{margin:0;padding-left:1.4em;display:flex;flex-direction:column;gap:14px}
+.kd-acct-step{min-width:0}
+.kd-acct-row,.kd-acct-envs,.kd-acct-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.kd-acct-confirm p{flex-basis:100%;margin:0;font-size:14px}
+.kd .kd-acct-btn,.kd-acct-env,.kd-acct-link{min-height:44px;min-width:44px;box-sizing:border-box;font-size:14px}
+.kd-acct-env{border:1px solid var(--ui-stroke-secondary);background:transparent;border-radius:8px;padding:6px 14px;color:var(--ui-text-secondary)}
+.kd-acct-env[aria-checked=true]{background:color-mix(in srgb,var(--ui-cyan) 16%,transparent);color:var(--ui-text-primary);font-weight:650}
+.kd-acct-link{display:inline-flex;align-items:center;color:var(--kd-accent);text-decoration:underline}
+.kd-acct-label{font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-acct-input{min-height:44px;box-sizing:border-box;max-width:100%;flex:1 1 12rem;font-size:15px;padding:6px 10px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:transparent;color:var(--ui-text-primary)}
+.kd-acct-money{flex:0 1 7rem}
+.kd-acct-pem{display:block;width:100%;box-sizing:border-box;margin:4px 0 8px;font:13.5px/1.4 ui-monospace,Consolas,monospace;padding:8px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:transparent;color:var(--ui-text-primary);resize:vertical}
+.kd-acct-fp{font-family:ui-monospace,Consolas,monospace;font-size:13.5px;word-break:break-all}
+.kd-acct-paste{margin:8px 0 4px;font-size:14px;color:var(--ui-text-primary)}
+.kd-acct-ok{margin:0;color:var(--kd-up);font-size:14px}
+.kd-acct-said{margin:0;color:var(--kd-amber);font-size:14px}
+.kd-acct-send{margin:0;font-size:14px;color:var(--ui-text-secondary)}
+.kd-acct-danger{color:var(--kd-down)}
+.kd textarea:focus-visible,.kd a:focus-visible{outline:2px solid var(--ui-cyan);outline-offset:1px}
 `
 
 // ---- widgets/market.mjs ----
@@ -3395,6 +3431,225 @@ function RealTicketWidget({ state, store }) {
 
 registerWidget({ id: 'realticket', title: 'Real ticket', defaultOn: false, span: 6, minSpan: 3, dock: null, render: RealTicketWidget })
 
+// ---- widgets/account.mjs ----
+// Account: connect the owner's Kalshi account from the desk. The desk makes the key pair on this computer and shows
+// only the public key; the owner registers it on Kalshi and pastes back the Key ID Kalshi shows; a test reads the
+// balance and the key's scopes, never an order. A private key is never asked for, shown or pasted. Works the same
+// in the Desktop pane and in a phone's browser: plain links, navigator.clipboard with a select fallback, controls
+// big enough to tap. It reads /live/status once on mount and after each of its own writes, never on a timer.
+
+const KALSHI_KEYS_PAGE = { production: 'https://kalshi.com/account/profile', demo: 'https://demo.kalshi.co/account/profile' }
+const ENV_WORDS = { production: 'Production', demo: 'Demo' }
+const PASTE_STEPS = 'Kalshi → Profile Settings → API Keys → Create New API Key → paste into the public key field. Tick read only if you only want to see your account here.'
+const CAPS_WHY = 'Caps are the most Live may spend: one order, and all orders in a day (Central time), each counting the worst-case fee.'
+
+function accountWhen(iso, timeZone) {
+  if (!iso) return '—'
+  const when = new Date(iso)
+  if (Number.isNaN(when.getTime())) return '—'
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: timeZone || undefined, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }).format(when)
+  } catch {
+    return when.toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+  }
+}
+
+const capText = cents => (cents == null ? '' : `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`)
+
+// Copy through the browser's own clipboard; where that is refused or missing, select the key so a person can copy
+// it by hand, and say so on screen.
+async function copyPublicKey(text, box) {
+  try {
+    if (!globalThis.navigator || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') throw new Error('no clipboard')
+    await navigator.clipboard.writeText(text)
+    return { copied: true, said: 'Public key copied.' }
+  } catch {
+    if (box) {
+      box.focus()
+      box.select()
+    }
+    return { copied: false, said: 'This browser did not let the desk copy. The public key is selected: copy it with Ctrl+C, or press and hold, then Copy.' }
+  }
+}
+
+function Steps({ account, env, busy, run, store, timeZone }) {
+  const box = useRef(null)
+  const [keyId, setKeyId] = useState('')
+  const [copied, setCopied] = useState(null)
+  const [replacing, setReplacing] = useState(false)
+  const made = account.state === 'key_made'
+  const damaged = account.state === 'damaged'
+  async function create(replace) {
+    setReplacing(false)
+    setCopied(null)
+    await run(() => store.liveWrite('/live/key/generate', { environment: env, replace }))
+  }
+  async function saveAndTest() {
+    const saved = await run(() => store.liveWrite('/live/key/id', { environment: env, api_key_id: keyId.trim() }))
+    if (saved) {
+      setKeyId('')
+      await run(() => store.liveWrite('/live/key/test', { environment: env }), true)
+    }
+  }
+  async function chooseEnvironment(next) {
+    if (next === env) return
+    await run(() => store.liveWrite('/settings', { setting: 'kalshi.live_environment', value: next }))
+  }
+  return h('ol', { className: 'kd-acct-steps' },
+    h('li', { className: 'kd-acct-step', 'data-step': '1' },
+      h('h4', null, 'Create a key on this computer'),
+      h('div', { className: 'kd-acct-envs', role: 'radiogroup', 'aria-label': 'Kalshi account' },
+        ...['production', 'demo'].map(name => h('button', {
+          key: name,
+          type: 'button',
+          role: 'radio',
+          className: 'kd-acct-env',
+          'aria-checked': env === name ? 'true' : 'false',
+          disabled: busy,
+          onClick: () => chooseEnvironment(name),
+        }, ENV_WORDS[name]))),
+      damaged
+        ? h('div', { className: 'kd-acct-row' },
+          h('p', { className: 'kalshi-null fdesk-null', 'data-account-problem': 'true' }, account.problem),
+          h('button', { type: 'button', className: 'kd-ghost kd-acct-btn', disabled: busy, onClick: () => run(() => store.liveWrite('/live/key/clear', { environment: env })) }, 'Disconnect'))
+        : null,
+      made
+        ? h('p', { className: 'fdesk-fine' }, `Key made ${accountWhen(account.created_ts, timeZone)}. Fingerprint `, h('span', { className: 'kd-acct-fp' }, account.fingerprint), '.')
+        : null,
+      account.state === 'none'
+        ? h('button', { type: 'button', className: 'fdesk-btn kd-acct-btn', disabled: busy, onClick: () => create(false) }, 'Create a key on this computer')
+        : replacing
+          ? h('div', { className: 'kd-acct-confirm', role: 'group', 'aria-label': 'Replace the key' },
+            h('p', null, 'A new key replaces this one. Kalshi will need the new public key.'),
+            h('button', { type: 'button', className: 'fdesk-btn kd-acct-btn', disabled: busy, onClick: () => create(true) }, 'Replace the key'),
+            h('button', { type: 'button', className: 'kd-ghost kd-acct-btn', onClick: () => setReplacing(false) }, 'Keep this key'))
+          : h('button', { type: 'button', className: 'kd-ghost kd-acct-btn', disabled: busy, onClick: () => setReplacing(true) }, 'Create a new key')),
+    h('li', { className: 'kd-acct-step', 'data-step': '2' },
+      h('h4', null, 'Register the public key on Kalshi'),
+      made
+        ? h('div', null,
+          h('label', { className: 'kd-acct-label', htmlFor: `kd-acct-pem-${env}` }, 'Public key'),
+          h('textarea', { id: `kd-acct-pem-${env}`, ref: box, className: 'kd-acct-pem', readOnly: true, rows: 4, value: account.public_key_pem || '', spellCheck: false }),
+          h('button', {
+            type: 'button',
+            className: 'fdesk-btn kd-acct-btn',
+            onClick: async () => setCopied(await copyPublicKey(account.public_key_pem || '', box.current)),
+          }, 'Copy public key'),
+          copied ? h('p', { className: copied.copied ? 'fdesk-fine' : 'kd-acct-said', role: 'status' }, copied.said) : null)
+        : h('p', { className: 'fdesk-fine' }, 'The public key shows here once the key is made.'),
+      h('p', { className: 'kd-acct-paste' }, PASTE_STEPS),
+      h('a', { className: 'kd-acct-link', href: KALSHI_KEYS_PAGE[env], target: '_blank', rel: 'noopener' }, "Open Kalshi's API keys page")),
+    h('li', { className: 'kd-acct-step', 'data-step': '3' },
+      h('h4', null, 'Paste the Key ID Kalshi shows you'),
+      made
+        ? h('form', { className: 'kd-acct-row', onSubmit: event => { event.preventDefault(); saveAndTest() } },
+          h('label', { className: 'kd-acct-label', htmlFor: `kd-acct-id-${env}` }, 'Key ID'),
+          h('input', { id: `kd-acct-id-${env}`, className: 'kd-acct-input', type: 'text', autoComplete: 'off', spellCheck: false, value: keyId, onChange: event => setKeyId(event.target.value) }),
+          h('button', { type: 'submit', className: 'fdesk-btn kd-acct-btn', disabled: busy || !keyId.trim() }, 'Save and test'))
+        : h('p', { className: 'fdesk-fine' }, 'After step 2, Kalshi shows a Key ID. It goes here.')))
+}
+
+function Connected({ account, status, busy, run, store, timeZone }) {
+  const [asking, setAsking] = useState(false)
+  const env = account.environment
+  async function disconnect() {
+    setAsking(false)
+    await run(() => store.liveWrite('/live/key/clear', { environment: env }))
+  }
+  return h('div', { className: 'kd-acct-connected' },
+    h('div', { className: 'fdesk-facts stack' },
+      h('div', null, h('span', null, 'Kalshi'), h('b', null, ENV_WORDS[env] || env)),
+      h('div', null, h('span', null, 'Fingerprint'), h('b', { className: 'kd-acct-fp' }, account.fingerprint)),
+      h('div', null, h('span', null, 'This key'), h('b', { 'data-scopes': account.can_trade == null ? 'unknown' : String(account.can_trade) }, account.scopes_text)),
+      h('div', null, h('span', null, 'Last test'), h('b', null, account.tested_ts ? `${accountWhen(account.tested_ts, timeZone)} · ${account.test_message}` : 'Not tested yet'))),
+    h('div', { className: 'kd-acct-row' },
+      h('button', { type: 'button', className: 'fdesk-btn kd-acct-btn', disabled: busy, onClick: () => run(() => store.liveWrite('/live/key/test', { environment: env }), true) }, 'Test again'),
+      asking
+        ? h('div', { className: 'kd-acct-confirm', role: 'group', 'aria-label': 'Disconnect' },
+          h('p', null, `Disconnect your Kalshi ${ENV_WORDS[env] || env} key? Live orders stop and this computer forgets the key. Delete it on Kalshi too.`),
+          h('button', { type: 'button', className: 'fdesk-btn kd-acct-btn kd-acct-danger', disabled: busy, onClick: disconnect }, 'Yes, disconnect'),
+          h('button', { type: 'button', className: 'kd-ghost kd-acct-btn', onClick: () => setAsking(false) }, 'Keep it connected'))
+        : h('button', { type: 'button', className: 'kd-ghost kd-acct-btn', disabled: busy, onClick: () => setAsking(true) }, 'Disconnect')),
+    h(Caps, { status, busy, run, store }))
+}
+
+function Caps({ status, busy, run, store }) {
+  const [order, setOrder] = useState(capText(status.order_cap_cents))
+  const [daily, setDaily] = useState(capText(status.daily_cap_cents))
+  const live = status.mode === 'live'
+  const shown = status.order_cap_cents == null || status.daily_cap_cents == null
+    ? 'No caps are set.'
+    : `$${capText(status.order_cap_cents)} an order · $${capText(status.daily_cap_cents)} a day`
+  return h('section', { className: 'kd-acct-caps', 'aria-label': 'Caps' },
+    h('h4', null, 'Caps'),
+    h('p', { className: 'fdesk-fine' }, CAPS_WHY),
+    live
+      ? h('form', { className: 'kd-acct-row', onSubmit: event => { event.preventDefault(); run(() => store.liveWrite('/live/arm', { order_cap_usd: order.trim(), daily_cap_usd: daily.trim(), environment: status.environment })) } },
+        h('label', { className: 'kd-acct-label', htmlFor: 'kd-acct-order-cap' }, 'Per order, $'),
+        h('input', { id: 'kd-acct-order-cap', className: 'kd-acct-input kd-acct-money', type: 'text', inputMode: 'decimal', value: order, onChange: event => setOrder(event.target.value) }),
+        h('label', { className: 'kd-acct-label', htmlFor: 'kd-acct-daily-cap' }, 'Per day, $'),
+        h('input', { id: 'kd-acct-daily-cap', className: 'kd-acct-input kd-acct-money', type: 'text', inputMode: 'decimal', value: daily, onChange: event => setDaily(event.target.value) }),
+        h('button', { type: 'submit', className: 'fdesk-btn kd-acct-btn', disabled: busy || !order.trim() || !daily.trim() }, 'Save caps'))
+      : h('p', { className: 'fdesk-fine', 'data-caps': 'paper' }, `${shown} Choose Live in the top bar to set them.`))
+}
+
+function Account({ state, store }) {
+  const [status, setStatus] = useState(null)
+  const [readError, setReadError] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
+  const [said, setSaid] = useState(null)
+  const alive = useRef(true)
+  async function read() {
+    try {
+      const next = await store.liveRead('/live/status')
+      if (alive.current) {
+        setStatus(next)
+        setReadError(null)
+      }
+    } catch (failure) {
+      if (alive.current) setReadError(restReason(failure))
+    }
+  }
+  useEffect(() => {
+    alive.current = true
+    read()
+    return () => { alive.current = false }
+  }, [])
+  // One write, then one read of the account. A test answers in its own sentence, shown whether it passed or not.
+  async function run(write, saysResult = false) {
+    setBusy(true)
+    setError(null)
+    setSaid(null)
+    let answer = null
+    try {
+      answer = await write()
+      if (saysResult && alive.current && answer && answer.message) setSaid({ ok: answer.ok === true, text: answer.message })
+    } catch (failure) {
+      if (alive.current) setError(restReason(failure))
+    }
+    await read()
+    if (alive.current) setBusy(false)
+    return answer
+  }
+  const timeZone = state.shot && state.shot.timezone
+  if (readError && !status) return h('p', { className: 'kalshi-null fdesk-null', role: 'alert' }, readError)
+  if (!status) return h('p', { className: 'fdesk-fine', role: 'status' }, 'Reading your Kalshi account…')
+  const account = status.account || { state: 'none', environment: status.environment }
+  const env = status.environment || account.environment || 'production'
+  return h('div', { className: 'kd-acct', 'data-account': account.state },
+    account.state === 'connected'
+      ? h(Connected, { account, status, busy, run, store, timeZone })
+      : h(Steps, { account, env, busy, run, store, timeZone }),
+    said ? h('p', { className: said.ok ? 'kd-acct-ok' : 'kd-acct-said', role: 'status', 'data-test-result': said.ok ? 'ok' : 'failed' }, said.text) : null,
+    error ? h('p', { className: 'kalshi-null fdesk-null kd-acct-error', role: 'alert' }, error) : null,
+    status.mode === 'live'
+      ? h('p', { className: 'kd-acct-send', 'data-send': status.send_ready ? 'ready' : 'off' }, status.send_ready ? 'Send is ready.' : `Send is off: ${status.send_reason}`)
+      : null)
+}
+
+registerWidget({ id: 'account', title: 'Account', defaultOn: false, span: 6, minSpan: 3, dock: null, render: Account })
+
 // ---- topbar.mjs ----
 // The desk's top bar: whose book this is, the paper cash, the desk's one mode (Paper | Live), a TEST DATA label
 // when it reads from a stand-in, and the LIVE chip (clock with seconds and each lane's age: book, listed quote,
@@ -3421,23 +3676,40 @@ function LiveChip({ status }) {
       : null)
 }
 
-// Paper | Live, one choice. Live stays drawn so the GM sees it exists; while this build cannot trade live it is
-// disabled and says why as its accessible description. Paper is pressed only to put a saved live mode back.
-function ModeSwitch({ shot, store }) {
+// What choosing Live arms with, said before the click: the Kalshi it trades and both caps, or that the caps come
+// first. The click sends exactly these back, and the desk refuses it if config holds something else by then.
+function liveTerms(live) {
+  if (!live || !live.environment) return null
+  const where = `Live trades your Kalshi ${live.environment === 'demo' ? 'demo' : 'production'} account`
+  if (live.order_cap_usd == null || live.daily_cap_usd == null) return `${where}; no caps are set yet, so it only reads your account until you set them.`
+  return `${where}, up to $${live.order_cap_usd} an order and $${live.daily_cap_usd} a day.`
+}
+
+// Paper | Live, one choice: there is no other on/off for live orders. Choosing Live is the owner's arming click and
+// choosing Paper the off, both on the server. Live stays drawn when it cannot be chosen, disabled, with why as its
+// accessible description; on the owner's desk "Connect account" beside it opens the Account widget.
+function ModeSwitch({ state, shot, store }) {
   const uid = useId()
   const [write, setWrite] = useState({ busy: false, error: null })
   const modes = shot.modes || { paper: { available: true, reason: null }, live: { available: false, reason: null } }
   const current = shot.mode || 'paper'
+  const live = modes.live || {}
+  function openAccount() {
+    const layout = state.layout
+    if (layout && Array.isArray(layout.order) && !layout.order.includes('account')) store.setLayout(addWidget(layout, 'account'))
+  }
   async function choose(mode) {
     if (mode === current || write.busy) return
     setWrite({ busy: true, error: null })
     try {
       await store.setMode(mode)
+      if (mode === 'live') openAccount()
       setWrite({ busy: false, error: null })
     } catch (error) {
       setWrite({ busy: false, error: restReason(error) })
     }
   }
+  const terms = live.available === true && current !== 'live' ? liveTerms(live) : null
   const why = mode => `kd-mode-why-${mode}${uid}`
   const shut = ['paper', 'live'].filter(mode => (modes[mode] || {}).available !== true && (modes[mode] || {}).reason)
   return h('span', { className: 'kd-mode' },
@@ -3459,6 +3731,10 @@ function ModeSwitch({ shot, store }) {
         }, MODE_WORDS[mode])
       })),
     ...shut.map(mode => h('span', { key: `why-${mode}`, id: why(mode), className: 'kd-mode-why', 'data-mode-why': mode }, modes[mode].reason)),
+    live.available !== true && live.environment
+      ? h('button', { type: 'button', className: 'kd-ghost kd-connect', onClick: openAccount }, 'Connect account')
+      : null,
+    terms ? h('span', { className: 'kd-mode-why', 'data-mode-terms': 'live' }, terms) : null,
     write.error ? h('span', { className: 'kalshi-null fdesk-null kd-mode-error', role: 'alert' }, write.error) : null)
 }
 
@@ -3481,14 +3757,14 @@ function TopBar({ state, store, onOpenPage = null }) {
       read && summary.cash_left_cents != null
         ? h('span', { className: 'kd-cash' }, h('span', { className: 'kd-label' }, 'Paper cash'), h('b', { className: 'kd-num' }, dollars(summary.cash_left_cents)))
         : null,
-      read ? h(ModeSwitch, { shot, store }) : null,
+      read ? h(ModeSwitch, { state, shot, store }) : null,
       h(LiveChip, { status }),
       onOpenPage ? h('button', { type: 'button', className: 'kd-ghost kd-open-page', onClick: onOpenPage }, 'Open full desk') : null),
     state.switching ? h('p', { className: 'kd-switching', role: 'status' }, `Reading ${state.switching}'s desk… Nothing from the last desk is shown, and no paper write is sent until it is read.`) : null,
     status.banner ? h('p', { className: 'kd-amber', role: 'status' }, status.banner) : null,
     ...(read && Array.isArray(shot.notes) ? shot.notes : []).map((note, index) => h('p', { key: `note-${index}`, className: 'kd-amber kd-note' }, note)),
     h('p', { className: 'kd-status' },
-      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · paper only, nothing here sends an order`),
+      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? 'Live: your Kalshi account is read here; no screen in this build sends an order yet' : 'paper only, nothing here sends an order'}`),
   )
 }
 
@@ -3654,7 +3930,9 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
         type: 'button',
         className: 'kd-ghost',
         onClick: () => {
-          save(defaultLayout(widgets))
+          // in Live mode the Account widget is part of the desk: it holds the caps and says why Send is off
+          const base = defaultLayout(widgets)
+          save(state.shot && state.shot.mode === 'live' && widgets.some(widget => widget.id === 'account') ? addWidget(base, 'account') : base)
           setMenu(false)
           setSaid('Layout reset to the default')
         },

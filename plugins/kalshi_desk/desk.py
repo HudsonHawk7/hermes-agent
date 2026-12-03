@@ -29,9 +29,9 @@ from .settings import (
 )
 
 CT = ZoneInfo("America/Chicago")
-# Live trading is another card's; this build has paper only, and says so instead of drawing an off switch.
-LIVE_AVAILABLE = False
-LIVE_REASON = "Live trading is not installed in this build."
+# Whether Live can be chosen is the owner's desk route's answer (live_desk.live_mode: a connected key for the
+# configured Kalshi). Every other caller (a bot's desk, an agent tool) cannot see the key store and gets this.
+LIVE_OWNER_ONLY = "Live trading is only on the owner's desk."
 LAG = "Public prices can lag the book by a few seconds. No key."
 KEY_NOT_SHOWN = "not shown here"
 KEY_STORE_LABEL = "Kalshi API key id (desk key store)"
@@ -178,31 +178,38 @@ def _paper_pass(cfg, reader, opened, settled, moment, books=None, test_data=Fals
     return activity, " ".join(errors) or None
 
 
-def modes():
+def modes(live=None):
+    """Every mode with ``available`` and, when not, ``reason``. ``live`` is the owner's desk route's answer for Live
+    (with the environment and caps a Live click must name); without it Live is not available here."""
+    live = live if isinstance(live, dict) else {"available": False, "reason": LIVE_OWNER_ONLY}
+    available = live.get("available") is True
+    reason = None if available else live.get("reason") or LIVE_OWNER_ONLY
     return {"paper": {"available": True, "reason": None},
-            "live": {"available": LIVE_AVAILABLE, "reason": None if LIVE_AVAILABLE else LIVE_REASON}}
+            "live": {**live, "available": available, "reason": reason}}
 
 
-def mode_view(cfg):
-    """``(mode in use, note or None)``. NULL is paper; a mode this build cannot run is named and paper is used."""
+def mode_view(cfg, live=None):
+    """``(mode in use, note or None)``. NULL is paper; a mode this desk cannot run now is named and paper is used."""
     value = raw(cfg, MODE)
     if value is None:
         return DEFAULT_MODE, None
     text = str(value).strip().lower()
     if text not in MODES:
         return DEFAULT_MODE, f"{setting_name(MODE)} is {str(value)[:40]!r}, not paper or live; the desk is on paper."
-    if not modes()[text]["available"]:
-        return DEFAULT_MODE, f"{setting_name(MODE)} is {text}, but {modes()[text]['reason']} The desk is on paper."
+    shown = modes(live)
+    if not shown[text]["available"]:
+        return DEFAULT_MODE, f"{setting_name(MODE)} is {text}, but {shown[text]['reason']} The desk is on paper."
     return text, None
 
 
 def set_mode(cfg, body, writer):
-    """``POST /mode``: switch the desk's one mode. Live is refused in words while this build cannot run it."""
+    """``POST /mode`` on a desk that is not the owner's: paper only (the owner's desk goes through
+    ``live_desk.set_mode``, where choosing Live arms and choosing Paper disarms)."""
     wanted = body.get("mode") if isinstance(body, dict) else None
     if wanted not in MODES:
         raise KalshiError(400, "mode must be paper or live", field=setting_name(MODE))
-    if not modes()[wanted]["available"]:
-        raise KalshiError(409, f"{modes()[wanted]['reason']} The desk stays on paper.", field=setting_name(MODE))
+    if wanted == "live":
+        raise KalshiError(403, f"{LIVE_OWNER_ONLY} The desk stays on paper.", field=setting_name(MODE))
     current, _note = mode_view(cfg)
     if wanted == current and (raw(cfg, MODE) is None or str(raw(cfg, MODE)).strip().lower() == wanted):
         return {"mode": wanted, "written": []}
@@ -225,7 +232,7 @@ def endpoint_notes(cfg, in_use):
 
 
 def snapshot(cfg, client=None, now=None, key_presence=None, run_opening=True, writable=False, owner=None,
-             books=None, endpoints=None):
+             books=None, endpoints=None, live_mode=None):
     """One read of everything the pane draws. ``writable`` says whether this host can write settings, so the
     pane knows whether to offer the paper values' Change. ``books`` (ticker -> the feed's fresh book or None) is what
     a resting paper limit may fill from; ``endpoints`` is where the feed reads from (the saved ones when None)."""
@@ -267,11 +274,11 @@ def snapshot(cfg, client=None, now=None, key_presence=None, run_opening=True, wr
     opening_result = None
     if run_opening and opened:
         opening_result = opening.tick(cfg, opened, now=moment)
-    mode, mode_note = mode_view(cfg)
+    mode, mode_note = mode_view(cfg, live_mode)
     notes = ([mode_note] if mode_note else []) + endpoint_notes(cfg, in_use)
     return {
         "mode": mode,
-        "modes": modes(),
+        "modes": modes(live_mode),
         "endpoints": dict(in_use),
         "notes": notes,
         "series": SERIES,

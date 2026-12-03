@@ -167,7 +167,9 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
         type: 'button',
         className: 'kd-ghost',
         onClick: () => {
-          save(defaultLayout(widgets))
+          // in Live mode the Account widget is part of the desk: it holds the caps and says why Send is off
+          const base = defaultLayout(widgets)
+          save(state.shot && state.shot.mode === 'live' && widgets.some(widget => widget.id === 'account') ? addWidget(base, 'account') : base)
           setMenu(false)
           setSaid('Layout reset to the default')
         },

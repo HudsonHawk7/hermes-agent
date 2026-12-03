@@ -6,8 +6,10 @@ the key store's "set" / "not set" / "damaged"), whether it is NULL, how it is ed
 ``None`` puts the setting back to NULL through the unsetter.
 
 Three groups are not written here, and the answer says where they are:
-- the live switch and both live caps: only the desk's arm and off (``seal.arm_from_desk`` / ``disarm_from_desk``);
-- the key id and private key: only the key form, into the encrypted key store, never config.yaml;
+- ``kalshi.live_orders_enabled``: derived from the desk's one mode (Live arms, Paper is the off), never a switch;
+  both live caps: the Account widget in Live mode (``seal.arm_from_desk`` / ``disarm_from_desk``);
+- the key id and private key: only the Account widget, which makes the key pair on this computer and keeps it in
+  the encrypted key store, never config.yaml; a private key is never pasted in;
 - ``kalshi.opening_live_armed``: it would arm AUTOMATIC live orders, which the owner has not asked for, so it is
   shown as not available and refused.
 ``kalshi.live_environment`` is switched through ``seal.set_environment``, only while nothing is armed.
@@ -56,12 +58,15 @@ WINDOWS_PER_DAY = 96  # KXBTC15M opens a market every 15 minutes
 OPENING_SERIES_V1 = "KXBTC15M"
 LEDGER_DIR = "kalshi"  # paper ledgers live under <home>/kalshi/, where the paper setup door puts its own
 
+_KEY_WHERE = ("the Account widget: a key made on this computer, kept in the desk's encrypted key store (never "
+              "config.yaml); a private key is never pasted in")
 ELSEWHERE = {
-    LIVE_ORDERS: ("live_switch", "the live switch in the desk (arm / off)"),
-    LIVE_ORDER_CAP: ("live_switch", "the live switch in the desk: both caps are set when live orders are armed"),
-    LIVE_DAILY_CAP: ("live_switch", "the live switch in the desk: both caps are set when live orders are armed"),
-    API_KEY_ID: ("key_form", "the key form in the desk (encrypted key store, never config.yaml)"),
-    PRIVATE_KEY: ("key_form", "the key form in the desk (encrypted key store, never config.yaml)"),
+    LIVE_ORDERS: ("mode", "the desk's mode, Paper | Live: choosing Live with both caps set turns it on, choosing "
+                          "Paper turns it off; it is not a switch of its own"),
+    LIVE_ORDER_CAP: ("account_caps", "the caps in the Account widget, saved while the desk is in Live mode"),
+    LIVE_DAILY_CAP: ("account_caps", "the caps in the Account widget, saved while the desk is in Live mode"),
+    API_KEY_ID: ("account", _KEY_WHERE),
+    PRIVATE_KEY: ("account", _KEY_WHERE),
 }
 NOT_AVAILABLE = ("not available: it would arm automatic live orders, which the owner has not asked for. Only a "
                  "person's click in the desk sends a live order.")

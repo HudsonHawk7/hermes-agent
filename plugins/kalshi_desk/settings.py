@@ -145,6 +145,12 @@ def live_orders_on(cfg):
     return isinstance(value, str) and value.strip().lower() == "true"
 
 
+def mode_is_live(cfg):
+    """True only when ``kalshi.mode`` says live. NULL, paper or anything else is not live."""
+    value = raw(cfg, MODE)
+    return isinstance(value, str) and value.strip().lower() == "live"
+
+
 def opening_side(value):
     """``kalshi.opening_side`` as yes/no. Hermes's ``config set`` (and a hand edit in YAML) stores yes/no as the
     booleans true/false, so a stored boolean is that side, not a third value."""

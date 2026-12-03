@@ -99,7 +99,7 @@ function shotWith(rule) {
     read: 'a written read. not a pick.',
     paper: startingBook(),
     mode: 'paper',
-    modes: { paper: { available: true, reason: null }, live: { available: false, reason: 'Live trading is not installed in this build.' } },
+    modes: { paper: { available: true, reason: null }, live: { available: false, reason: "Live trading is only on the owner's desk." } },
     opening: {
       rule,
       log: [],
@@ -1661,7 +1661,7 @@ const GRIP = title => `button[aria-label="Move ${title}. Drag it, or use the arr
 // The widgets the desk ships with their spans and docks, as canvas.test.mjs's DESK list has them.
 const SPANS = [['market', '6', false], ['orderbook', '3', false], ['review', '3', false], ['paperbook', '12', false], ['ticket', '4', true]]
 
-test('the canvas opens on Market, Order book, Market review and Paper book with the ticket docked; + Widget offers the other three; every control has a name', async () => {
+test('the canvas opens on Market, Order book, Market review and Paper book with the ticket docked; + Widget offers the other four; every control has a name', async () => {
   const loaded = await loadBundle()
   let view
   try {
@@ -1681,6 +1681,7 @@ test('the canvas opens on Market, Order book, Market review and Paper book with 
       ['+ Research', 'Add Research'],
       ['+ Opening limits', 'Add Opening limits'],
       ['+ Real ticket', 'Add Real ticket'],
+      ['+ Account', 'Add Account'],
     ])
     await fire(document.querySelector('.kd-menu'), new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     assert.equal(document.querySelector('.kd-menu'), null, 'Escape closes the menu')
@@ -1922,7 +1923,8 @@ test('I / F / J: the top bar has one Paper | Live choice named by its words, Liv
     const radios = [...group.querySelectorAll('[role="radio"]')]
     assert.deepEqual(radios.map(item => [item.textContent, item.getAttribute('aria-checked'), item.disabled]), [['Paper', 'true', false], ['Live', 'false', true]], 'the name is the word alone')
     const why = document.getElementById(radios[1].getAttribute('aria-describedby'))
-    assert.equal(why.textContent, 'Live trading is not installed in this build.')
+    assert.equal(why.textContent, "Live trading is only on the owner's desk.")
+    assert.equal(button('Connect account'), undefined, 'a desk with no Kalshi environment offers no account to connect')
     assert.equal(why.classList.contains('kd-sr'), false, 'the reason is on screen, not hidden')
     assert.equal(radios[0].getAttribute('aria-describedby'), null)
     await press(radios[0])
@@ -1940,7 +1942,7 @@ test('I / F / J: the top bar has one Paper | Live choice named by its words, Liv
   }
 })
 
-test('2 / I: the Opening limits switch is named "Paper rule" with its state in aria-checked; the live arm and the Real ticket say live trading is not installed and have no control', async () => {
+test('2 / I: the Opening limits switch is named "Paper rule" with its state in aria-checked; the automatic live arm says it is not installed, the Real ticket says the top bar\'s reason, and neither has a control', async () => {
   const loaded = await loadBundle()
   let view
   try {
@@ -1957,7 +1959,7 @@ test('2 / I: the Opening limits switch is named "Paper rule" with its state in a
     assert.equal(text('.kd-live-missing', opening), 'Live trading is not installed in this build.')
     assert.equal(button('Arm live'), undefined)
     const real = document.querySelector('[data-widget="realticket"] .kd-w-body')
-    assert.equal(text('.kd-live-missing', real), 'Live trading is not installed in this build.')
+    assert.equal(text('.kd-live-missing', real), "Live trading is only on the owner's desk.", 'the same words as the disabled Live in the top bar')
     assert.deepEqual([...real.querySelectorAll('button, input, select, a')].map(item => item.outerHTML), [], 'nothing on the Real ticket can be pressed')
     assert.doesNotMatch(document.body.textContent, /Off · |live_orders_enabled/)
   } finally {
@@ -2036,6 +2038,379 @@ test('the bundle loads against Desktop React, and adding and closing widgets kee
     assert.deepEqual(widgetTitles(), ['Order book', 'Market review', 'Paper book', 'Research', 'Real ticket', 'Opening limits', 'Market'])
     assert.deepEqual(dockTitles(), ['Paper ticket'])
     assert.match(document.body.textContent, /Opening limits/)
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+// ---- one mode (Part C) and the Account widget (Part D) ------------------------------------------------------------
+
+const CONNECT_FIRST = 'Connect your Kalshi account first.'
+const PUBLIC_PEM = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest0public0key0only0for0the0mount0test000=\n-----END PUBLIC KEY-----\n'
+const FINGERPRINT = 'SHA256:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ'
+
+function liveModes(live) {
+  return { paper: { available: true, reason: null }, live: { environment: 'production', order_cap_usd: null, daily_cap_usd: null, ...live } }
+}
+
+function accountOf(state, extra = {}) {
+  const made = state !== 'none'
+  return {
+    environment: 'production', state, problem: null, public_key_pem: made ? PUBLIC_PEM : null, fingerprint: made ? FINGERPRINT : null,
+    key_type: made ? 'ed25519' : null, created_ts: made ? '2026-12-03T17:00:00+00:00' : null, api_key_id_saved: state === 'connected',
+    scopes: null, can_trade: null, scopes_text: state === 'connected' ? 'Kalshi did not say what this key may do.' : null,
+    tested_ts: null, test_ok: null, test_message: null, ...extra,
+  }
+}
+
+function statusOf(account, extra = {}) {
+  return {
+    mode: 'paper', environment: 'production', armed: false, send_ready: false, send_reason: 'The desk is in Paper mode. Paper sends nothing.',
+    order_cap_cents: null, daily_cap_cents: null, account, ...extra,
+  }
+}
+
+// The owner's desk: `world.shot` is what /snapshot answers now, `world.status` what /live/status answers, and every
+// POST is answered by `world.post(path, body)` (which may throw a backend refusal) after it is logged.
+function ownerDesk({ live, status, post }) {
+  const world = { shot: { ...shotWith(ON_RULE), owner: 'owner-a', modes: liveModes(live) }, status, post }
+  const answer = deskRest(() => world.shot, {
+    '/live/status': () => (typeof world.status === 'function' ? world.status() : world.status),
+    '/mode': (_path, opts) => world.post('/mode', opts.body),
+    '/live/key/generate': (_path, opts) => world.post('/live/key/generate', opts.body),
+    '/live/key/id': (_path, opts) => world.post('/live/key/id', opts.body),
+    '/live/key/test': (_path, opts) => world.post('/live/key/test', opts.body),
+    '/live/key/clear': (_path, opts) => world.post('/live/key/clear', opts.body),
+    '/live/arm': (_path, opts) => world.post('/live/arm', opts.body),
+    '/settings': (_path, opts) => world.post('/settings', opts.body),
+  })
+  return { world, answer }
+}
+
+const radios = () => [...document.querySelectorAll('.kd-modes [role="radio"]')].map(item => [item.textContent, item.getAttribute('aria-checked'), item.disabled])
+const checkedRadios = () => document.querySelectorAll('.kd-modes [role="radio"][aria-checked="true"]').length
+const posts = view => view.calls.filter(call => call.method === 'POST').map(call => [call.path, call.body])
+const accountBody = () => document.querySelector('[data-widget="account"] .kd-w-body')
+
+test('C: one Paper | Live control with exactly one choice checked in every state; Live refused in its words until a key is connected; Paper always reachable', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const { world, answer } = ownerDesk({
+      live: { available: false, reason: CONNECT_FIRST },
+      status: statusOf(accountOf('none')),
+      post: () => { throw new Error('unexpected write') },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    // 1. Paper, Live not available: its reason on screen, and a way to the Account widget
+    assert.deepEqual(radios(), [['Paper', 'true', false], ['Live', 'false', true]])
+    assert.equal(checkedRadios(), 1)
+    const live = () => [...document.querySelectorAll('.kd-modes [role="radio"]')][1]
+    assert.equal(document.getElementById(live().getAttribute('aria-describedby')).textContent, CONNECT_FIRST)
+    assert.equal(document.querySelector('[data-mode-terms]'), null, 'no terms for a Live that cannot be chosen')
+    assert.equal(widgetTitles().includes('Account'), false)
+    await press(button('Connect account'))
+    assert.equal(widgetTitles().includes('Account'), true, 'Connect account opens the Account widget')
+    assert.equal(posts(view).length, 0, 'opening the widget writes nothing')
+    // 2. a key is connected: Live can be chosen, and the terms it arms with are said first
+    world.shot = { ...world.shot, modes: liveModes({ available: true, reason: null }) }
+    world.post = (path, body) => {
+      assert.equal(path, '/mode')
+      world.shot = { ...world.shot, mode: body.mode }
+      return statusOf(accountOf('connected'), { mode: body.mode })
+    }
+    await within(() => view.handle.refresh())
+    assert.deepEqual(radios(), [['Paper', 'true', false], ['Live', 'false', false]])
+    assert.equal(checkedRadios(), 1)
+    assert.equal(text('[data-mode-terms]'), 'Live trades your Kalshi production account; no caps are set yet, so it only reads your account until you set them.')
+    assert.equal(button('Connect account'), undefined)
+    await press(live())
+    assert.deepEqual(posts(view), [['/mode', { mode: 'live', environment: 'production', order_cap_usd: null, daily_cap_usd: null }]], 'Live sends back exactly what the desk showed')
+    // 3. Live is the mode: still one choice checked, and Paper stays pressable
+    assert.deepEqual(radios(), [['Paper', 'false', false], ['Live', 'true', false]])
+    assert.equal(checkedRadios(), 1)
+    assert.match(text('.kd-status'), /Live: your Kalshi account is read here/)
+    await press([...document.querySelectorAll('.kd-modes [role="radio"]')][0])
+    assert.deepEqual(posts(view).at(-1), ['/mode', { mode: 'paper' }])
+    assert.deepEqual(radios(), [['Paper', 'true', false], ['Live', 'false', false]])
+    assert.equal(checkedRadios(), 1)
+    // 4. the backend refuses Live: its sentence, and the desk stays on Paper with one choice checked
+    world.post = () => { throw new Error('409: {"detail":"Connect your Kalshi account first. The desk stays on Paper."}') }
+    await press(live())
+    assert.equal(text('.kd-mode-error'), 'Connect your Kalshi account first. The desk stays on Paper.')
+    assert.deepEqual(radios(), [['Paper', 'true', false], ['Live', 'false', false]])
+    assert.equal(checkedRadios(), 1)
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('C: with caps set the terms name both caps, and Reset layout in Live keeps the Account widget', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const { world, answer } = ownerDesk({
+      live: { available: true, reason: null, environment: 'demo', order_cap_usd: '5.00', daily_cap_usd: '20.00' },
+      status: statusOf(accountOf('connected'), { mode: 'live', environment: 'demo' }),
+      post: () => { throw new Error('unexpected write') },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    assert.equal(text('[data-mode-terms]'), 'Live trades your Kalshi demo account, up to $5.00 an order and $20.00 a day.')
+    world.shot = { ...world.shot, mode: 'live' }
+    await within(() => view.handle.refresh())
+    assert.equal(document.querySelector('[data-mode-terms]'), null, 'the terms are said before the click, not after')
+    await press(button('Reset layout'))
+    assert.equal(widgetTitles().includes('Account'), true)
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('D: Account, not connected: three numbered steps; the desk makes the key, shows only the public key, copies it, and the Kalshi link is a plain new-tab link', async () => {
+  const loaded = await loadBundle()
+  let view
+  const copied = []
+  const realClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
+  Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: { writeText: async value => { copied.push(value) } } })
+  try {
+    const { world, answer } = ownerDesk({
+      live: { available: false, reason: CONNECT_FIRST },
+      status: statusOf(accountOf('none')),
+      post: (path, body) => {
+        if (path === '/live/key/generate') {
+          world.status = statusOf(accountOf('key_made'))
+          return { public_key_pem: PUBLIC_PEM, fingerprint: FINGERPRINT, key_type: 'ed25519', created_ts: '2026-12-03T17:00:00+00:00' }
+        }
+        throw new Error(`unexpected ${path} ${JSON.stringify(body)}`)
+      },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    await addWidget('Account')
+    const body = accountBody()
+    assert.deepEqual([...body.querySelectorAll('.kd-acct-step')].map(step => [step.dataset.step, step.querySelector('h4').textContent]), [
+      ['1', 'Create a key on this computer'],
+      ['2', 'Register the public key on Kalshi'],
+      ['3', 'Paste the Key ID Kalshi shows you'],
+    ])
+    assert.equal(body.querySelector('.kd-acct-steps').tagName, 'OL')
+    assert.deepEqual([...body.querySelectorAll('.kd-acct-envs [role="radio"]')].map(item => [item.textContent, item.getAttribute('aria-checked')]), [['Production', 'true'], ['Demo', 'false']])
+    assert.equal(body.querySelector('textarea'), null, 'no public key before one is made')
+    assert.equal(body.querySelector('input'), null, 'no Key ID box before a key is made')
+    assert.equal(text('.kd-acct-paste', body), 'Kalshi → Profile Settings → API Keys → Create New API Key → paste into the public key field. Tick read only if you only want to see your account here.')
+    const link = body.querySelector('a.kd-acct-link')
+    assert.deepEqual([link.textContent, link.getAttribute('href'), link.getAttribute('target'), link.getAttribute('rel')],
+      ["Open Kalshi's API keys page", 'https://kalshi.com/account/profile', '_blank', 'noopener'])
+    await press(button('Create a key on this computer', body))
+    assert.deepEqual(posts(view), [['/live/key/generate', { environment: 'production', replace: false }]])
+    const pem = body.querySelector('textarea.kd-acct-pem')
+    assert.equal(pem.readOnly, true)
+    assert.equal(pem.value, PUBLIC_PEM)
+    assert.equal(document.querySelector(`label[for="${pem.id}"]`).textContent, 'Public key')
+    assert.match(body.textContent, new RegExp(`Fingerprint ${FINGERPRINT}`))
+    assert.doesNotMatch(document.body.textContent, /PRIVATE KEY|private key/i, 'the desk never shows or asks for a private key')
+    await press(button('Copy public key', body))
+    assert.deepEqual(copied, [PUBLIC_PEM])
+    assert.equal(text('[role="status"]', body.querySelector('[data-step="2"]')), 'Public key copied.')
+    const keyId = body.querySelector('input.kd-acct-input')
+    assert.equal(document.querySelector(`label[for="${keyId.id}"]`).textContent, 'Key ID')
+    assert.equal(button('Save and test', body).disabled, true, 'nothing to save until a Key ID is typed')
+  } finally {
+    if (realClipboard) Object.defineProperty(globalThis.navigator, 'clipboard', realClipboard)
+    else delete globalThis.navigator.clipboard
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('D: where the browser will not copy, the public key is selected and the desk says how to copy it', async () => {
+  const loaded = await loadBundle()
+  let view
+  const realClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
+  Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new Error('NotAllowedError') } } })
+  try {
+    const { answer } = ownerDesk({ live: { available: false, reason: CONNECT_FIRST }, status: statusOf(accountOf('key_made')), post: () => { throw new Error('unexpected write') } })
+    view = await mountWithRest(loaded.plugin, answer)
+    await addWidget('Account')
+    const body = accountBody()
+    await press(button('Copy public key', body))
+    const pem = body.querySelector('textarea.kd-acct-pem')
+    assert.equal(document.activeElement, pem)
+    assert.deepEqual([pem.selectionStart, pem.selectionEnd], [0, PUBLIC_PEM.length], 'the whole key is selected')
+    assert.equal(text('[role="status"]', body.querySelector('[data-step="2"]')), 'This browser did not let the desk copy. The public key is selected: copy it with Ctrl+C, or press and hold, then Copy.')
+    Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: undefined })
+    await press(button('Copy public key', body))
+    assert.equal(document.activeElement, pem, 'a browser with no clipboard gets the same fallback')
+  } finally {
+    if (realClipboard) Object.defineProperty(globalThis.navigator, 'clipboard', realClipboard)
+    else delete globalThis.navigator.clipboard
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('D: Save and test stores the Key ID, tests once, and the connected view says the environment, fingerprint, scopes in words and the last test; Disconnect asks first', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const { world, answer } = ownerDesk({
+      live: { available: false, reason: CONNECT_FIRST },
+      status: statusOf(accountOf('key_made')),
+      post: (path, body) => {
+        if (path === '/live/key/id') {
+          world.status = statusOf(accountOf('connected'))
+          return { account: accountOf('connected') }
+        }
+        if (path === '/live/key/test') {
+          const tested = accountOf('connected', { scopes: ['read', 'write'], can_trade: true, scopes_text: 'Can read and trade.', tested_ts: '2026-12-03T18:05:00+00:00', test_ok: true, test_message: 'Connected. Cash $187.92.' })
+          world.status = statusOf(tested)
+          return { ok: true, message: 'Connected. Cash $187.92.', account: tested }
+        }
+        if (path === '/live/key/clear') {
+          world.status = statusOf(accountOf('none'))
+          return { account: accountOf('none') }
+        }
+        throw new Error(`unexpected ${path} ${JSON.stringify(body)}`)
+      },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    await addWidget('Account')
+    let body = accountBody()
+    await typeInto(body.querySelector('input.kd-acct-input'), '  a952bcbe-ec3b-4b5b-b8f9-11dae589608c ')
+    await press(button('Save and test', body))
+    assert.deepEqual(posts(view), [
+      ['/live/key/id', { environment: 'production', api_key_id: 'a952bcbe-ec3b-4b5b-b8f9-11dae589608c' }],
+      ['/live/key/test', { environment: 'production' }],
+    ])
+    body = accountBody()
+    assert.equal(body.querySelector('.kd-acct').dataset.account, 'connected')
+    assert.equal(text('[data-test-result]', body), 'Connected. Cash $187.92.')
+    assert.equal(body.querySelector('[data-test-result]').dataset.testResult, 'ok')
+    const facts = [...body.querySelectorAll('.fdesk-facts div')].map(row => [row.querySelector('span').textContent, row.querySelector('b').textContent])
+    assert.deepEqual(facts.slice(0, 3), [['Kalshi', 'Production'], ['Fingerprint', FINGERPRINT], ['This key', 'Can read and trade.']])
+    assert.match(facts[3][1], /^Dec 3, 12:05 PM CST · Connected\. Cash \$187\.92\.$/)
+    assert.doesNotMatch(body.textContent, /a952bcbe/, 'the Key ID is never drawn back')
+    assert.equal(text('[data-caps="paper"]', body), 'No caps are set. Choose Live in the top bar to set them.')
+    assert.equal(body.querySelector('#kd-acct-order-cap'), null, 'no caps boxes in Paper mode')
+    await press(button('Test again', body))
+    assert.deepEqual(posts(view).at(-1), ['/live/key/test', { environment: 'production' }])
+    await press(button('Disconnect', body))
+    assert.equal(text('.kd-acct-confirm p', body), 'Disconnect your Kalshi Production key? Live orders stop and this computer forgets the key. Delete it on Kalshi too.')
+    assert.equal(posts(view).length, 3, 'asking writes nothing')
+    await press(button('Keep it connected', body))
+    assert.equal(button('Yes, disconnect', body), undefined)
+    await press(button('Disconnect', body))
+    await press(button('Yes, disconnect', body))
+    assert.deepEqual(posts(view).at(-1), ['/live/key/clear', { environment: 'production' }])
+    assert.equal(accountBody().querySelector('.kd-acct').dataset.account, 'none')
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('D: a failed test and a refused write each say one sentence; in Live the caps are saved from the widget and the Send line says why it is off', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const readOnly = accountOf('connected', { scopes: ['read'], can_trade: false, scopes_text: 'Can read your account. Cannot place orders.' })
+    const { world, answer } = ownerDesk({
+      live: { available: true, reason: null },
+      status: statusOf(readOnly, { mode: 'live', send_reason: 'This key is read-only.' }),
+      post: (path, body) => {
+        if (path === '/live/key/test') return { ok: false, message: 'Kalshi production did not answer within 10 seconds. Nothing changed; test again.', account: readOnly }
+        if (path === '/live/arm') {
+          world.status = statusOf(readOnly, { mode: 'live', order_cap_cents: 500, daily_cap_cents: 2000, send_reason: 'This key is read-only.' })
+          return world.status
+        }
+        throw new Error(`unexpected ${path} ${JSON.stringify(body)}`)
+      },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    await addWidget('Account')
+    let body = accountBody()
+    assert.equal(text('[data-scopes]', body), 'Can read your account. Cannot place orders.')
+    assert.equal(text('[data-send]', body), 'Send is off: This key is read-only.')
+    await press(button('Test again', body))
+    assert.equal(text('[data-test-result]', body), 'Kalshi production did not answer within 10 seconds. Nothing changed; test again.')
+    assert.equal(body.querySelector('[data-test-result]').dataset.testResult, 'failed')
+    assert.equal(text('.kd-acct-caps .fdesk-fine', body), 'Caps are the most Live may spend: one order, and all orders in a day (Central time), each counting the worst-case fee.')
+    await typeInto(body.querySelector('#kd-acct-order-cap'), '5')
+    await typeInto(body.querySelector('#kd-acct-daily-cap'), '20.00')
+    await press(button('Save caps', body))
+    assert.deepEqual(posts(view).at(-1), ['/live/arm', { order_cap_usd: '5', daily_cap_usd: '20.00', environment: 'production' }])
+    world.post = () => { throw new Error('503: {"detail":"The Kalshi key cannot be read: the OS keychain did not answer"}') }
+    await press(button('Test again', body))
+    body = accountBody()
+    assert.equal(text('[role="alert"]', body), 'The Kalshi key cannot be read: the OS keychain did not answer')
+    assert.equal(body.querySelectorAll('[role="alert"]').length, 1, 'one sentence')
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('D: on a bot desk the Account widget says the owner-only sentence and offers nothing to press', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const answer = deskRest({ ...shotWith(ON_RULE), owner: 'somebot' }, {
+      '/live/status': () => { throw new Error('403: {"detail":"Live trading and the Kalshi key belong to the owner\'s own desk (the default profile). This desk is served for another profile, so it gets neither."}') },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    await addWidget('Account')
+    const body = accountBody()
+    assert.equal(text('[role="alert"]', body), "Live trading and the Kalshi key belong to the owner's own desk (the default profile). This desk is served for another profile, so it gets neither.")
+    assert.deepEqual([...body.querySelectorAll('button, input, textarea, a')].map(item => item.outerHTML), [])
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('D: the Account widget uses only what a phone browser has (no host or Electron API), tap-sized controls, and nothing wider than a phone', () => {
+  const source = readFileSync(join(HERE, '..', 'src', 'widgets', 'account.mjs'), 'utf8')
+  assert.doesNotMatch(source, /electron|ipcRenderer|window\.hermes|require\(|host\.|@hermes\/plugin-sdk|shell\.openExternal|window\.confirm|window\.open/)
+  assert.match(source, /navigator\.clipboard\.writeText/)
+  assert.match(source, /box\.select\(\)/)
+  const css = readFileSync(join(HERE, '..', 'src', 'canvas-css.mjs'), 'utf8')
+  assert.match(css, /\.kd \.kd-acct-btn,\.kd-acct-env,\.kd-acct-link\{min-height:44px;min-width:44px;/)
+  assert.match(css, /\.kd-acct-input\{min-height:44px;/)
+  assert.match(css, /\.kd-acct-row,\.kd-acct-envs,\.kd-acct-confirm\{display:flex;flex-wrap:wrap;/)
+  assert.match(css, /\.kd-acct-pem\{display:block;width:100%;box-sizing:border-box;/)
+  for (const rule of css.split('\n').filter(line => line.startsWith('.kd-acct') || line.startsWith('.kd .kd-acct'))) {
+    for (const [, px] of rule.matchAll(/(?:^|[;{])(?:width|min-width|flex-basis):(\d+)px/g)) assert.ok(Number(px) <= 360, `${rule} is wider than a 360 px phone`)
+    for (const [, size] of rule.matchAll(/font(?:-size)?:(\d+(?:\.\d+)?)px/g)) assert.ok(Number(size) >= 13, `${rule} has text under 13 px`)
+  }
+})
+
+test('D: a key the desk did not make is named in one sentence, with Disconnect and a confirmed replace to get out of it', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const pasted = 'The saved Kalshi key was pasted in by an earlier build. This desk uses only a key it made itself: Disconnect it, then create a new one here.'
+    const { world, answer } = ownerDesk({
+      live: { available: false, reason: CONNECT_FIRST },
+      status: statusOf({ ...accountOf('none'), state: 'damaged', problem: pasted }),
+      post: path => {
+        world.status = statusOf(accountOf('none'))
+        return { account: accountOf('none'), path }
+      },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    await addWidget('Account')
+    const body = accountBody()
+    assert.equal(text('[data-account-problem]', body), pasted)
+    assert.equal(body.querySelector('textarea'), null, 'no public key is drawn for a key the desk did not make')
+    await press(button('Create a new key', body))
+    assert.equal(text('.kd-acct-confirm p', body), 'A new key replaces this one. Kalshi will need the new public key.')
+    await press(button('Keep this key', body))
+    assert.equal(posts(view).length, 0)
+    await press(button('Disconnect', body))
+    assert.deepEqual(posts(view), [['/live/key/clear', { environment: 'production' }]])
+    assert.equal(accountBody().querySelector('.kd-acct').dataset.account, 'none')
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()

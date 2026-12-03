@@ -7,6 +7,7 @@ import { useId, useState } from 'react'
 import { h } from './jsx.mjs'
 import { dollars, restReason } from './pane.mjs'
 import { liveStatus, readingTestData } from './store.mjs'
+import { addWidget } from './layout.mjs'
 import { hasSnapshot } from './ui.mjs'
 
 const MODE_WORDS = { paper: 'Paper', live: 'Live' }
@@ -28,23 +29,40 @@ function LiveChip({ status }) {
       : null)
 }
 
-// Paper | Live, one choice. Live stays drawn so the GM sees it exists; while this build cannot trade live it is
-// disabled and says why as its accessible description. Paper is pressed only to put a saved live mode back.
-function ModeSwitch({ shot, store }) {
+// What choosing Live arms with, said before the click: the Kalshi it trades and both caps, or that the caps come
+// first. The click sends exactly these back, and the desk refuses it if config holds something else by then.
+export function liveTerms(live) {
+  if (!live || !live.environment) return null
+  const where = `Live trades your Kalshi ${live.environment === 'demo' ? 'demo' : 'production'} account`
+  if (live.order_cap_usd == null || live.daily_cap_usd == null) return `${where}; no caps are set yet, so it only reads your account until you set them.`
+  return `${where}, up to $${live.order_cap_usd} an order and $${live.daily_cap_usd} a day.`
+}
+
+// Paper | Live, one choice: there is no other on/off for live orders. Choosing Live is the owner's arming click and
+// choosing Paper the off, both on the server. Live stays drawn when it cannot be chosen, disabled, with why as its
+// accessible description; on the owner's desk "Connect account" beside it opens the Account widget.
+function ModeSwitch({ state, shot, store }) {
   const uid = useId()
   const [write, setWrite] = useState({ busy: false, error: null })
   const modes = shot.modes || { paper: { available: true, reason: null }, live: { available: false, reason: null } }
   const current = shot.mode || 'paper'
+  const live = modes.live || {}
+  function openAccount() {
+    const layout = state.layout
+    if (layout && Array.isArray(layout.order) && !layout.order.includes('account')) store.setLayout(addWidget(layout, 'account'))
+  }
   async function choose(mode) {
     if (mode === current || write.busy) return
     setWrite({ busy: true, error: null })
     try {
       await store.setMode(mode)
+      if (mode === 'live') openAccount()
       setWrite({ busy: false, error: null })
     } catch (error) {
       setWrite({ busy: false, error: restReason(error) })
     }
   }
+  const terms = live.available === true && current !== 'live' ? liveTerms(live) : null
   const why = mode => `kd-mode-why-${mode}${uid}`
   const shut = ['paper', 'live'].filter(mode => (modes[mode] || {}).available !== true && (modes[mode] || {}).reason)
   return h('span', { className: 'kd-mode' },
@@ -66,6 +84,10 @@ function ModeSwitch({ shot, store }) {
         }, MODE_WORDS[mode])
       })),
     ...shut.map(mode => h('span', { key: `why-${mode}`, id: why(mode), className: 'kd-mode-why', 'data-mode-why': mode }, modes[mode].reason)),
+    live.available !== true && live.environment
+      ? h('button', { type: 'button', className: 'kd-ghost kd-connect', onClick: openAccount }, 'Connect account')
+      : null,
+    terms ? h('span', { className: 'kd-mode-why', 'data-mode-terms': 'live' }, terms) : null,
     write.error ? h('span', { className: 'kalshi-null fdesk-null kd-mode-error', role: 'alert' }, write.error) : null)
 }
 
@@ -88,13 +110,13 @@ export function TopBar({ state, store, onOpenPage = null }) {
       read && summary.cash_left_cents != null
         ? h('span', { className: 'kd-cash' }, h('span', { className: 'kd-label' }, 'Paper cash'), h('b', { className: 'kd-num' }, dollars(summary.cash_left_cents)))
         : null,
-      read ? h(ModeSwitch, { shot, store }) : null,
+      read ? h(ModeSwitch, { state, shot, store }) : null,
       h(LiveChip, { status }),
       onOpenPage ? h('button', { type: 'button', className: 'kd-ghost kd-open-page', onClick: onOpenPage }, 'Open full desk') : null),
     state.switching ? h('p', { className: 'kd-switching', role: 'status' }, `Reading ${state.switching}'s desk… Nothing from the last desk is shown, and no paper write is sent until it is read.`) : null,
     status.banner ? h('p', { className: 'kd-amber', role: 'status' }, status.banner) : null,
     ...(read && Array.isArray(shot.notes) ? shot.notes : []).map((note, index) => h('p', { key: `note-${index}`, className: 'kd-amber kd-note' }, note)),
     h('p', { className: 'kd-status' },
-      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · paper only, nothing here sends an order`),
+      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? 'Live: your Kalshi account is read here; no screen in this build sends an order yet' : 'paper only, nothing here sends an order'}`),
   )
 }

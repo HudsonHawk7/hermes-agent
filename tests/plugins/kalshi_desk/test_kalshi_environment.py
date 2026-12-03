@@ -9,19 +9,12 @@ from __future__ import annotations
 import shutil
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from plugins.kalshi_desk import keystore, live, seal, settings
 from plugins.kalshi_desk.errors import KalshiError
 from tests.plugins.kalshi_desk.test_kalshi_connector import LIVE_ON, T0, TICKER, FakeTransport, created, write_config
 
 DEMO_ON = {"kalshi": {**LIVE_ON["kalshi"], "live_environment": "demo"}}
-
-
-def _pem():
-    return ed25519.Ed25519PrivateKey.generate().private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode("ascii")
 
 
 def _writer():
@@ -55,19 +48,19 @@ def test_the_setting_is_production_when_null_and_refuses_anything_but_the_two_ho
     assert live.ENVIRONMENTS["demo"] == "https://external-api.demo.kalshi.co/trade-api/v2"
 
 
-def test_a_demo_key_is_its_own_and_the_production_store_never_sees_it(owner, key_id):
-    keystore.KeyStore(owner.root, "demo").save(key_id, _pem())
+def test_a_demo_key_is_its_own_and_the_production_store_never_sees_it(owner, connect):
+    connect(owner.root, "demo")
     assert keystore.KeyStore(owner.root, "demo").presence()["private_key"] == "set"
     assert keystore.KeyStore(owner.root).presence()["private_key"] == "not set"
     assert (owner.root / "kalshi_desk" / "demo" / "credentials.json").exists()
     assert not (owner.root / "kalshi_desk" / "live" / "credentials.json").exists()
     with pytest.raises(KalshiError) as exc:
         seal.arm_from_desk(owner.root, _writer(), 500, 800, environment="production")
-    assert exc.value.status == 409 and "production key" in str(exc.value)
+    assert exc.value.status == 409 and "Connect your Kalshi production account first" in str(exc.value)
 
 
-def test_a_demo_key_file_copied_into_the_production_folder_does_not_open(owner, key_id):
-    keystore.KeyStore(owner.root, "demo").save(key_id, _pem())
+def test_a_demo_key_file_copied_into_the_production_folder_does_not_open(owner, connect):
+    connect(owner.root, "demo")
     production = owner.root / "kalshi_desk" / "live"
     production.mkdir(parents=True, exist_ok=True)
     shutil.copy(owner.root / "kalshi_desk" / "demo" / "credentials.json", production / "credentials.json")
@@ -76,8 +69,8 @@ def test_a_demo_key_file_copied_into_the_production_folder_does_not_open(owner, 
     assert exc.value.status == 409 and "another folder" in str(exc.value)
 
 
-def test_an_armed_demo_desk_sends_to_the_demo_host_only(owner, key_id):
-    keystore.KeyStore(owner.root, "demo").save(key_id, _pem())
+def test_an_armed_demo_desk_sends_to_the_demo_host_only(owner, connect):
+    connect(owner.root, "demo")
     write_config(owner.root, {"kalshi": {"live_environment": "demo"}})
     seal.arm_from_desk(owner.root, _writer(), 500, 800, environment="demo")
     conn, transport = owner("demo", created())
@@ -88,9 +81,9 @@ def test_an_armed_demo_desk_sends_to_the_demo_host_only(owner, key_id):
     assert not (owner.root / "kalshi_desk" / "live" / "orders.jsonl").exists()
 
 
-def test_a_demo_seal_never_arms_production(owner, key_id, ed25519_pem):
-    keystore.KeyStore(owner.root, "demo").save(key_id, _pem())
-    keystore.KeyStore(owner.root).save(key_id, ed25519_pem[1])
+def test_a_demo_seal_never_arms_production(owner, connect):
+    connect(owner.root, "demo")
+    connect(owner.root)
     write_config(owner.root, {"kalshi": {"live_environment": "demo"}})
     seal.arm_from_desk(owner.root, _writer(), 500, 800, environment="demo")
     write_config(owner.root, LIVE_ON)  # config flipped to production by hand, same switch and caps
@@ -108,8 +101,8 @@ def test_a_demo_seal_never_arms_production(owner, key_id, ed25519_pem):
     assert demo_transport.calls == []
 
 
-def test_a_connector_opened_for_production_stops_when_config_says_demo(owner, key_id, ed25519_pem):
-    keystore.KeyStore(owner.root).save(key_id, ed25519_pem[1])
+def test_a_connector_opened_for_production_stops_when_config_says_demo(owner, connect):
+    connect(owner.root)
     write_config(owner.root, LIVE_ON)
     seal.seal_from_desk(owner.root, True, 500, 800)
     conn, transport = owner("production")
@@ -120,8 +113,8 @@ def test_a_connector_opened_for_production_stops_when_config_says_demo(owner, ke
     assert transport.calls == []
 
 
-def test_an_unknown_environment_in_config_sends_nothing(owner, key_id, ed25519_pem):
-    keystore.KeyStore(owner.root).save(key_id, ed25519_pem[1])
+def test_an_unknown_environment_in_config_sends_nothing(owner, connect):
+    connect(owner.root)
     write_config(owner.root, LIVE_ON)
     seal.seal_from_desk(owner.root, True, 500, 800)
     conn, transport = owner("production")
@@ -132,9 +125,9 @@ def test_an_unknown_environment_in_config_sends_nothing(owner, key_id, ed25519_p
     assert transport.calls == []
 
 
-def test_demo_dollars_never_count_against_the_production_daily_cap(owner, key_id, ed25519_pem):
-    keystore.KeyStore(owner.root, "demo").save(key_id, _pem())
-    keystore.KeyStore(owner.root).save(key_id, ed25519_pem[1])
+def test_demo_dollars_never_count_against_the_production_daily_cap(owner, connect):
+    connect(owner.root, "demo")
+    connect(owner.root)
     write_config(owner.root, DEMO_ON)
     seal.seal_from_desk(owner.root, True, 500, 800, environment="demo")
     demo, _ = owner("demo", created(), created(order_id="ord-2"))
@@ -148,9 +141,9 @@ def test_demo_dollars_never_count_against_the_production_daily_cap(owner, key_id
     assert len(transport.posts()) == 1
 
 
-def test_the_desks_off_revokes_both_environments(owner, keychain, key_id, ed25519_pem):
-    keystore.KeyStore(owner.root, "demo").save(key_id, _pem())
-    keystore.KeyStore(owner.root).save(key_id, ed25519_pem[1])
+def test_the_desks_off_revokes_both_environments(owner, keychain, connect):
+    connect(owner.root, "demo")
+    connect(owner.root)
     seal.seal_from_desk(owner.root, True, 500, 800, environment="demo")
     seal.seal_from_desk(owner.root, True, 500, 800)
     assert len([1 for (service, _a) in keychain.entries if service == seal.SERVICE]) == 2
@@ -160,9 +153,9 @@ def test_the_desks_off_revokes_both_environments(owner, keychain, key_id, ed2551
     assert not (owner.root / "kalshi_desk" / "live" / "seal.json").exists()
 
 
-def test_a_seal_file_the_os_will_not_read_right_now_is_not_revoked_on_a_guess(owner, key_id, ed25519_pem,
+def test_a_seal_file_the_os_will_not_read_right_now_is_not_revoked_on_a_guess(owner, connect,
                                                                                monkeypatch):
-    keystore.KeyStore(owner.root).save(key_id, ed25519_pem[1])
+    connect(owner.root)
     write_config(owner.root, LIVE_ON)
     seal.seal_from_desk(owner.root, True, 500, 800)
     path = owner.root / "kalshi_desk" / "live" / "seal.json"

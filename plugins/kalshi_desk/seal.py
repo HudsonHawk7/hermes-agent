@@ -1,8 +1,10 @@
 """The desk seal: what makes the live switch and caps in config.yaml count.
 
 ``kalshi.live_orders_enabled``, ``kalshi.live_order_cap_usd`` and ``kalshi.live_daily_cap_usd`` stay in the
-settings store (config.yaml), where the desk's toggle writes them. config.yaml can be written by ``hermes config
-set`` and by any agent file tool, so on its own it never arms live orders. A send also needs a seal:
+settings store (config.yaml). The desk has ONE visible control for them, its mode: choosing Live (with both caps
+set) is the arm, choosing Paper is the off; ``kalshi.mode`` and ``kalshi.live_orders_enabled`` are written together
+here and nowhere else. config.yaml can be written by ``hermes config set`` and by any agent file tool, so on its own
+it never arms live orders. A send also needs ``kalshi.mode`` live and a seal:
 
     HMAC-SHA256(secret, {owner home, Kalshi environment, live_orders_enabled, order cap in cents, daily cap in cents})
 
@@ -13,7 +15,8 @@ against, and a demo seal never verifies for production. A seal counts only while
 names its environment:
 - every ``seal_from_desk`` writes a NEW secret into that entry, so a copy of any earlier seal.json stops verifying;
 - the desk turning live orders OFF removes seal.json and deletes the entry;
-- ``settle`` revokes the seal (file and entry) whenever a read finds config OFF, a cap unset, unreadable or
+- ``settle`` revokes the seal (file and entry) whenever a read finds config OFF or not in Live mode, a cap unset,
+  unreadable or
   different from the seal, or the seal damaged. The connector runs it on every send and the owner's desk
   snapshot on every poll, so a config-only OFF followed by a config-only ON stays OFF once either has read it.
 
@@ -109,12 +112,14 @@ def _dollars(cents):
     return f"{cents // 100}.{cents % 100:02d}"
 
 
-def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents, environment="production", read_config=None):
-    """The owner's desk turns live orders ON for one Kalshi environment: config first (both caps, then the
-    switch), then the seal, as one locked step. Needs that environment's saved key and both caps; there is no
-    default cap. ``environment`` is the one the person's click named; with ``read_config`` the arm is refused,
-    inside the lock and before any write, when config names another. A failed config write leaves it OFF; a failed
-    seal write sets the switch in config back off and says so."""
+def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents, environment="production", read_config=None,
+                  live_click=False):
+    """The owner's desk turns live orders ON for one Kalshi environment: config first (both caps, the mode, then
+    the switch), then the seal, as one locked step. Needs that environment's connected key and both caps; there is
+    no default cap. ``environment`` is the one the person's click named; with ``read_config`` the arm is refused,
+    before the lock and again inside it, when config names another, and (unless this is the click choosing Live,
+    ``live_click``) when the desk is not in Live mode: caps are set only in Live. A failed config write leaves it
+    OFF; a failed seal write sets the switch in config back off and says so."""
     home = require_owner_home(home)
     subdir(environment)
     order_cap = _cap(order_cap_cents, "live_order_cap_cents")
@@ -124,18 +129,17 @@ def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents, environment="p
     if writer is None:
         raise KalshiError(409, "this Hermes cannot write settings from the desk; live orders stay OFF",
                           field=settings.setting_name(settings.LIVE_ORDERS))
-    presence = KeyStore(home, environment).presence()["private_key"]
-    if presence != SET:
-        raise KalshiError(409, f"live orders need a saved Kalshi {environment} key first (the key store says "
-                               f"{presence}); live orders stay OFF", field="api_key_id")
+    _require_connected(home, environment)
     if read_config is not None:  # refused before the lock too, so a refused click leaves no file behind
-        _require_configured(read_config(), environment)
+        _require_configured(read_config(), environment, not live_click)
     with _lock(home):
+        _require_connected(home, environment)  # a key change takes this lock too: it cannot slip in between
         if read_config is not None:
-            _require_configured(read_config(), environment)
+            _require_configured(read_config(), environment, not live_click)
         try:
             for key, text in ((settings.LIVE_ORDER_CAP, _dollars(order_cap)),
-                              (settings.LIVE_DAILY_CAP, _dollars(daily_cap)), (settings.LIVE_ORDERS, "true")):
+                              (settings.LIVE_DAILY_CAP, _dollars(daily_cap)), (settings.MODE, "live"),
+                              (settings.LIVE_ORDERS, "true")):
                 settings.write_setting(writer, settings.setting_name(key), text)
         except KalshiError as exc:
             note = _revoke_note(home, environment)
@@ -149,7 +153,34 @@ def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents, environment="p
             "daily_cap_cents": daily_cap}
 
 
-def _require_configured(cfg, environment):
+def _require_connected(home, environment):
+    presence = KeyStore(home, environment).presence()
+    if presence["private_key"] != SET or presence["api_key_id"] != SET:
+        raise KalshiError(409, f"Connect your Kalshi {environment} account first (the desk's key is "
+                               f"{presence['private_key']}, its Key ID {presence['api_key_id']}); live orders stay "
+                               "OFF", field="api_key_id")
+
+
+def change_key(home, environment, action, check=None):
+    """A key change (a new pair, a new Key ID, Disconnect) as one locked step: ``check()`` first (a refused change
+    leaves the seal alone), then this environment's seal is revoked, then ``action()``. A seal made while one key
+    was connected never stays armed for another. Returns ``action()``."""
+    home = require_owner_home(home)
+    subdir(environment)
+    with _lock(home):
+        if check is not None:
+            check()
+        _revoke(home, environment)
+        return action()
+
+
+def under_lock(home, action):
+    """``action()`` under the seal lock, so it never interleaves with an arm or a key change."""
+    with _lock(require_owner_home(home)):
+        return action()
+
+
+def _require_configured(cfg, environment, need_live):
     name = settings.setting_name(settings.LIVE_ENVIRONMENT)
     try:
         configured = settings.live_environment(cfg)
@@ -158,6 +189,10 @@ def _require_configured(cfg, environment):
     if configured != environment:
         raise KalshiError(409, f"the desk asked for Kalshi {environment}, but {name} now says {configured} (it "
                                "changed after the desk drew it). Live orders stay OFF; nothing changed.", field=name)
+    if need_live and not settings.mode_is_live(cfg):
+        mode = settings.setting_name(settings.MODE)
+        raise KalshiError(409, f"the desk is in Paper mode ({mode}); choose Live first. Paper sends nothing; "
+                               "nothing changed.", field=mode)
 
 
 def _switch_back_off(writer):
@@ -178,8 +213,9 @@ def _named(exc):
 
 
 def disarm_from_desk(home, writer):
-    """The owner's desk turns live orders OFF, in every environment: each seal and its secret go first, then
-    config says off. All are tried even if one fails, so a config-only ON afterwards stays OFF without any read."""
+    """The owner's desk choosing Paper: live orders OFF in every environment. Each seal and its secret go first,
+    then config says off and paper. All are tried even if one fails, so a config-only ON afterwards stays OFF without
+    any read."""
     home = require_owner_home(home)
     failures = []
     with _lock(home):
@@ -195,6 +231,11 @@ def disarm_from_desk(home, writer):
             settings.write_setting(writer, settings.setting_name(settings.LIVE_ORDERS), "false")
         except Exception as exc:
             failures.append(_named(exc))
+        if writer is not None:
+            try:
+                settings.write_setting(writer, settings.setting_name(settings.MODE), "paper")
+            except Exception as exc:
+                failures.append(_named(exc))
     if failures:
         first = failures[0]
         raise KalshiError(first.status, f"{'; '.join(str(f) for f in failures)}. The seal is gone, so live orders "
@@ -354,12 +395,12 @@ def _settle(home, environment, cfg):
     except ValueError:
         same_environment = False
     record = _read_or_none(path)
-    if (same_environment and settings.live_orders_on(cfg) and caps and None not in caps and record
-            and _sealed(record) == (True, *caps)):
+    if (same_environment and settings.live_orders_on(cfg) and settings.mode_is_live(cfg) and caps
+            and None not in caps and record and _sealed(record) == (True, *caps)):
         return None
     _revoke(home, environment)
     sealed = _describe(_sealed(record)) if record else "the seal file was damaged"
-    return (f"{_OFF} config.yaml's live switch, caps and Kalshi environment do not match what the owner's desk "
+    return (f"{_OFF} config.yaml's mode, live switch, caps and Kalshi environment do not match what the owner's desk "
             f"sealed ({sealed}, {environment}), so the seal is revoked; setting config back does not re-arm it. "
             f"{_ONLY_THE_DESK}")
 
