@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { REFRESH_MS, shouldPoll, startPolling, ticketModel } from '../src/pane.mjs'
+import { REFRESH_MS, shouldPoll, snapshotIntervalMs, startPolling, ticketModel } from '../src/pane.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -100,4 +100,62 @@ test('the bundle names no order, cancel, or amend tool', () => {
   assert.match(bundle, /opening_live_armed is NULL/)
   assert.doesNotMatch(bundle, /design shot|in the shot/, 'design-review copy never reaches the GM')
   assert.match(bundle, /An agent cannot arm this, size it, or time it/)
+})
+
+// A fake timer door: each scheduled timer is a record the test fires by hand.
+function timerDoor() {
+  const timers = []
+  return {
+    timers,
+    schedule: (fn, ms) => { timers.push({ fn, ms, cleared: false }); return timers.length },
+    clear: id => { timers[id - 1].cleared = true },
+    live: () => timers.filter(item => !item.cleared).map(item => item.ms),
+  }
+}
+
+test('P7: follow() re-arms the timer when the interval changes, keeps it when it does not, and ends it on null', () => {
+  const door = timerDoor()
+  let ms = 15000
+  let refreshed = 0
+  const poll = startPolling({ visible: () => true, refresh: () => { refreshed += 1 }, schedule: door.schedule, clear: door.clear, interval: () => ms })
+  poll.arm()
+  assert.deepEqual(door.live(), [15000])
+  poll.follow()
+  assert.equal(door.timers.length, 1, 'the same interval keeps the timer it has')
+  ms = 8000
+  poll.follow()
+  assert.deepEqual(door.live(), [8000], 'a changed poll setting replaces the timer')
+  assert.equal(door.timers[0].cleared, true)
+  ms = null
+  poll.follow()
+  assert.deepEqual(door.live(), [], 'a null interval ends the timer')
+  ms = 5000
+  poll.follow()
+  assert.deepEqual(door.live(), [5000], 'and a setting that comes back arms it again')
+  assert.equal(refreshed, 1, 'following an interval never reads by itself')
+  poll.stop()
+  poll.follow()
+  assert.deepEqual(door.live(), [], 'a stopped poll is not re-armed by follow()')
+})
+
+test('P25: a tick queued before stop() reads nothing, even while the pane still says visible', () => {
+  const door = timerDoor()
+  let refreshed = 0
+  const poll = startPolling({ visible: () => true, refresh: () => { refreshed += 1 }, schedule: door.schedule, clear: door.clear })
+  poll.arm()
+  const tick = door.timers[0].fn
+  poll.stop()
+  tick()
+  assert.equal(refreshed, 1)
+  assert.equal(poll.armed, false)
+})
+
+test('P1 / P7: the snapshot timer is 5 s until a read succeeds or after one fails, then the bot\'s setting, then the backend default', () => {
+  assert.equal(snapshotIntervalMs(null), 5000)
+  assert.equal(snapshotIntervalMs({ owner: 'a' }), 5000, 'never read')
+  assert.equal(snapshotIntervalMs({ snapshot_time: 't', read_error: 'Plugin not found', poll_seconds: 30 }), 5000, 'the last read failed')
+  assert.equal(snapshotIntervalMs({ snapshot_time: 't', poll_seconds: 30, poll_default_seconds: 15 }), 30000)
+  assert.equal(snapshotIntervalMs({ snapshot_time: 't', poll_seconds: null, poll_default_seconds: 15 }), 15000)
+  assert.equal(snapshotIntervalMs({ snapshot_time: 't', poll_seconds: 2, poll_default_seconds: 15 }), 5000, 'never faster than 5 s')
+  assert.equal(snapshotIntervalMs({ snapshot_time: 't', poll_seconds: null, poll_default_seconds: null }), null)
 })
