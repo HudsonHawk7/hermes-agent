@@ -50,10 +50,10 @@ describe('pane palette toggles', () => {
 
     const row = (paneId: string) =>
       registry.getArea(PALETTE_AREA).find(c => c.id === `strip-tab.${paneId}`)?.data as
-        | { detail: () => string; run: () => void }
+        | { detail: () => string; label: string; run: () => void }
         | undefined
 
-    return { disposeDesk, row, store }
+    return { disposeDesk, registry, reg, row, store }
   }
 
   it('lists a plugin pane, and nothing for core panes or a plugin chat tab', async () => {
@@ -84,6 +84,49 @@ describe('pane palette toggles', () => {
 
     row(DESK)!.run()
     expect(store.isPaneVisible(DESK)).toBe(true)
+  })
+
+  it('gives no row to a floating plugin pane', async () => {
+    const { reg, row } = await boot()
+
+    reg('float:card', { placement: 'floating' }, 'plugin:float')
+    expect(row('float:card')).toBeUndefined()
+  })
+
+  it('keeps the plugin name out of a label that is already unique', async () => {
+    const { row } = await boot()
+
+    expect(row(DESK)?.label).toBe('Toggle kalshi_desk:desk tab')
+  })
+
+  it('adds the plugin name to the labels of two plugin panes that share a title', async () => {
+    const { registry, reg, row } = await boot()
+    const same = (id: string, source: string) =>
+      registry.register({ id, area: 'panes', title: 'Desk', data: { placement: 'right' }, render: () => null, source })
+
+    same('alpha:desk', 'plugin:alpha')
+    same('beta:desk', 'plugin:beta')
+    reg('gamma:other', { placement: 'right' }, 'plugin:gamma')
+
+    const labels = [row('alpha:desk')?.label, row('beta:desk')?.label]
+
+    expect(labels[0]).toContain('alpha')
+    expect(labels[1]).toContain('beta')
+    expect(new Set(labels).size).toBe(2)
+    expect(row('gamma:other')?.label).toBe('Toggle gamma:other tab')
+  })
+
+  it('relabels a row when a later plugin pane takes its title', async () => {
+    const { registry, row } = await boot()
+    const same = (id: string, source: string) =>
+      registry.register({ id, area: 'panes', title: 'Desk', data: { placement: 'right' }, render: () => null, source })
+
+    same('alpha:desk', 'plugin:alpha')
+    expect(row('alpha:desk')?.label).toBe('Toggle Desk tab')
+
+    same('beta:desk', 'plugin:beta')
+    expect(row('alpha:desk')?.label).toContain('alpha')
+    expect(row('beta:desk')?.label).toContain('beta')
   })
 
   it('drops the row when the plugin unloads', async () => {

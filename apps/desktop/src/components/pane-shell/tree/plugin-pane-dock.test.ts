@@ -74,7 +74,7 @@ describe('a plugin pane with an edge dock is never a tab of a chat zone', () => 
 
     const tabsOf = (paneId: string) => model.findGroupOfPane(store.$layoutTree.get()!, paneId)?.panes
 
-    return { model, regDesk, store, tabsOf }
+    return { model, reg, regDesk, store, tabsOf }
   }
 
   it('lifts the desk out of the group-chat zone on load, beside the chat it declared', async () => {
@@ -152,6 +152,54 @@ describe('a plugin pane with an edge dock is never a tab of a chat zone', () => 
 
     expect(tabsOf(DESK)).toEqual([DESK])
     expect(tabsOf(COMPANIONS)).toEqual([COMPANIONS])
+  })
+
+  it('does not undo a drag into a chat zone made before any repair ran, when a new group chat registers', async () => {
+    const { reg, regDesk, store, tabsOf } = await boot(savedTree({ chats: [COMPANIONS] }))
+
+    regDesk()
+    store.watchContributedPanes()
+    expect(tabsOf(DESK)).toEqual([DESK])
+
+    // Nothing was stranded at boot, so no repair ran. The drag below is the user's.
+    store.moveTreePane(DESK, { groupId: 'g-chats', pos: 'center' })
+    expect(tabsOf(DESK)).toEqual([COMPANIONS, DESK])
+
+    reg('plugin-workspace:hermes-bots:group:fresh', {
+      placement: 'main',
+      dock: { pane: 'workspace', pos: 'center' }
+    })
+
+    expect(tabsOf(DESK)).toContain(COMPANIONS)
+  })
+
+  describe('core panes are never lifted', () => {
+    const coreStacked = () => {
+      const tree = savedTree({ chats: [COMPANIONS, 'files'] }) as { children: { id: string }[] }
+
+      tree.children = tree.children.filter(c => c.id !== 'g-files')
+
+      return tree
+    }
+
+    it('keeps Files tabbed into a chat zone on load', async () => {
+      const { regDesk, store, tabsOf } = await boot(coreStacked())
+
+      regDesk()
+      store.watchContributedPanes()
+
+      expect(tabsOf('files')).toEqual([COMPANIONS, 'files'])
+    })
+
+    it('keeps Files tabbed into a chat zone when a layout deck is applied', async () => {
+      const { regDesk, store, tabsOf } = await boot(savedTree({ chats: [COMPANIONS] }))
+
+      regDesk()
+      store.watchContributedPanes()
+      store.applyTree(coreStacked() as never, 'user-deck')
+
+      expect(tabsOf('files')).toEqual([COMPANIONS, 'files'])
+    })
   })
 
   it('adopts a new pane into a zone of its own even when the chat zone already holds group chats', async () => {
