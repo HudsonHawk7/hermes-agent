@@ -63,6 +63,9 @@ class FakeIO:
         self.link = active
         self.heads = {"A": SHA_A, "B": SHA_B}
         self.cards: list[flu.RunningCard] = []
+        self.live: list[str] = []
+        #: The gateway's own guard keeps it running (live work it was not told to interrupt).
+        self.stop_refuses = False
         self.busy = False
         self.pid = 100
         self.gateway_up = True
@@ -194,9 +197,17 @@ class FakeIO:
     def gateway_running(self):
         return self.gateway_up
 
-    def stop_gateway(self):
+    def live_sessions(self):
+        self.calls.append(("live_sessions",))
+        return list(self.live)
+
+    def stop_gateway(self, interrupt=False):
+        if self.stop_refuses and not interrupt:
+            return self._do("stop_gateway", interrupt, result=flu.StepResult(
+                False, "gateway stop failed: Refusing to stop the gateway: 1 live session(s) would be interrupted."))
+        # A forced failure (``fail["stop_gateway"]``) models a stop that went wrong half way: the gateway is gone.
         self.gateway_up = False
-        return self._do("stop_gateway", result=flu.StepResult(True, "gateway stopped"))
+        return self._do("stop_gateway", interrupt, result=flu.StepResult(True, "gateway stopped"))
 
     def start_gateway(self):
         self.gateway_up = True

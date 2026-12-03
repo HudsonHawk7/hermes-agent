@@ -215,7 +215,8 @@ def test_the_config_file_is_read_from_the_slots_folder(home):
 @pytest.mark.parametrize("name, tail", [
     ("pause", ["pause", "--reason", flu.PAUSE_REASON]),
     ("resume", ["resume"]),
-    ("gateway_stop", ["gateway", "stop", "--yes"]),
+    ("gateway_stop", ["gateway", "stop"]),
+    ("gateway_stop_now", ["gateway", "stop", "--yes"]),
 ])
 def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_every_slot(home, io, name, tail):
     make_home_launcher(home)
@@ -224,6 +225,56 @@ def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_ever
     assert argv[0] == str(launcher), "the launcher that reaches the code through the junction, not a slot's own"
     assert argv[-len(tail):] == tail
     assert not any(slot_path in Path(argv[0]).parents for slot_path in (home.slot_path("A"), home.slot_path("B"), home.junction))
+
+
+def test_the_default_stop_lets_the_gateway_guard_refuse_and_only_the_now_variant_interrupts(home, io):
+    make_home_launcher(home)
+    assert "--yes" not in io.commands("gateway_stop")[0][0]
+    assert io.commands("gateway_stop_now")[0][0][-1] == "--yes"
+    override = RealJumpIO(home, run=Runner(), config={"commands": {"gateway_stop": [["stand-in", "stop"]]}})
+    assert override.commands("gateway_stop_now") == override.commands("gateway_stop"), "one override serves both"
+
+
+def _write_live_state(home, *, pid, updated_at, work, agents):
+    (home.home / "gateway.lock").write_text(json.dumps({"pid": os.getpid(), "kind": "hermes-gateway"}), encoding="utf-8")
+    (home.home / "gateway_state.json").write_text(json.dumps({
+        "pid": pid, "kind": "hermes-gateway", "gateway_state": "running", "updated_at": updated_at,
+        "active_agents": agents, "active_work": work}), encoding="utf-8")
+
+
+def test_live_sessions_names_the_gateway_work_from_its_fresh_state_record(home, io):
+    from datetime import datetime, UTC
+
+    fresh = datetime.now(UTC).isoformat()
+    work = [
+        {"kind": "chat", "session": "agent:architect:local:dm:x", "elapsed_s": 4186.4, "model": "m"},
+        {"kind": "cron", "job_id": "1d40753a57e0", "elapsed_s": 1188},
+        {"kind": "delegation", "delegation_id": "d1"},
+    ]
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=work, agents=4)
+    assert io.live_sessions() == [
+        "chat turn agent:architect:local:dm:x, running 4186s",
+        "cron job 1d40753a57e0, running 1188s",
+        "background delegation d1",
+        "1 active agent run(s) the gateway does not name",
+    ]
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=None, agents=1)
+    assert io.live_sessions() == ["1 active agent run(s) the gateway does not name"], "the live install's shape tonight"
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=[], agents=0)
+    assert io.live_sessions() == []
+
+
+def test_live_sessions_ignores_a_stale_or_foreign_record(home, io):
+    from datetime import datetime, timedelta, UTC
+
+    unit = [{"kind": "chat", "session": "s"}]
+    stale = (datetime.now(UTC) - timedelta(seconds=121)).isoformat()
+    _write_live_state(home, pid=os.getpid(), updated_at=stale, work=unit, agents=1)
+    assert io.live_sessions() == [], "older than the gateway's own 120 s freshness rule"
+    _write_live_state(home, pid=os.getpid() + 7919, updated_at=datetime.now(UTC).isoformat(), work=unit, agents=1)
+    assert io.live_sessions() == [], "a record written by another pid than the gateway.lock one"
+    (home.home / "gateway_state.json").write_text("{torn", encoding="utf-8")
+    assert io.live_sessions() == []
 
 
 def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slot_or_localappdata(home):

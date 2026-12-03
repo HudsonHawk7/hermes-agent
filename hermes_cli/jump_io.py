@@ -107,6 +107,19 @@ Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start exit
 """
 
 
+#: ``gateway/status.py`` ``_RUNTIME_STATUS_STALE_TTL_S``: past it the record's liveness claim is suspect.
+LIVE_STATE_TTL_SECONDS = 120
+
+
+def _describe_unit(unit: dict) -> str:
+    """The fields ``update_cmd_drain_report.describe_active_work_unit`` names (the helper cannot import it)."""
+    kind = str(unit.get("kind") or "work")
+    name = {"cron": unit.get("job_id"), "delegation": unit.get("delegation_id")}.get(kind, unit.get("session"))
+    elapsed = unit.get("elapsed_s")
+    label = {"chat": "chat turn", "cron": "cron job", "delegation": "background delegation"}.get(kind, f"{kind} run")
+    return f"{label} {name or '?'}" + (f", running {int(elapsed)}s" if isinstance(elapsed, (int, float)) else "")
+
+
 class RealJumpIO:
     def __init__(self, layout: Layout, *, run=None, popen=None, sleep=time.sleep, now=None,
                  config: dict | None = None, base_python: str | None = None):
@@ -256,12 +269,19 @@ class RealJumpIO:
         if name == "resume":
             return [[str(self.require_home_launcher()), *flu.resume_argv()[1:]]]
         if name == "gateway_stop":
+            # No --yes: the gateway's own guard refuses (no terminal to ask on) while a turn, cron job or
+            # delegation is live, so a switch never cuts a session it did not see in its precheck.
+            return [[str(self.require_home_launcher()), "gateway", "stop"]]
+        if name == "gateway_stop_now":
             return [[str(self.require_home_launcher()), "gateway", "stop", "--yes"]]
         raise KeyError(name)
 
     def commands(self, name: str, slot: str | None = None, sha: str | None = None) -> list[tuple[list[str], str]]:
         """``[(argv, cwd)]`` for a named step: the config's override, else the real default."""
-        raw = (self.config.get("commands") or {}).get(name)
+        overrides = self.config.get("commands") or {}
+        raw = overrides.get(name)
+        if raw is None and name == "gateway_stop_now":
+            raw = overrides.get("gateway_stop")
         if raw is None:
             raw = self._default_commands(name, slot)
         out = []
@@ -568,11 +588,42 @@ class RealJumpIO:
     def gateway_running(self) -> bool:
         return self._pid_alive(self.gateway_pid())
 
-    def stop_gateway(self) -> StepResult:
+    def live_sessions(self) -> list[str]:
+        """The live work of the running gateway (turns, cron jobs, delegations), one line each, from
+        ``<home>/gateway_state.json``: the record ``hermes gateway stop`` reads when its control socket does
+        not answer. Empty when no gateway runs, the record is older than 120 s, or it names another pid."""
+        try:
+            record = json.loads((self.layout.home / "gateway_state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(record, dict):
+            return []
+        pid = self.gateway_pid()
+        if pid is None or record.get("pid") != pid or not self._pid_alive(pid):
+            return []
+        try:
+            stamped = datetime.fromisoformat(str(record.get("updated_at")))
+            if stamped.tzinfo is None:
+                stamped = stamped.replace(tzinfo=UTC)
+        except ValueError:
+            return []
+        if (datetime.now(UTC) - stamped).total_seconds() > LIVE_STATE_TTL_SECONDS:
+            return []
+        units = [u for u in (record.get("active_work") or []) if isinstance(u, dict)]
+        lines = [_describe_unit(u) for u in units]
+        try:
+            agents = max(0, int(record.get("active_agents") or 0))
+        except (TypeError, ValueError):
+            agents = 0
+        if agents > len(units):
+            lines.append(f"{agents - len(units)} active agent run(s) the gateway does not name")
+        return lines
+
+    def stop_gateway(self, interrupt: bool = False) -> StepResult:
         pid = self.gateway_pid()
         if not self._pid_alive(pid):
             return StepResult(True, "gateway was not running")
-        stopped = self._run_commands("gateway_stop")
+        stopped = self._run_commands("gateway_stop_now" if interrupt else "gateway_stop")
         if not stopped.ok:
             return StepResult(False, f"gateway stop failed: {stopped.line}")
 

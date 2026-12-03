@@ -127,6 +127,8 @@ class JumpOutcome:
     rolled_back: bool = False
     from_sha: str = ""
     to_sha: str = ""
+    #: Desktop was told to close and did, so it has to come back even though nothing switched.
+    desktop_closed: bool = False
 
 
 def other(slot: str) -> str:
@@ -549,7 +551,7 @@ def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop
         if outcome.exit_code == EXIT_OK:
             outcome.exit_code = EXIT_RESUME_FAILED
             outcome.summary = f"jump {kind} done but {resumed.line}"
-    if relaunch_desktop and outcome.exit_code in RELAUNCH_EXITS:
+    if relaunch_desktop and (outcome.exit_code in RELAUNCH_EXITS or outcome.desktop_closed):
         landed = _slot_at_the_end(io, layout, outcome.exit_code, active, target)
         relaunch = io.relaunch_desktop(landed)
         outcome.notes.append(relaunch.line)
@@ -568,7 +570,7 @@ def _slot_at_the_end(io, layout: Layout, exit_code: int, active: str, target: st
     a rollback, and whatever the junction says when the rollback itself failed."""
     if exit_code in (EXIT_OK, EXIT_RESUME_FAILED):
         return target
-    if exit_code == EXIT_ROLLED_BACK:
+    if exit_code in (EXIT_ROLLED_BACK, EXIT_REFUSED):
         return active
     linked = io.junction_target()
     for name in SLOT_NAMES:
@@ -582,13 +584,18 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
     from_sha = state["slots"][active]["sha"]
     to_sha = state["slots"][target]["sha"]
     cards = io.running_cards()
+    live = io.live_sessions()
     gate = flu.evaluate_gate(cards, [])
-    if not gate.ok and not now:
+    blockers = ([gate.line] if not gate.ok else []) + (
+        [f"{len(live)} live gateway session(s) would be interrupted: " + "; ".join(live)] if live else [])
+    if blockers and not now:
         return JumpOutcome(
-            EXIT_REFUSED, f"jump {kind} refused: {gate.line} (pass --now to switch anyway)",
+            EXIT_REFUSED, f"jump {kind} refused: {'; '.join(blockers)} (pass --now to switch anyway)",
             from_sha=from_sha, to_sha=to_sha,
         )
     notes = [f"{len(cards)} running card(s) overridden by --now"] if cards else []
+    if live:
+        notes.append(f"{len(live)} live gateway session(s) interrupted by --now")
 
     smoke = io.run_check(target, "version")
     if not smoke.ok:
@@ -614,9 +621,20 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
     stopped = repointed = swapped = False
     try:
         stopped = True
-        step = io.stop_gateway()
+        step = io.stop_gateway(interrupt=now)
         notes.append(step.line)
         if not step.ok:
+            if io.gateway_running() and io.gateway_pid() == old_pid:
+                # The gateway's own guard kept it up: work went live after the precheck. Nothing changed.
+                reason = f"the gateway would not stop, nothing was changed: {step.line}"
+                append_publish_log(layout, io, {"step": kind, "slot": target, "outcome": "stop-refused",
+                                                "error": step.line})
+                with contextlib.suppress(Exception):
+                    refused = load_state(layout)
+                    refused["last_failure"] = {"at": stamp(io), "kind": kind, "error": reason}
+                    save_state(layout, refused)
+                return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {reason}", notes,
+                                   from_sha=from_sha, to_sha=to_sha, desktop_closed=desktop_pid is not None)
             raise RuntimeError(step.line)
         io.repoint(layout.slot_path(target))
         repointed = True
@@ -716,7 +734,7 @@ def _rollback(io, layout: Layout, active: str, from_sha: str, old_pid, *, stoppe
         return result
 
     if stopped:
-        attempt("stop half-started gateway", io.stop_gateway, essential=False)
+        attempt("stop half-started gateway", lambda: io.stop_gateway(interrupt=True), essential=False)
     if swapped:
         attempt("desktop-plugins restore", lambda: io.restore_desktop_plugins() or flu.StepResult(True, "restored"))
     if repointed:
