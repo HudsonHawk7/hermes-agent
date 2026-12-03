@@ -1,0 +1,14 @@
+name: kalshi_desk
+version: 0.1.0
+description: "Kalshi desk v1. Public KXBTC15M read, a local paper book, opening limits, and a locked real ticket. No live send."
+author: HermesForce (t_05e36018)
+kind: standalone
+provides_tools:
+  - kalshi_markets
+  - kalshi_quote
+  - kalshi_bars
+  - kalshi_read
+  - kalshi_paper_book
+  - kalshi_paper_propose
+  - kalshi_opening_status
+  - kalshi_ticket
