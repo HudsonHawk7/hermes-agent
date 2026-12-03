@@ -70,6 +70,7 @@ class FakeIO:
         self.pid = 100
         self.gateway_up = True
         self.desktop_up = False
+        self.desktop_pid = 777
         self.inside: list[str] = []
         self.desktop_exits = True
         self.upstream_info: dict | None = {"sha": SHA_C, "subject": "upstream tip", "behind_count": 3}
@@ -197,6 +198,9 @@ class FakeIO:
     def gateway_running(self):
         return self.gateway_up
 
+    def gateway_holders(self):
+        return [f"pid {self.pid} python.exe"] if self.gateway_up else []
+
     def live_sessions(self):
         self.calls.append(("live_sessions",))
         return list(self.live)
@@ -249,6 +253,9 @@ class FakeIO:
 
     def desktop_running(self):
         return self.desktop_up
+
+    def desktop_holders(self):
+        return [f"pid {self.desktop_pid} Hermes.exe"] if self.desktop_up else []
 
     def wait_for_pid_exit(self, pid, seconds):
         self.calls.append(("wait_for_pid_exit", pid, seconds))

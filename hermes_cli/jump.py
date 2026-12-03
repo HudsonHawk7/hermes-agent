@@ -806,6 +806,12 @@ def plan_switch(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: b
 ADOPT_SLOT = "A"
 
 
+def _holding(labels) -> str:
+    """`` (holding the home: pid 4242 python.exe)`` when the holder can be named, else nothing."""
+    labels = list(labels or [])
+    return f" (holding the home: {', '.join(labels)})" if labels else ""
+
+
 def _adopt_preflight(io, layout: Layout) -> None:
     if layout.state_path.exists():
         raise JumpRefused(f"{layout.state_path} exists: this install is already adopted")
@@ -821,9 +827,9 @@ def _adopt_preflight(io, layout: Layout) -> None:
     if io.head_of(live) is None:
         raise JumpRefused(f"cannot read the commit of {live}")
     if io.gateway_running():
-        raise JumpRefused("the gateway is running: stop it first")
+        raise JumpRefused("the gateway is running: stop it first" + _holding(io.gateway_holders()))
     if io.desktop_running():
-        raise JumpRefused("Hermes Desktop is running: close it first")
+        raise JumpRefused("Hermes Desktop is running: close it first" + _holding(io.desktop_holders()))
 
 
 def plan_adopt(io, layout: Layout) -> JumpOutcome:

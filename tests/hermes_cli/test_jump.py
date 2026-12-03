@@ -16,6 +16,7 @@ import pytest
 
 from hermes_cli import force_live_update as flu
 from hermes_cli import jump
+from hermes_cli import jump_io
 from hermes_cli.subcommands.jump import build_jump_parser
 from tests.hermes_cli.jump_support import (
     assert_contract,
@@ -766,6 +767,38 @@ def test_adopt_refuses_unless_everything_is_quiet(live, setup, message):
 
 def test_adopt_refuses_a_folder_that_is_already_a_junction(layout, io):
     assert "already" in jump.run_adopt(io, layout).summary
+
+
+def test_the_adopt_refusal_names_the_gateway_pid_and_process(live):
+    io = adopt_io(live)
+    io.gateway_up = True
+    outcome = jump.run_adopt(io, live)
+    assert outcome.exit_code == jump.EXIT_REFUSED
+    assert "gateway is running: stop it first" in outcome.summary
+    assert f"pid {io.pid} python.exe" in outcome.summary, outcome.summary
+
+
+def test_the_adopt_refusal_names_the_desktop_pid_and_process(live):
+    io = adopt_io(live)
+    io.gateway_up = False
+    io.desktop_up = True
+    outcome = jump.run_adopt(io, live)
+    assert outcome.exit_code == jump.EXIT_REFUSED
+    assert "Desktop is running: close it first" in outcome.summary
+    assert f"pid {io.desktop_pid} Hermes.exe" in outcome.summary, outcome.summary
+
+
+def test_a_lock_holder_is_named_from_the_lock_argv():
+    """gateway.lock carries the gateway's own argv, so the refusal can name it without psutil."""
+    record = {"kind": "gateway", "pid": 4242,
+              "argv": ["C:\\Python311\\python.exe", "-m", "hermes_cli.main", "gateway", "run"]}
+    assert jump_io.lock_holder_label(record) == "pid 4242 python.exe"
+
+
+def test_a_lock_holder_with_no_argv_falls_back_to_the_record_kind():
+    assert jump_io.lock_holder_label({"kind": "gateway", "pid": 77}) == "pid 77 gateway"
+    assert jump_io.lock_holder_label({"kind": "gateway"}) is None
+    assert jump_io.lock_holder_label(None) is None
 
 
 def test_adopt_plan_changes_nothing(live, capsys):
