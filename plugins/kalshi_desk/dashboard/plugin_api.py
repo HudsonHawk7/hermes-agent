@@ -1,13 +1,16 @@
 """Hermes imports this file by path and mounts router at /api/plugins/kalshi_desk/.
 
-Key values are never read into a response and never logged.
+Key values are never read into a response and never logged. ``/live/key`` is the one route that accepts them,
+write-only: it answers "set" / "not set" and nothing else.
 """
 import importlib
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from starlette.concurrency import run_in_threadpool
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 PACKAGE = "hermes_plugins_kalshi_desk_api"
@@ -16,6 +19,8 @@ REFUSED_BODY_KEYS = frozenset({
     "api_key_id", "private_key", "kalshi.api_key_id", "kalshi.private_key",
     "KALSHI_API_KEY_ID", "KALSHI_PRIVATE_KEY",
 })
+KEY_BODY_KEYS = frozenset({"api_key_id", "private_key"})
+MAX_KEY_BODY_BYTES = 16 * 1024
 
 
 def load_package():
@@ -68,11 +73,72 @@ def _refuse_secrets(body):
         raise HTTPException(status_code=400, detail="key fields are not accepted on this desk")
 
 
+def require_dashboard_session(request: Request):
+    """Hermes's own guard for sensitive routes (session token, gated-mode session, native Desktop grant, or the
+    plugin host's forwarded admission). A Hermes without it keeps the key routes shut."""
+    try:
+        from hermes_cli.web_server import _require_token
+    except Exception:
+        raise HTTPException(status_code=503, detail="this Hermes cannot guard the key routes") from None
+    _require_token(request)
+
+
+def _key_store():
+    return _part("keystore").KeyStore(profile_home())
+
+
+def _owner_key_presence():
+    """The key store's "set" / "not set" on the owner's desk; None on any other desk (no key state shown)."""
+    try:
+        return _key_store().presence()
+    except Exception:
+        return None
+
+
+def _key_answer(action):
+    try:
+        return action()
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        if status is None:  # not one of the desk's named refusals: say what kind, never the text
+            raise HTTPException(status_code=500, detail=f"the key was not handled ({type(exc).__name__})") from None
+        raise HTTPException(status_code=status, detail=str(exc)) from None
+
+
+@router.get("/live/key", dependencies=[Depends(require_dashboard_session)])
+def live_key():
+    return _key_answer(lambda: _key_store().presence())
+
+
+@router.post("/live/key", dependencies=[Depends(require_dashboard_session)])
+async def live_key_save(request: Request):
+    """Save the owner's Kalshi key id and private key. The body is read here, not by FastAPI's validator, so a
+    malformed body is refused in words that never repeat what was sent."""
+    raw = await request.body()
+    if len(raw) > MAX_KEY_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="the key body is too large")
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="the key body must be a JSON object") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="the key body must be a JSON object")
+    if set(body) != KEY_BODY_KEYS:
+        raise HTTPException(status_code=400, detail="the key body takes exactly api_key_id and private_key")
+    return await run_in_threadpool(_key_answer, lambda: _key_store().save(body["api_key_id"], body["private_key"]))
+
+
+@router.post("/live/key/clear", dependencies=[Depends(require_dashboard_session)])
+def live_key_clear():
+    return _key_answer(lambda: _key_store().clear())
+
+
 @router.get("/snapshot")
 def snapshot():
     try:
         writer, _unsetter = settings_writers()
-        return _part("desk").snapshot(config_reader(), writable=writer is not None)
+        return _part("desk").snapshot(config_reader(), writable=writer is not None,
+                                      key_presence=_owner_key_presence())
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
 
