@@ -27,6 +27,26 @@ def connector(read_config):
     return live.Connector(environment=environment(read_config()))
 
 
+def clicked(body):
+    """The environment the person's click named (what the pane showed). Never taken from config."""
+    value = body.get("environment")
+    if not isinstance(value, str) or value not in settings.ENVIRONMENTS:
+        raise KalshiError(400, f"environment is one of {', '.join(settings.ENVIRONMENTS)}: the Kalshi the desk "
+                               "showed when you clicked", field="environment")
+    return value
+
+
+def connector_for_click(read_config, body):
+    """A connector for the environment the click named, refused when config now names the other one: a config-only
+    edit between the pane drawing and the click must not move the click to other money."""
+    wanted, configured = clicked(body), environment(read_config())
+    if wanted != configured:
+        name = settings.setting_name(settings.LIVE_ENVIRONMENT)
+        raise KalshiError(409, f"the desk showed Kalshi {wanted}, but {name} now says {configured} (it changed "
+                               "after the desk drew it). Nothing was sent; look again and click again.", field=name)
+    return live.Connector(environment=wanted)
+
+
 def settled_config(home, read_config):
     """Config read inside the seal lock for every environment, revoking any seal config no longer matches (switch,
     caps, or the environment it names). Returns the config and the configured environment's reason, if any."""
@@ -106,8 +126,9 @@ def status(home, read_config, writer):
 
 
 def arm(home, read_config, writer, body):
-    """The person's click turning live orders ON with both caps (dollars, whole cents) for the configured
-    environment. Config is written first, the seal second; the answer is the new status."""
+    """The person's click turning live orders ON with both caps (dollars, whole cents) for the environment the
+    click named, refused when config names the other. Config is written first, the seal second; the answer is the
+    new status."""
     caps = {}
     for key, field in ((settings.LIVE_ORDER_CAP, "order_cap_usd"), (settings.LIVE_DAILY_CAP, "daily_cap_usd")):
         value = body.get(field)
@@ -120,8 +141,8 @@ def arm(home, read_config, writer, body):
         if caps[key] is None:
             raise KalshiError(400, f"{field} is required; there is no default cap. Live orders stay OFF.",
                               field=field)
-    env = environment(read_config())
-    seal.arm_from_desk(home, writer, caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP], environment=env)
+    seal.arm_from_desk(home, writer, caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP],
+                       environment=clicked(body), read_config=read_config)
     return status(home, read_config, writer)
 
 
@@ -156,19 +177,22 @@ def positions(read_config):
 
 
 def prepare(read_config, body):
-    return connector(read_config).prepare_order(body["ticker"], body["side"], body["price_cents"], body["count"])
+    conn = connector_for_click(read_config, body)
+    return conn.prepare_order(body["ticker"], body["side"], body["price_cents"], body["count"])
 
 
 def send(read_config, body):
-    return connector(read_config).send_prepared(body["client_order_id"])
+    """The environment is in the digest of the terms the person saw, and the send refuses a confirm prepared for
+    another environment than config names now."""
+    return connector(read_config).send_prepared(body["client_order_id"], body["terms_digest"])
 
 
 def cancel(read_config, body):
-    return connector(read_config).cancel_order(body["order_id"], body["ticker"])
+    return connector_for_click(read_config, body).cancel_order(body["order_id"], body["ticker"])
 
 
 def reconcile(read_config, body):
-    return connector(read_config).reconcile(body["client_order_id"])
+    return connector_for_click(read_config, body).reconcile(body["client_order_id"])
 
 
 def settings_view(home, read_config, writer):

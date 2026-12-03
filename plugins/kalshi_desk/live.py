@@ -26,6 +26,8 @@ agent tool imports this module (test_kalshi_tools_boundary.py and test_kalshi_wr
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -68,6 +70,16 @@ _COUNTED = ("Caps count contract cost plus the worst-case taker fee of orders se
             "outside this desk (kalshi.com, other apps) are not counted.")
 _FEE_BASIS = ("Worst case: the whole order matches at once and pays Kalshi's taker fee, round up(0.07 x C x P x "
               "(1 - P)), standard schedule (multiplier 1). A part that rests pays less.")
+
+
+_DIGEST = re.compile(r"^[0-9a-f]{64}$")
+_DIGESTED = ("ticker", "side", "price_cents", "count", "environment", "prepared_at", "expires_at")
+
+
+def _terms_digest(client_order_id, terms):
+    """SHA-256 over the id and every stored term, in one fixed JSON form. A missing or retyped term changes it."""
+    payload = {"client_order_id": client_order_id, **{key: terms.get(key) for key in _DIGESTED}}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def _said(status, code):
@@ -233,7 +245,7 @@ class Connector:
             self._confirms.add(cid, terms, moment)
         remaining = limits["daily_cap"] - limits["spent"]
         return {
-            "client_order_id": cid, **terms, "action": "buy",
+            "client_order_id": cid, **terms, "terms_digest": _terms_digest(cid, terms), "action": "buy",
             "contract_cents": row["contract_cents"], "fee_cents": row["fee_cents"], "total_cents": row["cost_cents"],
             "order_cap_cents": limits["order_cap"], "daily_cap_cents": limits["daily_cap"],
             "spent_today_cents": limits["spent"], "remaining_today_cents": remaining,
@@ -241,16 +253,25 @@ class Connector:
             "netting": netting, "warnings": warnings, "counted": _COUNTED, "fee_basis": _FEE_BASIS,
         }
 
-    def send_prepared(self, client_order_id):
-        """Send the confirm the desk prepared under this id, with its stored terms, at most once."""
+    def send_prepared(self, client_order_id, terms_digest):
+        """Send the confirm the desk prepared under this id, with its stored terms, at most once. ``terms_digest``
+        is what prepare answered for the terms the person saw; a stored record that no longer hashes to it (the
+        file was edited) is refused, so the click can only ever send what was shown."""
         cid = client_order_id if isinstance(client_order_id, str) else ""
         if not _CLIENT_ORDER_ID.fullmatch(cid):
             raise KalshiError(400, "that is not a client order id this desk minted", field="client_order_id")
+        if not isinstance(terms_digest, str) or not _DIGEST.fullmatch(terms_digest):
+            raise KalshiError(400, "terms_digest must be the 64-character digest the prepare answered. Nothing was "
+                                   "sent.", field="terms_digest")
         with self._journal.locked():
             record = self._confirms.get(cid)
             if record is None:
                 raise KalshiError(404, "the desk has no open confirm with that id (it never prepared it, or the "
                                        "record is gone). Nothing was sent.", field="client_order_id")
+            if not hmac.compare_digest(_terms_digest(cid, record), terms_digest):
+                raise KalshiError(409, "the stored confirm no longer matches the terms you confirmed (it was changed "
+                                       "after it was prepared, or this is another confirm's digest). Prepare the "
+                                       "ticket again. Nothing was sent.", field="terms_digest")
             if record.get("environment") != self._environment:
                 raise KalshiError(409, f"that confirm was prepared for Kalshi {record.get('environment')}, but this "
                                        f"desk now trades {self._environment}. Nothing was sent.", field="environment")
@@ -265,8 +286,9 @@ class Connector:
     def create_order(self, client_order_id, ticker, side, price_cents, count):
         """A limit BUY of YES or NO at ``price_cents`` (that side's price) for ``count`` whole contracts.
 
-        The same client order id is never sent twice, whatever the first attempt returned. The desk's own ticket
-        goes through ``prepare_order`` / ``send_prepared``, which mint the id; this takes one from its caller."""
+        The same client order id is never sent twice, whatever the first attempt returned. It takes the id from its
+        caller and skips the confirm, so nothing in production calls it: the desk's ticket goes through
+        ``prepare_order`` / ``send_prepared``. test_kalshi_write_boundary.py fails on any caller outside the tests."""
         row, body = self._order_parts(client_order_id, ticker, side, price_cents, count)
         with self._journal.locked():
             return self._send_locked(row, body)
@@ -306,12 +328,20 @@ class Connector:
         word = side.upper()
         try:
             body = self._read("/portfolio/positions", {"ticker": ticker, "count_filter": "position"})
-            position = next((item for item in body.get("market_positions") or []
-                             if isinstance(item, dict) and item.get("ticker") == ticker), None)
-            held = Decimal(str(position.get("position_fp") or "0")) if position else Decimal(0)
+            rows = body.get("market_positions")
+            if not isinstance(rows, list):  # required by GetPositionsResponse: missing is unread, not "nothing"
+                raise ValueError("the answer has no market_positions list")
+            position = next((item for item in rows if isinstance(item, dict) and item.get("ticker") == ticker), None)
+            held = Decimal(0)
+            if position is not None:
+                # MarketPosition requires position_fp, a signed fixed-point string; anything else is unread
+                fp = position.get("position_fp")
+                if not isinstance(fp, str):
+                    raise ValueError("the position row has no position_fp string")
+                held = Decimal(fp)
             if not held.is_finite():
                 raise ValueError("position_fp is not a number")
-        except (KalshiError, ValueError, ArithmeticError) as exc:
+        except (KalshiError, ValueError, ArithmeticError) as exc:  # decimal.InvalidOperation is an ArithmeticError
             note = (f"The desk could not read your position on {ticker} ({exc}), so it cannot say whether this {word} "
                     f"buy nets against contracts you hold there.")
             return {"read": False, "held_side": None, "held_count": None, "netting_enabled": None,

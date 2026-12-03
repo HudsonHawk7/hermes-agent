@@ -364,7 +364,9 @@ def test_a_poll_cannot_destroy_an_arm_in_progress(owner, keychain, monkeypatch, 
     def read_config_then_wait():
         cfg = _read(owner.root)
         poll_read.set()
-        arm_done.wait(1.0)  # with the real lock the arm cannot finish while the poll holds it: this times out
+        # with the real lock the arm cannot finish while the poll holds it, so this times out; without it the arm
+        # does finish, and on a loaded machine that can take far longer than a second
+        arm_done.wait(1.0 if lock == "real" else 30.0)
         return cfg
 
     def poll():
@@ -399,3 +401,48 @@ def test_no_keychain_means_the_desk_cannot_seal(owner, no_keychain):
         seal.seal_from_desk(owner.root, True, 500, 800)
     assert exc.value.status == 503
     assert not (owner.root / "kalshi_desk" / "live" / "seal.json").exists()
+
+
+# ---------------------------------------------------------------- JocastaNu round 4
+
+def test_arm_refuses_when_config_names_another_environment_than_the_click(owner, keychain):
+    """The owner clicked Arm on the production desk; config says demo by the time the lock is held."""
+    write_config(owner.root, {"kalshi": {"live_environment": "demo"}})
+    with pytest.raises(KalshiError) as exc:
+        seal.arm_from_desk(owner.root, _writer(), 500, 800, environment="production",
+                           read_config=lambda: _read(owner.root))
+    assert exc.value.status == 409 and "demo" in str(exc.value) and "production" in str(exc.value)
+    assert _read(owner.root) == {"kalshi": {"live_environment": "demo"}}
+    assert _seal_secrets(keychain) == {} and not owner.root.joinpath(*SEAL_PATH).exists()
+
+
+def test_a_failed_seal_write_sets_config_back_off_and_says_so(owner, keychain, monkeypatch):
+    write_config(owner.root, {})
+    from agent import vault_keychain
+
+    def unavailable(*_args, **_kwargs):
+        raise vault_keychain.KeychainUnavailable("not reachable (test)")
+    monkeypatch.setattr(vault_keychain, "store_key", unavailable)
+    with pytest.raises(KalshiError) as exc:
+        seal.arm_from_desk(owner.root, _writer(), 500, 800)
+    assert exc.value.status == 503
+    assert "kalshi.live_orders_enabled was set back off" in str(exc.value)
+    assert _read(owner.root)["kalshi"]["live_orders_enabled"] is False
+    assert not owner.root.joinpath(*SEAL_PATH).exists()
+
+
+def test_a_raw_fault_in_one_revoke_never_skips_the_others_or_the_config_off(owner, keychain, monkeypatch):
+    seal.seal_from_desk(owner.root, True, 500, 800, environment="demo")
+    seal.arm_from_desk(owner.root, _writer(), 500, 800)
+    real = seal._revoke
+
+    def production_breaks(home, environment):
+        if environment == "production":
+            raise RuntimeError("keychain backend crashed (test)")
+        return real(home, environment)
+    monkeypatch.setattr(seal, "_revoke", production_breaks)
+    with pytest.raises(KalshiError) as exc:
+        seal.disarm_from_desk(owner.root, _writer())
+    assert "RuntimeError" in str(exc.value) and "keychain backend crashed" not in str(exc.value)
+    assert not owner.root.joinpath("kalshi_desk", "demo", "seal.json").exists()
+    assert _read(owner.root)["kalshi"]["live_orders_enabled"] is False

@@ -21,6 +21,11 @@ CONNECTOR_PRIVATE = {"_prepare", "_send_gate", "_exchange", "_Cleared", "_transp
 HTTP_MODULES = ("urllib.request", "http.client", "requests", "httpx", "aiohttp", "urllib3", "socket")
 HTTP_ALLOWED = {"live.py", "public.py"}
 KEY_MODULES = {"live", "keystore", "signing", "seal", "journal"}
+# ``create_order`` sends a caller-chosen id with no prepared confirm: kept as the connector tests' entry point, never
+# called from production code. The desk's order entry points are called only from the owner's route logic.
+UNCONFIRMED_SEND = "create_order"
+ORDER_ENTRY_POINTS = {"prepare_order", "send_prepared", "cancel_order"}  # reconcile only reads Kalshi
+ORDER_ENTRY_CALLERS = {"live.py", "live_desk.py"}
 
 
 def _sources():
@@ -93,6 +98,10 @@ def violations(sources):
             private = CONNECTOR_PRIVATE - ({"_transport"} if path == "public.py" else set())
             if name in private and path != "live.py":
                 bad.append(f"reaches the connector's write internals: {spot}")
+            if kind in ("attr", "name", "import") and name == UNCONFIRMED_SEND and path != "live.py":
+                bad.append(f"sends without a prepared confirm (create_order): {spot}")
+            if kind in ("attr", "import") and name in ORDER_ENTRY_POINTS and path not in ORDER_ENTRY_CALLERS:
+                bad.append(f"calls an order entry point outside the owner's route logic: {spot}")
             # force_media_core/ is the shared media core (renders, providers): its HTTP never carries a Kalshi key
             if kind == "module" and path not in HTTP_ALLOWED and not path.startswith("force_media_core/") \
                     and name.startswith(HTTP_MODULES):
@@ -135,6 +144,9 @@ def _live_rules(tree):
         "the send gate runs only inside the locked send": (where(lambda n: call_to(n, "_send_gate")), {"_send_locked"}),
         "a non-GET request is prepared only by the locked send and cancel": (
             where(write_prepare), {"_send_locked", "cancel_order"}),
+        "nothing in the connector calls the unconfirmed create_order": (
+            where(lambda n: call_to(n, UNCONFIRMED_SEND) or (isinstance(n, ast.Call) and named(n.func, UNCONFIRMED_SEND))),
+            set()),
     }
     for rule, (found, allowed) in checks.items():
         if found != allowed:
@@ -161,7 +173,17 @@ EVASIONS = {
     "an HTTP client in a route": "import urllib.request\n",
     "requests in a helper": "import requests\n",
     "a renamed signer import": "from .signing import sign as quiet\nquiet(k, b'x')\n",
+    "a route sending without a confirm": "def route(conn):\n    return conn.create_order('c-1', 'T', 'yes', 1, 1)\n",
+    "a getattr-free alias of create_order": "def route(conn):\n    send = conn.create_order\n    return send()\n",
+    "a tool sending a prepared confirm": "def tool(conn, body):\n    return conn.send_prepared(body['c'], body['d'])\n",
+    "a tool cancelling an order": "def tool(conn):\n    return conn.cancel_order('ord-1', 'T')\n",
 }
+
+
+def test_a_new_caller_of_create_order_inside_the_connector_is_caught():
+    sources = _sources()
+    sources["live.py"] += "\n\ndef _shortcut(self, row):\n    return self.create_order('c', 'T', 'yes', 1, 1)\n"
+    assert any("create_order" in item for item in violations(sources))
 
 
 def test_the_public_reader_reaching_the_key_store_is_caught():

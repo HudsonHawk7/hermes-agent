@@ -288,7 +288,7 @@ async def live_status():
 
 @router.post("/live/arm", dependencies=[Depends(require_dashboard_session)])
 async def live_arm(request: Request):
-    body = await _live_body(request, ("order_cap_usd", "daily_cap_usd"))
+    body = await _live_body(request, ("order_cap_usd", "daily_cap_usd", "environment"))
     writer, _unsetter = settings_writers()
     return await _owner_work(lambda home: _desk().arm(home, config_reader, writer, body))
 
@@ -322,25 +322,25 @@ async def live_positions():
 
 @router.post("/live/ticket/prepare", dependencies=[Depends(require_dashboard_session)])
 async def live_ticket_prepare(request: Request):
-    body = await _live_body(request, ("ticker", "side", "price_cents", "count"))
+    body = await _live_body(request, ("ticker", "side", "price_cents", "count", "environment"))
     return await _owner_work(lambda _home: _desk().prepare(config_reader, body))
 
 
 @router.post("/live/ticket/send", dependencies=[Depends(require_dashboard_session)])
 async def live_ticket_send(request: Request):
-    body = await _live_body(request, ("client_order_id",))
+    body = await _live_body(request, ("client_order_id", "terms_digest"))
     return await _owner_work(lambda _home: _desk().send(config_reader, body))
 
 
 @router.post("/live/orders/cancel", dependencies=[Depends(require_dashboard_session)])
 async def live_order_cancel(request: Request):
-    body = await _live_body(request, ("order_id", "ticker"))
+    body = await _live_body(request, ("order_id", "ticker", "environment"))
     return await _owner_work(lambda _home: _desk().cancel(config_reader, body))
 
 
 @router.post("/live/orders/reconcile", dependencies=[Depends(require_dashboard_session)])
 async def live_order_reconcile(request: Request):
-    body = await _live_body(request, ("client_order_id",))
+    body = await _live_body(request, ("client_order_id", "environment"))
     return await _owner_work(lambda _home: _desk().reconcile(config_reader, body))
 
 

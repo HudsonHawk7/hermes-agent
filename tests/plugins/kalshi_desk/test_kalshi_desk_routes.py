@@ -26,8 +26,9 @@ from tests.plugins.kalshi_desk.test_kalshi_connector import TICKER, FakeTranspor
 API_FILE = Path(__file__).resolve().parents[3] / "plugins" / "kalshi_desk" / "dashboard" / "plugin_api.py"
 PREFIX = "/api/plugins/kalshi_desk"
 NO_POSITION = (200, {"market_positions": [], "event_positions": [], "cursor": ""})
-ARM = {"order_cap_usd": "5.00", "daily_cap_usd": "8.00"}
-TICKET = {"ticker": TICKER, "side": "yes", "price_cents": 56, "count": 3}
+ARM = {"order_cap_usd": "5.00", "daily_cap_usd": "8.00", "environment": "production"}
+TICKET = {"ticker": TICKER, "side": "yes", "price_cents": 56, "count": 3, "environment": "production"}
+DIGEST = "0" * 64
 
 ROUTES = [
     ("get", "/live/status", None),
@@ -38,9 +39,9 @@ ROUTES = [
     ("get", "/live/fills", None),
     ("get", "/live/positions", None),
     ("post", "/live/ticket/prepare", TICKET),
-    ("post", "/live/ticket/send", {"client_order_id": "desk-0123456789abcdef"}),
-    ("post", "/live/orders/cancel", {"order_id": "ord-1", "ticker": TICKER}),
-    ("post", "/live/orders/reconcile", {"client_order_id": "desk-0123456789abcdef"}),
+    ("post", "/live/ticket/send", {"client_order_id": "desk-0123456789abcdef", "terms_digest": DIGEST}),
+    ("post", "/live/orders/cancel", {"order_id": "ord-1", "ticker": TICKER, "environment": "production"}),
+    ("post", "/live/orders/reconcile", {"client_order_id": "desk-0123456789abcdef", "environment": "production"}),
     ("get", "/settings", None),
     ("post", "/settings", {"setting": "kalshi.poll_seconds", "value": 5}),
 ]
@@ -127,6 +128,10 @@ def _save_key(desk, token, environment=None):
     assert saved.status_code == 200, saved.text
 
 
+def _send_body(confirm):
+    return {"client_order_id": confirm["client_order_id"], "terms_digest": confirm["terms_digest"]}
+
+
 def _arm(desk, token):
     _save_key(desk, token)
     armed = _call(desk.client, "post", "/live/arm", ARM, token)
@@ -168,8 +173,8 @@ def test_an_agent_without_the_session_cannot_confirm_an_order_the_owner_prepared
     desk.answers(NO_POSITION)
     confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
     transport = desk.answers(created())
-    for path, body in (("/live/ticket/send", {"client_order_id": confirm["client_order_id"]}),
-                       ("/live/arm", {"order_cap_usd": "500.00", "daily_cap_usd": "800.00"})):
+    for path, body in (("/live/ticket/send", _send_body(confirm)),
+                       ("/live/arm", {**ARM, "order_cap_usd": "500.00", "daily_cap_usd": "800.00"})):
         assert _call(desk.client, "post", path, body).status_code == 401
     assert transport.calls == []
     assert _config(desk.root)["kalshi"]["live_order_cap_usd"] == 5
@@ -242,9 +247,9 @@ def test_status_says_why_it_is_not_armed(desk, token):
 
 
 @pytest.mark.parametrize("body", [
-    {"order_cap_usd": "5.001", "daily_cap_usd": "8.00"}, {"order_cap_usd": "0", "daily_cap_usd": "8.00"},
-    {"order_cap_usd": None, "daily_cap_usd": "8.00"}, {"order_cap_usd": True, "daily_cap_usd": "8.00"},
-    {"order_cap_usd": "5.00"}, {"order_cap_usd": "5.00", "daily_cap_usd": "8.00", "live_orders_enabled": True},
+    {**ARM, "order_cap_usd": "5.001"}, {**ARM, "order_cap_usd": "0"}, {**ARM, "environment": "staging"},
+    {**ARM, "order_cap_usd": None}, {**ARM, "order_cap_usd": True}, {**ARM, "environment": None},
+    {"order_cap_usd": "5.00", "daily_cap_usd": "8.00"}, {**ARM, "live_orders_enabled": True},
 ])
 def test_arm_refuses_inexact_or_missing_caps_and_writes_nothing(desk, token, body):
     _save_key(desk, token)
@@ -271,16 +276,16 @@ def test_prepare_answers_what_the_confirm_must_show_and_send_sends_it_once(desk,
     assert set(confirm) == {"client_order_id", "ticker", "side", "price_cents", "count", "environment",
                             "prepared_at", "expires_at", "action", "contract_cents", "fee_cents", "total_cents",
                             "order_cap_cents", "daily_cap_cents", "spent_today_cents", "remaining_today_cents",
-                            "remaining_after_cents", "netting", "warnings", "counted", "fee_basis"}
+                            "remaining_after_cents", "netting", "warnings", "counted", "fee_basis", "terms_digest"}
     assert (confirm["contract_cents"], confirm["fee_cents"], confirm["total_cents"]) == (168, 6, 174)
     assert (confirm["remaining_today_cents"], confirm["remaining_after_cents"]) == (800, 626)
     transport = desk.answers(created(client_order_id=confirm["client_order_id"]))
-    sent = _call(desk.client, "post", "/live/ticket/send", {"client_order_id": confirm["client_order_id"]}, token)
+    sent = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
     assert sent.status_code == 200, sent.text
     assert sent.json()["state"] == "accepted" and sent.json()["order_id"] == "ord-1"
     (post,) = transport.posts()
     assert json.loads(post["body"])["client_order_id"] == confirm["client_order_id"]
-    again = _call(desk.client, "post", "/live/ticket/send", {"client_order_id": confirm["client_order_id"]}, token)
+    again = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
     assert again.status_code == 409 and len(transport.posts()) == 1
     _no_secret(desk, prepared, sent, again)
 
@@ -320,13 +325,14 @@ def test_an_unknown_send_is_listed_and_reconcile_finds_it(desk, token):
     confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
     cid = confirm["client_order_id"]
     desk.answers(TimeoutError("timed out"))
-    assert _call(desk.client, "post", "/live/ticket/send", {"client_order_id": cid}, token).json()["state"] == "unknown"
+    assert _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token).json()["state"] == "unknown"
     status = _call(desk.client, "get", "/live/status", headers=token).json()
     assert [row["client_order_id"] for row in status["unresolved_orders"]] == [cid]
     assert status["spent_today_cents"] == 174
     desk.answers((200, {"orders": [{"order_id": "ord-9", "client_order_id": cid, "status": "resting"}],
                         "cursor": ""}))
-    found = _call(desk.client, "post", "/live/orders/reconcile", {"client_order_id": cid}, token)
+    found = _call(desk.client, "post", "/live/orders/reconcile", {"client_order_id": cid, "environment": "production"},
+                  token)
     assert found.status_code == 200, found.text
     assert found.json()["state"] == "accepted" and found.json()["order_id"] == "ord-9"
     assert _call(desk.client, "get", "/live/status", headers=token).json()["unresolved_orders"] == []
@@ -336,7 +342,8 @@ def test_an_unknown_send_is_listed_and_reconcile_finds_it(desk, token):
 def test_cancel_sends_one_delete_and_says_what_kalshi_said(desk, token):
     _save_key(desk, token)
     transport = desk.answers((200, {"order_id": "ord-1", "reduced_by": "3.00"}))
-    response = _call(desk.client, "post", "/live/orders/cancel", {"order_id": "ord-1", "ticker": TICKER}, token)
+    response = _call(desk.client, "post", "/live/orders/cancel",
+                     {"order_id": "ord-1", "ticker": TICKER, "environment": "production"}, token)
     assert response.status_code == 200, response.text
     assert response.json()["state"] == "canceled"
     (call,) = transport.calls
@@ -428,3 +435,48 @@ def test_no_answer_or_log_line_carries_the_key(desk, token, caplog):
     assert desk.key_id not in caplog.text
     for line in desk.pem.splitlines()[1:-1]:
         assert line not in caplog.text
+
+
+# ---------------------------------------------------------------- the click names what the person saw (round 4)
+
+@pytest.mark.parametrize("path,body", [
+    ("/live/arm", ARM),
+    ("/live/ticket/prepare", TICKET),
+    ("/live/orders/cancel", {"order_id": "ord-1", "ticker": TICKER, "environment": "production"}),
+    ("/live/orders/reconcile", {"client_order_id": "desk-0123456789abcdef", "environment": "production"}),
+], ids=["arm", "prepare", "cancel", "reconcile"])
+def test_a_click_for_one_environment_is_refused_when_config_names_the_other(desk, token, path, body):
+    """The pane showed production; a config-only edit flipped kalshi.live_environment to demo before the click."""
+    _save_key(desk, token)
+    _save_key(desk, token, "demo")
+    write_config(desk.root, {"kalshi": {"live_environment": "demo"}})
+    before = (_config(desk.root), _live_files(desk.root))
+    response = _call(desk.client, "post", path, body, token)
+    assert response.status_code == 409, response.text
+    assert "demo" in response.json()["detail"] and "production" in response.json()["detail"]
+    assert (_config(desk.root), _live_files(desk.root)) == before
+    assert desk.state["transport"].calls == []
+
+
+def test_a_confirm_edited_on_disk_is_refused_by_the_send_route(desk, token):
+    _arm(desk, token)
+    desk.answers(NO_POSITION)
+    confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
+    path = desk.root / "kalshi_desk" / "live" / "confirms.json"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored[confirm["client_order_id"]]["count"] = 8
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    transport = desk.answers(created())
+    response = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
+    assert response.status_code == 409 and "changed" in response.json()["detail"]
+    assert transport.calls == []
+
+
+def test_the_send_body_needs_the_terms_digest(desk, token):
+    _arm(desk, token)
+    desk.answers(NO_POSITION)
+    confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
+    transport = desk.answers(created())
+    response = _call(desk.client, "post", "/live/ticket/send", {"client_order_id": confirm["client_order_id"]}, token)
+    assert response.status_code == 400
+    assert transport.calls == []

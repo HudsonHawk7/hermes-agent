@@ -61,7 +61,7 @@ def test_prepare_says_what_the_confirm_must_show(desk):
 def test_send_uses_the_confirms_own_id_and_stored_terms_once(desk):
     conn, transport = desk(NO_POSITION, created(client_order_id="ignored"))
     confirm = _prepare(conn)
-    result = conn.send_prepared(confirm["client_order_id"])
+    result = conn.send_prepared(confirm["client_order_id"], confirm["terms_digest"])
     assert result["state"] == "accepted" and result["client_order_id"] == confirm["client_order_id"]
     (post,) = transport.posts()
     body = json.loads(post["body"])
@@ -72,9 +72,9 @@ def test_send_uses_the_confirms_own_id_and_stored_terms_once(desk):
 def test_a_double_click_on_one_confirm_sends_once(desk):
     conn, transport = desk(NO_POSITION, created())
     confirm = _prepare(conn)
-    conn.send_prepared(confirm["client_order_id"])
+    conn.send_prepared(confirm["client_order_id"], confirm["terms_digest"])
     with pytest.raises(KalshiError) as exc:
-        conn.send_prepared(confirm["client_order_id"])
+        conn.send_prepared(confirm["client_order_id"], confirm["terms_digest"])
     assert exc.value.status == 409 and "already sent once" in str(exc.value)
     assert len(transport.posts()) == 1
 
@@ -82,10 +82,10 @@ def test_a_double_click_on_one_confirm_sends_once(desk):
 def test_a_restarted_desk_still_sends_a_confirm_at_most_once(desk):
     conn, _transport = desk(NO_POSITION, TimeoutError("timed out"))
     confirm = _prepare(conn)
-    assert conn.send_prepared(confirm["client_order_id"])["state"] == "unknown"
+    assert conn.send_prepared(confirm["client_order_id"], confirm["terms_digest"])["state"] == "unknown"
     again, again_transport = desk()  # a new connector: what a restarted desk builds
     with pytest.raises(KalshiError) as exc:
-        again.send_prepared(confirm["client_order_id"])
+        again.send_prepared(confirm["client_order_id"], confirm["terms_digest"])
     assert exc.value.status == 409
     assert again_transport.calls == []
 
@@ -93,7 +93,7 @@ def test_a_restarted_desk_still_sends_a_confirm_at_most_once(desk):
 def test_an_id_the_desk_never_prepared_sends_nothing(desk):
     conn, transport = desk()
     with pytest.raises(KalshiError) as exc:
-        conn.send_prepared("made-up-by-a-client")
+        conn.send_prepared("made-up-by-a-client", "0" * 64)
     assert exc.value.status == 404
     assert transport.calls == [] and conn.journal_rows() == []
 
@@ -103,7 +103,7 @@ def test_an_expired_confirm_sends_nothing(desk):
     confirm = _prepare(conn)
     desk.state["now"] = T0 + timedelta(seconds=live.CONFIRM_SECONDS + 1)
     with pytest.raises(KalshiError) as exc:
-        conn.send_prepared(confirm["client_order_id"])
+        conn.send_prepared(confirm["client_order_id"], confirm["terms_digest"])
     assert exc.value.status == 410 and "Nothing was sent" in str(exc.value)
     assert transport.posts() == [] and conn.journal_rows() == []
 
@@ -130,8 +130,57 @@ def test_the_switch_turned_off_after_prepare_stops_the_send(desk):
     confirm = _prepare(conn)
     desk.set_config({"kalshi": {**LIVE_ON["kalshi"], "live_orders_enabled": False}})
     with pytest.raises(KalshiError) as exc:
-        conn.send_prepared(confirm["client_order_id"])
+        conn.send_prepared(confirm["client_order_id"], confirm["terms_digest"])
     assert exc.value.status == 403
+    assert transport.posts() == []
+
+
+# ---------------------------------------------------------------- the terms the person saw (JocastaNu round 4, P2)
+
+CONFIRMS = ("kalshi_desk", "live", "confirms.json")
+
+
+def test_prepare_answers_a_digest_of_exactly_the_terms_shown(desk):
+    conn, _transport = desk(NO_POSITION, NO_POSITION)
+    first, second = _prepare(conn), _prepare(conn, price=57)
+    for confirm in (first, second):
+        assert re.fullmatch(r"[0-9a-f]{64}", confirm["terms_digest"])
+    assert first["terms_digest"] != second["terms_digest"]
+
+
+@pytest.mark.parametrize("field,value", [("price_cents", 99), ("side", "no"), ("count", 1), ("ticker", "KXOTHER-1"),
+                                         ("expires_at", "2099-01-01T00:00:00+00:00")])
+def test_a_confirm_changed_on_disk_after_prepare_sends_nothing(desk, field, value):
+    """confirms.json is a plain file any process of this user can edit; the click carries the digest of what the
+    person saw, so an edited record is refused instead of sent."""
+    conn, transport = desk(NO_POSITION, created())
+    confirm = _prepare(conn)
+    path = desk.root.joinpath(*CONFIRMS)
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored[confirm["client_order_id"]][field] = value
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    with pytest.raises(KalshiError) as exc:
+        conn.send_prepared(confirm["client_order_id"], confirm["terms_digest"])
+    assert exc.value.status == 409 and "changed" in str(exc.value) and "Nothing was sent" in str(exc.value)
+    assert transport.posts() == [] and conn.journal_rows() == []
+
+
+def test_a_digest_from_another_confirm_sends_nothing(desk):
+    conn, transport = desk(NO_POSITION, NO_POSITION, created())
+    first, second = _prepare(conn), _prepare(conn, price=57)
+    with pytest.raises(KalshiError) as exc:
+        conn.send_prepared(first["client_order_id"], second["terms_digest"])
+    assert exc.value.status == 409
+    assert transport.posts() == []
+
+
+@pytest.mark.parametrize("digest", [None, "", "abc", "0" * 63, "G" * 64, "0" * 64 + "\n", 12])
+def test_a_digest_that_is_not_one_is_refused(desk, digest):
+    conn, transport = desk(NO_POSITION)
+    confirm = _prepare(conn)
+    with pytest.raises(KalshiError) as exc:
+        conn.send_prepared(confirm["client_order_id"], digest)
+    assert exc.value.status == 400
     assert transport.posts() == []
 
 
@@ -173,6 +222,34 @@ def test_a_position_that_cannot_be_read_is_said_not_assumed(desk):
     assert confirm["netting"]["read"] is False and confirm["netting"]["nets_against_held"] is None
     (warning,) = confirm["warnings"]
     assert "could not read" in warning
+
+
+@pytest.mark.parametrize("answer", [
+    (200, {"market_positions": [{"ticker": TICKER, "netting_enabled": True}], "event_positions": [], "cursor": ""}),
+    (200, {"market_positions": [{"ticker": TICKER, "position_fp": None, "netting_enabled": True}],
+           "event_positions": [], "cursor": ""}),
+    (200, {"market_positions": [{"ticker": TICKER, "position_fp": 5, "netting_enabled": True}],
+           "event_positions": [], "cursor": ""}),
+    (200, {"event_positions": [], "cursor": ""}),
+    (200, {"market_positions": "none", "event_positions": [], "cursor": ""}),
+], ids=["row-without-position_fp", "null-position_fp", "number-not-fixed-point-string", "no-market_positions",
+        "market_positions-not-a-list"])
+def test_a_position_answer_without_the_documented_fields_is_could_not_read_never_holds_nothing(desk, answer):
+    """Kalshi's openapi.yaml (v3.39.0) MarketPosition requires ``position_fp`` (a signed fixed-point string) and
+    ``netting_enabled`` (boolean); GetPositionsResponse requires ``market_positions``. An answer missing them is
+    not "you hold nothing": the confirm says it could not read the position."""
+    conn, _transport = desk(answer)
+    confirm = _prepare(conn, side="no", price=40, count=1)
+    assert confirm["netting"]["read"] is False and confirm["netting"]["nets_against_held"] is None
+    (warning,) = confirm["warnings"]
+    assert "could not read" in warning
+
+
+def test_no_row_for_the_market_is_holds_nothing(desk):
+    conn, _transport = desk(NO_POSITION)
+    confirm = _prepare(conn, side="no", price=40, count=1)
+    assert confirm["netting"]["read"] is True and confirm["netting"]["held_side"] is None
+    assert confirm["warnings"] == []
 
 
 # ---------------------------------------------------------------- ids are whole strings (fullmatch)
