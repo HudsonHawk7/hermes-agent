@@ -207,6 +207,42 @@ class TestFold:
         assert delegation["fallback_providers"][0]["provider"] == "ollama"
         assert delegation["backends"]["model_map"]["options"][0]["provider"] == "ollama"
 
+    def test_fold_retargets_cron_routes_and_leaves_the_scheduler_plugin_alone(self):
+        # `cron.model_provider` and a job's own `provider` pin an inference provider by key, so a
+        # fold that leaves them naming the deleted key stops every cron run with AuthError. The
+        # sibling `cron.provider` names the SCHEDULER plugin (built-in ticker, chronos), never an
+        # endpoint, so it must stay byte-identical even when it reads like a provider key.
+        from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+
+        config = _duplicate_pair_model_config()
+        config["cron"] = {
+            "provider": "chronos",
+            "model_provider": "ollama-launch",
+            "jobs": [
+                {"id": "j1", "provider": "ollama-launch", "model": "solara:candidate-20261127"},
+                {"id": "j2", "provider": "deepseek", "model": "deepseek-chat"},
+                {"id": "j3", "model": "architect:v8-5-9b"},
+            ],
+        }
+
+        fold_duplicate_providers(config)
+
+        cron = config["cron"]
+        assert cron["model_provider"] == "ollama"
+        assert [job.get("provider") for job in cron["jobs"]] == ["ollama", "deepseek", None]
+        assert cron["provider"] == "chronos"
+
+    def test_fold_tolerates_a_cron_section_without_a_job_list(self):
+        from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+
+        for cron in (None, {}, {"model_provider": None, "jobs": "not-a-list"},
+                     {"jobs": [None, 3, {"id": "j1"}]}):
+            config = _duplicate_pair_model_config()
+            config["cron"] = cron
+
+            assert len(fold_duplicate_providers(config)) == 1
+            assert config["cron"] == cron
+
 
 class TestDoctor:
     """`hermes doctor` names the duplicate and `--fix` folds it, on the raw config file."""

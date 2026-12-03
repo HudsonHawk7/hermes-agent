@@ -181,6 +181,17 @@ def _retarget_route_provider(cfg: dict[str, Any], donor_key: str, donor_entry: M
             if isinstance(option, dict) and "provider" in option:
                 option["provider"] = rewrite(option["provider"])
 
+    cron = cfg.get("cron")
+    if isinstance(cron, dict):
+        # ``cron.model_provider`` and a job's own ``provider`` pin an inference provider by key, so
+        # they follow the fold. ``cron.provider`` names the SCHEDULER plugin (the built-in ticker,
+        # ``chronos``), never an endpoint; rewriting it would hand cron to another scheduler.
+        if "model_provider" in cron:
+            cron["model_provider"] = rewrite(cron["model_provider"])
+        for job in (cron.get("jobs") or []):
+            if isinstance(job, dict) and "provider" in job:
+                job["provider"] = rewrite(job["provider"])
+
 
 def _normalized_models(models: Any) -> tuple[dict[str, Any], bool]:
     """A provider's ``models`` as ``(id -> row)`` plus whether the catalogue was discovered.
