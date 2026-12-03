@@ -3,7 +3,7 @@
 // three timers, which run only while the desk is on screen: /live every second, /markets/list every 30 s, /snapshot
 // on the bot's poll setting or the backend default (every 5 s until a read succeeds).
 import { LAG, LIVE_MS, MARKETS_MS, STALE_MS, askFor, restReason, snapshotIntervalMs, startPolling } from './pane.mjs'
-import { ageSeconds, clockSeconds, marketWords, openingTicker, unitsOf } from './format.mjs'
+import { ageSeconds, clockSeconds, heldRows, marketWords, openingTicker, unitsOf } from './format.mjs'
 import { readLayout, writeLayout } from './layout.mjs'
 
 export const RANGES = ['live', '5m', '15m', '1h']
@@ -11,12 +11,13 @@ export const RANGE_MINUTES = { '5m': 5, '15m': 15, '1h': 60 }
 export const LIVE_TIMEOUT_MS = 4000
 const TAIL_POINTS = 900
 const MAX_WATCH = 60
+export const MAX_BOOKS = 8
 const QUOTE_FIELDS = ['yes_bid_dollars', 'yes_ask_dollars', 'no_bid_dollars', 'no_ask_dollars', 'last_price_dollars']
 const PRICE_FIELDS = [...QUOTE_FIELDS, 'yes_bid_cents', 'yes_ask_cents', 'no_bid_cents', 'no_ask_cents', 'last_cents']
 
 export const BOOT_SHOT = {
   lag: LAG,
-  ticket: { live_orders_enabled: null, live_message: 'kalshi.live_orders_enabled is NULL. Real orders are off.', api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
+  ticket: { api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
 }
 
 function blankSelection(range = 'live') {
@@ -36,18 +37,67 @@ export function selectedTicker(state) {
   return shot.selected && shot.selected.ticker ? shot.selected.ticker : null
 }
 
-// A market row with the freshest quote laid over it: /live's view of that ticker when it has one. A ticker the last
-// /live answer was asked for and left out is stale on the backend: its old numbers are dropped, never shown.
+// A market row with the freshest quote laid over it: /live's view of that ticker when it has one. /live sends an old
+// quote for up to 15 s marked `stale` with its age, and it is shown that way (dimmed, its age said). A ticker the
+// last /live answer was asked for and has nothing at all for is `missing`: no number is shown for it.
 export function marketQuote(state, row) {
   if (!row) return null
   const live = state.live && state.live.markets ? state.live.markets[row.ticker] : null
   if (live) return { ...row, ...live }
   if (state.live && Array.isArray(state.liveAsked) && state.liveAsked.includes(row.ticker)) {
-    const blank = { ...row, stale: true }
+    const blank = { ...row, missing: true }
     for (const field of PRICE_FIELDS) blank[field] = null
     return blank
   }
   return row
+}
+
+// How long ago /live drew from its source: the server's own age plus the time since this answer arrived.
+function drift(state, now) {
+  return Math.max(0, now - (state.liveAt ?? now))
+}
+
+// How old a market row's prices are, in ms: the book's age when it is priced from the book, the listed quote's when
+// it is listed. Null for a row /live has not priced.
+export function quoteAgeMs(state, row, now) {
+  if (!row || row.missing || !state.live || state.live.server_ms == null) return null
+  const at = row.quote_ts_ms ?? row.ts_ms
+  if (at == null) return null
+  return Math.max(0, Number(state.live.server_ms) - Number(at)) + drift(state, now)
+}
+
+// The order book /live holds for a ticker (the selected market's `book`, or one of the asked-for `books`), or null.
+export function bookFor(state, ticker) {
+  const live = state.live
+  if (!live || !ticker) return null
+  if (live.books && live.books[ticker]) return live.books[ticker]
+  return live.book && live.book.ticker === ticker ? live.book : null
+}
+
+// Why a paper buy or Close on this market waits, in a sentence, or null: /live holds its book but it is stale.
+// The backend reads a fresh book itself for every fill; the buttons stay off so a stale ladder is never acted on.
+export function staleBookReason(state, ticker, now) {
+  const book = bookFor(state, ticker)
+  if (!book || book.stale !== true) return null
+  const age = book.age_ms == null ? null : Number(book.age_ms) + drift(state, now)
+  return `The order book for this market is ${age == null ? 'old' : `${Math.round(age / 1000)} s old`}; buying and closing wait for a fresh one.`
+}
+
+// The books the pane asks /live for: the selected market first, then the markets with open paper positions,
+// newest position first, MAX_BOOKS at most.
+export function booksAsked(state, ticker) {
+  const paper = state.shot && state.shot.paper
+  const held = heldRows(paper && Array.isArray(paper.placements) ? paper.placements : [])
+    .slice()
+    .sort((a, b) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')))
+  return [...new Set([ticker, ...held.map(row => row.ticker)].filter(Boolean))].slice(0, MAX_BOOKS)
+}
+
+// True when the desk reads from a stand-in address, not the market (kalshi.public_base_url and its two siblings).
+export function readingTestData(state) {
+  const fromLive = state.live && state.live.endpoints
+  const fromShot = state.shot && state.shot.endpoints
+  return Boolean((fromLive && fromLive.test_data) || (!fromLive && fromShot && fromShot.test_data))
 }
 
 export function selectedMarket(state) {
@@ -100,38 +150,101 @@ export function flashClass(state, key) {
   return way ? `kd-fx-${way}-${state.tick % 2}` : ''
 }
 
-const FEED_SILENT = { kalshi: 'Kalshi quotes are not answering.', book: 'The order book is not answering.', spot: 'The spot stream is not answering.' }
+// The chip's three lanes, in the order a price is built: the book, Kalshi's listed quote, the spot.
+export const CHIP_LANES = [
+  { name: 'book', label: 'book', source: 'Kalshi' },
+  { name: 'kalshi', label: 'list', source: 'Kalshi' },
+  { name: 'spot', label: 'spot', source: 'Coinbase' },
+]
 
-// The LIVE chip in words. Fresh only when every feed is ok and the quotes and spot are under 3 s old, counting the
-// time since this answer arrived; anything else is "Delayed" with the reason in plain sentences.
+// The feed's own limits, fixed ages whatever a lane's backoff: older than STALE_MS (pane.mjs) is behind (amber,
+// said); older than DROP_MS is gone, never shown as an age.
+export const DROP_MS = 15000
+
+const STREAM_DOWN = /spot stream (reconnecting|unavailable)/
+
+// A lane's trouble in a few plain words, from its cause: who answered how.
+function causeWords(part, source) {
+  const cause = String((part && part.cause) || '')
+  if (/\b429\b/.test(cause)) return `${source} is turning reads away (429)`
+  if (STREAM_DOWN.test(cause)) return 'the Coinbase stream is down, so spot is read once a second'
+  if (/loop (could not start|stopped)/.test(cause)) return `the ${source} reader stopped and restarts on its own`
+  if (cause && !/timed out|timeout/i.test(cause)) return `${source} did not answer`
+  return `${source} answered slowly`
+}
+
+function sentence(text) {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
+}
+
+// True when the last /live answer is older than DROP_MS: nothing in it may be shown as current any more.
+export function liveExpired(state, now) {
+  return state.live != null && state.liveAt != null && now - state.liveAt > DROP_MS
+}
+
+// One lane's chip text: its age; "starting" before its first read; "reconnecting" past DROP_MS (never a big age).
+function laneText(label, age) {
+  if (age == null) return `${label} starting`
+  if (age > DROP_MS) return `${label} reconnecting`
+  return `${label} ${ageSeconds(age)} s`
+}
+
+// The LIVE chip and the one banner line under the top bar. The chip says each lane's age ("book 0.3 s · list 0.9 s
+// · spot 0.1 s"), amber when that lane is older than STALE_MS (a fixed 3 s, whatever its backoff) or not ok. Fresh
+// only when every lane is in time and nothing is wrong; anything else is "Delayed" with ONE plain sentence, the worst
+// lane's. A spot read by REST because the Coinbase stream is down is said in the banner without making it Delayed.
 export function liveStatus(state, now, timeZone) {
-  const live = state.live
+  const dropped = state.liveDropped === true || liveExpired(state, now)
+  const live = dropped ? null : state.live
   if (!live) {
-    if (state.liveError) return { fresh: false, word: 'Not live', clock: null, age: null, lines: [`The live read failed: ${state.liveError}`] }
-    return { fresh: false, word: 'Connecting', clock: null, age: null, lines: [] }
+    const word = state.liveError ? 'Not live' : (dropped ? 'Reconnecting' : 'Connecting')
+    const banner = state.liveError
+      ? `The live read failed: ${state.liveError}`
+      : (dropped ? 'Reconnecting to the live feed; the last prices were over 15 s old and are not shown.' : null)
+    return { fresh: false, word, clock: null, lanes: [], banner }
   }
-  const drift = Math.max(0, now - (state.liveAt ?? now))
+  const late = drift(state, now)
   const feed = live.feed || {}
-  const lines = []
-  if (state.liveError) lines.push(`The live read failed: ${state.liveError}. The numbers shown are from the last answer.`)
-  if (feed.running === false) lines.push('The live feed is not running.')
-  for (const name of ['kalshi', 'book', 'spot']) {
-    const part = feed[name]
-    if (part && part.ok === false) lines.push(part.note || FEED_SILENT[name])
+  const lanes = CHIP_LANES.map(({ name, label, source }) => {
+    const part = feed[name] || {}
+    const age = part.age_ms != null ? Number(part.age_ms) + late : null
+    const amber = part.ok === false || (age != null && age > STALE_MS)
+    return { name, label, source, part, age, amber, text: laneText(label, age), note: part.note || null }
+  })
+  let banner = null
+  let trouble = true
+  if (state.liveError) {
+    banner = `The live read failed: ${state.liveError}. Showing the last numbers.`
+  } else if (feed.running === false) {
+    banner = 'The live feed is not running.'
+  } else {
+    const behind = lanes
+      .filter(lane => lane.part.stale_ms != null || (lane.age != null && lane.age > STALE_MS && lane.age <= DROP_MS))
+      .map(lane => ({ lane, ms: lane.part.stale_ms != null ? Number(lane.part.stale_ms) + late : lane.age }))
+      .filter(item => item.ms <= DROP_MS)
+      .sort((a, b) => b.ms - a.ms)[0]
+    const failing = lanes.filter(lane => lane.part.ok === false).sort((a, b) => (b.age ?? Infinity) - (a.age ?? Infinity))[0]
+    const streamDown = lanes.find(lane => lane.name === 'spot' && STREAM_DOWN.test(String(lane.part.cause || '')))
+    if (behind) {
+      banner = `Prices are ${Math.round(behind.ms / 1000)} s behind: ${causeWords(behind.lane.part, behind.lane.source)}. Showing the last ones.`
+    } else if (failing) {
+      banner = `${sentence(causeWords(failing.part, failing.source))}.`
+    } else if (lanes[1].age == null) {
+      banner = 'No Kalshi quote has arrived yet.'
+    } else if (streamDown) {
+      banner = `${sentence(causeWords(streamDown.part, streamDown.source))}.`
+      trouble = false
+    } else {
+      trouble = false
+    }
   }
-  const quotes = feed.kalshi && feed.kalshi.age_ms != null ? Number(feed.kalshi.age_ms) + drift : null
-  const kalshiOk = !(feed.kalshi && feed.kalshi.ok === false)
-  if (kalshiOk && quotes == null) lines.push('No Kalshi quote has arrived yet.')
-  if (kalshiOk && quotes != null && quotes > STALE_MS) lines.push(`Quotes are ${ageSeconds(quotes)} s old.`)
-  const spot = feed.spot && feed.spot.age_ms != null && feed.spot.ok !== false ? Number(feed.spot.age_ms) + drift : null
-  if (spot != null && spot > STALE_MS) lines.push(`Spot is ${ageSeconds(spot)} s old.`)
-  const fresh = lines.length === 0
+  const fresh = !trouble && !lanes.some(lane => lane.amber)
   return {
     fresh,
     word: fresh ? 'Live' : 'Delayed',
     clock: live.server_ms != null ? clockSeconds(live.server_ms, timeZone) : null,
-    age: quotes == null ? null : `quotes ${ageSeconds(quotes)} s old`,
-    lines,
+    lanes,
+    banner,
   }
 }
 
@@ -141,11 +254,13 @@ function watchList(ticker, watched) {
   return [...new Set(watched)].filter(item => item && item !== ticker).slice(0, MAX_WATCH)
 }
 
-export function liveQuery(ticker, watched, sinceSeq) {
+export function liveQuery(ticker, watched, sinceSeq, books = []) {
   const others = watchList(ticker, watched)
+  const booked = [...new Set(books)].filter(Boolean).slice(0, MAX_BOOKS)
   const parts = []
   if (ticker) parts.push(`ticker=${encodeURIComponent(ticker)}`)
   if (others.length) parts.push(`tickers=${others.map(encodeURIComponent).join(',')}`)
+  if (booked.length) parts.push(`books=${booked.map(encodeURIComponent).join(',')}`)
   if (sinceSeq != null) parts.push(`since_seq=${sinceSeq}`)
   return parts.length ? `/live?${parts.join('&')}` : '/live'
 }
@@ -215,6 +330,7 @@ export function createDesk({
     liveAsked: [],
     liveError: null,
     liveAt: null,
+    liveDropped: false,
     tick: 0,
     flash: {},
     markets: null,
@@ -261,6 +377,7 @@ export function createDesk({
       marketsError: null,
       history: null,
       live: null,
+      liveDropped: false,
       liveAsked: [],
       liveError: null,
       flash: {},
@@ -303,8 +420,18 @@ export function createDesk({
     })
   }
 
+  // A pane back after a long hide holds a /live answer past DROP_MS: it is dropped before anything draws it, and the
+  // chip says it is reconnecting until the next answer.
+  function expireLive() {
+    if (!liveExpired(state, now())) return
+    liveSeq = null
+    set({ live: null, liveAsked: [], liveDropped: true, flash: {} })
+  }
+
   async function liveTick() {
-    if (disposed || !visible() || liveBusy) return
+    if (disposed || !visible()) return
+    expireLive()
+    if (liveBusy) return
     const mine = ++liveReq
     liveBusy = true
     const ticker = selectedTicker(state)
@@ -312,11 +439,12 @@ export function createDesk({
     const askedSeq = liveSeq
     let answer
     try {
-      answer = await withTimeout(rest(liveQuery(ticker, others, askedSeq)))
+      answer = await withTimeout(rest(liveQuery(ticker, others, askedSeq, booksAsked(state, ticker))))
     } catch (error) {
       if (mine !== liveReq) return
       liveBusy = false
       set({ liveError: restReason(error), flash: {} })
+      expireLive()
       return
     }
     if (mine !== liveReq) return
@@ -337,13 +465,13 @@ export function createDesk({
     if (restarted && askedSeq != null) {
       // asked with the old process's sequence: its tail is a slice of the new one. Start over from a whole tail.
       liveSeq = null
-      set({ live: { ...answer, spot_tail: [] }, liveAsked: asked, liveError: null, liveAt: now(), tick: state.tick + 1, flash: {} })
+      set({ live: { ...answer, spot_tail: [] }, liveAsked: asked, liveError: null, liveAt: now(), liveDropped: false, tick: state.tick + 1, flash: {} })
       liveTick()
       return
     }
     liveSeq = answer.seq ?? null
     const merged = { ...answer, spot_tail: mergeTail(restarted ? null : prev && prev.spot_tail, answer.spot_tail) }
-    set({ live: merged, liveAsked: asked, liveError: null, liveAt: now(), tick: state.tick + 1, flash: liveChanges(prev, merged) })
+    set({ live: merged, liveAsked: asked, liveError: null, liveAt: now(), liveDropped: false, tick: state.tick + 1, flash: liveChanges(prev, merged) })
     if (answer.owner && answer.owner === shotOwner && pendingOwner != null && pendingOwner !== shotOwner) {
       // the switch went back before its snapshot came: the desk on screen is the live owner's again
       pendingOwner = null
@@ -449,6 +577,7 @@ export function createDesk({
     },
     arm() {
       if (disposed) return
+      expireLive()
       snapshotPoll.arm()
       livePoll.arm()
       listPoll.arm()
@@ -525,6 +654,11 @@ export function createDesk({
       checkOwner()
       // the write is done; a re-read that fails is a read error on the pane, not a failed setup
       return afterWrite(await rest('/paper/setup', { method: 'POST', body: form }))
+    },
+    // The desk's one mode. The backend refuses live in words while this build has no live trading.
+    async setMode(mode) {
+      checkOwner()
+      return afterWrite(await rest('/mode', { method: 'POST', body: { mode } }))
     },
     async addPaperFill(body) {
       checkOwner()

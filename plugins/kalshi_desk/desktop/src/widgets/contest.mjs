@@ -443,4 +443,4 @@ function ContestWidget({ store }) {
   )
 }
 
-registerWidget({ id: 'contest', title: 'Contest', defaultOn: true, span: 12, dock: null, render: ContestWidget })
+registerWidget({ id: 'contest', title: 'Contest', defaultOn: true, span: 12, minSpan: 6, dock: null, render: ContestWidget })

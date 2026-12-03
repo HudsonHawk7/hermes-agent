@@ -9,9 +9,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from .errors import KalshiError
-from .paper import book, editing, ledger_lock, load_ledger, propose, require_paper
+from .paper import book, editing, ledger_lock, ledger_path, load_ledger, propose, require_paper
 from .settings import (
-    LEDGER_PATH,
     OPENING_CONTRACTS,
     OPENING_DAILY_CAP,
     OPENING_ENABLED,
@@ -43,9 +42,7 @@ def _parse_time(text):
 
 
 def _saved(cfg):
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip():
-        return {}
+    path = ledger_path(cfg)
     try:
         ledger = load_ledger(path)
     except Exception:
@@ -293,8 +290,8 @@ def _cap(view, ledger, moment):
 
 def _note_off(cfg, markets, now):
     """An explicit off skips this open once. NULL is not a skip, so a later save can still place."""
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip() or not markets:
+    path = ledger_path(cfg)
+    if not markets:
         return []
     moment = _moment(now)
     skipped = []
@@ -417,9 +414,7 @@ def save_rule(cfg, body):
     within = body.get("place_within_seconds")
     if within is not None and (isinstance(within, bool) or not isinstance(within, int) or not 1 <= within <= 300):
         raise KalshiError(400, "place within must be a whole number of seconds from 1 to 300", field=OPENING_WITHIN)
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip():
-        raise KalshiError(409, f"{setting_name(LEDGER_PATH)} is NULL. The rule has nowhere to save.", field=setting_name(LEDGER_PATH))
+    path = ledger_path(cfg)
     with editing(path) as ledger:
         ledger["opening_rule"] = {
             OPENING_ENABLED: enabled,

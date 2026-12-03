@@ -4,12 +4,14 @@ The desk is one canvas of widgets, drawn in the right-dock pane and on the full 
 (`src/store.mjs`). A widget is one file in `src/widgets/`, registers itself when the bundle loads, and draws from that
 store. build.mjs does not ship this file.
 
-## Register: `registerWidget({ id, title, defaultOn, span, dock, render, note })` (src/registry.mjs)
+## Register: `registerWidget({ id, title, defaultOn, span, minSpan, maxSpan, dock, render, note })` (src/registry.mjs)
 
 - `id`: lowercase, `/^[a-z][a-z0-9_-]*$/`, unique. It is the key in saved layouts: renaming it drops it from them.
 - `title`: the header, the "+ Title" menu entry, and the "Close Title widget" button name.
 - `defaultOn`: `true` puts it on the default canvas, which Reset layout restores.
 - `span`: integer 1-12, columns of the 12-column grid when the canvas is 720 px or wider; one column below.
+- `minSpan`, `maxSpan`: optional integers 1-12 (defaults 1 and 12) with `minSpan <= span <= maxSpan`: the narrowest
+  and widest a person can resize the widget to. Declare a `minSpan` when the widget's content stops reading below it.
 - `dock`: `null`, or `'right'` for a widget always shown in a right column (no grip, close or expand). Under 720 px
   a docked widget comes first, above the canvas. A saved layout cannot put a docked widget on the canvas.
 - `render`: a React component, called as `render({ state, store })`.
@@ -17,16 +19,30 @@ store. build.mjs does not ship this file.
 
 A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 
-| id | title | span | default | dock |
-|----|-------|------|---------|------|
-| `market` | Market | 6 | on | |
-| `orderbook` | Order book | 3 | on | |
-| `review` | Market review | 3 | on | |
-| `ticket` | Paper ticket | 4 | on | right |
-| `paperbook` | Paper book | 12 | on | |
-| `research` | Research | 12 | | |
-| `opening` | Opening limits | 12 | | |
-| `realticket` | Real ticket | 6 | | |
+| id | title | span | minSpan | default | dock |
+|----|-------|------|---------|---------|------|
+| `market` | Market | 6 | 3 | on | |
+| `orderbook` | Order book | 3 | 2 | on | |
+| `review` | Market review | 3 | 2 | on | |
+| `ticket` | Paper ticket | 4 | | on | right |
+| `paperbook` | Paper book | 12 | 4 | on | |
+| `research` | Research | 12 | 3 | | |
+| `opening` | Opening limits | 12 | 4 | | |
+| `realticket` | Real ticket | 6 | 3 | | |
+| `contest` | Contest | 12 | 6 | on | |
+
+`realticket` has no controls: it says "Live trading is not installed in this build." (`LIVE_NOT_INSTALLED` in ui.mjs)
+and what a live ticket would need. Opening limits keeps the paper rule only (the "Paper rule" switch); its live box
+says the same sentence and has no button.
+
+## Resize
+
+Every canvas widget has a corner handle, a button named "Resize <Title>". Drag it, or focus it and use the arrow
+keys: left/right one column narrower/wider, up/down one row shorter/taller (a row is `ROW_PX` 120 px plus an 8 px gap;
+1 to 10 rows). Width is clamped to the widget's `minSpan`..`maxSpan`; a widget never resized is as tall as its
+content. Each change is said in the live region ("Market is now 2 wide, 1 tall") and saved in `layout.sizes`
+(`{ id: { w, h } }`, only for widgets that left their default). Reset layout clears every size. There is no edit
+mode: the handle is always there. A docked widget has no handle. The frame carries `data-size` ("6x3", or "6xauto").
 
 ## Read: `state` (a plain object, replaced on every change)
 
@@ -34,6 +50,11 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
   drawn in `shot.timezone`.
 - `live`, `liveAsked`, `liveAt`, `liveError`, `tick`, `flash`: the last /live answer, the tickers it was asked for,
   when it arrived (`store.now()` ms), why the last read failed, an answer counter, and which numbers moved.
+- `liveDropped`: true when the last answer was over `DROP_MS` (15 s) old and was thrown away (after an idle tab, a
+  sleep, or reads that kept failing). The LIVE chip then says "Reconnecting" and no old number is drawn.
+- `shot.mode` / `shot.modes`: the desk's one mode (`paper`) and every mode with `available` and, when not, `reason`.
+  Live is never available in this build. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
+  sentences about a refused address or a change that needs a restart.
 - `markets`, `marketsError`: the last /markets/list (`null` while a list is loading).
 - `history`: `{ ticker, minutes, market, bars, error, rows, rowsError }` from /market/history, or `null`. `rows` are
   this owner's paper rows on that market; the chart marks their fills.
@@ -45,7 +66,10 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 
 Selectors in store.mjs: `selectedTicker`, `selectedMarket` (the row with its /live quote laid over it),
 `marketQuote(state, row)`, `namer(state, now)` (returns `row => words`), `knownMarket(state, ticker)`,
-`tickerName(state, now, ticker)`, `spotPrice`, `liveStatus(state, now, timeZone)`, `flashClass(state, key)`.
+`tickerName(state, now, ticker)`, `spotPrice`, `liveStatus(state, now, timeZone)`, `flashClass(state, key)`,
+`quoteAgeMs`, `bookFor(state, ticker)`, `staleBookReason(state, ticker, now)` (the sentence under a Buy or Close that
+is off because that market's book is old; `null` when it is fresh), `booksAsked(state)` (the books /live is asked
+for: the selected market, then held markets newest first, `MAX_BOOKS` 8 at most) and `readingTestData(state)`.
 Flash keys: `spot`, `<ticker>:<field>` for the `*_dollars` quote fields, `book:<yes_bids|no_bids>:<dollars>`.
 
 Name a market with `namer(state, store.now())(row)` ("BTC above $53,056.10 at 9:30 AM (15 min)") and show its ticker
@@ -59,8 +83,9 @@ Shared view pieces: ui.mjs (`useDesk`, `nullLine`, `readingLine`, `hasSnapshot`,
 ## Act: `store`
 
 `selectMarket(ticker)`, `setSeries(series)`, `setEvent(event)`, `setRange(range)`, `setTicket(patch | fn)`,
-`setLayout(layout)`, `refreshNow()`, `watch(widgetId, tickers)`, and the paper writes `saveRule(form)`,
-`setupPaper(form)`, `addPaperFill(body)`, `closePaper(id)`. A write POSTs through `ctx.rest`, then re-reads the
+`setLayout(layout)`, `refreshNow()`, `watch(widgetId, tickers)`, `setMode(mode)` (POST /mode; the backend refuses
+`live` with its reason), and the paper writes `saveRule(form)`, `setupPaper(form)`, `addPaperFill(body)`,
+`closePaper(id)`. A write POSTs through `ctx.rest`, then re-reads the
 snapshot. While the desk is switching owners a write is refused before any POST ("Switching to X's desk; reading it
 now. Nothing was sent."). Paper only: no action sends an order. `watch` names the tickers a widget shows so /live
 quotes them with the selected one (60 at most); set it in an effect under an id made with `useId()` (the pane and the
@@ -81,9 +106,20 @@ said it) at once. When the host unloads the plugin, the desk lets go of the host
 - `/live` carries `boot`. A new `boot` (or, from a backend that sends none, a `seq` that went back) drops the spot
   tail and asks again at once without `since_seq`. The tail keeps its newest 900 points.
 - `book` can be `null` with `feed.book.note`: the order book draws the note as a sentence, not an old book.
-- A ticker /live was asked for and left out of `markets` is stale: its quote reads "no fresh quote" with no number,
-  and the ticket's limit does not follow it.
+- Each quote says where it came from: `quote_source` `book` (a fresh order book) or `list` (the market list), with
+  `quote_ts_ms`. The market shows a source line (`sourceWords` in format.mjs: "from the order book, 0.3 s old");
+  when the list is 2¢ or more off the book (`feed.kalshi.list_lag`), `lagWords` says so in one sentence.
+- A quote older than `STALE_MS` (3 s) is `stale`: drawn dimmed with "N s old" in amber. Over `DROP_MS` (15 s) the
+  backend leaves it out. A ticker /live was asked for and left out of `markets` is `missing`: it reads "no fresh
+  quote" with no number, and the ticket's limit does not follow it.
+- Buy and Close are off while that market's book is stale, with the reason under the button.
+- The LIVE chip names each lane ("book 0.3 s · list 0.9 s · spot 0.1 s"), amber past 3 s; a lane with nothing yet
+  reads "starting", one whose last value was dropped reads "reconnecting", never an age over 15 s. One banner line,
+  the worst lane's, says why (a failed read, the spot stream down).
+- `endpoints` that are not Kalshi's put "TEST DATA (not the market)" in the top bar; paper rows filled on them carry
+  `test_data: true` and say so in the history.
 - A 99.5¢ ask is said in one sentence: paper buys in whole cents up to 99¢.
+- Rows in the paper history and orders have an "Open <ticker>" button (and a row click) that selects that market.
 
 ## The page
 

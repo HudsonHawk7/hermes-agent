@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { REFRESH_MS, shouldPoll, snapshotIntervalMs, startPolling, ticketModel } from '../src/pane.mjs'
+import { REFRESH_MS, shouldPoll, snapshotIntervalMs, startPolling } from '../src/pane.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -56,23 +56,6 @@ test('closing the pane clears the timer and a later tick does not refresh', () =
   assert.equal(refreshed, 1)
 })
 
-test('the ticket model stays locked and never carries a key value', () => {
-  const model = ticketModel({
-    live_orders_enabled: null,
-    live_message: 'kalshi.live_orders_enabled is NULL. Real orders are off.',
-    api_key_id: 'NULL',
-    private_key: 'NULL',
-    api_key_setting: 'kalshi.api_key_id',
-    private_key_setting: 'kalshi.private_key',
-  })
-  assert.equal(model.locked, true)
-  assert.equal(model.placeEnabled, false)
-  assert.equal(model.liveRed, true)
-  const text = JSON.stringify(model)
-  assert.match(text, /kalshi\.live_orders_enabled is NULL/)
-  assert.doesNotMatch(text, /BEGIN|private key value|sk_/)
-})
-
 test('a null poll setting does not schedule, and a named interval is never faster than 5 seconds', async () => {
   const { pollIntervalMs } = await import('../src/pane.mjs')
   assert.equal(pollIntervalMs(null), null)
@@ -93,8 +76,8 @@ test('a null poll setting does not schedule, and a named interval is never faste
 test('the bundle names no order, cancel, or amend tool', () => {
   const bundle = readFileSync(join(HERE, '..', 'plugin.js'), 'utf8')
   assert.match(bundle, /Public prices can lag the book by a few seconds/)
-  assert.match(bundle, /Off · live_orders_enabled is NULL/)
-  assert.match(bundle, /disabled: true/)
+  assert.match(bundle, /Live trading is not installed in this build\./)
+  assert.doesNotMatch(bundle, /live_orders_enabled|live_message|Turn on paper trading/, 'no off switch and no live_orders line in the desk')
   assert.equal(bundle.includes('portfolio/events/orders'), false)
   assert.match(bundle, /kalshi\.opening_limits_enabled is NULL/)
   assert.match(bundle, /opening_live_armed is NULL/)

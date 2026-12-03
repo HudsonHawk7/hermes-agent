@@ -9,13 +9,16 @@ from zoneinfo import ZoneInfo
 
 from . import opening
 from .errors import KalshiError
-from .markets import bars_from, clean_ticker, market_view, markets_from
-from .public import SERIES, PublicClient
+from .markets import bars_from, clean_ticker, listed_quote, market_view, markets_from, quote_from_book
+from .public import ENDPOINT_SETTINGS, REAL_ENDPOINTS, SERIES, PublicClient, endpoints_from
 from .research import write_read
 from .series import SERIES_SETTING, configured as configured_series
 from .settings import (
     API_KEY_ID,
+    DEFAULT_MODE,
     LIVE_ORDERS,
+    MODE,
+    MODES,
     POLL_SECONDS,
     PRIVATE_KEY,
     SECRET_API_KEY_ID,
@@ -23,10 +26,15 @@ from .settings import (
     is_null,
     presence,
     raw,
+    saved_endpoints,
     setting_name,
+    write_setting,
 )
 
 CT = ZoneInfo("America/Chicago")
+# Live trading is another card's; this build has paper only, and says so instead of drawing an off switch.
+LIVE_AVAILABLE = False
+LIVE_REASON = "Live trading is not installed in this build."
 LAG = "Public prices can lag the book by a few seconds. No key."
 POLL_DEFAULT_SECONDS = 10
 HELD_BATCH = 100
@@ -130,8 +138,18 @@ def load_held(client, tickers):
     return found, errors
 
 
-def _paper_pass(cfg, reader, opened, settled, moment):
-    """Fill, mark, expire and settle every held row, on any series. ``(activity, error sentence or None)``."""
+def _priced(markets, books):
+    """Each row priced from the feed's fresh book for it when there is one, else from its listed quote, said so."""
+    out = []
+    for market in markets:
+        book = books(market["ticker"]) if books else None
+        out.append(quote_from_book(market, book) if book else listed_quote(market))
+    return out
+
+
+def _paper_pass(cfg, reader, opened, settled, moment, books=None, test_data=False):
+    """Fill, mark, expire and settle every held row, on any series. ``(activity, error sentence or None)``. Only a
+    row priced from a fresh book (``books``: ticker -> book or None) fills; the rest mark to the listed bid."""
     from .paper import apply_quotes, expire_at_close, held_tickers, settle_due
     errors = []
     loaded = {market["ticker"] for market in opened + settled}
@@ -149,20 +167,69 @@ def _paper_pass(cfg, reader, opened, settled, moment):
     activity = None
     try:
         expire_at_close(cfg, known, now=moment)
-        apply_quotes(cfg, known, now=moment)
+        apply_quotes(cfg, _priced(known, books), now=moment, test_data=test_data)
         activity = settle_due(cfg, reader, known=known, now=moment)
     except KalshiError as exc:
         errors.insert(0, str(exc))
     return activity, " ".join(errors) or None
 
 
-def snapshot(cfg, client=None, now=None, secret_reader=None, run_opening=True, writable=False, owner=None):
+def modes():
+    return {"paper": {"available": True, "reason": None},
+            "live": {"available": LIVE_AVAILABLE, "reason": None if LIVE_AVAILABLE else LIVE_REASON}}
+
+
+def mode_view(cfg):
+    """``(mode in use, note or None)``. NULL is paper; a mode this build cannot run is named and paper is used."""
+    value = raw(cfg, MODE)
+    if value is None:
+        return DEFAULT_MODE, None
+    text = str(value).strip().lower()
+    if text not in MODES:
+        return DEFAULT_MODE, f"{setting_name(MODE)} is {str(value)[:40]!r}, not paper or live; the desk is on paper."
+    if not modes()[text]["available"]:
+        return DEFAULT_MODE, f"{setting_name(MODE)} is {text}, but {modes()[text]['reason']} The desk is on paper."
+    return text, None
+
+
+def set_mode(cfg, body, writer):
+    """``POST /mode``: switch the desk's one mode. Live is refused in words while this build cannot run it."""
+    wanted = body.get("mode") if isinstance(body, dict) else None
+    if wanted not in MODES:
+        raise KalshiError(400, "mode must be paper or live", field=setting_name(MODE))
+    if not modes()[wanted]["available"]:
+        raise KalshiError(409, f"{modes()[wanted]['reason']} The desk stays on paper.", field=setting_name(MODE))
+    current, _note = mode_view(cfg)
+    if wanted == current and (raw(cfg, MODE) is None or str(raw(cfg, MODE)).strip().lower() == wanted):
+        return {"mode": wanted, "written": []}
+    if writer is None:
+        raise KalshiError(409, f"this Hermes cannot write settings from the desk; {setting_name(MODE)} stays as it is",
+                          field=setting_name(MODE))
+    write_setting(writer, setting_name(MODE), wanted)
+    return {"mode": wanted, "written": [setting_name(MODE)]}
+
+
+def endpoint_notes(cfg, in_use):
+    """Sentences about where the desk reads from: a saved address it refused, and a saved address that differs from
+    the one in use (the feed reads its addresses once, so a change waits for a gateway restart)."""
+    saved, notes = endpoints_from(saved_endpoints(cfg))
+    for key in REAL_ENDPOINTS:
+        if saved[key] != in_use[key]:
+            notes.append(f"kalshi.{ENDPOINT_SETTINGS[key]} is saved as {saved[key]}, but the desk reads from "
+                         f"{in_use[key]} until the gateway restarts.")
+    return notes
+
+
+def snapshot(cfg, client=None, now=None, secret_reader=None, run_opening=True, writable=False, owner=None,
+             books=None, endpoints=None):
     """One read of everything the pane draws. ``writable`` says whether this host can write settings, so the
-    pane knows whether to offer the paper setup door."""
+    pane knows whether to offer the paper values' Change. ``books`` (ticker -> the feed's fresh book or None) is what
+    a resting paper limit may fill from; ``endpoints`` is where the feed reads from (the saved ones when None)."""
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
-    reader = client or PublicClient()
+    in_use = endpoints or endpoints_from(saved_endpoints(cfg))[0]
+    reader = client or PublicClient(base=in_use["public_base"], spot_url=in_use["spot_rest"])
     spot_amount = None
     spot_error = None
     try:
@@ -185,16 +252,24 @@ def snapshot(cfg, client=None, now=None, secret_reader=None, run_opening=True, w
         except KalshiError as exc:
             bars_error = str(exc)
     read = write_read(selected, spot_amount, settled, bars) if selected else "No open market in this read."
-    from .paper import book, setup_view
+    from .paper import book, ledger_path, setup_view
     paper_activity = None
     paper_error = None
-    if book(cfg).get("on"):
+    # a ledger not written yet holds nothing to fill, mark or settle: opening the desk writes no file
+    if Path(ledger_path(cfg)).is_file():
         # a corrupt stored fee rate (or any named refusal) is said on the Paper tab; it never blanks the desk
-        paper_activity, paper_error = _paper_pass(cfg, reader, opened, settled, moment)
+        paper_activity, paper_error = _paper_pass(cfg, reader, opened, settled, moment, books=books,
+                                                  test_data=bool(in_use.get("test_data")))
     opening_result = None
     if run_opening and opened:
         opening_result = opening.tick(cfg, opened, now=moment)
+    mode, mode_note = mode_view(cfg)
+    notes = ([mode_note] if mode_note else []) + endpoint_notes(cfg, in_use)
     return {
+        "mode": mode,
+        "modes": modes(),
+        "endpoints": dict(in_use),
+        "notes": notes,
         "series": SERIES,
         "snapshot_time": moment.isoformat(),
         "snapshot_label": _ct_label(moment),

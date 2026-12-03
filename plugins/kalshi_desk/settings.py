@@ -1,7 +1,8 @@
-"""Named Kalshi settings. NULL means off, and the name is what the pane shows.
+"""Named Kalshi settings. The name is what the pane shows.
 
-Nothing here invents a cash balance, a key, or an on-switch. The one way a setting is written from the desk is
-``write_setting``, through Hermes's own config writer.
+A NULL paper setting reads as its starting value (``starting_value``); a NULL mode reads as paper; a NULL read
+address is the real one. Nothing here invents a key or a live switch. The one way a setting is written from the
+desk is ``write_setting``, through Hermes's own config writer.
 """
 from __future__ import annotations
 
@@ -30,6 +31,17 @@ OPENING_MAX_PRICE_CENTS = "opening_max_price_cents"
 OPENING_CONTRACTS = "opening_contracts"
 OPENING_MAX_MARKETS = "opening_max_markets_per_day"
 OPENING_DAILY_CAP = "opening_daily_dollar_cap"
+MODE = "mode"
+PUBLIC_BASE_URL = "public_base_url"
+SPOT_REST_URL = "spot_rest_url"
+SPOT_STREAM_URL = "spot_stream_url"
+
+MODES = ("paper", "live")
+DEFAULT_MODE = "paper"
+# What a NULL paper setting reads as: the desk works out of the box on these, and saving the three fields replaces
+# them. The fee rate is the published schedule's (fees.SCHEDULE_TAKER_RATE); it is looked up there, not copied.
+STARTING_CASH_USD = 100
+STARTING_MAX_CONTRACTS = 50
 
 SECRET_API_KEY_ID = "KALSHI_API_KEY_ID"
 SECRET_PRIVATE_KEY = "KALSHI_PRIVATE_KEY"
@@ -53,7 +65,31 @@ NAMED = {
     OPENING_CONTRACTS: f"{SECTION}.{OPENING_CONTRACTS}",
     OPENING_MAX_MARKETS: f"{SECTION}.{OPENING_MAX_MARKETS}",
     OPENING_DAILY_CAP: f"{SECTION}.{OPENING_DAILY_CAP}",
+    MODE: f"{SECTION}.{MODE}",
+    PUBLIC_BASE_URL: f"{SECTION}.{PUBLIC_BASE_URL}",
+    SPOT_REST_URL: f"{SECTION}.{SPOT_REST_URL}",
+    SPOT_STREAM_URL: f"{SECTION}.{SPOT_STREAM_URL}",
 }
+
+
+def starting_value(key):
+    """The value a NULL paper setting reads as."""
+    if key == FEE_RATE:
+        from .fees import SCHEDULE_TAKER_RATE
+        return SCHEDULE_TAKER_RATE
+    return {PAPER_CASH: STARTING_CASH_USD, PAPER_MAX: STARTING_MAX_CONTRACTS}[key]
+
+
+def paper_value(cfg, key):
+    """The stored paper setting, or its starting value when NULL."""
+    value = raw(cfg, key)
+    return starting_value(key) if value is None else value
+
+
+def saved_endpoints(cfg):
+    """The three read addresses as saved (None when NULL), keyed the way ``public.endpoints_from`` takes them."""
+    return {"public_base": raw(cfg, PUBLIC_BASE_URL), "spot_rest": raw(cfg, SPOT_REST_URL),
+            "spot_stream": raw(cfg, SPOT_STREAM_URL)}
 
 
 def setting_name(key):
@@ -104,10 +140,8 @@ def presence(cfg, key, secret_reader=None, secret_name=None):
 
 
 def paper_cash_cents(cfg):
-    """NULL stays NULL. A set number becomes integer cents. No default."""
-    value = raw(cfg, PAPER_CASH)
-    if value is None:
-        return None
+    """The paper bankroll in integer cents: the set number, or the starting cash when NULL."""
+    value = paper_value(cfg, PAPER_CASH)
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError(f"{setting_name(PAPER_CASH)} is set but not a number")
     text = str(value).strip()

@@ -173,12 +173,13 @@ export function deciCents(text) {
 }
 
 // One side's bid or ask for a market row: the dollar string when Kalshi gave one, else the whole cents. A 0¢ or
-// 100¢ quote is nobody on that side, said in words. A row the live feed left out as stale has no number to show.
+// 100¢ quote is nobody on that side, said in words. A stale row still shows its last number (the widget dims it and
+// says its age); only a row /live was asked for and has nothing at all for is "no fresh quote".
 export const NO_FRESH_QUOTE = 'no fresh quote'
 
 export function quoteWord(row, side, kind) {
   if (!row) return '—'
-  if (row.stale) return NO_FRESH_QUOTE
+  if (row.missing) return NO_FRESH_QUOTE
   const units = unitsOf(row[`${side}_${kind}_dollars`])
   if (units != null) return units <= 0 || units >= 10000 ? `no ${kind}` : priceText(units)
   const cents = row[`${side}_${kind}_cents`]
@@ -427,6 +428,27 @@ export function ageSeconds(ms) {
   return (Math.max(0, Number(ms)) / 1000).toFixed(1)
 }
 
+// Where a market row's prices came from, for the line under them: the order book and how old it is, or Kalshi's
+// listed quote, which trails the book in a fast market. Null for a row /live has not priced.
+export function sourceWords(row, ageMs) {
+  if (!row || row.missing) return null
+  if (row.quote_source === 'book') return `from the order book, ${ageMs == null ? '—' : ageSeconds(ageMs)} s old`
+  if (row.quote_source === 'list') return 'Kalshi\'s listed quote (can trail the book by seconds)'
+  return null
+}
+
+// The measured gap between Kalshi's listed ask and the book's (feed.kalshi.list_lag), as a sentence when either
+// side is 2¢ or more apart; null when they agree or there is no gap to measure.
+export const LAG_SAYS_C = 2
+
+export function lagWords(lag) {
+  const gaps = [lag && lag.yes_ask_gap_c, lag && lag.no_ask_gap_c]
+    .filter(value => value != null && Number.isFinite(Number(value)))
+    .map(value => Math.abs(Number(value)))
+  const widest = gaps.length ? Math.max(...gaps) : 0
+  return widest >= LAG_SAYS_C ? `Kalshi's listed quote is ${widest}¢ behind this book` : null
+}
+
 // A line chart laid out at the width it is drawn: points are {t: ms, v: number}. Each line (the strike, or both
 // edges of a range) joins the scale when it is near the data; far off, it is named at the edge it lies beyond
 // instead of flattening the curve. Marks ({t, v, label}: the owner's fills) join the scale and sit on the curve's
@@ -510,7 +532,7 @@ export function averagePrice(row) {
 
 // The live bid of a side in whole cents, rounded down the way a paper close sells; null when nobody bids.
 export function bidCents(quote, side) {
-  if (!quote || quote.stale) return null
+  if (!quote || quote.missing) return null
   const units = unitsOf(quote[`${side}_bid_dollars`])
   if (units != null) return units <= 0 || units >= 10000 ? null : Math.floor(units / 100)
   const cents = quote[`${side}_bid_cents`]

@@ -1,14 +1,15 @@
 // Paper book: this desk's paper ledger in four tabs (held positions, resting limits, every fill with how it ended,
-// every fee paid), under a strip of cash, money in positions and P&L. Open rows are marked to the live bid when /live
-// has one. Read-only but for Close, which sells a held row at the bid on paper. Nothing here sends anything to Kalshi.
+// every fee paid), under a strip of cash, money in positions and P&L. Open rows are marked to the book bid when /live
+// holds a fresh book, else the listed bid, and say which. Read-only but for Close, which sells a held row at the book
+// bid on paper. A row written while the desk read test data says so. Nothing here sends anything to Kalshi.
 import { useEffect, useId, useState } from 'react'
 import { h } from '../jsx.mjs'
 import { activityLines, dollars, signed } from '../pane.mjs'
 import { averagePrice, centicentsText, dayKey, feeTrades, fillHistory, heldRows, openPnl, restingRows, secondsClock, shortClock } from '../format.mjs'
 import { CloseButton, paperFacts } from '../paper-ui.mjs'
-import { gate, hasSnapshot, marketLabel, nullLine, readingLine, red, tone } from '../ui.mjs'
+import { gate, hasSnapshot, marketLabel, readingLine, red, tone } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
-import { knownMarket, marketQuote, namer, selectedTicker } from '../store.mjs'
+import { knownMarket, marketQuote, namer, selectedTicker, staleBookReason } from '../store.mjs'
 
 const BOOK_TABS = [
   { id: 'positions', label: 'Positions' },
@@ -34,8 +35,30 @@ function markWords(marked) {
   ].filter(Boolean).join(', ')
 }
 
-function MarketCell({ words, ticker }) {
-  return h('td', { className: 'kd-mcell' }, ...marketLabel(words, ticker))
+// A row's market, as a button that opens that market on the desk (the same as picking it in the Market list). A row
+// written while the desk read from a stand-in address carries `test_data`; it says so wherever it is listed.
+function MarketCell({ words, ticker, row = null, onOpen }) {
+  return h('td', { className: 'kd-mcell' },
+    h('button', { type: 'button', className: 'kd-open-market', 'aria-label': `Open ${ticker}`, onClick: () => onOpen(ticker) }, ...marketLabel(words, ticker)),
+    row && row.test_data === true ? h('span', { className: 'kd-tdtag', 'data-test-data': 'true' }, 'test data') : null)
+}
+
+// A click anywhere on a row opens its market, except on a control of its own (Close).
+function rowOpens(view, ticker) {
+  return {
+    className: 'kd-open-row',
+    onClick: event => {
+      const inner = event.target && event.target.closest ? event.target.closest('button, a, input, select, summary') : null
+      if (!inner) view.open(ticker)
+    },
+  }
+}
+
+// Which bid a mark is: the order book's or Kalshi's listed one, now or at the last desk read.
+function markText(pnl, quote, row) {
+  if (pnl.mark == null) return '—'
+  if (pnl.live) return `${pnl.mark}¢ ${quote && quote.quote_source === 'book' ? 'book' : 'listed'} bid`
+  return `${pnl.mark}¢ ${row.mark_source === 'book' ? 'book' : 'listed'} bid at the last read`
 }
 
 function BookTable({ heads, rows, label }) {
@@ -52,15 +75,16 @@ function PositionsTab({ rows, view, store }) {
     heads: ['Market', 'Side', 'Held', 'Average', 'Mark', 'Open P&L', ''],
     rows: rows.map(row => {
       const words = view.nameOf(row.ticker)
-      const pnl = openPnl(row, view.quoteOf(row.ticker))
-      return h('tr', { key: row.id, 'data-row': row.id },
-        h(MarketCell, { words, ticker: row.ticker }),
+      const quote = view.quoteOf(row.ticker)
+      const pnl = openPnl(row, quote)
+      return h('tr', { key: row.id, 'data-row': row.id, ...rowOpens(view, row.ticker) },
+        h(MarketCell, { words, ticker: row.ticker, row, onOpen: view.open }),
         h('td', null, String(row.side).toUpperCase()),
         h('td', { className: 'kd-num' }, `${row.filled}/${row.contracts}`),
         h('td', { className: 'kd-num' }, averagePrice(row) || '—'),
-        h('td', { className: 'kd-num' }, pnl.mark == null ? '—' : pnl.live ? `${pnl.mark}¢ bid` : `${pnl.mark}¢ at the last read`),
+        h('td', { className: 'kd-num' }, markText(pnl, quote, row)),
         h('td', { className: `kd-num ${tone(pnl.cents)}` }, signed(pnl.cents)),
-        h('td', null, h(CloseButton, { row, label: `Close ${String(row.side).toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper })))
+        h('td', null, h(CloseButton, { row, label: `Close ${String(row.side).toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper, wait: view.waitOf(row.ticker) })))
     }),
   })
 }
@@ -70,9 +94,9 @@ function OrdersTab({ rows, view }) {
   return h(BookTable, {
     label: 'Resting orders',
     heads: ['Placed', 'Market', 'Side', 'Limit', 'Filled', 'Cash held', 'Ends'],
-    rows: rows.map(row => h('tr', { key: row.id, 'data-row': row.id },
+    rows: rows.map(row => h('tr', { key: row.id, 'data-row': row.id, ...rowOpens(view, row.ticker) },
       h('td', { className: 'kd-num' }, secondsClock(row.opened_at, view.timeZone, view.now)),
-      h(MarketCell, { words: view.nameOf(row.ticker), ticker: row.ticker }),
+      h(MarketCell, { words: view.nameOf(row.ticker), ticker: row.ticker, row, onOpen: view.open }),
       h('td', null, String(row.side).toUpperCase()),
       h('td', { className: 'kd-num' }, `${row.limit_cents}¢`),
       h('td', { className: 'kd-num' }, `${row.filled || 0}/${row.contracts}`),
@@ -91,9 +115,9 @@ function FillsTab({ lines, view, facts }) {
     h(BookTable, {
       label: 'Fills history',
       heads: ['Time', 'Market', 'Side', 'Contracts', 'Price', 'Fee', 'Result', 'P&L'],
-      rows: lines.map(line => h('tr', { key: line.row.id, 'data-row': line.row.id },
+      rows: lines.map(line => h('tr', { key: line.row.id, 'data-row': line.row.id, ...rowOpens(view, line.row.ticker) },
         h('td', { className: 'kd-num' }, secondsClock(line.at, view.timeZone, view.now)),
-        h(MarketCell, { words: view.nameOf(line.row.ticker), ticker: line.row.ticker }),
+        h(MarketCell, { words: view.nameOf(line.row.ticker), ticker: line.row.ticker, row: line.row, onOpen: view.open }),
         h('td', null, String(line.row.side).toUpperCase()),
         h('td', { className: 'kd-num' }, String(line.contracts)),
         h('td', { className: 'kd-num' }, `${line.price || '—'}${line.fills > 1 ? ` over ${line.fills} fills` : ''}`),
@@ -105,7 +129,7 @@ function FillsTab({ lines, view, facts }) {
       `${lines.length} trade${lines.length === 1 ? '' : 's'} · ${contracts} contract${contracts === 1 ? '' : 's'} · fees ${dollars(fees)} · P&L `,
       h('b', { className: `kd-num ${tone(pnl)}` }, signed(pnl)),
       facts.beforeFees ? ' before fees' : ' after fees'),
-    h('p', { className: 'fdesk-fine' }, 'Open rows are marked to the live bid when the desk has one, else to the last desk read. Closed early means sold at the bid with Close.'),
+    h('p', { className: 'fdesk-fine' }, 'Open rows are marked to the order book\'s bid when the desk holds a fresh book, else to Kalshi\'s listed bid, and the Mark column says which. Closed early means sold at the book bid with Close. A row marked test data was written while the desk read from a stand-in, not the market.'),
   )
 }
 
@@ -115,10 +139,10 @@ function FeesTab({ trades, view, total }) {
     h(BookTable, {
       label: 'Fees',
       heads: ['Time', 'Market', 'Trade', 'Contracts', 'Price', 'Fee a contract', 'Fee'],
-      rows: trades.map((trade, index) => h('tr', { key: `${trade.row.id}-${trade.kind}-${index}` },
+      rows: trades.map((trade, index) => h('tr', { key: `${trade.row.id}-${trade.kind}-${index}`, ...rowOpens(view, trade.row.ticker) },
         h('td', { className: 'kd-num' }, secondsClock(trade.at, view.timeZone, view.now)),
-        h(MarketCell, { words: view.nameOf(trade.row.ticker), ticker: trade.row.ticker }),
-        h('td', null, trade.kind === 'close' ? `Close ${String(trade.row.side).toUpperCase()} at the bid` : `Buy ${String(trade.row.side).toUpperCase()}`),
+        h(MarketCell, { words: view.nameOf(trade.row.ticker), ticker: trade.row.ticker, row: trade.row, onOpen: view.open }),
+        h('td', null, trade.kind === 'close' ? `Close ${String(trade.row.side).toUpperCase()} at the book bid` : `Buy ${String(trade.row.side).toUpperCase()}`),
         h('td', { className: 'kd-num' }, String(trade.contracts)),
         h('td', { className: 'kd-num' }, Number.isFinite(trade.price) ? `${trade.price}¢` : '—'),
         h('td', { className: 'kd-num' }, trade.centicents == null || !trade.contracts ? '—' : centicentsText(Number(trade.centicents) / trade.contracts)),
@@ -149,11 +173,6 @@ function PaperBookWidget({ state, store }) {
     return () => store.watch(`paperbook${uid}`, [])
   }, [store, uid, watchKey])
   if (!hasSnapshot(shot)) return readingLine()
-  if (!facts.on) {
-    return h('section', { className: 'kd-paperbook kalshi-paper' },
-      nullLine(facts.paper.setting, facts.paper.message),
-      h('p', { className: 'fdesk-fine' }, 'Turn paper trading on from the Paper ticket. This book fills in from its first paper fill.'))
-  }
   const now = store.now()
   const timeZone = shot.timezone
   const name = namer(state, now)
@@ -161,6 +180,8 @@ function PaperBookWidget({ state, store }) {
     now,
     timeZone,
     quoteOf: ticker => marketQuote(state, knownMarket(state, ticker) || { ticker }),
+    waitOf: ticker => staleBookReason(state, ticker, now),
+    open: ticker => store.selectMarket(ticker),
     nameOf: ticker => {
       const row = knownMarket(state, ticker)
       return row ? name(row) : ticker
@@ -248,8 +269,8 @@ function PaperBookWidget({ state, store }) {
       h('summary', null, 'About paper trading'),
       h('div', { className: 'fdesk-gates' },
         gate('What an agent may do', 'Read markets, the quote, and this written-style status. Propose a paper fill, which this desk can refuse. No tool can place, size, or time a real trade. No tool can move money.'),
-        gate('What stays off', `${(shot.ticket && shot.ticket.live_message) || 'kalshi.live_orders_enabled is NULL. Real orders are off.'} Both keys stay NULL. A later real order would need your confirm, with the dollar amount on the button. Not this build.`, true))),
+        gate('What stays off', 'Live trading is not installed in this build. Both keys stay NULL. A later real order would need your confirm, with the dollar amount on the button. Not this build.', true))),
   )
 }
 
-registerWidget({ id: 'paperbook', title: 'Paper book', defaultOn: true, span: 12, dock: null, render: PaperBookWidget })
+registerWidget({ id: 'paperbook', title: 'Paper book', defaultOn: true, span: 12, minSpan: 4, dock: null, render: PaperBookWidget })

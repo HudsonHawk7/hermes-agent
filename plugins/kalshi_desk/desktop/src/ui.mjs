@@ -2,6 +2,9 @@
 import { useEffect, useState } from 'react'
 import { h } from './jsx.mjs'
 
+// The words for a live mode this build does not have, the same as the snapshot's own reason.
+export const LIVE_NOT_INSTALLED = 'Live trading is not installed in this build.'
+
 export function useDesk(store) {
   const [state, setState] = useState(store.state)
   useEffect(() => store.subscribe(setState), [store])

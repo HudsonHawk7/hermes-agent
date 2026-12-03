@@ -1,9 +1,10 @@
-// Opening limits: the paper rule placed at each KXBTC15M open, its log, and the live arm, which stays locked.
-import { useState } from 'react'
+// Opening limits: the paper rule placed at each KXBTC15M open and its log. A live arm is not installed in this build,
+// so the box under the rule says so and has no control.
+import { useId, useState } from 'react'
 import { h } from '../jsx.mjs'
 import { dollars, restReason, signed } from '../pane.mjs'
 import { openingLogBadge, shortTicker, timeLabel, withoutKey } from '../format.mjs'
-import { fact, hasSnapshot, kpi, marketLabel, readingLine, red, setrow, tone } from '../ui.mjs'
+import { LIVE_NOT_INSTALLED, fact, hasSnapshot, kpi, marketLabel, readingLine, red, tone } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
 import { tickerName } from '../store.mjs'
 
@@ -25,22 +26,14 @@ function openingWithinLine(rule) {
   return `kalshi.opening_place_within_seconds is ${rule.place_within_seconds}. A named setting.`
 }
 
-function formAsRule(form) {
-  return {
-    side: form.side,
-    contracts: form.contracts === '' ? null : Number(form.contracts),
-    max_price_cents: form.max_price_cents === '' ? null : Number(form.max_price_cents),
-    daily_dollar_cap: form.daily_dollar_cap === '' ? null : Number(form.daily_dollar_cap),
-  }
-}
-
 function armLine(form) {
   const price = form.max_price_cents === '' || form.max_price_cents == null ? '—' : `${form.max_price_cents}¢`
   const cap = form.daily_dollar_cap === '' || form.daily_dollar_cap == null ? '—' : `$${Number(form.daily_dollar_cap).toFixed(2)}`
   return `Each new KXBTC15M at its open · ${String(form.side || 'yes').toUpperCase()} · ${form.contracts || '—'} contracts · limit ${price} · max daily ${cap}`
 }
 
-function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
+function Opening({ shot, nameOf, onSave }) {
+  const switchLabel = `kd-rule-switch${useId()}`
   const opening = shot.opening || {}
   const rule = opening.rule || {}
   const live = rule.live_armed || {}
@@ -89,8 +82,8 @@ function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
         h('label', null, 'Place within, seconds of the open',
           h('input', { type: 'number', min: 1, max: 300, placeholder: 'not set', value: form.place_within_seconds, onChange: event => field('place_within_seconds', event.target.value) }))),
       h('div', { className: 'fdesk-switch' },
-        h('span', null, 'Paper rule'),
-        h('button', { type: 'button', className: form.enabled ? 'on' : 'off', 'aria-pressed': form.enabled ? 'true' : 'false', onClick: () => field('enabled', !form.enabled) }, form.enabled ? 'On' : 'Off')),
+        h('span', { id: switchLabel }, 'Paper rule'),
+        h('button', { type: 'button', role: 'switch', className: form.enabled ? 'on' : 'off', 'aria-checked': form.enabled ? 'true' : 'false', 'aria-labelledby': switchLabel, onClick: () => field('enabled', !form.enabled) }, form.enabled ? 'On' : 'Off')),
       h('div', { className: 'fdesk-actions' },
         h('button', { type: 'button', className: 'fdesk-btn primary', disabled: state.busy, onClick: save }, state.busy ? 'Saving…' : 'Save rule'),
         state.saved ? h('span', { className: 'fdesk-fine', style: { margin: 0, alignSelf: 'center' } }, 'Saved. Nothing was sent.') : null),
@@ -101,14 +94,10 @@ function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
         fact('kalshi.opening_place_within_seconds', withoutKey('kalshi.opening_place_within_seconds', openingWithinLine(rule)), rule.place_within_seconds == null ? 'kalshi-null fdesk-null' : undefined),
         fact('kalshi.opening_live_armed', withoutKey('kalshi.opening_live_armed', live.message || 'kalshi.opening_live_armed is NULL. Paper only.'), 'kalshi-null fdesk-null')),
       h('div', { className: 'fdesk-lockbox kalshi-arm-lock' },
-        h('h3', null, 'Live arm · later card · locked'),
+        h('h3', null, 'Live arm'),
         h('p', { className: 'fdesk-read' }, armLine(form)),
-        h('div', { className: 'fdesk-actions' },
-          h('button', { type: 'button', className: 'fdesk-btn stub', onClick: () => onArm && onArm() }, 'Arm live'),
-          h('button', { type: 'button', className: 'fdesk-btn', disabled: true, 'aria-disabled': 'true' }, 'Off · opening_live_armed is NULL')),
-        h('p', { className: 'fdesk-fine' }, 'Arm live opens the confirm. It does not arm. An agent cannot arm this, size it, or time it. No tool can arm, size, or time this rule.'),
-        // the confirm draws here, inside the lock box and the pane's own scroll, never below the pane's edge
-        armOpen ? h(ArmConfirm, { rule: { ...rule, ...formAsRule(form) }, onClose: onArmClose }) : null)),
+        h('p', { className: 'kd-live-missing', 'data-live': 'not-installed' }, LIVE_NOT_INSTALLED),
+        h('p', { className: 'fdesk-fine' }, 'This rule places paper orders only. An agent cannot arm this, size it, or time it. No tool can arm, size, or time this rule.'))),
     h('div', { className: 'fdesk-card' },
       h('h2', null, 'Paper book at each open · not a Kalshi receipt'),
       h('div', { className: 'fdesk-kpis two' },
@@ -134,36 +123,11 @@ function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
   )
 }
 
-function ArmConfirm({ rule, onClose }) {
-  const side = (rule.side || '—').toUpperCase()
-  const count = rule.contracts ?? '—'
-  const limit = rule.max_price_cents == null ? '—' : `${rule.max_price_cents}¢`
-  const cap = rule.daily_dollar_cap == null ? '—' : `$${Number(rule.daily_dollar_cap).toFixed(2)}`
-  return h('section', { className: 'fdesk-modal kalshi-arm-confirm', role: 'dialog', 'aria-label': 'Arm live, locked', 'data-testid': 'kalshi-arm-confirm' },
-    h('h3', null, 'Arm live · locked'),
-    h('p', { className: 'fdesk-fine', style: { marginTop: 0 } }, 'A later card only. This confirm would show the rule before any real order. v1 does not send it.'),
-    h('div', { className: 'fdesk-amount' }, cap),
-    h('p', { className: 'fdesk-fine', style: { marginTop: 0 } }, 'Max daily dollars.'),
-    h('div', { style: { margin: '12px 0' } },
-      setrow('Ticker', 'Each new KXBTC15M at its open'),
-      setrow('Side', side),
-      setrow('Count', String(count)),
-      setrow('Limit', limit),
-      setrow('Max daily dollars', cap),
-      setrow('kalshi.opening_live_armed', 'NULL · off', 'kalshi-null fdesk-null')),
-    h('div', { className: 'fdesk-actions' },
-      h('button', { type: 'button', className: 'fdesk-btn', onClick: onClose }, 'Close'),
-      h('button', { type: 'button', className: 'fdesk-btn', disabled: true, 'aria-disabled': 'true' }, 'Off · opening_live_armed is NULL')),
-    h('p', { className: 'fdesk-fine' }, 'kalshi.opening_live_armed stays NULL. An agent session cannot press this. No tool can arm, size, or time this rule.'),
-  )
-}
-
 // The rule form seeds itself from the snapshot once, so it waits for the first read and starts over for another
 // bot's desk rather than carry one bot's rule into the next.
 function OpeningWidget({ state, store }) {
-  const [armOpen, setArmOpen] = useState(false)
   if (!hasSnapshot(state.shot)) return readingLine()
-  return h(Opening, { key: state.shot.owner || 'desk', shot: state.shot, nameOf: ticker => tickerName(state, store.now(), ticker), onSave: store.saveRule, armOpen, onArm: () => setArmOpen(true), onArmClose: () => setArmOpen(false) })
+  return h(Opening, { key: state.shot.owner || 'desk', shot: state.shot, nameOf: ticker => tickerName(state, store.now(), ticker), onSave: store.saveRule })
 }
 
-registerWidget({ id: 'opening', title: 'Opening limits', defaultOn: false, span: 12, dock: null, render: OpeningWidget })
+registerWidget({ id: 'opening', title: 'Opening limits', defaultOn: false, span: 12, minSpan: 4, dock: null, render: OpeningWidget })

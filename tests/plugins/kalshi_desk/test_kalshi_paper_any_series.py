@@ -13,6 +13,7 @@ import os
 import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlsplit
@@ -22,7 +23,7 @@ import pytest
 from pm.filesystem import lock_path, unlock_fd
 from plugins.kalshi_desk import desk, money, paper
 from plugins.kalshi_desk.errors import KalshiError
-from plugins.kalshi_desk.markets import market_view
+from plugins.kalshi_desk.markets import market_view, quote_from_book
 from plugins.kalshi_desk.public import PublicClient
 
 T = datetime(2026, 12, 3, 14, 30, tzinfo=UTC)
@@ -59,6 +60,43 @@ def market_row(ticker, yes_bid, yes_ask, no_bid, no_ask, **extra):
     }
     row.update(extra)
     return row
+
+
+def book_for(row, ts_ms=0):
+    """The order book a listed row describes: a YES ask is one dollar minus the best NO bid, so each side's bid is
+    the other side's ask turned over, at that ask's size. An ask of 0 or 1 (or none) is an empty side."""
+    view = market_view(row)
+
+    def bids(other):
+        ask = view.get(f"{other}_ask_dollars")
+        if ask is None or not 0 < Decimal(ask) < 1:
+            return []
+        dollars = str((Decimal(1) - Decimal(ask)).quantize(Decimal("0.0001")))
+        return [[money.dollars_to_cents_down(dollars), dollars, float(view.get(f"{other}_ask_size") or 0)]]
+
+    return {"ticker": view["ticker"], "ts_ms": ts_ms, "yes_bids": bids("no"), "no_bids": bids("yes")}
+
+
+def priced(row):
+    """A market row as the feed gives it when it holds a fresh book: priced from the book."""
+    return quote_from_book(market_view(row), book_for(row))
+
+
+def fill(at, contracts, cents, fee, dollars, size):
+    return {"at": at.isoformat(), "contracts": contracts, "price_cents": cents, "fee_centicents": fee,
+            "quote_source": "book", "dollars": dollars, "level_size": size}
+
+
+def book_answer(book_row, market=None):
+    """``GET /markets/{t}`` answers ``market`` (the book row when None); ``GET /markets/{t}/orderbook`` its book."""
+    def answer(url):
+        path, _query = split(url)
+        if path.endswith("/orderbook"):
+            book = book_for(book_row)
+            return {"orderbook_fp": {"yes_dollars": [level[1:] for level in book["yes_bids"]],
+                                     "no_dollars": [level[1:] for level in book["no_bids"]]}}
+        return {"market": market or book_row}
+    return answer
 
 
 def paper_cfg(tmp_path):
@@ -106,30 +144,141 @@ def test_a_paper_buy_never_fills_better_than_the_real_ask(tmp_path):
     cfg = paper_cfg(tmp_path)
     four = paper.propose(cfg, HOURLY, "yes", "buy", 4, 1, now=T)
     five = paper.propose(cfg, HOURLY, "yes", "buy", 5, 1, now=T)
-    view = market_view(market_row(HOURLY, "0.0390", "0.0420", "0.9580", "0.9610"))
+    view = priced(market_row(HOURLY, "0.0390", "0.0420", "0.9580", "0.9610"))
     assert (view["yes_ask_cents"], view["yes_bid_cents"]) == (5, 3), "the row shows the price the book fills at"
 
     paper.apply_quote(cfg, view, now=T)
     rows = {row["id"]: row for row in paper.book(cfg)["placements"]}
     assert (rows[four["id"]]["status"], rows[four["id"]]["filled"], rows[four["id"]]["fills"]) == ("open", 0, [])
-    assert rows[four["id"]]["mark_cents"] == 3
+    assert (rows[four["id"]]["mark_cents"], rows[four["id"]]["mark_source"]) == (3, "book")
     assert rows[five["id"]]["status"] == "filled"
-    assert rows[five["id"]]["fills"] == [{"at": T.isoformat(), "contracts": 1, "price_cents": 5, "fee_centicents": 34}]
+    assert rows[five["id"]]["fills"] == [fill(T, 1, 5, 34, "0.0420", 75)]
+    assert (rows[five["id"]]["quote_source"], rows[five["id"]]["fill_dollars"], rows[five["id"]]["fill_level_size"]) == (
+        "book", "0.0420", 75)
     assert rows[five["id"]]["cost_cents"] == 5
 
 
-def test_close_sells_at_the_bid_rounded_down(tmp_path):
+def test_close_sells_at_the_book_bid_rounded_down_not_the_listed_bid(tmp_path):
     cfg = paper_cfg(tmp_path)
     row = paper.propose(cfg, HOURLY, "yes", "buy", 92, 2, now=T)
-    paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.9000", "0.9100", "0.0900", "0.1000")), now=T)
-    http = Http(lambda url: {"market": market_row(HOURLY, "0.9290", "0.9310", "0.0690", "0.0710")})
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.9000", "0.9100", "0.0900", "0.1000")), now=T)
+    # Kalshi lists the YES bid at 0.9900; the book's best YES bid is 0.9290
+    listed = market_row(HOURLY, "0.9900", "0.9950", "0.0050", "0.0100")
+    http = Http(book_answer(market_row(HOURLY, "0.9290", "0.9310", "0.0690", "0.0710"), market=listed))
 
     closed = paper.close(cfg, row["id"], PublicClient(transport=http), now=T)
 
-    assert [split(url) for url in http.urls] == [(f"/markets/{HOURLY}", {})]
-    assert closed["fills"] == [{"at": T.isoformat(), "contracts": 2, "price_cents": 91, "fee_centicents": 115}]
-    assert closed["close"] == {"at": T.isoformat(), "contracts": 2, "price_cents": 92, "fee_centicents": 104}
+    assert [split(url) for url in http.urls] == [(f"/markets/{HOURLY}", {}),
+                                                 (f"/markets/{HOURLY}/orderbook", {"depth": "5"})]
+    assert closed["fills"] == [fill(T, 2, 91, 115, "0.9100", 75)]
+    assert closed["close"] == fill(T, 2, 92, 104, "0.9290", 140)
+    assert (closed["mark_cents"], closed["mark_source"]) == (92, "book")
     assert (closed["cost_cents"], closed["payout_cents"], closed["fee_cents"], closed["pnl_cents"]) == (182, 184, 3, -1)
+
+
+def test_close_prices_from_the_book_reader_it_is_given(tmp_path):
+    cfg = paper_cfg(tmp_path)
+    row = paper.propose(cfg, HOURLY, "yes", "buy", 50, 3, now=T)
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.4000", "0.4500", "0.5500", "0.6000")), now=T)
+    http = Http(lambda url: {"market": market_row(HOURLY, "0.4000", "0.4500", "0.5500", "0.6000")})
+    asked = []
+
+    def reader(ticker):
+        asked.append(ticker)
+        return {"ticker": ticker, "ts_ms": 0, "yes_bids": [[47, "0.4710", 3.0]], "no_bids": []}
+
+    closed = paper.close(cfg, row["id"], PublicClient(transport=http), now=T, book_reader=reader, test_data=True)
+    assert asked == [HOURLY]
+    assert [split(url)[0] for url in http.urls] == [f"/markets/{HOURLY}"], "the market is read for its status only"
+    assert (closed["close"]["price_cents"], closed["close"]["dollars"], closed["test_data"]) == (47, "0.4710", True)
+
+
+@pytest.mark.parametrize(("yes_bids", "refusal"), [
+    ([], "No YES buy offers in the book right now; nothing was sold."),
+    ([[60, "0.6000", 2.0]], "The best YES bid is 2 contracts at 60¢; this position holds 3, and Close sells all of it "
+                            "from the top of the book, so nothing was sold."),
+])
+def test_close_is_refused_in_words_when_the_book_bid_is_empty_or_smaller_than_the_position(tmp_path, yes_bids,
+                                                                                            refusal):
+    cfg = paper_cfg(tmp_path)
+    row = paper.propose(cfg, HOURLY, "yes", "buy", 50, 3, now=T)
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.4000", "0.4500", "0.5500", "0.6000")), now=T)
+    http = Http(lambda url: {"market": market_row(HOURLY, "0.4000", "0.4500", "0.5500", "0.6000")})
+    before = paper.book(cfg)["placements"][0]
+    with pytest.raises(KalshiError) as refused:
+        paper.close(cfg, row["id"], PublicClient(transport=http), now=T,
+                    book_reader=lambda ticker: {"ticker": ticker, "ts_ms": 0, "yes_bids": yes_bids, "no_bids": []})
+    assert (refused.value.status, str(refused.value)) == (409, refusal)
+    assert paper.book(cfg)["placements"][0] == before
+
+
+# ---- a buy from the ticket fills at the book ask, now --------------------------------------------------------------
+
+def a_book(yes_bids=(), no_bids=()):
+    return lambda ticker: {"ticker": ticker, "ts_ms": 0, "yes_bids": [list(level) for level in yes_bids],
+                           "no_bids": [list(level) for level in no_bids]}
+
+
+def test_a_ticket_buy_fills_at_the_book_ask_not_a_listed_ask_10_cents_away(tmp_path):
+    cfg = paper_cfg(tmp_path)
+    # Kalshi might list the YES ask at 0.4400; the book's best NO bid is 0.4580, so the YES ask is 0.5420 -> 55c
+    row = paper.propose(cfg, HOURLY, "yes", "buy", 60, 4, now=T, book_reader=a_book(no_bids=[[45, "0.4580", 6.5]]))
+    assert (row["status"], row["outcome"], row["filled"], row["cost_cents"], row["reserved_cents"]) == (
+        "filled", "filled", 4, 220, 0)
+    assert row["fills"] == [fill(T, 4, 55, row["fee_centicents"], "0.5420", 6.5)]
+    assert (row["quote_source"], row["fill_dollars"], row["fill_level_size"]) == ("book", "0.5420", 6.5)
+    assert "test_data" not in row
+    assert [(item["id"], item["status"]) for item in paper.book(cfg)["placements"]] == [(row["id"], "filled")]
+
+
+def test_a_ticket_buy_under_the_book_ask_rests_and_fills_later_only_from_a_book(tmp_path):
+    cfg = paper_cfg(tmp_path)
+    row = paper.propose(cfg, HOURLY, "yes", "buy", 50, 2, now=T, book_reader=a_book(no_bids=[[45, "0.4500", 10.0]]))
+    assert (row["status"], row["filled"], row["fills"]) == ("open", 0, [])
+    paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.4800", "0.4900", "0.5100", "0.5200")), now=T)
+    assert paper.book(cfg)["placements"][0]["filled"] == 0, "a listed ask at 49 never fills paper"
+    assert paper.book(cfg)["placements"][0]["mark_source"] == "list"
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.4800", "0.4900", "0.5100", "0.5200")), now=T)
+    assert paper.book(cfg)["placements"][0]["filled"] == 2
+
+
+@pytest.mark.parametrize(("book", "refusal"), [
+    (a_book(yes_bids=[[40, "0.4000", 9.0]]), "No YES sell offers in the book right now; nothing filled."),
+    (a_book(no_bids=[[45, "0.4580", 3.0]]), "The best YES offer is 3 contracts at 55¢; this order is for 4. Paper "
+                                            "fills only from the top of the book, so nothing filled."),
+    (a_book(no_bids=[[0, "0.0050", 50.0]]), "The YES ask in the book is $0.9950; paper buys in whole cents from 1¢ "
+                                            "to 99¢, so nothing filled."),
+])
+def test_a_ticket_buy_is_refused_in_a_sentence_and_nothing_is_written(tmp_path, book, refusal):
+    cfg = paper_cfg(tmp_path)
+    with pytest.raises(KalshiError) as refused:
+        paper.propose(cfg, HOURLY, "yes", "buy", 60, 4, now=T, book_reader=book)
+    assert (refused.value.status, str(refused.value)) == (409, refusal)
+    assert not ledger_file(cfg).exists()
+
+
+def test_a_ticket_buy_whose_book_cannot_be_read_fills_nothing(tmp_path):
+    cfg = paper_cfg(tmp_path)
+
+    def down(ticker):
+        raise KalshiError(502, f"The order book for {ticker} could not be read (timed out); nothing filled.")
+
+    with pytest.raises(KalshiError) as refused:
+        paper.propose(cfg, HOURLY, "yes", "buy", 60, 1, now=T, book_reader=down)
+    assert str(refused.value).endswith("nothing filled.")
+    assert not ledger_file(cfg).exists()
+
+
+def test_a_fill_made_while_reading_test_data_says_so_on_the_ledger_row(tmp_path):
+    cfg = paper_cfg(tmp_path)
+    row = paper.propose(cfg, HOURLY, "no", "buy", 60, 1, now=T, book_reader=a_book(yes_bids=[[45, "0.4500", 9.0]]),
+                        test_data=True)
+    assert (row["test_data"], row["fills"][0]["price_cents"]) == (True, 55)
+    resting = paper.propose(cfg, HOURLY, "yes", "buy", 50, 1, now=T)
+    paper.apply_quotes(cfg, [priced(market_row(HOURLY, "0.4800", "0.4900", "0.5100", "0.5200"))], now=T,
+                       test_data=True)
+    held = {item["id"]: item for item in paper.book(cfg)["placements"]}
+    assert (held[resting["id"]]["filled"], held[resting["id"]]["test_data"]) == (1, True)
 
 
 def test_market_view_carries_the_strike_type_and_the_cap():
@@ -150,19 +299,22 @@ def test_a_paper_row_on_an_hourly_ticker_fills_marks_and_settles_from_one_batche
     http = Http(desk_answer(state))
     client = PublicClient(transport=http)
 
-    shot = desk.snapshot(cfg, client=client, now=T, owner="default")
+    def books(ticker):
+        return book_for(state["held"]) if ticker == HOURLY else None
+
+    shot = desk.snapshot(cfg, client=client, now=T, owner="default", books=books)
     assert shot["paper_error"] is None
     assert held_reads(http.urls) == [("/markets", {"tickers": HOURLY})]
     assert not [url for url in http.urls if split(url)[0] == f"/markets/{HOURLY}"], "no per-ticker read"
     row = shot["paper"]["placements"][0]
     assert {key: row[key] for key in ("status", "outcome", "filled", "cost_cents", "fee_centicents", "fee_cents",
-                                       "reserved_cents", "mark_cents", "unrealized_cents")} == {
+                                       "reserved_cents", "mark_cents", "mark_source", "unrealized_cents")} == {
         "status": "filled", "outcome": "filled", "filled": 2, "cost_cents": 98, "fee_centicents": 350,
-        "fee_cents": 4, "reserved_cents": 0, "mark_cents": 47, "unrealized_cents": -4}
-    assert row["fills"] == [{"at": T.isoformat(), "contracts": 2, "price_cents": 49, "fee_centicents": 350}]
+        "fee_cents": 4, "reserved_cents": 0, "mark_cents": 47, "mark_source": "book", "unrealized_cents": -4}
+    assert row["fills"] == [fill(T, 2, 49, 350, "0.4810", 75)]
 
     state["held"] = market_row(HOURLY, "0.6000", "0.6100", "0.3900", "0.4000")
-    later = desk.snapshot(cfg, client=client, now=T + timedelta(minutes=1), owner="default")
+    later = desk.snapshot(cfg, client=client, now=T + timedelta(minutes=1), owner="default", books=books)
     row = later["paper"]["placements"][0]
     assert (row["status"], row["mark_cents"], row["unrealized_cents"]) == ("filled", 60, 22), \
         "a filled position keeps marking to the live bid"
@@ -171,7 +323,7 @@ def test_a_paper_row_on_an_hourly_ticker_fills_marks_and_settles_from_one_batche
 
     settled_at = datetime(2026, 12, 3, 15, 5, tzinfo=UTC)
     state["held"] = market_row(HOURLY, "0.0000", "0.0000", "0.0000", "0.0000", status="finalized", result="yes")
-    final = desk.snapshot(cfg, client=client, now=settled_at, owner="default")
+    final = desk.snapshot(cfg, client=client, now=settled_at, owner="default", books=books)
     assert final["paper_activity"] == {"settled": [HOURLY], "waiting": [], "errors": []}
     row = final["paper"]["placements"][0]
     assert {key: row[key] for key in ("status", "outcome", "result", "payout_cents", "pnl_cents", "settled_at")} == {
@@ -205,7 +357,8 @@ def test_the_snapshot_names_its_owner_and_the_default_poll():
     shot = desk.snapshot({}, client=PublicClient(transport=http), now=T)
     assert (shot["owner"], shot["poll_default_seconds"], shot["poll_seconds"]) == ("default", 10, None)
     assert desk.snapshot({}, client=PublicClient(transport=http), now=T, owner="second")["owner"] == "second"
-    assert held_reads(http.urls) == [], "paper is off: no held batch"
+    assert held_reads(http.urls) == [], "no ledger yet: no held batch"
+    assert not (Path(paper.ledger_path({}))).exists(), "opening the desk writes no ledger"
 
 
 def test_a_failed_held_batch_is_named_and_the_batches_that_loaded_still_fill_and_mark(tmp_path):
@@ -226,7 +379,8 @@ def test_a_failed_held_batch_is_named_and_the_batches_that_loaded_still_fill_and
         return {"markets": [market_row(name, "0.3800", "0.4000", "0.6000", "0.6200") for name in names]}
 
     http = Http(desk_answer({"held": held}))
-    shot = desk.snapshot(cfg, client=PublicClient(transport=http), now=T, owner="default")
+    shot = desk.snapshot(cfg, client=PublicClient(transport=http), now=T, owner="default",
+                         books=lambda name: book_for(market_row(name, "0.3800", "0.4000", "0.6000", "0.6200")))
 
     assert [len(query["tickers"].split(",")) for _path, query in held_reads(http.urls)] == [100, 100, 50]
     assert shot["paper_error"] == ("The held markets could not be read: batch 2 of 3: public read failed: "
@@ -256,7 +410,7 @@ def test_a_partial_fill_does_not_take_the_same_displayed_size_again_on_the_next_
     row = paper.propose(cfg, HOURLY, "yes", "buy", 50, 50, now=T)
 
     def quote(ask, size):
-        return market_view(market_row(HOURLY, "0.3800", ask, "0.5600", "0.6200", yes_ask_size_fp=size))
+        return priced(market_row(HOURLY, "0.3800", ask, "0.5600", "0.6200", yes_ask_size_fp=size))
 
     for _ in range(5):
         paper.apply_quote(cfg, quote("0.4200", "10.00"), now=T)
@@ -277,9 +431,9 @@ def test_open_pnl_is_the_mark_times_the_contracts_less_the_exact_cost(tmp_path):
     cfg = paper_cfg(tmp_path)
     paper.propose(cfg, HOURLY, "yes", "buy", 10, 2, now=T)
     for ask in ("0.0500", "0.0600"):
-        paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.0300", ask, "0.9000", "0.9700",
-                                                      yes_ask_size_fp="1.00")), now=T)
-    paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.0800", "0.0900", "0.9000", "0.9200")), now=T)
+        paper.apply_quote(cfg, priced(market_row(HOURLY, "0.0300", ask, "0.9000", "0.9700",
+                                                 yes_ask_size_fp="1.00")), now=T)
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.0800", "0.0900", "0.9000", "0.9200")), now=T)
     shot = paper.book(cfg)
     row = shot["placements"][0]
     assert (row["filled"], row["cost_cents"], row["mark_cents"], row["unrealized_cents"]) == (2, 11, 8, 5)
@@ -306,11 +460,23 @@ def test_an_empty_ask_never_fills_a_resting_limit(tmp_path, side, ask):
 def test_an_empty_bid_marks_none_not_zero(tmp_path):
     cfg = paper_cfg(tmp_path)
     paper.propose(cfg, HOURLY, "yes", "buy", 50, 1, now=T)
-    paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.3800", "0.4000", "0.6000", "0.6200")), now=T)
-    paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.0000", "0.4000", "0.6000", "1.0000")), now=T)
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.3800", "0.4000", "0.6000", "0.6200")), now=T)
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.0000", "0.4000", "0.6000", "1.0000")), now=T)
     held = paper.book(cfg)["placements"][0]
     assert (held["status"], held["mark_cents"], held["unrealized_cents"]) == ("filled", None, None)
     assert paper.book(cfg)["summary"]["open_value_cents"] == 0
+
+
+@pytest.mark.parametrize("side", ["yes", "no"])
+def test_a_book_with_the_other_side_empty_never_fills_a_resting_limit(tmp_path, side):
+    cfg = paper_cfg(tmp_path)
+    paper.propose(cfg, HOURLY, side, "buy", 50, 1, now=T)
+    other = "no" if side == "yes" else "yes"
+    book = {"ticker": HOURLY, "ts_ms": 0, f"{side}_bids": [[30, "0.3000", 10.0]], f"{other}_bids": []}
+    paper.apply_quote(cfg, quote_from_book(market_view(market_row(HOURLY, "0.3000", "0.4000", "0.6000", "0.7000")),
+                                           book), now=T)
+    held = paper.book(cfg)["placements"][0]
+    assert (held["status"], held["filled"], held["fills"], held["mark_cents"]) == ("open", 0, [], 30)
 
 
 def test_a_quote_from_a_market_kalshi_no_longer_trades_neither_fills_nor_marks(tmp_path):
@@ -329,7 +495,7 @@ def test_a_market_past_its_close_with_no_result_neither_fills_nor_marks_and_wait
     cfg = paper_cfg(tmp_path)
     close = "2026-12-03T15:00:00Z"
     held = paper.propose(cfg, HOURLY, "yes", "buy", 50, 1, now=T, market_close=close)
-    paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.4300", "0.4500", "0.5500", "0.5700")), now=T)
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.4300", "0.4500", "0.5500", "0.5700")), now=T)
     resting = paper.propose(cfg, HOURLY, "yes", "buy", 30, 1, now=T, market_close=close)
     state = {"held": market_row(HOURLY, "0.2400", "0.2500", "0.7500", "0.7600")}
 
@@ -354,18 +520,22 @@ def test_a_read_that_changes_no_row_never_writes_the_ledger(tmp_path, monkeypatc
     paper.propose(cfg, HOURLY, "yes", "buy", 50, 2, now=T, market_close="2026-12-03T15:00:00Z")
     state = {"held": market_row(HOURLY, "0.4790", "0.4810", "0.5190", "0.5210")}
     client = PublicClient(transport=Http(desk_answer(state)))
-    desk.snapshot(cfg, client=client, now=T, owner="default")
+
+    def books(ticker):
+        return book_for(state["held"]) if ticker == HOURLY else None
+
+    desk.snapshot(cfg, client=client, now=T, owner="default", books=books)
     before = ledger_file(cfg).read_bytes()
     writes = []
     real_save = paper.save_ledger
     monkeypatch.setattr(paper, "save_ledger", lambda path, ledger: (writes.append(path), real_save(path, ledger)))
 
-    desk.snapshot(cfg, client=client, now=T + timedelta(minutes=1), owner="default")
+    desk.snapshot(cfg, client=client, now=T + timedelta(minutes=1), owner="default", books=books)
     assert writes == [], "a held, filled row read at the same bid is not rewritten"
     assert ledger_file(cfg).read_bytes() == before
 
     state["held"] = market_row(HOURLY, "0.5000", "0.5200", "0.4800", "0.5000")
-    desk.snapshot(cfg, client=client, now=T + timedelta(minutes=2), owner="default")
+    desk.snapshot(cfg, client=client, now=T + timedelta(minutes=2), owner="default", books=books)
     assert len(writes) == 1, "a moved bid is one write for the whole read"
     assert paper.book(cfg)["placements"][0]["mark_cents"] == 50
 
@@ -403,7 +573,7 @@ def test_the_ledger_is_swapped_in_whole_and_a_failed_swap_keeps_the_old_one(tmp_
 def test_a_close_that_lands_while_a_read_marks_the_book_is_never_lost(tmp_path, monkeypatch):
     cfg = paper_cfg(tmp_path)
     row = paper.propose(cfg, HOURLY, "yes", "buy", 50, 2, now=T)
-    paper.apply_quote(cfg, market_view(market_row(HOURLY, "0.4000", "0.4500", "0.5500", "0.6000")), now=T)
+    paper.apply_quote(cfg, priced(market_row(HOURLY, "0.4000", "0.4500", "0.5500", "0.6000")), now=T)
     real_lock, real_load = paper.ledger_lock, paper.load_ledger
     marking, close_done = threading.Event(), threading.Event()
     order, failures = [], []
@@ -427,8 +597,7 @@ def test_a_close_that_lands_while_a_read_marks_the_book_is_never_lost(tmp_path, 
     monkeypatch.setattr(paper, "ledger_lock", watched_lock)
     monkeypatch.setattr(paper, "load_ledger", slow_load)
     later = T + timedelta(seconds=1)
-    client = PublicClient(transport=Http(lambda url: {"market": market_row(HOURLY, "0.4600", "0.4800", "0.5200",
-                                                                            "0.5400")}))
+    client = PublicClient(transport=Http(book_answer(market_row(HOURLY, "0.4600", "0.4800", "0.5200", "0.5400"))))
 
     def worker(name, work, done=None):
         def run():
@@ -442,7 +611,7 @@ def test_a_close_that_lands_while_a_read_marks_the_book_is_never_lost(tmp_path, 
         return threading.Thread(target=run, name=name)
 
     marks = worker("marks", lambda: paper.apply_quote(
-        cfg, market_view(market_row(HOURLY, "0.4200", "0.4400", "0.5600", "0.5800")), now=later))
+        cfg, priced(market_row(HOURLY, "0.4200", "0.4400", "0.5600", "0.5800")), now=later))
     closer = worker("close", lambda: paper.close(cfg, row["id"], client, now=later), done=close_done)
     marks.start()
     assert marking.wait(5)
