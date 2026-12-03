@@ -7,6 +7,7 @@ the git work and the process probes are real.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -181,7 +182,7 @@ def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
     assert steps[2][0][-1] == f"-c.directories.output={home.slot_path('B') / 'apps' / 'desktop' / 'release'}"
     assert steps[2][1] == str(home.slot_path("B") / "apps" / "desktop")
     for name in ("pause", "resume", "gateway_stop"):
-        assert io.commands(name)[0][0][0] == str(home.junction / ".hermes" / "bin" / "hermes.exe")
+        assert io.commands(name)[0][0][0] == str(io.home_launcher())
     assert io.commands("pause")[0][0][1:] == ["pause", "--reason", flu.PAUSE_REASON]
     for name in ("python_deps", "desktop", "check_version", "stage_plugins"):
         for argv, cwd in io.commands(name, "B"):
@@ -203,6 +204,54 @@ def test_the_config_file_is_read_from_the_slots_folder(home):
         RealJumpIO(home, run=Runner())
 
 
+def make_home_launcher(home):
+    launcher = home.home / "bin" / ("hermes.cmd" if os.name == "nt" else "hermes")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("rem launcher", encoding="utf-8")
+    return launcher
+
+
+@pytest.mark.parametrize("name, tail", [
+    ("pause", ["pause", "--reason", flu.PAUSE_REASON]),
+    ("resume", ["resume"]),
+    ("gateway_stop", ["gateway", "stop", "--yes"]),
+])
+def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_every_slot(home, io, name, tail):
+    argv = io.commands(name)[0][0]
+    launcher = home.home / "bin" / ("hermes.cmd" if os.name == "nt" else "hermes")
+    assert argv[0] == str(launcher), "the launcher that reaches the code through the junction, not a slot's own"
+    assert argv[-len(tail):] == tail
+    assert not any(slot_path in Path(argv[0]).parents for slot_path in (home.slot_path("A"), home.slot_path("B"), home.junction))
+
+
+def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slot_or_localappdata(home):
+    launched = []
+    io = RealJumpIO(home, run=Runner(), popen=lambda argv, **kw: launched.append((argv, kw)), sleep=lambda s: None,
+                    config={}, base_python="C:/base/python.exe")
+    make_home_launcher(home)
+    result = io.start_gateway()
+    assert result.ok, result.line
+    script = home.helper_root / "gateway-start.vbs"
+    assert launched[0][0] == ["explorer.exe", str(script)], "explorer starts it inside the signed-in user's session"
+    text = script.read_text(encoding="utf-8")
+    low = text.lower()
+    assert "localappdata" not in low and "venv" not in low and "hermes-agent" not in low
+    assert "ScriptFullName" in text, "the home comes from where the script sits"
+    assert "bin" in text and "hermes.cmd" in text and "gateway restart --yes --detach" in text
+    assert str(home.home) not in text, "no home path baked in: the script is the same for any home"
+
+
+def test_the_gateway_start_script_resolves_to_this_homes_launcher_from_its_own_location(home):
+    """Three folders up from the script is the home, which is where the launcher in bin lives."""
+    script = home.helper_root / "gateway-start.vbs"
+    assert script.parent.parent.parent == home.home
+
+
+def test_the_default_gateway_start_refuses_loudly_when_the_home_launcher_is_missing(home, io):
+    result = io.start_gateway()
+    assert not result.ok and "bin" in result.line and "hermes" in result.line and "missing" in result.line
+
+
 def test_a_failing_command_names_the_step_and_the_tail_of_its_error(home, io):
     io.run.codes["check_unused"] = 0
     io.run.codes["--version"] = 3
@@ -212,7 +261,7 @@ def test_a_failing_command_names_the_step_and_the_tail_of_its_error(home, io):
 
 def test_pause_and_resume_report_in_the_words_the_protocol_uses(home, io):
     assert io.pause() == flu.StepResult(True, "hermes paused")
-    io.run.codes["hermes.exe pause"] = 1
+    io.run.codes["hermes.cmd pause"] = 1
     assert io.pause().line.startswith("hermes pause failed")
     assert io.resume().ok
 

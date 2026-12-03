@@ -74,6 +74,23 @@ def _default_run(argv, **kwargs):
 
 _SYNCHRONIZE = 0x00100000
 
+# Generated into slots\.jump\ and run through explorer.exe, which puts the gateway in the signed-in user's
+# session, hidden. The home is found from where the script sits (home\slots\.jump\), never from the
+# environment, and the code is reached through the home launcher, which goes through the hermes-agent junction.
+GATEWAY_START_VBS = r"""' Starts the Hermes gateway for the home this script sits in, hidden, in the signed-in user's session.
+Set sh = CreateObject("WScript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+home = fso.GetParentFolderName(fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName)))
+logDir = home & "\logs"
+If Not fso.FolderExists(logDir) Then fso.CreateFolder logDir
+logPath = logDir & "\gateway-restart.log"
+launcher = home & "\bin\hermes.cmd"
+q = Chr(34)
+Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start requested": f.Close
+rc = sh.Run("cmd /c " & q & q & launcher & q & " gateway restart --yes --detach >> " & q & logPath & q & " 2>&1" & q, 0, True)
+Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start exit " & rc: f.Close
+"""
+
 
 class RealJumpIO:
     def __init__(self, layout: Layout, *, run=None, popen=None, sleep=time.sleep, now=None,
@@ -126,6 +143,10 @@ class RealJumpIO:
         }
         return text.format(**values)
 
+    def home_launcher(self) -> Path:
+        """The launcher that sits outside the slots and reaches the code through the junction."""
+        return self.layout.home / "bin" / ("hermes.cmd" if os.name == "nt" else "hermes")
+
     def launcher(self, root: Path) -> Path:
         name = "hermes.exe" if os.name == "nt" else "hermes"
         return Path(root) / ".hermes" / "bin" / name
@@ -167,11 +188,11 @@ class RealJumpIO:
         if name == "check_gateway_import":
             return [{"argv": [str(self.slot_python(slot)), "-c", IMPORT_SMOKE], "cwd": str(root)}]
         if name == "pause":
-            return [[str(self.launcher(self.layout.junction)), *flu.pause_argv()[1:]]]
+            return [[str(self.home_launcher()), *flu.pause_argv()[1:]]]
         if name == "resume":
-            return [[str(self.launcher(self.layout.junction)), *flu.resume_argv()[1:]]]
+            return [[str(self.home_launcher()), *flu.resume_argv()[1:]]]
         if name == "gateway_stop":
-            return [[str(self.launcher(self.layout.junction)), "gateway", "stop", "--yes"]]
+            return [[str(self.home_launcher()), "gateway", "stop", "--yes"]]
         raise KeyError(name)
 
     def commands(self, name: str, slot: str | None = None, sha: str | None = None) -> list[tuple[list[str], str]]:
@@ -412,9 +433,12 @@ class RealJumpIO:
         if override:
             argv, cwd = self.commands("gateway_start")[0]
         else:
-            vbs = self.layout.home / "restart-gateway.vbs"
-            if not vbs.is_file():
-                return StepResult(False, "restart-gateway.vbs is missing")
+            if not self.home_launcher().is_file():
+                return StepResult(False, f"gateway start: the home launcher {self.home_launcher()} is missing")
+            vbs = self.layout.helper_root / "gateway-start.vbs"
+            vbs.parent.mkdir(parents=True, exist_ok=True)
+            if not vbs.is_file() or vbs.read_text(encoding="utf-8") != GATEWAY_START_VBS:
+                vbs.write_text(GATEWAY_START_VBS, encoding="utf-8", newline="\r\n")
             argv, cwd = flu.gateway_restart_argv(vbs), str(self.layout.home)
         flags = (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
         self.popen(argv, cwd=cwd, env=self._env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
