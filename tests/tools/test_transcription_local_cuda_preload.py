@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tools import transcription_local
+from speech.transcription import local as transcription_local
 
 
 class _FakeSpec:
