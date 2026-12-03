@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# health: allow FILE_LINES -- VH5 speaker ID registers the `voice` subcommand (import, one parser call, one allow-list entry); registering a subcommand cannot live anywhere but the parser builder in this file.
+# health: allow FILE_LINES -- VH5 speaker ID registers the `voice` subcommand (import, one parser call, one allow-list entry); registering a subcommand cannot live anywhere but the parser builder in this file. The upstream-sync start hook (one import, one call) has to sit where every start passes.
 """Hermes CLI - Main entry point.
 
 Usage:
@@ -3358,6 +3358,9 @@ def main():
         from hermes_cli.boot_bootstrap import maybe_run_boot_bootstrap
         from pm.paths import install_root
         maybe_run_boot_bootstrap(install_root())
+        # One stat when no workflow file turns the upstream sync on; never raises.
+        from hermes_cli.carry_sync.kick import kick_on_start
+        kick_on_start()
 
     # Every dispatch, including fast chat/serve, gets one passive PM verdict.
     try:
