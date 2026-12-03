@@ -8,7 +8,14 @@
 // rather than broadcasting to whichever composer happens to be mounted.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { activeComposerTarget, requestComposerVoiceMute, requestComposerVoiceSubmitLine } from '@/app/chat/composer/focus'
+import {
+  activeComposerTarget,
+  requestComposerVoiceCallTarget,
+  requestComposerVoiceMute,
+  requestComposerVoiceStart,
+  requestComposerVoiceStop,
+  requestComposerVoiceSubmitLine
+} from '@/app/chat/composer/focus'
 import { requestForOwnedSession } from '@/store/session-states'
 import {
   publishVoiceConversation,
@@ -32,10 +39,39 @@ vi.mock('@/api/plugins', () => ({
 }))
 vi.mock('@/app/chat/composer/focus', () => ({
   activeComposerTarget: vi.fn(() => 'main'),
+  requestComposerVoiceCallTarget: vi.fn(),
   requestComposerVoiceMute: vi.fn(),
   requestComposerVoiceStart: vi.fn(),
   requestComposerVoiceStop: vi.fn(),
   requestComposerVoiceSubmitLine: vi.fn()
+}))
+const scopeState = vi.hoisted(() => ({ held: null as unknown, opening: null as Promise<unknown> | null }))
+
+vi.mock('@/app/chat/composer/hooks/voice-call-scope', () => ({
+  closeVoiceCallScope: vi.fn(() => {
+    scopeState.held = null
+  }),
+  currentVoiceCallScope: vi.fn(() => scopeState.held),
+  markVoiceCallSurface: vi.fn(),
+  openVoiceCallScope: vi.fn((next: unknown) => {
+    scopeState.held = next
+  }),
+  pendingVoiceCallStart: vi.fn(() => scopeState.opening),
+  resetVoiceCallScopeForTests: vi.fn(() => {
+    scopeState.held = null
+    scopeState.opening = null
+  }),
+  trackVoiceCallStart: vi.fn((opening: Promise<unknown>) => {
+    scopeState.opening = opening
+
+    void opening
+      .catch(() => undefined)
+      .finally(() => {
+        if (scopeState.opening === opening) {
+          scopeState.opening = null
+        }
+      })
+  })
 }))
 vi.mock('@/store/session-states', () => ({
   $sessionTiles: { get: () => [] },
@@ -62,11 +98,14 @@ const track: VoicePlaybackEnvelope = {
 beforeEach(() => {
   resetVoiceEnvelope()
   resetVoiceConversations()
+  scopeState.held = null
   setCallPaneProfile(null)
   vi.mocked(resolveComposerAddress).mockReset()
   vi.mocked(activeComposerTarget).mockReset()
   vi.mocked(activeComposerTarget).mockReturnValue('main')
   vi.mocked(requestComposerVoiceMute).mockReset()
+  vi.mocked(requestComposerVoiceCallTarget).mockReset()
+  vi.mocked(requestComposerVoiceStart).mockReset()
   vi.mocked(requestComposerVoiceSubmitLine).mockReset()
   vi.mocked(requestForOwnedSession).mockReset()
   vi.mocked(getPluginRestOwner).mockReturnValue({ connectionId: 'conn-1', profile: 'solara' })
@@ -178,7 +217,9 @@ describe('host.voice.conversation — the call-status light', () => {
 
     expect(dropped).toEqual([{ snapshot: null, storedSessionId: 'stored-1' }])
     // snapshot.sessionId is undefined on a clear, so that filter keeps the old light.
-    expect(seen.filter(change => change.snapshot?.sessionId === 'runtime-1').every(change => change.snapshot !== null)).toBe(true)
+    expect(
+      seen.filter(change => change.snapshot?.sessionId === 'runtime-1').every(change => change.snapshot !== null)
+    ).toBe(true)
 
     off()
   })
@@ -271,38 +312,85 @@ describe('host.voice.toggleMic — the mic button', () => {
 })
 
 describe('host.voice.submitLine — scripted spoken turn', () => {
-  // Negative first: blank never hits the bus.
-  it('refuses blank text before the composer bus', async () => {
+  // Negative first: blank never reaches the call's target.
+  it('refuses blank text before the call target', async () => {
     setCallPaneProfile('solara')
     await expect(door.submitLine('')).rejects.toThrow(/needs text/)
     await expect(door.submitLine('  ')).rejects.toThrow(/needs text/)
     expect(requestComposerVoiceSubmitLine).not.toHaveBeenCalled()
   })
 
-  it('a missing composer fails loud, not as a spoken turn', async () => {
+  it('refuses loud with "start the call first" when no call is open', async () => {
     setCallPaneProfile('solara')
-    vi.mocked(resolveComposerAddress).mockReturnValue({ ids: ['stored-1'], stored: 'stored-1', target: 'main' })
-    vi.mocked(requestComposerVoiceSubmitLine).mockResolvedValue(null)
 
-    await expect(door.submitLine('hello')).rejects.toThrow(/no composer answered/)
-    expect(requestComposerVoiceSubmitLine).toHaveBeenCalledWith('main', 'hello')
+    await expect(door.submitLine('hello')).rejects.toThrow(/start the call first/)
+    expect(requestComposerVoiceSubmitLine).not.toHaveBeenCalled()
   })
 
-  it('forwards a trimmed line and returns the spoken-turn receipt', async () => {
-    setCallPaneProfile('solara')
+  // The call's target is claimed once, at start, and used directly after: the
+  // composer that answered start may be gone by then (#/call).
+  const startCall = async (submitLine: (text: string) => Promise<unknown>) => {
     vi.mocked(resolveComposerAddress).mockReturnValue({ ids: ['stored-1'], stored: 'stored-1', target: 'main' })
-    vi.mocked(requestComposerVoiceSubmitLine).mockResolvedValue({
-      submitted: true,
-      text: 'hello from the call',
-      spokenTurn: true
-    })
+    vi.mocked(requestComposerVoiceStart).mockResolvedValue({ active: true, alreadyOn: false })
+    vi.mocked(requestComposerVoiceCallTarget).mockReturnValue({
+      $messages: { get: () => [], listen: () => () => undefined, subscribe: () => () => undefined },
+      connectionId: 'conn-1',
+      profile: 'solara',
+      submitLine,
+      target: 'main'
+    } as never)
+    await door.start()
+  }
+
+  it('the line lands with no composer answering the bus — the #/call case (t_8815af75)', async () => {
+    setCallPaneProfile('solara')
+    const submitLine = vi.fn(async (text: string) => ({ submitted: true, text, spokenTurn: true }))
+
+    await startCall(submitLine)
+
+    // #/call mounts no composer: nothing claims hermes:composer-voice-submit-line.
+    vi.mocked(requestComposerVoiceSubmitLine).mockResolvedValue(null)
 
     await expect(door.submitLine('  hello from the call  ')).resolves.toEqual({
       submitted: true,
-      text: 'hello from the call',
-      spokenTurn: true
+      spokenTurn: true,
+      text: 'hello from the call'
     })
-    expect(requestComposerVoiceSubmitLine).toHaveBeenCalledWith('main', 'hello from the call')
+    expect(submitLine).toHaveBeenCalledWith('hello from the call')
+    expect(requestComposerVoiceSubmitLine).not.toHaveBeenCalled()
+  })
+
+  it('claims the call target once at start, not on every line', async () => {
+    setCallPaneProfile('solara')
+    const submitLine = vi.fn(async (text: string) => ({ submitted: true, text, spokenTurn: true }))
+
+    await startCall(submitLine)
+    await door.submitLine('one')
+    await door.submitLine('two')
+
+    expect(requestComposerVoiceCallTarget).toHaveBeenCalledOnce()
+    expect(submitLine).toHaveBeenCalledTimes(2)
+  })
+
+  it('a start with no composer handing over a call target fails loud', async () => {
+    setCallPaneProfile('solara')
+    vi.mocked(resolveComposerAddress).mockReturnValue({ ids: ['stored-1'], stored: 'stored-1', target: 'main' })
+    vi.mocked(requestComposerVoiceStart).mockResolvedValue({ active: true, alreadyOn: false })
+    vi.mocked(requestComposerVoiceCallTarget).mockReturnValue(null)
+
+    await expect(door.start()).rejects.toThrow(/call target/)
+  })
+
+  it('stop releases the call target: a later line refuses again', async () => {
+    setCallPaneProfile('solara')
+    const submitLine = vi.fn(async (text: string) => ({ submitted: true, text, spokenTurn: true }))
+
+    await startCall(submitLine)
+    vi.mocked(requestComposerVoiceStop).mockResolvedValue({ active: false })
+    await door.stop()
+
+    await expect(door.submitLine('hello again')).rejects.toThrow(/start the call first/)
+    expect(submitLine).not.toHaveBeenCalled()
   })
 })
 

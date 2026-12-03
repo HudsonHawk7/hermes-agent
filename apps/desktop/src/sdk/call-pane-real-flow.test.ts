@@ -4,15 +4,12 @@
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { getPluginRestOwner } from '@/api/plugins'
-import { onComposerVoiceStartRequest } from '@/app/chat/composer/focus'
+import { onComposerVoiceCallTargetRequest, onComposerVoiceStartRequest } from '@/app/chat/composer/focus'
+import { resetVoiceCallScopeForTests } from '@/app/chat/composer/hooks/voice-call-scope'
 import { $activeTreeGroup } from '@/components/pane-shell/tree/store'
 import { host } from '@/sdk'
 import { $activeGatewayProfile } from '@/store/profile'
-import {
-  $selectedStoredSessionId,
-  _resetSessionOwnerHintsForTests,
-  setSessionOwnerHint
-} from '@/store/session'
+import { $selectedStoredSessionId, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
 
 import { bindCallPaneTab, callPaneProfile, setCallPaneProfile } from './pane-profile'
 import { resetPrivacyFrames } from './prompt'
@@ -28,6 +25,7 @@ describe('call pane on the GM real flow', () => {
     $selectedStoredSessionId.set(null)
     $activeGatewayProfile.set(previousWindow)
     setCallPaneProfile(null)
+    resetVoiceCallScopeForTests()
     resetPrivacyFrames()
   })
 
@@ -49,6 +47,15 @@ describe('call pane on the GM real flow', () => {
 
     const stop = onComposerVoiceStartRequest('main', () => ({ active: true, alreadyOn: false }))
 
+    // The composer hands the call its spoken path over at start (t_8815af75).
+    const stopTarget = onComposerVoiceCallTargetRequest('main', () => ({
+      $messages: { get: () => [], listen: () => () => undefined, subscribe: () => () => undefined } as never,
+      connectionId: 'local',
+      profile: 'solara',
+      submitLine: async text => ({ submitted: true, text, spokenTurn: true }),
+      target: 'main'
+    }))
+
     try {
       expect($activeGatewayProfile.get()).toBe('darkeyes')
       expect(getPluginRestOwner()).toEqual({ connectionId: 'local', profile: 'solara' })
@@ -59,6 +66,7 @@ describe('call pane on the GM real flow', () => {
         held: true
       })
     } finally {
+      stopTarget()
       stop()
     }
   })
