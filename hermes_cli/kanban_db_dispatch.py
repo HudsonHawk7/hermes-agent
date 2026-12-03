@@ -87,7 +87,8 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 _BILLING_WALL_RE = re.compile(
     r"billing or credits exhausted|credits? (?:are |is )?(?:exhausted|used up|depleted)|"
     r"insufficient (?:credits|balance|funds|quota)|out of credits|no credits|"
-    r"spending limit|payment required|quota exceeded|\b402\b",
+    r"spending limit|payment required|quota exceeded|\b402\b|"
+    r"reached its (?:daily|weekly|monthly)\s+(?:usd\s+)?usage quota",
     re.IGNORECASE,
 )
 
@@ -1768,13 +1769,15 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             if billing:
                 # Typed, so ``block_task``/``recompute_ready`` leave it parked: a person (or the
                 # allowance reset) lifts it, never the dispatcher's timer.
+                # ``capability`` is the hard-wall kind (GM 11/30: a capped key is a wall, not a question for
+                # a human): the card waits for the key's window to reopen, with the reset time in its reason.
                 conn.execute(
-                    "UPDATE tasks SET block_kind = 'needs_input' "
+                    "UPDATE tasks SET block_kind = 'capability' "
                     "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL",
                     (row["id"],),
                 )
                 _kb._append_event(conn, row["id"], "blocked",
-                                  {"kind": "needs_input", "reason": billing["reason"],
+                                  {"kind": "capability", "reason": billing["reason"],
                                    "billing_exhausted": True, "resets_at": billing["resets_at"]},
                                   run_id=run_id)
             if dead.rate_limited and not billing:
