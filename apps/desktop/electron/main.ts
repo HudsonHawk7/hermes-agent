@@ -11,7 +11,7 @@ import {
 } from './e2e-hidden'
 import { createGlobalRemoteSessionRoute, probeRemoteAuthMode } from './global-remote-session-route'
 import type { GatewayEndpoint } from './local-gateway'
-import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
+import { configurePythonGatewayTicketClient, createLocalGatewayDials, createStaleGatewayRestarter, ensureLocalGateway, GATEWAY_RESTART_RETRY_DELAYS_MS, gatewayOwnerProfile, localGatewayDial, nativeGatewayHttpHeaders, redialLocalGateway, runGatewayEnsure, runGatewayOwnerRestart } from './local-gateway'
 import { closeGatewayTicketBridges, createGatewayTicketResolver } from './local-gateway-python'
 import { createPluginWsUrlHandler } from './plugin-ws-url'
 const localGatewayDials = createLocalGatewayDials()
@@ -1941,8 +1941,26 @@ const localBackendLifecycle = createLocalBackendLifecycle<ChildProcess>({
   }
 })
 
-const remoteLiveness = new RemoteLivenessTracker()
+/** How the Desktop waits out a gateway that is bouncing (a jump between installs, the tail of an
+ * update, `gateway stop` then start) instead of failing every request that lands mid-bounce.
+ *
+ * A boot burst is nine requests on one shared ensure: without this, one restart writes nine identical
+ * error rows and blanks every pane that reads through it. One wait, one log line, then the request
+ * lands on the replacement owner with its data intact.
+ */
+function restartTolerance() {
+  return {
+    signal: localBackendLifecycle.signal,
+    delaysMs: GATEWAY_RESTART_RETRY_DELAYS_MS,
+    onWaiting: ({ attempt, delayMs, error }: { attempt: number; delayMs: number; error: unknown }): void => {
+      const reason = error instanceof Error ? String(error.message).split('\n')[0] : String(error)
 
+      rememberLog(`[gateway] waiting out a gateway that is not answering yet (${attempt}/${GATEWAY_RESTART_RETRY_DELAYS_MS.length}): ${reason} Retrying in ${delayMs} ms.`)
+    }
+  }
+}
+
+const remoteLiveness = new RemoteLivenessTracker()
 // Pooled remotes are probed on the renderer reconnect cadence (minutes apart),
 // not the primary's sub-minute retry loop, so they need a failure window wider
 // than that cadence or a dead pooled descriptor's streak resets on every tick
@@ -11096,7 +11114,8 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
 
   const preflightOnce = { ran: false }
 
-  const connection = await launchedProfiles.startLocally(profile, ensureLocalGateway, async () => {
+  const connection = await launchedProfiles.startLocally(profile, (run: Parameters<typeof ensureLocalGateway>[0], beforeEnsure?: Parameters<typeof ensureLocalGateway>[1], restartStale?: Parameters<typeof ensureLocalGateway>[2]) =>
+    ensureLocalGateway(run, beforeEnsure, restartStale, restartTolerance()), async () => {
     const backend = await ensureRuntime(
       await resolveHermesBackend(['--profile', profile, 'gateway', 'ensure', '--json']),
       () => assertPoolEntryStillOwned(poolKey, entry)
@@ -11574,7 +11593,8 @@ async function startHermes(requestedProfile?: string, inheritsPrimary = false) {
           onAfter: async () => { localBackendLifecycle.assertCanStart(); backendConnectionState.assertCurrentAttempt(connectionAttempt); await advanceBootProgress('backend.starting', 'Starting Hermes gateway...', 55) }
         }),
         undefined,
-        restartStaleLocalGateway
+        restartStaleLocalGateway,
+        restartTolerance()
       )
     } finally {
       leaveLaunchProbe()
