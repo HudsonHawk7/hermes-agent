@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "note": "Starter one-touch options from the v2 mockup. Custom… on a group appends here. Content, not a default.",
+  "groups": {
+    "place": [
+      "hotel balcony, night, city lights",
+      "her bedroom, morning",
+      "kitchen, soft daylight",
+      "beach at sunset",
+      "rainy window seat",
+      "rooftop at dusk"
+    ],
+    "outfit": [
+      "black dress",
+      "as is",
+      "oversized shirt",
+      "summer dress",
+      "jeans and tee",
+      "swimsuit"
+    ],
+    "action": [
+      "slow dance, close",
+      "laughing together",
+      "walking toward camera",
+      "turning to look back",
+      "sitting and talking",
+      "stretching after waking"
+    ],
+    "camera": [
+      "waist-up, slow push in",
+      "close-up, still",
+      "full body, slow orbit",
+      "over the shoulder",
+      "handheld, following",
+      "wide, locked off"
+    ],
+    "light": [
+      "warm, low",
+      "soft daylight",
+      "golden hour",
+      "neon, moody",
+      "candlelight",
+      "moonlight"
+    ],
+    "mood": [
+      "playful",
+      "tender",
+      "tense",
+      "bright",
+      "bold",
+      "wistful"
+    ]
+  }
+}

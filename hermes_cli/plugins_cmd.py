@@ -1101,6 +1101,35 @@ def cmd_plugin_doctor(target: str = ".", *, ci: bool = False) -> None:
         raise SystemExit(1)
 
 
+def cmd_plugin_audit(*, ci: bool = False) -> None:
+    """Report plugins that are enabled but not tracked in the fork (wiped on update)."""
+    from hermes_cli.plugin_audit import at_risk, audit
+    from hermes_cli.plugins import get_bundled_plugins_dir
+    from hermes_constants import get_hermes_home
+
+    console = _console()
+    rows = audit(Path(get_hermes_home()), get_bundled_plugins_dir())
+    risky = at_risk(rows)
+    if not rows:
+        console.print("No plugins are enabled in any profile.")
+    elif risky:
+        console.print(
+            "[red]At-risk plugins — enabled but not tracked in the fork "
+            "(an update will wipe them):[/red]")
+        grouped: dict[str, tuple[str, list[str]]] = {}
+        for row in risky:
+            grouped.setdefault(row.name, (row.detail, []))[1].append(row.profile)
+        for name, (detail, profiles) in sorted(grouped.items()):
+            console.print(f"  [red]x[/red] {name} ({', '.join(profiles)}) — {detail}")
+        console.print(
+            "Fix: bundle it in the fork (plugins/<name>/) or record it as a pinned install.")
+    else:
+        kept = len({row.name for row in rows})
+        console.print(f"[green]ok[/green] All {kept} enabled plugin(s) are tracked in the fork or pinned.")
+    if ci and risky:
+        raise SystemExit(1)
+
+
 def _tri_state_flag(args, yes_attr: str, no_attr: str) -> Optional[bool]:
     """Map an argparse ``--x`` / ``--no-x`` pair to True / False / None (neither given)."""
     return True if getattr(args, yes_attr, False) else (False if getattr(args, no_attr, False) else None)
@@ -1186,6 +1215,7 @@ _PLUGIN_ACTIONS = {
     "list": lambda args: cmd_list(args),
     "ls": lambda args: cmd_list(args),
     "doctor": lambda args: cmd_plugin_doctor(args.target, ci=getattr(args, "ci", False)),
+    "audit": lambda args: cmd_plugin_audit(ci=getattr(args, "ci", False)),
     "pack": _action_pack,
     "show": lambda args: cmd_show(args.name),
     "info": lambda args: _catalog().cmd_info(args.name),

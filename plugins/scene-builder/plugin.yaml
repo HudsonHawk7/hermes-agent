@@ -1,0 +1,7 @@
+name: scene-builder
+description: Scene recipes, quote, send, style drafts, swatch-batch, live quote/send tool, results, and the desktop pane. Engine from the recipe store. Quote the Spark total first; a run without that quote is refused.
+version: 0.6.0
+author: HermesForce (t_51043d86)
+provides_tools:
+  - scene_quote_send
+tools: []
