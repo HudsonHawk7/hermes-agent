@@ -89,7 +89,6 @@ function harness(opts: HarnessOptions = {}) {
 
   const deps: JumpDeps = {
     activeChatCount: () => (chatCalls++ === 0 ? (opts.activeChats ?? 0) : (opts.chatsLater ?? opts.activeChats ?? 0)),
-    comSpec: 'cmd.exe',
     desktopPid: 4321,
     fileExists: file => files.has(file),
     hermesHome: HOME,
@@ -135,38 +134,41 @@ function harness(opts: HarnessOptions = {}) {
   return { deps, files, fire, killed, launches, quit, runs, unref }
 }
 
-const cmdLine = (rest: string) => `""${paths.launcher}" ${rest}"`
+const argv = (rest: string): string[] => rest.split(' ')
 
 describe('jump paths', () => {
-  it('prefers the published exe, and falls back to an older home\'s cmd', async () => {
-    const both = harness()
+  it('runs bin\\hermes.exe directly: no cmd.exe, no shell, no .cmd fallback', async () => {
+    const h = harness()
 
-    both.files.add(paths.launchers[1])
-    await createJumpDoor(both.deps)({ action: 'status' })
-    expect(both.runs[0]?.args.join(' ')).toContain(paths.launchers[0])
-    expect(both.runs[0]?.args.join(' ')).not.toContain(paths.launchers[1])
+    // An old bin\\hermes.cmd sits beside the exe on a converted home; it must never be chosen.
+    h.files.add(path.join(HOME, 'bin', 'hermes.cmd'))
+    await createJumpDoor(h.deps)({ action: 'status' })
 
-    const legacy = harness()
-
-    legacy.files.delete(paths.launcher)
-    legacy.files.add(paths.launchers[1])
-    expect(await createJumpDoor(legacy.deps)({ action: 'status' })).toMatchObject({ kind: 'status' })
-    expect(legacy.runs[0]?.args.join(' ')).toContain(paths.launchers[1])
+    expect(h.runs[0].command).toBe(paths.launcher)
+    expect(h.runs[0].command.endsWith('hermes.exe')).toBe(true)
+    expect(h.runs[0].args).not.toContain('/c')
+    expect(JSON.stringify(h.runs[0])).not.toContain('cmd')
   })
 
-  it('names both launchers when a home has neither', async () => {
+  it('a home with only the old bin\\hermes.cmd gets "Hermes launcher not found" and spawns nothing', async () => {
     const h = harness()
 
     h.files.delete(paths.launcher)
-    expect(await createJumpDoor(h.deps)({ action: 'status' })).toEqual({
-      kind: 'error',
-      message: `The Hermes launcher was not found at ${paths.launchers.join(' or ')}.`
-    })
+    h.files.add(path.join(HOME, 'bin', 'hermes.cmd'))
+
+    const door = createJumpDoor(h.deps)
+    const missing = { kind: 'error', message: `Hermes launcher not found: ${paths.launcher}` }
+
+    expect(await door({ action: 'status' })).toEqual(missing)
+    expect(await door({ action: 'prepare' })).toEqual(missing)
+    expect(await door({ action: 'switch' })).toEqual(missing)
+    expect(h.runs).toHaveLength(0)
+    expect(h.launches).toHaveLength(0)
   })
 
   it('runs the published launcher in place, outside both slots, with no staged copy', () => {
     expect(paths.launcher).toBe(path.join(HOME, 'bin', 'hermes.exe'))
-    expect(paths.launchers).toEqual([path.join(HOME, 'bin', 'hermes.exe'), path.join(HOME, 'bin', 'hermes.cmd')])
+    expect('launchers' in paths).toBe(false)
     expect(paths.launcher.startsWith(path.join(HOME, 'slots'))).toBe(false)
     expect(paths.launcher.startsWith(path.join(HOME, 'hermes-agent'))).toBe(false)
     expect('helper' in paths).toBe(false)
@@ -278,15 +280,16 @@ describe('the jump door', () => {
     expect(h.quit).not.toHaveBeenCalled()
   })
 
-  it('reads status through the staged helper, hidden', async () => {
+  it('reads status through the launcher, hidden', async () => {
     const h = harness()
     const result = await createJumpDoor(h.deps)({ action: 'status' })
 
     expect(result).toEqual({ kind: 'status', last: null, prepare: { failure: null, running: false }, status: STATUS })
     expect(h.runs).toHaveLength(1)
-    expect(h.runs[0].command).toBe('cmd.exe')
-    expect(h.runs[0].args).toEqual(['/d', '/s', '/c', cmdLine('jump status --json')])
-    expect(h.runs[0].options).toMatchObject({ cwd: HOME, windowsHide: true, windowsVerbatimArguments: true })
+    expect(h.runs[0].command).toBe(paths.launcher)
+    expect(h.runs[0].args).toEqual(argv('jump status --json'))
+    expect(h.runs[0].options).toMatchObject({ cwd: HOME, windowsHide: true })
+    expect(h.runs[0].options).not.toHaveProperty('windowsVerbatimArguments')
   })
 
   it('asks the CLI to refresh upstream only when the request says fetch', async () => {
@@ -296,8 +299,8 @@ describe('the jump door', () => {
     await door({ action: 'status', fetch: true })
     await door({ action: 'status' })
 
-    expect(h.runs[0].args[3]).toBe(cmdLine('jump status --json --fetch'))
-    expect(h.runs[1].args[3]).toBe(cmdLine('jump status --json'))
+    expect(h.runs[0].args).toEqual(argv('jump status --json --fetch'))
+    expect(h.runs[1].args).toEqual(argv('jump status --json'))
     expect(Number(h.runs[0].options.timeoutMs)).toBeGreaterThan(Number(h.runs[1].options.timeoutMs))
   })
 
@@ -324,8 +327,8 @@ describe('the jump door', () => {
 
       const [launch] = h.launches
 
-      expect(launch.command).toBe('cmd.exe')
-      expect(launch.args).toEqual(['/d', '/s', '/c', cmdLine('jump prepare --to ccc3333 --apply')])
+      expect(launch.command).toBe(paths.launcher)
+      expect(launch.args).toEqual(argv('jump prepare --to ccc3333 --apply'))
       expect(launch.options).toMatchObject({
         cwd: HOME,
         stdio: ['ignore', 7, 7],
@@ -342,7 +345,7 @@ describe('the jump door', () => {
 
       await createJumpDoor(h.deps)({ action: 'prepare' })
 
-      expect(h.launches[0].args[3]).toBe(cmdLine('jump prepare --apply'))
+      expect(h.launches[0].args).toEqual(argv('jump prepare --apply'))
     })
 
     it('reports the helper as running until it exits, then its refusal or success on the next status', async () => {
@@ -373,8 +376,9 @@ describe('the jump door', () => {
 
       await createJumpDoor(h.deps)({ action })
 
-      expect(h.launches[0].args[3]).toBe(cmdLine(`jump ${action} --apply --relaunch-desktop --desktop-pid 4321`))
+      expect(h.launches[0].args).toEqual(argv(`jump ${action} --apply --relaunch-desktop --desktop-pid 4321`))
       expect(h.launches[0].options).toMatchObject({ windowsHide: true })
+      expect(h.launches[0].options).not.toHaveProperty('windowsVerbatimArguments')
     })
 
     it.each(['switch', 'back'] as const)('%s quits Desktop on ACCEPTED', async action => {
@@ -559,15 +563,16 @@ describe('the jump door', () => {
     expect(h.launches).toHaveLength(0)
   })
 
-  it('refuses a helper path that cmd.exe would reinterpret', async () => {
+  it('a home path with spaces or shell characters is passed as the command, never parsed', async () => {
     const h = harness()
+    const odd = path.join('C:', 'Users', 'a&b c', 'hermes')
+    const oddPaths = jumpPaths(odd, true)
 
-    h.deps.hermesHome = path.join('C:', 'Users', 'a&b', 'hermes')
-    h.deps.fileExists = () => true
+    h.deps.hermesHome = odd
+    h.deps.fileExists = file => file === oddPaths.stateFile || file === oddPaths.launcher
 
-    const result = await createJumpDoor(h.deps)({ action: 'prepare' })
-
-    expect(result.kind).toBe('error')
-    expect(h.launches).toHaveLength(0)
+    expect(await createJumpDoor(h.deps)({ action: 'prepare' })).toEqual({ kind: 'started' })
+    expect(h.launches[0].command).toBe(oddPaths.launcher)
+    expect(h.launches[0].args).toEqual(argv('jump prepare --apply'))
   })
 })
