@@ -627,15 +627,16 @@ class TestTranscribeLocalExtended:
         cpu_model.transcribe.return_value = ([cpu_segment], info)
         mock_whisper_cls = MagicMock(side_effect=[cuda_model, cpu_model])
 
-        with patch("tools.transcription_tools._HAS_FASTER_WHISPER", True), \
+        with patch("speech.transcription.transcriber._HAS_FASTER_WHISPER", True), \
              patch("faster_whisper.WhisperModel", mock_whisper_cls), \
-             patch("tools.transcription_tools._local_model", None), \
-             patch("tools.transcription_tools._local_model_name", None), \
-             caplog.at_level("WARNING", logger="tools.transcription_tools"):
-            from tools import transcription_tools
-            result = transcription_tools._transcribe_local(str(audio), "base")
+             patch("speech.transcription.transcriber._local_model", None), \
+             patch("speech.transcription.transcriber._local_model_name", None), \
+             caplog.at_level("WARNING", logger="speech.transcription.transcriber"):
+            from speech.transcription.transcriber import _transcribe_local
+            result = _transcribe_local(str(audio), "base")
             # Read inside the block: the patch restores the pre-test `_local_model` on exit.
-            cached_after = transcription_tools._local_model
+            from speech.transcription import transcriber as transcriber_mod
+            cached_after = transcriber_mod._local_model
 
         assert result["success"] is True, result.get("error")
         assert result["transcript"] == "hi"

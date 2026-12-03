@@ -504,7 +504,7 @@ class TestSlashSwitchToolsStillProtected:
         Backgrounding drops B's stdout, so this runs the same brace group the
         rewrite emits but with ``;`` so tasklist output is still captured.
         """
-        from tools.terminal_tool_sudo import _rewrite_compound_background
+        from terminal_backends.sudo import _rewrite_compound_background
 
         rewritten = _rewrite_compound_background("echo ok && tasklist /FO CSV /NH &")
         assert rewritten == "echo ok && { tasklist /FO CSV /NH & }", rewritten
@@ -604,7 +604,7 @@ class TestMangledFolderDetection:
     def test_command_guard_covers_brace_group_bang_and_compound_background(self):
         """Brace / bang / rewritten ``A && B &`` must put the opt-out on the tool word."""
         from terminal_backends.msys_paths import guard_slash_switch_commands
-        from tools.terminal_tool_sudo import _rewrite_compound_background
+        from terminal_backends.sudo import _rewrite_compound_background
 
         prefix = "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL=* "
         cases = {
@@ -721,7 +721,7 @@ class TestMangledFolderDetection:
     ):
         """A background session snapped before it starts names itself when it exits."""
         import terminal_backends.mangled_paths as mp
-        from tools.process_registry import ProcessRegistry, ProcessSession
+        from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
         root = tmp_path / "drive"
         root.mkdir()
