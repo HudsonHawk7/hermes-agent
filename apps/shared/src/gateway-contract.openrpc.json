@@ -12154,6 +12154,18 @@
             "title": "Voice Turn",
             "type": "boolean"
           },
+          "listener_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Listener Id"
+          },
           "display_kind": {
             "anyOf": [
               {
@@ -35190,6 +35202,18 @@
             ],
             "default": null,
             "title": "Voice Turn"
+          },
+          "listener_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Listener Id"
           },
           "title_preview": {
             "anyOf": [

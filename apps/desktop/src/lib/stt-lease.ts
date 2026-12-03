@@ -1,4 +1,5 @@
 import { type ResolvedOwner, setSttLease } from '@/hermes'
+import { forgetVoiceListener, rememberVoiceListener } from '@/lib/voice-listener'
 
 // The desktop's voice-input sessions — push-to-talk dictation and the voice
 // conversation loop — are the user telling us STT is about to be needed (or no
@@ -84,7 +85,13 @@ export function syncSttLease(lease: string, active: boolean, owner: ResolvedOwne
       // Latest intent wins: flipped again while queued → the newer call sends
       // its own state and this one has nothing to say.
       if (intent.get(key) === active) {
-        await setSttLease(lease, active, owner)
+        // The lease reply is the mic's identity (t_c5a41e71): acquire mints the
+        // listener this window will stamp on every spoken line, release clears it.
+        rememberVoiceListener(await setSttLease(lease, active, owner))
+
+        if (!active) {
+          forgetVoiceListener()
+        }
       }
     })
     .catch(() => {
