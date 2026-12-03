@@ -157,3 +157,58 @@ describe('cron run rows carry their owning connection', () => {
     expect(rows[0].connection_id).toBe('gw-homelab')
   })
 })
+
+// Contract (BOT-ROUTINES AC5/AC6): the Profiles page acts on a bot's jobs while
+// the sidebar sits on another profile. Every per-job helper therefore accepts an
+// optional explicit profile and names it on the request (?profile=), because the
+// ambient scope would otherwise decide which profile the backend resolves.
+describe('cron helpers can name the owning profile explicitly', () => {
+  const api = vi.fn(async (_req: { path: string; profile?: string }) => ({}) as never)
+
+  beforeEach(() => {
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = { api }
+    api.mockClear()
+    setApiRequestProfile('default')
+  })
+
+  afterEach(() => {
+    setApiRequestProfile(null)
+    setApiRequestConnection(null)
+    delete (window as { hermesDesktop?: unknown }).hermesDesktop
+  })
+
+  const lastPath = () => api.mock.calls.at(-1)?.[0].path
+
+  it('pause, resume, trigger and delete carry ?profile=<owner>', () => {
+    void pauseCronJob('job-1', 'bb8')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1/pause?profile=bb8')
+
+    void resumeCronJob('job-1', 'bb8')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1/resume?profile=bb8')
+
+    void triggerCronJob('job-1', 'bb8')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1/trigger?profile=bb8')
+
+    void deleteCronJob('job-1', 'bb8')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1?profile=bb8')
+  })
+
+  it('runs, create and update carry ?profile=<owner>', () => {
+    void getCronJobRuns('job-1', 5, 'bb8')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1/runs?limit=5&profile=bb8')
+
+    void createCronJob({ name: 'n', prompt: 'p', schedule: '0 3 * * *' } as never, 'bb8')
+    expect(lastPath()).toBe('/api/cron/jobs?profile=bb8')
+
+    void updateCronJob('job-1', { enabled: false } as never, 'bb8')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1?profile=bb8')
+  })
+
+  it('leaves the path untouched when no profile is named', () => {
+    void pauseCronJob('job-1')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1/pause')
+
+    void getCronJobRuns('job-1')
+    expect(lastPath()).toBe('/api/cron/jobs/job-1/runs?limit=20')
+  })
+})

@@ -23,6 +23,18 @@ import {
 // synchronous long-operation endpoint rather than weakening all API timeouts.
 const CRON_TRIGGER_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000
 
+// Per-job and create helpers take an optional OWNING profile, appended as
+// ?profile=. The Profiles page acts on a bot's jobs while the sidebar sits on
+// another profile, so the owner must be named rather than left to the ambient
+// scope. Omitted, the path is unchanged.
+function withProfile(path: string, profile?: string): string {
+  if (!profile) {
+    return path
+  }
+
+  return `${path}${path.includes('?') ? '&' : '?'}profile=${encodeURIComponent(profile)}`
+}
+
 // Cron jobs are stored per-profile (<HERMES_HOME>/cron/jobs.json), and the
 // backend's list endpoint defaults to 'all'. Pass a concrete profile key to
 // list just that profile's jobs, or 'all' for the unified cross-profile view.
@@ -47,11 +59,11 @@ export function getCronJob(jobId: string): Promise<CronJob> {
   })
 }
 
-export async function getCronJobRuns(jobId: string, limit = 20): Promise<SessionInfo[]> {
+export async function getCronJobRuns(jobId: string, limit = 20, profile?: string): Promise<SessionInfo[]> {
   const { runs } = await hermesApi<{ runs: SessionInfo[] }>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/runs?limit=${limit}`
+    path: withProfile(`/api/cron/jobs/${encodeURIComponent(jobId)}/runs?limit=${limit}`, profile)
   })
 
   // Run rows are backend-returned sessions like any other page, so they carry
@@ -79,49 +91,49 @@ export async function getCronDeliveryTargets(): Promise<CronDeliveryTarget[]> {
   return targets ?? []
 }
 
-export function createCronJob(body: CronJobCreatePayload): Promise<CronJob> {
+export function createCronJob(body: CronJobCreatePayload, profile?: string): Promise<CronJob> {
   return hermesApi<CronJob>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: '/api/cron/jobs',
+    path: withProfile('/api/cron/jobs', profile),
     method: 'POST',
     body
   })
 }
 
-export function updateCronJob(jobId: string, updates: CronJobUpdates): Promise<CronJob> {
+export function updateCronJob(jobId: string, updates: CronJobUpdates, profile?: string): Promise<CronJob> {
   return hermesApi<CronJob>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}`,
+    path: withProfile(`/api/cron/jobs/${encodeURIComponent(jobId)}`, profile),
     method: 'PUT',
     body: { updates }
   })
 }
 
-export function pauseCronJob(jobId: string): Promise<CronJob> {
+export function pauseCronJob(jobId: string, profile?: string): Promise<CronJob> {
   return hermesApi<CronJob>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/pause`,
+    path: withProfile(`/api/cron/jobs/${encodeURIComponent(jobId)}/pause`, profile),
     method: 'POST'
   })
 }
 
-export function resumeCronJob(jobId: string): Promise<CronJob> {
+export function resumeCronJob(jobId: string, profile?: string): Promise<CronJob> {
   return hermesApi<CronJob>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/resume`,
+    path: withProfile(`/api/cron/jobs/${encodeURIComponent(jobId)}/resume`, profile),
     method: 'POST'
   })
 }
 
-export function triggerCronJob(jobId: string): Promise<CronJob> {
+export function triggerCronJob(jobId: string, profile?: string): Promise<CronJob> {
   return hermesApi<CronJob>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/trigger`,
+    path: withProfile(`/api/cron/jobs/${encodeURIComponent(jobId)}/trigger`, profile),
     method: 'POST',
     timeoutMs: CRON_TRIGGER_REQUEST_TIMEOUT_MS
   })
@@ -129,20 +141,20 @@ export function triggerCronJob(jobId: string): Promise<CronJob> {
 
 // Asks the job's live run to stop; the run books a 'cancelled' attempt at its next cancel
 // check (a second or two), so callers poll the job list for the ledger to settle.
-export function cancelCronJobRun(jobId: string): Promise<CronCancelResult> {
+export function cancelCronJobRun(jobId: string, profile?: string): Promise<CronCancelResult> {
   return hermesApi<CronCancelResult>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}/cancel`,
+    path: withProfile(`/api/cron/jobs/${encodeURIComponent(jobId)}/cancel`, profile),
     method: 'POST'
   })
 }
 
-export function deleteCronJob(jobId: string): Promise<{ ok: boolean }> {
+export function deleteCronJob(jobId: string, profile?: string): Promise<{ ok: boolean }> {
   return hermesApi<{ ok: boolean }>({
     ...profileScoped(),
     ...connectionScoped(),
-    path: `/api/cron/jobs/${encodeURIComponent(jobId)}`,
+    path: withProfile(`/api/cron/jobs/${encodeURIComponent(jobId)}`, profile),
     method: 'DELETE'
   })
 }
