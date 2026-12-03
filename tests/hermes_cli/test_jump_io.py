@@ -546,7 +546,7 @@ def test_upstream_subject_and_behind_count_come_from_the_tracking_ref_and_fetch_
 
 
 def test_a_fetch_that_fails_is_reported_not_raised(repo_world):
-    layout, io, _origin, _seed = repo_world
+    _layout, io, _origin, _seed = repo_world
     problem = io.fetch_upstream("nowhere", "force/carry", 60)
     assert problem and "git fetch nowhere force/carry failed" in problem
 
