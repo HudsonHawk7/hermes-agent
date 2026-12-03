@@ -10,8 +10,11 @@
  * steal focus from the composer effect.
  */
 
+import type { ReadableAtom } from 'nanostores'
+
 import { isElementInHiddenPane, queryAllVisible, queryVisible } from '@/components/pane-shell/pane-visibility'
 import { $hoveredTreeGroup } from '@/components/pane-shell/tree/store'
+import type { ChatMessage } from '@/lib/chat-messages'
 import { subscribePreviewAnnotateHandoff } from '@/lib/preview-annotate/handoff'
 import { dataUrlToBlob } from '@/lib/preview-annotate/pack'
 import { newSessionDraftAnnouncedFor, pendingNewSessionDraftKey } from '@/store/composer'
@@ -768,9 +771,7 @@ if (typeof window !== 'undefined') {
   })
 }
 
-export const requestComposerVoiceMute = (
-  target: ComposerTarget | 'active'
-): Promise<null | { muted: boolean }> => {
+export const requestComposerVoiceMute = (target: ComposerTarget | 'active'): Promise<null | { muted: boolean }> => {
   const pending = voiceMutePending
 
   if (!pending || typeof window === 'undefined') {
@@ -921,8 +922,7 @@ const VOICE_SUBMIT_LINE_TIMEOUT_MS = 60_000
 
 let voiceSubmitLineToken = 0
 
-const voiceSubmitLinePending =
-  typeof window === 'undefined' ? null : new Map<number, VoiceSubmitLinePending>()
+const voiceSubmitLinePending = typeof window === 'undefined' ? null : new Map<number, VoiceSubmitLinePending>()
 
 export const requestComposerVoiceSubmitLine = (
   target: ComposerTarget | 'active',
@@ -998,6 +998,76 @@ export const onComposerVoiceSubmitLineRequest = (
       .catch(error => {
         entry.reject(error instanceof Error ? error : new Error(String(error)))
       })
+  })
+
+/**
+ * A call-scoped voice target: the composer hands the voice door ONE detached
+ * submitter when a call starts, and the door keeps it until `stop`.
+ *
+ * The call pane routes to `#/call`, which mounts no composer at all, so a
+ * submit routed through the live composer bus has nobody to claim it and fails
+ * with "no composer answered" (t_8815af75). The door therefore captures the
+ * composer's own spoken path at start and calls it directly afterwards; a
+ * route change can take the surface away without taking the line path with it.
+ */
+export interface ComposerVoiceCallTarget {
+  /** The focus-bus key of the composer that handed this target over. */
+  target: ComposerTarget
+  /** Owner tags of the call's chat (a Bot tile speaks with its own profile). */
+  connectionId?: null | string
+  profile?: null | string
+  /** That chat's transcript — the door speaks new replies from it. */
+  $messages: ReadableAtom<ChatMessage[]>
+  /** Same spoken path as the composer mic: voice turn + speak-loop flag. */
+  submitLine: (text: string) => Promise<VoiceSubmitLineReply>
+}
+
+interface VoiceCallTargetDetail {
+  target: ComposerTarget | 'active'
+  claim: (claimed: ComposerVoiceCallTarget) => void
+}
+
+const VOICE_CALL_TARGET_EVENT = 'hermes:composer-voice-call-target'
+
+/**
+ * Ask the addressed mounted composer for its call-scoped submit target.
+ * Synchronous, like the line bus: no claimant means no composer is on screen,
+ * and the caller fails loud rather than inventing a path.
+ */
+export const requestComposerVoiceCallTarget = (target: ComposerTarget | 'active'): ComposerVoiceCallTarget | null => {
+  if (typeof window === 'undefined') {
+    return null
+  }
+
+  let claimed: ComposerVoiceCallTarget | null = null
+
+  window.dispatchEvent(
+    new CustomEvent<VoiceCallTargetDetail>(VOICE_CALL_TARGET_EVENT, {
+      detail: {
+        target,
+        claim: next => {
+          claimed = next
+        }
+      }
+    })
+  )
+
+  return claimed
+}
+
+/** Hand the voice door a call-scoped submit target while this composer is up. */
+export const onComposerVoiceCallTargetRequest = (
+  target: ComposerTarget,
+  handler: () => ComposerVoiceCallTarget
+): (() => void) =>
+  subscribe<VoiceCallTargetDetail>(VOICE_CALL_TARGET_EVENT, detail => {
+    const addressed = detail.target === 'active' ? target === activeTarget : detail.target === target
+
+    if (!addressed) {
+      return
+    }
+
+    detail.claim(handler())
   })
 
 /** Start or stop dictation on one composer. Like voice conversation, the

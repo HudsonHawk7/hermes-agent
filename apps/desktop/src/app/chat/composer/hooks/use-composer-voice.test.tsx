@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useComposerVoice } from './use-composer-voice'
 
 const mocks = vi.hoisted(() => ({
+  callTargetHandlers: [] as Array<() => unknown>,
   clearDraft: vi.fn(),
   conversationSubmits: [] as Array<(text: string) => Promise<void>>,
   /** Engine `voice.voice_chat_mode` selects at call start (null → chained). */
@@ -117,6 +118,11 @@ vi.mock('@/store/wake-word', () => ({
 // verbs `host.voice.start` / `host.voice.submitLine` reach at runtime.
 vi.mock('../focus', () => ({
   onComposerDictationRequest: vi.fn(() => () => undefined),
+  onComposerVoiceCallTargetRequest: (_target: string, handler: () => unknown) => {
+    mocks.callTargetHandlers.push(handler)
+
+    return () => undefined
+  },
   onComposerVoiceMuteRequest: vi.fn(() => () => undefined),
   onComposerVoiceStartRequest: (_target: string, handler: () => unknown) => {
     mocks.startHandlers.push(handler)
@@ -275,6 +281,7 @@ describe('useComposerVoice scripted call line (host.voice.submitLine)', () => {
     cleanup()
     vi.clearAllMocks()
     mocks.engineMode.value = null
+    mocks.callTargetHandlers.length = 0
     mocks.startHandlers.length = 0
     mocks.submitLineHandlers.length = 0
     mocks.submitScriptedLine.mockImplementation(async (text: string) => ({
@@ -355,6 +362,29 @@ describe('useComposerVoice scripted call line (host.voice.submitLine)', () => {
     // The plain composer submit (not spoken) is never used.
     expect(mocks.onSubmit).not.toHaveBeenCalled()
     expect(reply).toEqual({ submitted: true, text: 'hello there', spokenTurn: true })
+  })
+
+  it('hands the call a target that still speaks after this composer unmounts (t_8815af75)', async () => {
+    const hook = renderVoice()
+
+    await startCall()
+
+    const handed = mocks.callTargetHandlers.at(-1)!() as {
+      submitLine: (text: string) => Promise<{ spokenTurn: boolean; submitted: boolean; text: string }>
+    }
+
+    // The pane routes to #/call: every chat composer unmounts, and its focus
+    // listeners with it. The submit target the door claimed at start does not
+    // depend on either.
+    hook.unmount()
+
+    await expect(handed.submitLine('  hello from the call  ')).resolves.toEqual({
+      spokenTurn: true,
+      submitted: true,
+      text: 'hello from the call'
+    })
+    expect(mocks.submitScriptedLine).toHaveBeenCalledWith('hello from the call')
+    expect(mocks.onSubmit).not.toHaveBeenCalled()
   })
 
   // t_7990b32a: `host.voice.start` immediately followed by
