@@ -10,6 +10,29 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+# Files an older build copied into the home beside the desktop half. They are not
+# part of the desktop half, and a manifest there shadows the bundled package.
+_SHADOW_FILES = ("plugin.yaml", "README.md")
+
+
+def _drop_shadow_files(dest_root: Path) -> None:
+    """Remove the manifest an older build left in the home copy.
+
+    Discovery reads ``$HERMES_HOME/plugins`` as the USER plugin source and user
+    beats bundled (project > user > bundled), so a ``plugin.yaml`` there made the
+    home folder win as a same-named user plugin with no ``__init__.py`` behind it
+    -- work_watch then loaded zero tools on every start after the first. Only that
+    footprint goes; a real user-installed copy (it has code) keeps its manifest.
+    """
+    if (dest_root / "__init__.py").is_file():
+        return
+    for name in _SHADOW_FILES:
+        try:
+            (dest_root / name).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("work_watch stale %s not removed: %s", name, type(exc).__name__)
+
+
 def install_production_judge() -> None:
     """Public alias used by tests + register — wires AC-P7 local-model middle."""
     from plugins.work_watch import judge
@@ -55,11 +78,13 @@ def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
             target = dest_desktop / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
-        # Minimal package marker so installers recognize a plugin dir.
-        for name in ("plugin.yaml", "README.md"):
-            src = src_root / name
-            if src.is_file():
-                shutil.copy2(src, dest_root / name)
+        # Desktop only loads unified halves from HERMES_HOME (and profile) plugins
+        # (Probe defect 3 / AC-P6), so the desktop half is mirrored there -- but the
+        # manifest is never copied. Discovery reads the home as the USER source and
+        # user beats bundled, so a ``plugin.yaml`` there made the home folder win as
+        # a same-named user plugin with no ``__init__.py``, and work_watch loaded
+        # zero tools on every start after the first.
+        _drop_shadow_files(dest_root)
         return str(dest_desktop / "plugin.js")
     except Exception as exc:
         logger.warning("work_watch desktop materialize failed: %s", type(exc).__name__)
