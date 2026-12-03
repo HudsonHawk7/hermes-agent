@@ -65,9 +65,11 @@ def write_config(home, cfg):
 
 @pytest.fixture
 def desk(homes, keychain, ed25519_pem, key_id):
+    from plugins.kalshi_desk import seal
     root, _bot = homes
     keystore.KeyStore(root).save(key_id, ed25519_pem[1])
     write_config(root, LIVE_ON)
+    seal.seal_from_desk(root, True, 500, 800)  # what the owner's desk does when a person arms it ($5 / $8)
     state = {"now": T0}
 
     def make(*answers, cfg=None):

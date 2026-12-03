@@ -11,10 +11,11 @@ Contract: https://docs.kalshi.com/openapi.yaml (Trade API v3.39.0) and its order
 
 Send is refused, inside this module, unless ALL hold at the moment of sending: this is the owner's default home,
 ``kalshi.live_orders_enabled`` is on, a key is stored, ``kalshi.live_order_cap_usd`` and
-``kalshi.live_daily_cap_usd`` are both set (there are no default caps), the order fits both, and its client order
-id has never been journaled. A cap counts contract cost plus the worst-case taker fee (Kalshi's standard schedule,
-multiplier 1, rounded up) of orders sent from this desk; a series with a non-standard fee multiplier, and orders
-placed anywhere else, are not counted. Cancel needs only the owner's home and the key.
+``kalshi.live_daily_cap_usd`` are both set (there are no default caps), the desk seal (``seal.py``) matches that
+switch and those caps exactly (so a config edit cannot arm the desk or raise a cap), the order fits both, and its
+client order id has never been journaled. A cap counts contract cost plus the worst-case taker fee (Kalshi's
+standard schedule, multiplier 1, rounded up) of orders sent from this desk; a series with a non-standard fee
+multiplier, and orders placed anywhere else, are not counted. Cancel needs only the owner's home and the key.
 
 Only the owner's desk routes construct a ``Connector``; no agent tool imports this module (a test holds that).
 """
@@ -23,17 +24,16 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from . import fees, settings, signing
+from . import fees, keystore, seal, settings, signing
 from .errors import KalshiError
 from .journal import Journal
-from . import keystore
 from .keystore import SUBDIR, KeyStore
 from .owner import require_owner_home
 
@@ -134,7 +134,7 @@ class Connector:
         self._store = KeyStore(self._home)
         self._journal = Journal(self._home / SUBDIR)
         self._transport = transport or urllib_transport
-        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._now = now or (lambda: datetime.now(UTC))
         self._base = ENVIRONMENTS[environment]
         self._timeout = timeout
 
@@ -248,6 +248,7 @@ class Connector:
                 raise KalshiError(400, f"{exc}. Nothing was sent.", field=name) from None
             if caps[key] is None:
                 raise KalshiError(403, f"{name} is not set. There is no default cap; nothing was sent.", field=name)
+        seal.verify(self._home, caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP])
         presence = self._store.presence()["private_key"]
         if presence == keystore.NOT_SET:
             raise KalshiError(403, "no Kalshi key is saved on this desk. Nothing was sent.", field="api_key_id")

@@ -2,7 +2,8 @@
 
 Three independent holds:
 1. Import graph: nothing ``tools.py`` or the plugin's ``register`` imports (at any depth, top-level or inside a
-   function) is the connector, the key store, the signer, the owner check or the journal.
+   function) is the connector, the key store, the signer, the owner check, the journal or the desk seal (so no
+   tool can arm the desk by sealing config values).
 2. Surface: no registered tool is named for or takes an order id, a key, a switch or a cap.
 3. Runtime: with the switch ON, caps set and a key planted in config, every tool runs with every live entry
    point booby-trapped, and none of them is touched.
@@ -16,10 +17,10 @@ from pathlib import Path
 import pytest
 
 import plugins.kalshi_desk as package
-from plugins.kalshi_desk import keystore, live, signing, tools
+from plugins.kalshi_desk import keystore, live, seal, signing, tools
 
 PLUGIN_DIR = Path(package.__file__).resolve().parent
-LIVE_MODULES = {"live", "keystore", "signing", "owner", "journal"}
+LIVE_MODULES = {"live", "keystore", "signing", "owner", "journal", "seal"}
 FORBIDDEN_NAME_PARTS = ("order", "cancel", "live", "key", "send", "switch")
 FORBIDDEN_PROPERTIES = {"client_order_id", "order_id", "api_key_id", "private_key", "live_orders_enabled",
                         "live_order_cap_usd", "live_daily_cap_usd", "kalshi.live_orders_enabled"}
@@ -68,7 +69,7 @@ def test_the_agent_side_never_imports_a_live_module(entry):
 
 def test_the_live_modules_exist_so_the_import_check_is_not_vacuous():
     assert {name for name in LIVE_MODULES if (PLUGIN_DIR / f"{name}.py").exists()} == LIVE_MODULES
-    assert "keystore" in _closure("live") and "signing" in _closure("live")
+    assert {"keystore", "signing", "seal"} <= _closure("live")
 
 
 def test_register_publishes_only_the_read_and_paper_tools(monkeypatch):
@@ -117,6 +118,8 @@ def test_with_the_switch_on_no_tool_touches_the_connector_key_store_or_signer(mo
     monkeypatch.setattr(live, "urllib_transport", trap)
     monkeypatch.setattr(keystore.KeyStore, "__init__", trap)
     monkeypatch.setattr(signing, "sign", trap)
+    monkeypatch.setattr(seal, "seal_from_desk", trap)
+    monkeypatch.setattr(seal, "verify", trap)
     cfg = {"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": 100, "live_daily_cap_usd": 100,
                       "api_key_id": "planted", "private_key": "planted", "paper_cash_usd": 100,
                       "ledger_path": (tmp_path / "ledger.json").as_posix()}}
