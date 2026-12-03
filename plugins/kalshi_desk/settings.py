@@ -1,7 +1,8 @@
-"""Named Kalshi settings. NULL means off, and the name is what the pane shows.
+"""Named Kalshi settings. The name is what the pane shows.
 
-Nothing here invents a cash balance, a key, or an on-switch. The one way a setting is written from the desk is
-``write_setting``, through Hermes's own config writer.
+A NULL paper setting reads as its starting value (``starting_value``); a NULL mode reads as paper; a NULL read
+address is the real one. Nothing here invents a key or a live switch. The one way a setting is written from the
+desk is ``write_setting``, through Hermes's own config writer.
 """
 from __future__ import annotations
 
@@ -30,9 +31,24 @@ OPENING_MAX_PRICE_CENTS = "opening_max_price_cents"
 OPENING_CONTRACTS = "opening_contracts"
 OPENING_MAX_MARKETS = "opening_max_markets_per_day"
 OPENING_DAILY_CAP = "opening_daily_dollar_cap"
+LIVE_ORDER_CAP = "live_order_cap_usd"
+LIVE_DAILY_CAP = "live_daily_cap_usd"
+LIVE_ENVIRONMENT = "live_environment"
+ENVIRONMENTS = ("production", "demo")  # Kalshi's two hosts (openapi.yaml ``servers``); NULL is production
+MODE = "mode"
+PUBLIC_BASE_URL = "public_base_url"
+SPOT_REST_URL = "spot_rest_url"
+SPOT_STREAM_URL = "spot_stream_url"
 
-SECRET_API_KEY_ID = "KALSHI_API_KEY_ID"
-SECRET_PRIVATE_KEY = "KALSHI_PRIVATE_KEY"
+MODES = ("paper", "live")
+DEFAULT_MODE = "paper"
+# What a NULL paper setting reads as: the desk works out of the box on these, and saving the three fields replaces
+# them. The fee rate is the published schedule's (fees.SCHEDULE_TAKER_RATE); it is looked up there, not copied.
+STARTING_CASH_USD = 100
+STARTING_MAX_CONTRACTS = 50
+
+# API_KEY_ID / PRIVATE_KEY stay named only so the desk can refuse to write them to config.yaml and can say a
+# leftover value there is ignored. The key itself lives in the encrypted key store (keystore.py), nowhere else.
 
 # Shown in the pane and in tool answers. These are the names the card uses.
 NAMED = {
@@ -53,7 +69,34 @@ NAMED = {
     OPENING_CONTRACTS: f"{SECTION}.{OPENING_CONTRACTS}",
     OPENING_MAX_MARKETS: f"{SECTION}.{OPENING_MAX_MARKETS}",
     OPENING_DAILY_CAP: f"{SECTION}.{OPENING_DAILY_CAP}",
+    LIVE_ORDER_CAP: f"{SECTION}.{LIVE_ORDER_CAP}",
+    LIVE_DAILY_CAP: f"{SECTION}.{LIVE_DAILY_CAP}",
+    LIVE_ENVIRONMENT: f"{SECTION}.{LIVE_ENVIRONMENT}",
+    MODE: f"{SECTION}.{MODE}",
+    PUBLIC_BASE_URL: f"{SECTION}.{PUBLIC_BASE_URL}",
+    SPOT_REST_URL: f"{SECTION}.{SPOT_REST_URL}",
+    SPOT_STREAM_URL: f"{SECTION}.{SPOT_STREAM_URL}",
 }
+
+
+def starting_value(key):
+    """The value a NULL paper setting reads as."""
+    if key == FEE_RATE:
+        from .fees import SCHEDULE_TAKER_RATE
+        return SCHEDULE_TAKER_RATE
+    return {PAPER_CASH: STARTING_CASH_USD, PAPER_MAX: STARTING_MAX_CONTRACTS}[key]
+
+
+def paper_value(cfg, key):
+    """The stored paper setting, or its starting value when NULL."""
+    value = raw(cfg, key)
+    return starting_value(key) if value is None else value
+
+
+def saved_endpoints(cfg):
+    """The three read addresses as saved (None when NULL), keyed the way ``public.endpoints_from`` takes them."""
+    return {"public_base": raw(cfg, PUBLIC_BASE_URL), "spot_rest": raw(cfg, SPOT_REST_URL),
+            "spot_stream": raw(cfg, SPOT_STREAM_URL)}
 
 
 def setting_name(key):
@@ -89,36 +132,101 @@ def is_null(cfg, key):
     return raw(cfg, key) is None
 
 
-def presence(cfg, key, secret_reader=None, secret_name=None):
-    """Whether a secret is set. Never returns the value."""
-    if raw(cfg, key) is not None:
-        return "set"
-    if secret_reader is not None and secret_name:
-        try:
-            found = secret_reader(secret_name)
-        except Exception:
-            found = None
-        if isinstance(found, str) and found.strip():
-            return "set"
-    return "NULL"
-
-
 def paper_cash_cents(cfg):
-    """NULL stays NULL. A set number becomes integer cents. No default."""
-    value = raw(cfg, PAPER_CASH)
+    """The paper bankroll in integer cents: the set number, or the starting cash when NULL."""
+    return _dollars_cents(paper_value(cfg, PAPER_CASH), PAPER_CASH)
+
+
+def live_orders_on(cfg):
+    """True only for an explicit on: YAML ``true`` or the text "true". Anything else, NULL included, is off."""
+    value = raw(cfg, LIVE_ORDERS)
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def mode_is_live(cfg):
+    """True only when ``kalshi.mode`` says live. NULL, paper or anything else is not live."""
+    value = raw(cfg, MODE)
+    return isinstance(value, str) and value.strip().lower() == "live"
+
+
+def opening_side(value):
+    """``kalshi.opening_side`` as yes/no. Hermes's ``config set`` (and a hand edit in YAML) stores yes/no as the
+    booleans true/false, so a stored boolean is that side, not a third value."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value).strip().lower()
+
+
+def live_environment(cfg):
+    """Which Kalshi the live desk talks to: "production" (NULL too) or "demo". Anything else is refused by name,
+    never guessed: a typo must not land a demo order on production or the other way round."""
+    value = raw(cfg, LIVE_ENVIRONMENT)
+    if value is None:
+        return "production"
+    text = value.strip().lower() if isinstance(value, str) else ""
+    if text not in ENVIRONMENTS:
+        raise ValueError(f"{setting_name(LIVE_ENVIRONMENT)} is production or demo; {str(value)[:40]!r} is not")
+    return text
+
+
+LIVE_CAP_MAX_DOLLARS = 1_000_000_000  # far past any real cap; keeps every figure exact in cents, JSON and the seal
+
+
+def live_cap_cents(cfg, key):
+    """A live dollar cap in integer cents, or None when NULL. There is no default cap. A cap is never rounded:
+    one that is not whole cents, not a number, not above $0 or past ``LIVE_CAP_MAX_DOLLARS`` is refused by name,
+    never read as "no limit". The math runs with every rounding trapped, so a long or huge-exponent number is a
+    named refusal, never a silently rounded cap or a raw decimal exception."""
+    from decimal import Decimal, Inexact, InvalidOperation, localcontext
+    name = setting_name(key)
+    value = raw(cfg, key)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ValueError(f"{setting_name(PAPER_CASH)} is set but not a number")
+        raise ValueError(f"{name} is set but not a number")
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        amount = Decimal(text)  # parsing a string is exact; no context applies
+    except InvalidOperation:
+        raise ValueError(f"{name} is set but not a number") from None
+    if not amount.is_finite():
+        raise ValueError(f"{name} is set but not a number")
+    if amount <= 0:
+        raise ValueError(f"{name} must be more than $0")
+    if amount > LIVE_CAP_MAX_DOLLARS:  # comparison is exact too, whatever the exponent
+        raise ValueError(f"{name} is more than ${LIVE_CAP_MAX_DOLLARS:,}; that is not a cap this desk takes")
+    with localcontext() as ctx:
+        ctx.prec = 40
+        ctx.traps[Inexact] = True
+        try:
+            cents = amount * 100
+        except ArithmeticError:  # Inexact: more significant digits than any whole-cent amount under the limit
+            raise ValueError(f"{name} must be whole cents (at most two decimals); {text[:40]} is not") from None
+    if cents != cents.to_integral_value():
+        raise ValueError(f"{name} must be whole cents (at most two decimals); {text[:40]} is not")
+    return int(cents)
+
+
+def _dollars_cents(value, key):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{setting_name(key)} is set but not a number")
     text = str(value).strip()
     if not text:
         return None
     from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
     try:
-        cents = (Decimal(text) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        amount = Decimal(text)
     except InvalidOperation as exc:
-        raise ValueError(f"{setting_name(PAPER_CASH)} is set but not a number") from exc
-    return int(cents)
+        raise ValueError(f"{setting_name(key)} is set but not a number") from exc
+    if not amount.is_finite():
+        raise ValueError(f"{setting_name(key)} is set but not a number")
+    return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 # Hermes's config writers are CLI code and swap the process-wide streams while they print; the plugin host answers

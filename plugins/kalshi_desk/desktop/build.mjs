@@ -1,13 +1,21 @@
-// Hermes loads one file. Concatenate the shared desk theme and src into plugin.js. Node only.
+// Hermes loads one file. Concatenate src into plugin.js, in ORDER. Node only.
 // node build.mjs            writes plugin.js
 // node build.mjs --check    exits 1 when the committed plugin.js differs from a fresh build
+// Every file shares one scope in the bundle: top-level names must be unique across files, imports stay on one line,
+// and registry.mjs comes before any widget file because each widget registers itself when it loads.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const SHARED = [['desk-theme.mjs', join(HERE, '..', '..', 'desktop_shared', 'desk-theme.mjs')]]
-const ORDER = ['pane.mjs', 'format.mjs', 'jsx.mjs', 'plugin.mjs']
+// desk-theme.mjs is the shared desk stylesheet, carried here byte for byte from the bundle: the fork has no
+// plugins/desktop_shared, and a plugins/ folder without a plugin would sit in the plugin loader's scan.
+const ORDER = [
+  'desk-theme.mjs', 'pane.mjs', 'format.mjs', 'jsx.mjs', 'ui.mjs', 'paper-ui.mjs', 'registry.mjs', 'layout.mjs', 'store.mjs', 'canvas-css.mjs',
+  'widgets/market.mjs', 'widgets/orderbook.mjs', 'widgets/review.mjs', 'widgets/ticket.mjs', 'widgets/paperbook.mjs',
+  'widgets/research.mjs', 'widgets/opening.mjs', 'widgets/realticket.mjs', 'widgets/account.mjs',
+  'topbar.mjs', 'canvas.mjs', 'plugin.mjs',
+]
 const ALLOWED = ['@hermes/plugin-sdk', 'react', 'react/jsx-runtime']
 
 const lf = text => text.replace(/\r\n/g, '\n')
@@ -15,7 +23,7 @@ const lf = text => text.replace(/\r\n/g, '\n')
 function bundle() {
   const external = new Map()
   const bodies = []
-  const sources = [...SHARED, ...ORDER.map(name => [name, join(HERE, 'src', name)])]
+  const sources = ORDER.map(name => [name, join(HERE, 'src', name)])
   for (const [name, file] of sources) {
     const text = lf(readFileSync(file, 'utf8'))
     const lines = []
