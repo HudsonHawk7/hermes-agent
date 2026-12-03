@@ -3,7 +3,7 @@
 // three timers, which run only while the desk is on screen: /live every second, /markets/list every 30 s, /snapshot
 // on the bot's poll setting or the backend default (every 5 s until a read succeeds).
 import { LAG, LIVE_MS, MARKETS_MS, STALE_MS, askFor, restReason, snapshotIntervalMs, startPolling } from './pane.mjs'
-import { ageSeconds, clockSeconds, heldRows, marketWords, openingTicker, unitsOf } from './format.mjs'
+import { ageSeconds, bidCents, clockSeconds, heldRows, marketWords, openingTicker, unitsOf } from './format.mjs'
 import { readLayout, writeLayout } from './layout.mjs'
 
 export const RANGES = ['live', '5m', '15m', '1h']
@@ -20,8 +20,20 @@ export const BOOT_SHOT = {
   ticket: { api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
 }
 
+// `outside` is the row of a market picked from outside the list on screen (a search result, a position or a pin in
+// another series): the list's 30 s re-read keeps it selected instead of moving to the list's opening market.
 function blankSelection(range = 'live') {
-  return { series: null, event: null, ticker: null, range }
+  return { series: null, event: null, ticker: null, range, outside: null }
+}
+
+// A new market (or series, or owner) starts the ticket over: a buy whose limit follows the ask.
+function freshTicket(ticket) {
+  return { ...ticket, auto: true, action: 'buy' }
+}
+
+function listsTicker(markets, ticker) {
+  const has = list => Array.isArray(list) && list.some(row => row && row.ticker === ticker)
+  return Boolean(markets && ticker && (has(markets.open) || has(markets.settled)))
 }
 
 // ---- selectors: what a widget reads -------------------------------------------------------------------------
@@ -83,14 +95,28 @@ export function staleBookReason(state, ticker, now) {
   return `The order book for this market is ${age == null ? 'old' : `${Math.round(age / 1000)} s old`}; buying and closing wait for a fresh one.`
 }
 
-// The books the pane asks /live for: the selected market first, then the markets with open paper positions,
-// newest position first, MAX_BOOKS at most.
-export function booksAsked(state, ticker) {
+// The held positions as `{ ticker, side, opened_at }`, newest first: the portfolio's when it has been read, else the
+// snapshot's paper rows.
+export function heldPositions(state) {
+  const portfolio = state.portfolio
+  if (portfolio && Array.isArray(portfolio.positions)) return portfolio.positions.filter(item => item && item.ticker)
   const paper = state.shot && state.shot.paper
-  const held = heldRows(paper && Array.isArray(paper.placements) ? paper.placements : [])
+  return heldRows(paper && Array.isArray(paper.placements) ? paper.placements : [])
     .slice()
     .sort((a, b) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')))
-  return [...new Set([ticker, ...held.map(row => row.ticker)].filter(Boolean))].slice(0, MAX_BOOKS)
+}
+
+// The books the pane asks /live for: the markets with positions first, newest position first, then the selected
+// market, MAX_BOOKS at most. The backend adds the pinned markets after these while there is room, and always reads
+// the selected market's own book.
+export function booksAsked(state, ticker) {
+  return [...new Set([...heldPositions(state).map(row => row.ticker), ticker].filter(Boolean))].slice(0, MAX_BOOKS)
+}
+
+// The pinned tickers, newest pin first (kalshi.watchlist, read with the snapshot).
+export function watchlistTickers(state) {
+  const watch = state.shot && state.shot.watchlist
+  return watch && Array.isArray(watch.tickers) ? watch.tickers.filter(Boolean) : []
 }
 
 // True when the desk reads from a stand-in address, not the market (kalshi.public_base_url and its two siblings).
@@ -105,7 +131,8 @@ export function selectedMarket(state) {
   if (!ticker) return null
   const shot = state.shot || {}
   const markets = state.markets || {}
-  const lists = [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : []]
+  const outside = state.selection.outside && state.selection.outside.ticker === ticker ? [state.selection.outside] : []
+  const lists = [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : [], outside]
   for (const list of lists) {
     const row = Array.isArray(list) ? list.find(item => item && item.ticker === ticker) : null
     if (row) return marketQuote(state, row)
@@ -119,16 +146,19 @@ export function namer(state, now) {
   return row => marketWords(row, options)
 }
 
-// A ticker the desk holds or lists, as the row it knows best (for a name), else null.
+// A ticker the desk holds or lists, as the row it knows best (for a name), else null. A market outside the list on
+// screen (a pin, a position in another series) is known from the row /live sent for it.
 export function knownMarket(state, ticker) {
   const shot = state.shot || {}
   const markets = state.markets || {}
   const history = state.history && state.history.market ? [state.history.market] : []
-  for (const list of [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : [], history]) {
+  const outside = state.selection && state.selection.outside ? [state.selection.outside] : []
+  for (const list of [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : [], history, outside]) {
     const row = Array.isArray(list) ? list.find(item => item && item.ticker === ticker) : null
     if (row) return row
   }
-  return null
+  const live = state.live && state.live.markets ? state.live.markets[ticker] : null
+  return live && typeof live === 'object' ? { ...live, ticker } : null
 }
 
 // A paper row's market in plain words when the desk knows that market's strikes, else its ticker.
@@ -305,12 +335,14 @@ export function liveChanges(prev, next) {
   return out
 }
 
-// With AUTO on, the ticket's limit is the selected market's ask on the ticket's side, every time either moves.
+// With AUTO on, the ticket's limit is the selected market's ask on the ticket's side (a buy) or its bid rounded down
+// (a sell), every time either moves.
 function syncTicket(state) {
   const ticket = state.ticket
   if (!ticket.auto) return state
-  const ask = askFor(selectedMarket(state), ticket.side)
-  const limit = ask == null ? '' : ask
+  const market = selectedMarket(state)
+  const price = ticket.action === 'sell' ? bidCents(market, ticket.side) : askFor(market, ticket.side)
+  const limit = price == null ? '' : price
   return limit === ticket.limit ? state : { ...state, ticket: { ...ticket, limit } }
 }
 
@@ -337,7 +369,9 @@ export function createDesk({
     marketsError: null,
     history: null,
     selection: blankSelection(),
-    ticket: { side: 'yes', count: 1, limit: '', auto: true },
+    ticket: { action: 'buy', side: 'yes', count: 1, limit: '', auto: true },
+    portfolio: null,
+    portfolioError: null,
     layout: readLayout(storage, widgets),
     layoutKept: storage != null,
     switching: null,
@@ -352,6 +386,7 @@ export function createDesk({
   let shotAsk = 0
   let marketsAsk = 0
   let historyAsk = 0
+  let portfolioAsk = 0
 
   function set(patch) {
     state = syncTicket({ ...state, ...patch })
@@ -370,6 +405,7 @@ export function createDesk({
     pendingOwner = rereadSnapshot ? owner : null
     liveSeq = null
     historyAsk += 1
+    portfolioAsk += 1
     abandonLive()
     const patch = {
       selection: blankSelection(state.selection.range),
@@ -381,7 +417,9 @@ export function createDesk({
       liveAsked: [],
       liveError: null,
       flash: {},
-      ticket: { ...state.ticket, auto: true },
+      ticket: freshTicket(state.ticket),
+      portfolio: null,
+      portfolioError: null,
     }
     if (rereadSnapshot) Object.assign(patch, { shot: { ...BOOT_SHOT, owner }, switching: owner })
     set(patch)
@@ -401,12 +439,31 @@ export function createDesk({
       set({ shot: next, switching: arrived ? null : state.switching })
       if (arrived) pendingOwner = null
       else if (pendingOwner == null && before && before.owner && next && next.owner && before.owner !== next.owner) followOwner(next.owner, false)
+      await loadPortfolio()
     } catch (error) {
       if (ask !== shotAsk || disposed) return
       // the GM's 404 of 12/1 was exactly this promise, rejected and unread: the pane stayed on its boot state
       set({ shot: { ...state.shot, read_error: restReason(error) } })
     }
     snapshotPoll.follow()
+  }
+
+  // The portfolio rides the snapshot's timer and every write; its numbers between reads move with /live (the
+  // Portfolio widget lays the live bids over it). Only the newest read applies.
+  async function loadPortfolio() {
+    if (disposed) return
+    const ask = ++portfolioAsk
+    try {
+      const answer = await rest('/portfolio')
+      if (ask !== portfolioAsk || disposed) return
+      if (!answer || typeof answer !== 'object' || !answer.summary || !Array.isArray(answer.positions)) {
+        set({ portfolioError: 'the portfolio came back without its summary and positions' })
+        return
+      }
+      set({ portfolio: answer, portfolioError: null })
+    } catch (error) {
+      if (ask === portfolioAsk && !disposed) set({ portfolioError: restReason(error) })
+    }
   }
 
   // A /live that never answers is given up after LIVE_TIMEOUT_MS, said on the chip, and the next tick asks again.
@@ -493,13 +550,14 @@ export function createDesk({
       }
       const pinned = state.selection.ticker
       const listed = list => Array.isArray(list) && list.some(row => row && row.ticker === pinned)
-      // a pinned window that ended and left the list: the desk moves to the list's opening market, not a dead one
-      const unpin = pinned && !listed(answer.open) && !listed(answer.settled)
+      // a picked window that ended and left the list: the desk moves to the list's opening market, not a dead one. A
+      // market picked from outside this list (search, a position, a pin) stays.
+      const unpin = pinned && !state.selection.outside && !listed(answer.open) && !listed(answer.settled)
       const before = selectedTicker(state)
       set({
         markets: answer,
         marketsError: null,
-        ...(unpin ? { selection: { ...state.selection, ticker: null }, ticket: { ...state.ticket, auto: true } } : {}),
+        ...(unpin ? { selection: { ...state.selection, ticker: null }, ticket: freshTicket(state.ticket) } : {}),
       })
       const after = selectedTicker(state)
       if (after !== before) {
@@ -568,9 +626,27 @@ export function createDesk({
     abandonLive()
   }
 
+  function selectMarket(ticker, row = null) {
+    const name = ticker || null
+    const outside = name && !listsTicker(state.markets, name)
+      ? (row && row.ticker === name ? row : knownMarket(state, name) || { ticker: name })
+      : null
+    set({ selection: { ...state.selection, ticker: name, outside }, ticket: freshTicket(state.ticket) })
+    if (state.selection.range !== 'live') loadHistory()
+    abandonLive()
+    liveTick()
+  }
+
+  function setTicket(patch) {
+    const next = { ...state.ticket, ...(typeof patch === 'function' ? patch(state.ticket) : patch) }
+    set({ ticket: { action: next.action === 'sell' ? 'sell' : 'buy', side: next.side === 'no' ? 'no' : 'yes', count: next.count, limit: next.limit, auto: next.auto === true } })
+  }
+
   return {
     get state() { return state },
     now,
+    later,
+    cancel,
     subscribe(fn) {
       listeners.add(fn)
       return () => listeners.delete(fn)
@@ -599,18 +675,16 @@ export function createDesk({
     watch(id, tickers) {
       watched.set(id, Array.isArray(tickers) ? tickers.filter(Boolean) : [])
     },
-    selectMarket(ticker) {
-      set({ selection: { ...state.selection, ticker: ticker || null }, ticket: { ...state.ticket, auto: true } })
-      if (state.selection.range !== 'live') loadHistory()
-      abandonLive()
-      liveTick()
-    },
+    loadPortfolio,
+    // `row` is the market's row when it comes from outside the list on screen (a search result), so the desk can
+    // name and trade it before /live has quoted it.
+    selectMarket,
     setSeries(series) {
-      set({ selection: { ...blankSelection(state.selection.range), series: series || null }, markets: null, marketsError: null, ticket: { ...state.ticket, auto: true } })
+      set({ selection: { ...blankSelection(state.selection.range), series: series || null }, markets: null, marketsError: null, ticket: freshTicket(state.ticket) })
       loadMarkets()
     },
     setEvent(event) {
-      set({ selection: { ...state.selection, event: event || null, ticker: null }, markets: null, marketsError: null, ticket: { ...state.ticket, auto: true } })
+      set({ selection: { ...state.selection, event: event || null, ticker: null, outside: null }, markets: null, marketsError: null, ticket: freshTicket(state.ticket) })
       loadMarkets()
     },
     setRange(range) {
@@ -619,9 +693,12 @@ export function createDesk({
       const history = state.history
       if (range !== 'live' && (!history || history.ticker !== selectedTicker(state) || history.minutes !== RANGE_MINUTES[range])) loadHistory()
     },
-    setTicket(patch) {
-      const next = { ...state.ticket, ...(typeof patch === 'function' ? patch(state.ticket) : patch) }
-      set({ ticket: { side: next.side === 'no' ? 'no' : 'yes', count: next.count, limit: next.limit, auto: next.auto === true } })
+    setTicket,
+    // A position's Sell: its market on the desk, the ticket in sell mode on its side for every held contract, the
+    // limit following the book's bid.
+    sellFrom(position, row = null) {
+      selectMarket(position.ticker, row)
+      setTicket({ action: 'sell', side: position.side, count: Number(position.contracts), auto: true })
     },
     // The layout applies at once; a storage that refuses the write turns the "layout resets on reload" line on.
     setLayout(layout) {
@@ -667,6 +744,41 @@ export function createDesk({
     async closePaper(id) {
       checkOwner()
       return afterWrite(await rest('/paper/close', { method: 'POST', body: { id } }))
+    },
+    // A position held over several paper rows closes row by row, oldest first; the first refusal stops it and is
+    // thrown, and the desk is re-read either way so what did close shows.
+    async closePosition(ids) {
+      checkOwner()
+      const answers = []
+      try {
+        for (const id of ids) answers.push(await rest('/paper/close', { method: 'POST', body: { id } }))
+      } finally {
+        await refresh()
+      }
+      return answers
+    },
+    // `{ id }` cancels one resting paper order, `{ ticker }` every one resting on that market.
+    async cancelPaper(body) {
+      checkOwner()
+      return afterWrite(await rest('/paper/cancel', { method: 'POST', body }))
+    },
+    // `{ id, contracts?, limit_cents? }`: only the fields that changed.
+    async editPaper(body) {
+      checkOwner()
+      return afterWrite(await rest('/paper/edit', { method: 'POST', body }))
+    },
+    // Pin or unpin a market (kalshi.watchlist). The answer is the list as written; the backend quotes it from the
+    // next /live.
+    async pin(ticker, pinned) {
+      checkOwner()
+      const answer = await rest('/watchlist', { method: 'POST', body: { ticker, pinned: pinned === true } })
+      if (answer && Array.isArray(answer.tickers)) {
+        set({ shot: { ...state.shot, watchlist: { ...(state.shot.watchlist || {}), ...answer, error: null } } })
+      }
+      return answer
+    },
+    searchKalshi(query) {
+      return rest(`/markets/search?q=${encodeURIComponent(query)}`)
     },
   }
 }

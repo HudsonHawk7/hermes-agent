@@ -14,15 +14,30 @@ export function defaultLayout(widgets) {
   return { v: LAYOUT_VERSION, order: widgets.filter(widget => widget.defaultOn && !widget.dock).map(widget => widget.id), expanded: null }
 }
 
+// Widget ids a saved layout may still hold, and the widget each one became. A layout saved with the Paper book
+// predates the Portfolio and the Positions and watchlist rail: the rail joins it, just before the Portfolio.
+export const RENAMED_WIDGETS = { paperbook: 'portfolio' }
+const JOINS_RENAMED = { paperbook: 'watchlist' }
+
+function renamed(id) {
+  return RENAMED_WIDGETS[id] || id
+}
+
 export function cleanLayout(saved, widgets) {
   if (!saved || typeof saved !== 'object' || saved.v !== LAYOUT_VERSION || !Array.isArray(saved.order)) return null
   const known = new Set(canvasIds(widgets))
   const order = []
-  for (const id of saved.order) {
+  for (const old of saved.order) {
+    const id = renamed(old)
+    const joins = JOINS_RENAMED[old]
+    if (joins && known.has(joins) && !order.includes(joins) && !saved.order.includes(joins)) order.push(joins)
     if (known.has(id) && !order.includes(id)) order.push(id)
   }
-  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(saved.expanded) ? saved.expanded : null }
-  const sizes = cleanSizes(saved.sizes, widgets)
+  const expanded = renamed(saved.expanded)
+  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(expanded) ? expanded : null }
+  const sizes = cleanSizes(saved.sizes && typeof saved.sizes === 'object' && !Array.isArray(saved.sizes)
+    ? Object.fromEntries(Object.entries(saved.sizes).map(([id, size]) => [renamed(id), size]))
+    : saved.sizes, widgets)
   return sizes ? { ...layout, sizes } : layout
 }
 
