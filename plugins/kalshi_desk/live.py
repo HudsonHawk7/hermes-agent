@@ -1,0 +1,367 @@
+"""The Kalshi connector: the owner's signed reads, and the only path that sends or cancels a real order.
+
+Contract: https://docs.kalshi.com/openapi.yaml (Trade API v3.39.0) and its order-errors and API-key pages.
+- Reads: GET /portfolio/balance, /portfolio/orders?status=resting, /portfolio/fills,
+  /portfolio/positions?count_filter=position.
+- Create: POST /portfolio/events/orders, V2 body. ``side`` is the YES book: ``bid`` buys YES at ``price``;
+  ``ask`` sells YES, which Kalshi defines as buying NO at 1 - price. Count and price are fixed-point strings.
+- Cancel: DELETE /portfolio/events/orders/{order_id}?market_ticker=... (routed to the right shard by ticker).
+- A 408, any 5xx, a timeout or a dropped connection does not say whether Kalshi acted. That is reported as
+  UNKNOWN and never re-sent; ``reconcile`` looks the order up by its client order id with reads only.
+
+Send is refused, inside this module, unless ALL hold at the moment of sending: this is the owner's default home,
+``kalshi.live_orders_enabled`` is on, a key is stored, ``kalshi.live_order_cap_usd`` and
+``kalshi.live_daily_cap_usd`` are both set (there are no default caps), the order fits both, and its client order
+id has never been journaled. Cancel needs only the owner's home and the key.
+
+Only the owner's desk routes construct a ``Connector``; no agent tool imports this module (a test holds that).
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from http.client import HTTPException
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from zoneinfo import ZoneInfo
+
+from . import settings, signing
+from .errors import KalshiError
+from .journal import Journal
+from .keystore import SUBDIR, KeyStore
+from .owner import require_owner_home
+
+ENVIRONMENTS = {
+    "production": "https://external-api.kalshi.com/trade-api/v2",
+    "demo": "https://external-api.demo.kalshi.co/trade-api/v2",
+}
+CT = ZoneInfo("America/Chicago")
+TIMEOUT_SECONDS = 10
+MAX_PAGES = 20
+
+_CLIENT_ORDER_ID = re.compile(r"^[A-Za-z0-9_\-:+=/]{1,64}$")  # Kalshi's documented client_order_id alphabet
+_TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ORDER_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_SIGNABLE = frozenset({
+    ("GET", "/portfolio/balance"),
+    ("GET", "/portfolio/orders"),
+    ("GET", "/portfolio/fills"),
+    ("GET", "/portfolio/positions"),
+    ("POST", "/portfolio/events/orders"),
+})
+_CANCEL_PATH = re.compile(r"^/portfolio/events/orders/[A-Za-z0-9-]{1,64}$")
+# Kalshi's order-errors page: on these statuses an unknown code is still a rejection; 408 and 5xx are not.
+_REJECTED_STATUSES = frozenset({400, 401, 403, 404, 409, 410, 429})
+_UNKNOWN_CODES = frozenset({"order_already_exists"})  # the id is in use: an order with it exists somewhere
+_NOT_RESENT = "It is not re-sent. Reconcile looks it up by its client order id."
+
+
+def _said(status, code):
+    return f"{status} {code}" if code else str(status)
+
+
+class _Outcome(Exception):
+    """The transport could not say what happened (timeout, dropped connection)."""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # a redirect would carry the signed headers elsewhere: hand the 3xx back instead
+
+
+_OPENER = build_opener(_NoRedirect)
+
+
+def urllib_transport(method, url, headers, body, timeout):
+    """One HTTP exchange: ``(status, body bytes)`` for any status, an exception when no answer came back."""
+    request = Request(url, data=body, headers=headers, method=method)
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except HTTPError as exc:  # a non-2xx answer is still an answer
+        try:
+            return exc.code, exc.read()
+        finally:
+            exc.close()
+
+
+def _error_fields(payload):
+    if not isinstance(payload, dict):
+        return None, None
+    error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
+    code, details = error.get("code"), error.get("details")
+    return (str(code) if code else None), (str(details) if details else None)
+
+
+def _decode(raw):
+    try:
+        return json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+    except (ValueError, UnicodeDecodeError, AttributeError):
+        return None
+
+
+def _whole(value, low, high, field):
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise KalshiError(400, f"{field} must be a whole number from {low} to {high}", field=field)
+    return value
+
+
+def _price_text(cents):
+    return f"{cents // 100}.{cents % 100:02d}"
+
+
+class Connector:
+    def __init__(self, home, config_reader, transport=None, now=None, environment="production",
+                 timeout=TIMEOUT_SECONDS):
+        if environment not in ENVIRONMENTS:
+            raise KalshiError(400, f"the Kalshi environment is one of {', '.join(ENVIRONMENTS)}", field="environment")
+        self._home = require_owner_home(home)
+        self._store = KeyStore(self._home)
+        self._journal = Journal(self._home / SUBDIR)
+        self._config_reader = config_reader
+        self._transport = transport or urllib_transport
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._base = ENVIRONMENTS[environment]
+        self._timeout = timeout
+
+    def __repr__(self):
+        return "<Kalshi connector>"
+
+    # ------------------------------------------------------------------ reads
+
+    def balance(self):
+        body = self._read("/portfolio/balance")
+        return {
+            "balance_cents": body.get("balance"),
+            "balance_dollars": body.get("balance_dollars"),
+            "portfolio_value_dollars": body.get("portfolio_value_dollars"),
+            "updated_ts": body.get("updated_ts"),
+        }
+
+    def open_orders(self, ticker=None):
+        query = {"status": "resting"}
+        if ticker is not None:
+            query["ticker"] = self._ticker(ticker)
+        orders, complete = self._pages("/portfolio/orders", query, "orders")
+        return {"orders": orders, "complete": complete}
+
+    def fills(self, ticker=None, limit=100):
+        query = {"limit": _whole(limit, 1, 1000, "limit")}
+        if ticker is not None:
+            query["ticker"] = self._ticker(ticker)
+        body = self._read("/portfolio/fills", query)
+        return {"fills": body.get("fills") or [], "cursor": body.get("cursor") or ""}
+
+    def positions(self):
+        positions, complete = self._pages("/portfolio/positions", {"count_filter": "position"}, "market_positions")
+        return {"market_positions": positions, "complete": complete}
+
+    def spent_today_cents(self):
+        return self._journal.spent_cents(self._today())
+
+    def journal_rows(self):
+        return self._journal.rows()
+
+    # ------------------------------------------------------------------ send
+
+    def create_order(self, client_order_id, ticker, side, price_cents, count):
+        """A limit BUY of YES or NO at ``price_cents`` (that side's price) for ``count`` whole contracts.
+
+        ``client_order_id`` comes from the caller, one per confirm; the same id is never sent twice, whatever the
+        first attempt returned."""
+        cid = client_order_id if isinstance(client_order_id, str) else ""
+        if not _CLIENT_ORDER_ID.match(cid):
+            raise KalshiError(400, "the client order id must be 1-64 letters, digits or _ - : + = /",
+                              field="client_order_id")
+        ticker = self._ticker(ticker)
+        if side not in ("yes", "no"):
+            raise KalshiError(400, "side is yes or no", field="side")
+        price = _whole(price_cents, 1, 99, "price_cents")
+        count = _whole(count, 1, 1_000_000, "count")
+        cost = price * count
+        body = {
+            "ticker": ticker,
+            "client_order_id": cid,
+            "side": "bid" if side == "yes" else "ask",
+            "count": str(count),
+            "price": _price_text(price if side == "yes" else 100 - price),
+            "time_in_force": "good_till_canceled",
+            "self_trade_prevention_type": "taker_at_cross",
+        }
+        row = {"kind": "create", "client_order_id": cid, "ticker": ticker, "side": side, "price_cents": price,
+               "count": count, "cost_cents": cost}
+        with self._journal.locked():
+            credentials = self._send_gate(cost, cid)
+            request = self._prepare("POST", "/portfolio/events/orders", body=body, credentials=credentials)
+            self._journal.append({**row, "state": "sending", "day": self._today(), "at": self._now().isoformat()})
+            try:
+                status, payload = self._exchange(request)
+            except _Outcome as exc:
+                return self._record(row, "unknown", message=f"No answer from Kalshi ({exc}). {_NOT_RESENT}")
+            return self._create_outcome(row, status, payload)
+
+    def _send_gate(self, cost, cid):
+        cfg = self._config_reader()
+        if not settings.live_orders_on(cfg):
+            raise KalshiError(403, f"{settings.setting_name(settings.LIVE_ORDERS)} is off. Nothing was sent.",
+                              field=settings.setting_name(settings.LIVE_ORDERS))
+        caps = {}
+        for key in (settings.LIVE_ORDER_CAP, settings.LIVE_DAILY_CAP):
+            name = settings.setting_name(key)
+            try:
+                caps[key] = settings.live_cap_cents(cfg, key)
+            except ValueError as exc:
+                raise KalshiError(400, f"{exc}. Nothing was sent.", field=name) from None
+            if caps[key] is None:
+                raise KalshiError(403, f"{name} is not set. There is no default cap; nothing was sent.", field=name)
+        if self._store.presence() != {"api_key_id": "set", "private_key": "set"}:
+            raise KalshiError(403, "no Kalshi key is saved on this desk. Nothing was sent.", field="api_key_id")
+        if cost > caps[settings.LIVE_ORDER_CAP]:
+            name = settings.setting_name(settings.LIVE_ORDER_CAP)
+            raise KalshiError(403, f"this order costs ${_price_text(cost)}, over {name} "
+                                   f"${_price_text(caps[settings.LIVE_ORDER_CAP])}. Nothing was sent.", field=name)
+        if self._journal.used(cid):
+            raise KalshiError(409, "this client order id was already sent once; the desk never sends it again. "
+                                   "Nothing was sent.", field="client_order_id")
+        spent = self._journal.spent_cents(self._today())
+        if spent + cost > caps[settings.LIVE_DAILY_CAP]:
+            name = settings.setting_name(settings.LIVE_DAILY_CAP)
+            raise KalshiError(403, f"today's live orders come to ${_price_text(spent)}; this one (${_price_text(cost)}) "
+                                   f"would pass {name} ${_price_text(caps[settings.LIVE_DAILY_CAP])}. Nothing was sent.",
+                              field=name)
+        return self._store.credentials()
+
+    def _create_outcome(self, row, status, payload):
+        code, details = _error_fields(payload)
+        if status == 201 and isinstance(payload, dict) and payload.get("order_id"):
+            return self._record(row, "accepted", order_id=str(payload["order_id"]),
+                                fill_count=payload.get("fill_count"), remaining_count=payload.get("remaining_count"),
+                                message="Kalshi accepted the order.")
+        if status in _REJECTED_STATUSES and code not in _UNKNOWN_CODES:
+            return self._record(row, "rejected", kalshi_status=status, kalshi_code=code or "",
+                                message=f"Kalshi refused the order ({status} {code or 'no code'}"
+                                        f"{': ' + details if details else ''}). Nothing was placed.")
+        return self._record(row, "unknown", kalshi_status=status, kalshi_code=code or "",
+                            message=f"Kalshi answered {_said(status, code)} without saying whether the order was "
+                                    f"placed. {_NOT_RESENT}")
+
+    def _record(self, row, state, **fields):
+        outcome = {"kind": row["kind"], "client_order_id": row["client_order_id"], "state": state,
+                   "at": self._now().isoformat(), **fields}
+        self._journal.append(outcome)
+        return {**row, **outcome}
+
+    # ------------------------------------------------------------------ cancel and reconcile
+
+    def cancel_order(self, order_id, ticker):
+        """Cancel one resting order. Allowed with the live switch off. Sent once; never retried."""
+        oid = order_id if isinstance(order_id, str) else ""
+        if not _ORDER_ID.match(oid):
+            raise KalshiError(400, "that is not a Kalshi order id", field="order_id")
+        ticker = self._ticker(ticker)
+        path = f"/portfolio/events/orders/{oid}"
+        request = self._prepare("DELETE", path, query={"market_ticker": ticker})
+        row = {"kind": "cancel", "order_id": oid, "ticker": ticker, "at": self._now().isoformat()}
+        self._journal.append({**row, "state": "sending"})
+        try:
+            status, payload = self._exchange(request)
+        except _Outcome as exc:
+            return self._cancel_record(row, "unknown", f"No answer from Kalshi ({exc}). {_NOT_RESENT}")
+        code, details = _error_fields(payload)
+        if status == 200 and isinstance(payload, dict):
+            return self._cancel_record(row, "canceled", "Kalshi canceled the order.",
+                                       reduced_by=payload.get("reduced_by"))
+        if status == 404:
+            return self._cancel_record(row, "not_found", "Kalshi has no open order with that id on this market's "
+                                                         "shard: it may have filled, been canceled or expired.",
+                                       kalshi_code=code or "")
+        if status in _REJECTED_STATUSES:
+            return self._cancel_record(row, "rejected", f"Kalshi refused the cancel ({status} {code or 'no code'}"
+                                                        f"{': ' + details if details else ''}).",
+                                       kalshi_code=code or "")
+        return self._cancel_record(row, "unknown", f"Kalshi answered {_said(status, code)} without saying whether "
+                                                   f"the order was canceled. {_NOT_RESENT}", kalshi_code=code or "")
+
+    def _cancel_record(self, row, state, message, **fields):
+        outcome = {**row, "state": state, "message": message, **fields}
+        self._journal.append(outcome)
+        return outcome
+
+    def reconcile(self, client_order_id):
+        """Look a journaled order up on Kalshi by its client order id. Reads only; nothing is ever re-sent."""
+        orders = self._journal.orders()
+        if client_order_id not in orders:
+            raise KalshiError(404, "the desk never sent an order with that client order id", field="client_order_id")
+        row = orders[client_order_id]
+        base = {key: row.get(key) for key in ("kind", "client_order_id", "ticker", "side", "price_cents", "count",
+                                              "cost_cents")}
+        found, _complete = self._pages("/portfolio/orders", {"ticker": row["ticker"]}, "orders")
+        match = next((order for order in found if order.get("client_order_id") == client_order_id), None)
+        if match is None:
+            return {**base, "state": row.get("state"),
+                    "message": "Kalshi does not list it (order reads can lag a write). It stays "
+                               f"{row.get('state')}; nothing was re-sent."}
+        return self._record(base, "accepted", order_id=str(match.get("order_id") or ""), reconciled=True,
+                            kalshi_order_status=match.get("status"), message="Found on Kalshi.")
+
+    # ------------------------------------------------------------------ plumbing
+
+    def _today(self):
+        return self._now().astimezone(CT).date().isoformat()
+
+    @staticmethod
+    def _ticker(ticker):
+        text = ticker if isinstance(ticker, str) else ""
+        if not _TICKER.match(text):
+            raise KalshiError(400, "that is not a Kalshi market ticker", field="ticker")
+        return text
+
+    def _read(self, path, query=None):
+        try:
+            status, payload = self._exchange(self._prepare("GET", path, query=query))
+        except _Outcome as exc:
+            raise KalshiError(504, f"Kalshi did not answer the read ({exc})", field="kalshi") from None
+        if status != 200 or not isinstance(payload, dict):
+            code, details = _error_fields(payload)
+            raise KalshiError(502, f"Kalshi answered {_said(status, code)}{': ' + details if details else ''}",
+                              field="kalshi")
+        return payload
+
+    def _pages(self, path, query, field):
+        rows, cursor = [], ""
+        for _ in range(MAX_PAGES):
+            body = self._read(path, {**query, **({"cursor": cursor} if cursor else {})})
+            rows.extend(item for item in (body.get(field) or []) if isinstance(item, dict))
+            cursor = body.get("cursor") or ""
+            if not cursor:
+                return rows, True
+        return rows, False
+
+    def _signed_request(self, method, path, query=None, body=None):
+        """Sign and send one request to an allow-listed desk endpoint (reads, create, cancel)."""
+        return self._exchange(self._prepare(method, path, query=query, body=body))
+
+    def _prepare(self, method, path, query=None, body=None, credentials=None):
+        if (method, path) not in _SIGNABLE and not (method == "DELETE" and _CANCEL_PATH.match(path)):
+            raise KalshiError(400, f"the desk does not sign {method} {path}", field="path")
+        creds = credentials or self._store.credentials()
+        url = self._base + path + (f"?{urlencode(query)}" if query else "")
+        timestamp_ms = int(self._now().timestamp() * 1000)
+        headers = signing.signed_headers(creds.api_key_id, creds.key, timestamp_ms, method,
+                                         urlsplit(self._base).path + path)
+        headers["Accept"] = "application/json"
+        data = None
+        if body is not None:
+            data = json.dumps(body, separators=(",", ":")).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        return method, url, headers, data
+
+    def _exchange(self, request):
+        method, url, headers, data = request
+        try:
+            status, raw = self._transport(method, url, headers, data, self._timeout)
+        except (TimeoutError, URLError, HTTPException, OSError) as exc:
+            raise _Outcome(type(exc).__name__) from None
+        return int(status), _decode(raw)
