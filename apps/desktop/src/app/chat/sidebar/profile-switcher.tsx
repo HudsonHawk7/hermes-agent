@@ -84,6 +84,7 @@ import {
   prewarmProfilePick,
   profileLabel,
   refreshActiveProfile,
+  requestProfilesFocus,
   selectProfile,
   setProfileColor,
   setProfileOrder,
@@ -688,7 +689,19 @@ export function ProfileRail() {
           overlay is the only place to edit a profile's SOUL.md, and a
           single-profile user must be able to edit the default's persona
           without first creating a throwaway second profile. */}
-      <ProfilePill active={false} glyph="ellipsis" label={p.manageProfiles} onSelect={() => navigate(PROFILES_ROUTE)} />
+      <ProfilePill
+        active={false}
+        glyph="ellipsis"
+        label={p.manageProfiles}
+        onSelect={() => {
+          // Land on the bot the sidebar is showing, not the default.
+          if (gatewayProfile) {
+            requestProfilesFocus(gatewayProfile)
+          }
+
+          navigate(PROFILES_ROUTE)
+        }}
+      />
 
       {localDeviceDialog}
 

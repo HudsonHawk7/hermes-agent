@@ -320,6 +320,16 @@ export const $activeGatewayProfile = atom<string>(initialGatewayProfile())
 // Profile for the NEXT new chat (chosen via the new-chat picker). null = primary
 // / default, so single-profile users are unaffected.
 export const $newChatProfile = atom<string | null>(null)
+
+/** A profile the sidebar asks the profiles page to open — "Manage profiles"
+ *  while BB-8 is selected must land on BB-8, not the default. The page consumes
+ *  and clears it. */
+export const $profilesFocusProfile = atom<string | null>(null)
+
+export function requestProfilesFocus(name: string): void {
+  $profilesFocusProfile.set(name)
+}
+
 /** The draft's exact owner — the same shape every session-scoped surface
  *  routes by (store/session-request-router SessionOwnerRoute). */
 export type AgentProfileRoute = SessionOwnerRoute

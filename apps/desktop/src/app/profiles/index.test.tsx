@@ -50,6 +50,7 @@ vi.mock('@/store/gateway', () => ({
 const {
   $activeGatewayProfile: activeGateway,
   $profileColors,
+  $profilesFocusProfile,
   $showAllProfiles
 } = vi.hoisted(() => {
   const { atom } = require('nanostores') as typeof Nanostores
@@ -57,6 +58,7 @@ const {
   return {
     $activeGatewayProfile: atom<string>('default'),
     $profileColors: atom<Record<string, string>>({}),
+    $profilesFocusProfile: atom<null | string>(null),
     $showAllProfiles: atom<boolean>(false)
   }
 })
@@ -64,6 +66,7 @@ const {
 vi.mock('@/store/profile', () => ({
   $activeGatewayProfile: activeGateway,
   $profileColors,
+  $profilesFocusProfile,
   // `session-states` -> `preview` -> `layout` reaches this mock now that the
   // right rail is scoped per profile; layout.ts derives its grouping from it.
   $showAllProfiles,
@@ -71,6 +74,7 @@ vi.mock('@/store/profile', () => ({
   profileLabel: (profile: { display_name?: string; name: string }) =>
     (profile.display_name ?? '').trim() || profile.name,
   refreshProfiles: vi.fn(async () => [] as ProfileInfo[]),
+  requestProfilesFocus: vi.fn(),
   selectProfile: vi.fn(),
   setActiveProfile: vi.fn()
 }))
@@ -158,6 +162,13 @@ describe('ProfilesView', () => {
     vi.mocked(updateProfileSoul).mockRejectedValueOnce(new Error('Read-only profile'))
 
     await renderProfilesView()
+    // Routines is the default tab (BOT-ROUTINES AC 2), so the SOUL editor is
+    // reached by its tab; selecting another profile remounts the detail and
+    // lands back on Routines.
+    const openSoulTab = async () =>
+      act(async () => fireEvent.click(screen.getByRole('tab', { name: 'SOUL' })))
+
+    await openSoulTab()
 
     const missing = /No SOUL\.md file exists for this profile/
     expect(screen.getByText(missing)).toBeTruthy()
@@ -176,11 +187,13 @@ describe('ProfilesView', () => {
       screen.getAllByRole('button', { name }).find(button => !button.hasAttribute('aria-haspopup'))!
 
     await act(async () => fireEvent.click(selectRow(NAMED_PROFILE)))
+    await openSoulTab()
     expect(getProfileSoul).toHaveBeenLastCalledWith(NAMED_PROFILE)
     expect(screen.queryByText(missing)).toBeNull()
 
     vi.mocked(getProfileSoul).mockRejectedValueOnce(new Error('Could not read SOUL.md'))
     await act(async () => fireEvent.click(selectRow('default')))
+    await openSoulTab()
     expect(screen.getByText('Could not read SOUL.md')).toBeTruthy()
     expect(screen.queryByText(missing)).toBeNull()
   })

@@ -49,6 +49,7 @@ import { $activeConnectionId } from '@/store/connections'
 import { $cronReviewRequest, setCronFocusJobId } from '@/store/cron'
 import { reconnectGateway } from '@/store/gateway-reconnect'
 import { $interfaceMode, shownInMode } from '@/store/interface-mode'
+import { focusKanbanCard } from '@/store/kanban-focus'
 import { $pinnedSessionIds, pinSession, restoreWorktree, unpinSession } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
 import { markOnboardingDecided } from '@/store/onboarding-presence'
@@ -909,6 +910,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     } else {
       stopVoiceHubPolling()
     }
+
     return () => {
       stopVoiceHubPolling()
     }
@@ -1432,7 +1434,14 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
       {profilesOpen && (
         <Suspense fallback={null}>
-          <ProfilesView onClose={closeOverlayToPreviousRoute} />
+          <ProfilesView
+            onClose={closeOverlayToPreviousRoute}
+            onOpenCard={taskId => {
+              focusKanbanCard(taskId)
+              navigate('/kanban')
+            }}
+            onOpenSession={openStoredSession}
+          />
         </Suspense>
       )}
 

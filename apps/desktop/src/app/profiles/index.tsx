@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type * as React from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
@@ -14,7 +14,7 @@ import { AlertTriangle, Save } from '@/lib/icons'
 import { resolveProfileColor } from '@/lib/profile-color'
 import { normalize } from '@/lib/text'
 import { notify, notifyError } from '@/store/notifications'
-import { $profileColors, profileLabel, refreshProfiles } from '@/store/profile'
+import { $profileColors, $profilesFocusProfile, profileLabel, refreshProfiles } from '@/store/profile'
 
 import { useRefreshHotkey } from '../hooks/use-refresh-hotkey'
 import {
@@ -35,20 +35,43 @@ import {
 import { CreateProfileDialog } from './create-profile-dialog'
 import { DeleteProfileDialog } from './delete-profile-dialog'
 import { RenameProfileDialog } from './rename-profile-dialog'
+import { RoutinesTab } from './routines/routines-tab'
+import { routineJobsKey } from './routines/use-routines'
 
 interface ProfilesViewProps {
   onClose: () => void
+  /** Opens a kanban card an app's routine run mentions. Omitted in tests. */
+  onOpenCard?: (taskId: string) => void
+  /** Opens a cron run's transcript on the chat surface. Omitted in tests. */
+  onOpenSession?: (sessionId: string) => void
 }
 
-export function ProfilesView({ onClose }: ProfilesViewProps) {
+export function ProfilesView({
+  onClose,
+  onOpenCard = () => undefined,
+  onOpenSession = () => undefined
+}: ProfilesViewProps) {
   const { t } = useI18n()
   const p = t.profiles
+  const queryClient = useQueryClient()
   const [profiles, setProfiles] = useState<null | ProfileInfo[]>(null)
   const [selectedName, setSelectedName] = useState<null | string>(null)
   const [query, setQuery] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
   const [pendingRename, setPendingRename] = useState<null | ProfileInfo>(null)
   const [pendingDelete, setPendingDelete] = useState<null | ProfileInfo>(null)
+  const focusProfile = useStore($profilesFocusProfile)
+
+  // "Manage profiles" in the sidebar switcher asks for the bot the sidebar is
+  // on, so a click lands on that bot's page instead of the default (AC 11).
+  useEffect(() => {
+    if (focusProfile === null) {
+      return
+    }
+
+    $profilesFocusProfile.set(null)
+    setSelectedName(focusProfile)
+  }, [focusProfile])
 
   const refresh = useCallback(async () => {
     try {
@@ -61,10 +84,12 @@ export function ProfilesView({ onClose }: ProfilesViewProps) {
 
         return list.find(p => p.is_default)?.name ?? list[0]?.name ?? null
       })
+      // The refresh hotkey reloads the bot's routines with its profile list.
+      await queryClient.invalidateQueries({ queryKey: ['routine-jobs'] })
     } catch (err) {
       notifyError(err, p.failedLoad)
     }
-  }, [p])
+  }, [p, queryClient])
 
   useRefreshHotkey(refresh)
 
@@ -155,7 +180,12 @@ export function ProfilesView({ onClose }: ProfilesViewProps) {
             </PanelList>
 
             {selected ? (
-              <ProfileDetail key={selected.name} profile={selected} />
+              <ProfileDetail
+                key={selected.name}
+                onOpenCard={onOpenCard}
+                onOpenSession={onOpenSession}
+                profile={selected}
+              />
             ) : (
               <PanelEmpty description={p.selectPrompt} icon="account" />
             )}
@@ -206,8 +236,9 @@ function ProfileRow({
   const colors = useStore($profileColors)
 
   const routines = useQuery({
-    queryKey: ['cron-jobs', profile.name],
-    queryFn: () => getCronJobs(profile.name)
+    queryKey: routineJobsKey(profile.name),
+    queryFn: () => getCronJobs(profile.name),
+    staleTime: 0
   })
 
   const jobs = routines.data ?? []
@@ -245,9 +276,20 @@ function ProfileRow({
   )
 }
 
-function ProfileDetail({ profile }: { profile: ProfileInfo }) {
+function ProfileDetail({
+  onOpenCard,
+  onOpenSession,
+  profile
+}: {
+  onOpenCard: (taskId: string) => void
+  onOpenSession: (sessionId: string) => void
+  profile: ProfileInfo
+}) {
   const { t } = useI18n()
   const p = t.profiles
+  // Routines is the default tab: the bot page answers "what does this bot do on
+  // its own?" before it answers "who is this bot?" (AC 2).
+  const [tab, setTab] = useState<'routines' | 'soul'>('routines')
 
   return (
     <PanelDetail>
@@ -284,7 +326,45 @@ function ProfileDetail({ profile }: { profile: ProfileInfo }) {
         />
       </header>
 
-      <SoulEditor profileName={profile.name} />
+      <div
+        aria-label={p.title}
+        className="flex items-center gap-1 border-b border-(--ui-border) pb-1"
+        role="tablist"
+      >
+        {(
+          [
+            { id: 'routines', label: p.routinesTab },
+            { id: 'soul', label: p.soulTab }
+          ] as const
+        ).map(entry => (
+          <button
+            aria-selected={tab === entry.id}
+            className={
+              tab === entry.id
+                ? 'rounded px-2 py-1 text-[0.74rem] font-medium text-foreground bg-(--ui-row-active-background)'
+                : 'rounded px-2 py-1 text-[0.74rem] text-muted-foreground hover:bg-(--ui-row-active-background)/60'
+            }
+            key={entry.id}
+            onClick={() => setTab(entry.id)}
+            role="tab"
+            type="button"
+          >
+            {entry.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'routines' ? (
+        <RoutinesTab
+          copy={p}
+          cronCopy={t.cron}
+          onOpenCard={onOpenCard}
+          onOpenSession={onOpenSession}
+          profile={profile.name}
+        />
+      ) : (
+        <SoulEditor profileName={profile.name} />
+      )}
     </PanelDetail>
   )
 }

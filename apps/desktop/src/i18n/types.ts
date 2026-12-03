@@ -2514,6 +2514,41 @@ export interface Translations extends NoticeTranslations {
     count: (count: number) => string
     routineCount: (count: number) => string
     pausedRoutineCount: (count: number) => string
+    routinesTab: string
+    soulTab: string
+    routinesHeading: string
+    routinesLoading: string
+    routinesFailedLoad: string
+    routinesRetry: string
+    routinesEmptyTitle: string
+    routinesEmptyDesc: string
+    routinesAdd: string
+    routinesShowMore: (count: number) => string
+    routinesShowLess: string
+    routineActive: string
+    routinePaused: string
+    routineLastRun: (when: string) => string
+    routineLastRunFailed: (when: string) => string
+    routineNextRun: (when: string) => string
+    routineNever: string
+    routineNoNextRun: string
+    routineRunAgain: string
+    routineRunQueued: string
+    routineToggleFailed: string
+    routineRunFailed: string
+    routineDetailSchedule: string
+    routineDetailCron: string
+    routineDetailDeliver: string
+    routineDetailPrompt: string
+    routineDetailScript: string
+    routineDetailLastRun: string
+    routineDetailNextRun: string
+    routineDetailFailedLabel: string
+    routineCardNotFound: string
+    routineOpenCard: (title: string) => string
+    routineToday: string
+    routineTomorrow: string
+    routineYesterday: string
     search: string
     loading: string
     newProfile: string
