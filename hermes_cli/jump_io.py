@@ -16,6 +16,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -63,6 +64,15 @@ def install_key(project_root: Path) -> str:
     """The same key ``pm.environments.install_key`` computes; a test pins the two together. Copied
     because the helper cannot import ``pm`` once the live folder has moved."""
     return hashlib.sha256(str(Path(project_root).resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _newest_first(folders) -> list[Path]:
+    """Pinned tool folders, newest version first, compared as numbers (``node-26.12.1`` before ``node-9.11.2``)."""
+    def version(folder: Path) -> tuple[int, ...]:
+        found = re.search(r"-(\d+(?:\.\d+)*)", folder.name)
+        return tuple(int(part) for part in found.group(1).split(".")) if found else ()
+
+    return sorted(folders, key=version, reverse=True)
 
 
 def _default_run(argv, **kwargs):
@@ -154,8 +164,10 @@ class RealJumpIO:
         return env
 
     def _tool_roots(self) -> tuple[Path, ...]:
-        """Where Hermes keeps its pinned tools: ``<home>\\tools`` on a modern install, ``<home>`` before it."""
-        return (self.layout.home, self.layout.home / "tools")
+        """Where Hermes keeps its pinned tools, modern first: ``<home>\\tools``, then the ``<home>`` an older
+        install used. One home can hold both (a legacy ``<home>\\node`` outlives the move to ``tools``), and
+        the legacy node is too old for the Desktop's ``engines``, so the modern pin must lead."""
+        return (self.layout.home / "tools", self.layout.home)
 
     def _tool_env(self) -> dict[str, str]:
         """PATH with the pinned node and pnpm Hermes keeps under its home, when present."""
@@ -163,7 +175,7 @@ class RealJumpIO:
         extra = []
         for root in self._tool_roots():
             for pattern in ("node", "node-*-win32-x64", "pnpm-*-win32-x64", "npm-*-win32-x64"):
-                extra += [str(p) for p in sorted(root.glob(pattern)) if p.is_dir()]
+                extra += [str(p) for p in _newest_first(root.glob(pattern)) if p.is_dir()]
         if extra:
             env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
         return env
@@ -175,7 +187,7 @@ class RealJumpIO:
         ``WinError 2``; the Desktop pack must start the file that is actually on disk.
         """
         for root in self._tool_roots():
-            for folder in sorted(root.glob(folder_pattern), reverse=True):
+            for folder in _newest_first(root.glob(folder_pattern)):
                 for name in names:
                     exe = folder / name
                     if exe.is_file():
