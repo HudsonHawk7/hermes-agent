@@ -14,16 +14,16 @@ from .settings import (
     LIVE_ORDERS,
     POLL_SECONDS,
     PRIVATE_KEY,
-    SECRET_API_KEY_ID,
-    SECRET_PRIVATE_KEY,
     is_null,
-    presence,
     raw,
     setting_name,
 )
 
 CT = ZoneInfo("America/Chicago")
 LAG = "Public prices can lag the book by a few seconds. No key."
+KEY_NOT_SHOWN = "not shown here"
+KEY_STORE_LABEL = "Kalshi API key id (desk key store)"
+PRIVATE_KEY_STORE_LABEL = "Kalshi private key (desk key store)"
 
 
 def _ct_label(moment):
@@ -31,8 +31,11 @@ def _ct_label(moment):
     return text[1:] if text.startswith("0") else text
 
 
-def ticket(cfg, secret_reader=None):
-    """Drawn and locked. Key values never leave this function."""
+def ticket(cfg, key_presence=None):
+    """Drawn and locked. ``key_presence`` is the key store's own "set" / "not set" answer, passed in only by the
+    owner's desk route; every other caller (agent tools, a bot's desk) gets ``KEY_NOT_SHOWN``. config.yaml is not
+    a key source: a leftover ``kalshi.api_key_id`` / ``kalshi.private_key`` there is ignored and only flagged."""
+    shown = key_presence if isinstance(key_presence, dict) else {}
     live_null = is_null(cfg, LIVE_ORDERS)
     return {
         "locked": True,
@@ -44,10 +47,11 @@ def ticket(cfg, secret_reader=None):
             if live_null
             else f"{setting_name(LIVE_ORDERS)} is set. The ticket stays locked in v1."
         ),
-        "api_key_id": presence(cfg, API_KEY_ID, secret_reader, SECRET_API_KEY_ID),
-        "private_key": presence(cfg, PRIVATE_KEY, secret_reader, SECRET_PRIVATE_KEY),
-        "api_key_setting": setting_name(API_KEY_ID),
-        "private_key_setting": setting_name(PRIVATE_KEY),
+        "api_key_id": shown.get("api_key_id") or KEY_NOT_SHOWN,
+        "private_key": shown.get("private_key") or KEY_NOT_SHOWN,
+        "api_key_setting": KEY_STORE_LABEL,
+        "private_key_setting": PRIVATE_KEY_STORE_LABEL,
+        "config_key_ignored": raw(cfg, API_KEY_ID) is not None or raw(cfg, PRIVATE_KEY) is not None,
         "shown": False,
     }
 
@@ -74,7 +78,7 @@ def load_bars(client, market, now):
     return bars_from(body)
 
 
-def snapshot(cfg, client=None, now=None, secret_reader=None, run_opening=True, writable=False):
+def snapshot(cfg, client=None, now=None, key_presence=None, run_opening=True, writable=False):
     """One read of everything the pane draws. ``writable`` says whether this host can write settings, so the
     pane knows whether to offer the paper setup door."""
     moment = now or datetime.now(timezone.utc)
@@ -140,5 +144,5 @@ def snapshot(cfg, client=None, now=None, secret_reader=None, run_opening=True, w
         "paper_setup": setup_view(cfg, writable),
         "opening": opening.status(cfg, now=moment),
         "opening_tick": opening_result,
-        "ticket": ticket(cfg, secret_reader),
+        "ticket": ticket(cfg, key_presence),
     }

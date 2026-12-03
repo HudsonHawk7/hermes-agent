@@ -30,9 +30,11 @@ OPENING_MAX_PRICE_CENTS = "opening_max_price_cents"
 OPENING_CONTRACTS = "opening_contracts"
 OPENING_MAX_MARKETS = "opening_max_markets_per_day"
 OPENING_DAILY_CAP = "opening_daily_dollar_cap"
+LIVE_ORDER_CAP = "live_order_cap_usd"
+LIVE_DAILY_CAP = "live_daily_cap_usd"
 
-SECRET_API_KEY_ID = "KALSHI_API_KEY_ID"
-SECRET_PRIVATE_KEY = "KALSHI_PRIVATE_KEY"
+# API_KEY_ID / PRIVATE_KEY stay named only so the desk can refuse to write them to config.yaml and can say a
+# leftover value there is ignored. The key itself lives in the encrypted key store (keystore.py), nowhere else.
 
 # Shown in the pane and in tool answers. These are the names the card uses.
 NAMED = {
@@ -53,6 +55,8 @@ NAMED = {
     OPENING_CONTRACTS: f"{SECTION}.{OPENING_CONTRACTS}",
     OPENING_MAX_MARKETS: f"{SECTION}.{OPENING_MAX_MARKETS}",
     OPENING_DAILY_CAP: f"{SECTION}.{OPENING_DAILY_CAP}",
+    LIVE_ORDER_CAP: f"{SECTION}.{LIVE_ORDER_CAP}",
+    LIVE_DAILY_CAP: f"{SECTION}.{LIVE_DAILY_CAP}",
 }
 
 
@@ -89,36 +93,45 @@ def is_null(cfg, key):
     return raw(cfg, key) is None
 
 
-def presence(cfg, key, secret_reader=None, secret_name=None):
-    """Whether a secret is set. Never returns the value."""
-    if raw(cfg, key) is not None:
-        return "set"
-    if secret_reader is not None and secret_name:
-        try:
-            found = secret_reader(secret_name)
-        except Exception:
-            found = None
-        if isinstance(found, str) and found.strip():
-            return "set"
-    return "NULL"
-
-
 def paper_cash_cents(cfg):
     """NULL stays NULL. A set number becomes integer cents. No default."""
-    value = raw(cfg, PAPER_CASH)
+    return _dollars_setting_cents(cfg, PAPER_CASH)
+
+
+def live_orders_on(cfg):
+    """True only for an explicit on: YAML ``true`` or the text "true". Anything else, NULL included, is off."""
+    value = raw(cfg, LIVE_ORDERS)
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def live_cap_cents(cfg, key):
+    """A live dollar cap in integer cents, or None when NULL. There is no default cap; a cap at or below zero
+    or one that is not a number is refused by name, never read as "no limit"."""
+    cents = _dollars_setting_cents(cfg, key)
+    if cents is not None and cents <= 0:
+        raise ValueError(f"{setting_name(key)} must be more than $0")
+    return cents
+
+
+def _dollars_setting_cents(cfg, key):
+    value = raw(cfg, key)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ValueError(f"{setting_name(PAPER_CASH)} is set but not a number")
+        raise ValueError(f"{setting_name(key)} is set but not a number")
     text = str(value).strip()
     if not text:
         return None
     from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
     try:
-        cents = (Decimal(text) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        amount = Decimal(text)
     except InvalidOperation as exc:
-        raise ValueError(f"{setting_name(PAPER_CASH)} is set but not a number") from exc
-    return int(cents)
+        raise ValueError(f"{setting_name(key)} is set but not a number") from exc
+    if not amount.is_finite():
+        raise ValueError(f"{setting_name(key)} is set but not a number")
+    return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 # Hermes's config writers are CLI code and swap the process-wide streams while they print; the plugin host answers
