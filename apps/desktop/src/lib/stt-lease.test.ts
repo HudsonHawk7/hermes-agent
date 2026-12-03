@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ResolvedOwner } from '@/hermes'
 
-const setSttLease = vi.fn(async (_lease: string, _active: boolean, _owner: ResolvedOwner) => ({ ok: true }))
+const setSttLease = vi.fn(
+  async (_lease: string, _active: boolean, _owner: ResolvedOwner): Promise<Record<string, unknown>> => ({
+    ok: true
+  })
+)
 
 vi.mock('@/hermes', () => ({
   setSttLease: (lease: string, active: boolean, owner: ResolvedOwner) => setSttLease(lease, active, owner)
