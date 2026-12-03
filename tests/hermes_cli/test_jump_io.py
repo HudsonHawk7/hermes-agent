@@ -287,7 +287,7 @@ def repo_world(tmp_path):
 
 
 def test_ensure_fetch_resolve_and_checkout_build_the_inactive_slot_from_real_git(repo_world):
-    layout, io, origin, seed = repo_world
+    layout, io, _origin, _seed = repo_world
     head_a = git(layout.slot_path("A"), "rev-parse", "HEAD")
     (seed / "f.txt").write_text("two", encoding="utf-8")
     git(seed, "commit", "-am", "two")
@@ -328,7 +328,7 @@ def test_worktrees_are_repaired_to_the_slots_real_path(repo_world, tmp_path):
     shutil.rmtree(gone)
     result = io.repair_worktrees(live)
     assert result.ok, result.line
-    assert "2 worktree(s)" in result.line and "1 missing on disk" in result.line
+    assert "2 worktree(s)" in result.line and "1 missing on disk" in result.line and "(0 rewritten)" in result.line
     for name in ("w1", "w2"):
         pointer = (work / name / ".git").read_text(encoding="utf-8")
         assert Path(pointer.removeprefix("gitdir:").strip()).resolve() == (live / ".git" / "worktrees" / name).resolve()
@@ -337,7 +337,7 @@ def test_worktrees_are_repaired_to_the_slots_real_path(repo_world, tmp_path):
 
 def test_worktrees_survive_the_move_and_a_later_switch_to_the_other_slot(repo_world, tmp_path):
     """The whole point of the repair: after hermes-agent moves to slot B, the worktrees still work."""
-    layout, io, origin, seed = repo_world
+    layout, io, _origin, _seed = repo_world
     live = layout.slot_path("A")
     wt = tmp_path / "wt"
     git(live, "worktree", "add", "-b", "feature", str(wt))
@@ -401,3 +401,19 @@ def test_the_lock_is_the_update_lock_on_the_slots_folder(home, io, monkeypatch):
         marker = update_lock.read_live_update(path=update_lock.update_marker_path(), install_root=home.slots_root)
         assert marker is not None
     assert update_lock.read_live_update(path=update_lock.update_marker_path(), install_root=home.slots_root) is None
+
+
+def test_without_psutil_the_process_list_comes_from_windows(home):
+    """The switch helper runs on a bare interpreter, so adopt must work without psutil."""
+    io = RealJumpIO(home, config={})
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(home.slot_path("A"))])
+    try:
+        deadline = time.monotonic() + 30
+        found = []
+        while not found and time.monotonic() < deadline:
+            found = [p for p in io._cim_processes() if p["pid"] == child.pid]
+            time.sleep(0.5)
+        assert found and str(home.slot_path("A")) in found[0]["cmdline"][0]
+    finally:
+        child.kill()
+        child.wait()

@@ -22,8 +22,9 @@ def _head(slot: str) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def build(slot: str, sha: str) -> int:
-    Path(slot, "built.txt").write_text(sha, encoding="utf-8")
+def build(slot: str) -> int:
+    """What the Python deps step would leave in the slot: proof it ran there, at that commit."""
+    Path(slot, "built.txt").write_text(_head(slot) or "", encoding="utf-8")
     return 0
 
 
@@ -128,7 +129,8 @@ def hold_lock(root: str, ready: str) -> int:
 def main(argv: list[str]) -> int:
     cmd, rest = argv[0], argv[1:]
     table = {
-        "build": lambda: build(rest[0], rest[1]),
+        "build": lambda: build(rest[0]),
+        "noop": lambda: 0,
         "desktop": lambda: desktop(rest[0]),
         "stage-plugins": lambda: stage_plugins(rest[0], rest[1]),
         "check": lambda: check(rest[0], rest[1]),

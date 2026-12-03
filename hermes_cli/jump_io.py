@@ -67,7 +67,7 @@ def _default_run(argv, **kwargs):
         kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | flu.CREATE_NO_WINDOW
     try:
         from hermes_cli import update_custody
-    except ModuleNotFoundError:
+    except ImportError:
         return subprocess.run(list(argv), check=False, **kwargs)
     return update_custody.run(argv, **kwargs)
 
@@ -381,10 +381,11 @@ class RealJumpIO:
             return False
         try:
             import psutil
+        except ImportError:  # the helper runs on a bare interpreter
+            from hermes_cli._early_recovery import _pid_is_running
 
-            return psutil.pid_exists(pid)
-        except ImportError:
-            return False
+            return bool(_pid_is_running(pid))
+        return psutil.pid_exists(pid)
 
     def gateway_running(self) -> bool:
         return self._pid_alive(self.gateway_pid())
@@ -488,10 +489,28 @@ class RealJumpIO:
         self.layout.restart_pending_path.unlink(missing_ok=True)
 
     def _processes(self):
-        import psutil
-
+        try:
+            import psutil
+        except ImportError:  # the helper runs on a bare interpreter: ask Windows instead
+            yield from self._cim_processes()
+            return
         for proc in psutil.process_iter(["pid", "name", "exe", "cwd", "cmdline"]):
             yield proc.info
+
+    def _cim_processes(self):
+        """Image path and command line of every process (no working folder: a shell parked inside a
+        folder still makes the rename itself fail, which leaves everything unchanged)."""
+        script = (
+            "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,CommandLine "
+            "| ConvertTo-Json -Compress"
+        )
+        proc = self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            raise JumpRefused(f"cannot list processes: {(proc.stderr or '').strip()[-200:]}")
+        rows = json.loads(proc.stdout)
+        for row in rows if isinstance(rows, list) else [rows]:
+            yield {"pid": row.get("ProcessId"), "name": row.get("Name"), "exe": row.get("ExecutablePath"),
+                   "cwd": None, "cmdline": [row.get("CommandLine") or ""]}
 
     def desktop_running(self) -> bool:
         home = os.path.normcase(str(self.layout.home))
@@ -569,14 +588,17 @@ class RealJumpIO:
             remove_junction(new_dir)
 
     def repair_worktrees(self, repo: Path) -> StepResult:
-        """``git worktree repair`` from the main checkout, then prove every worktree that still exists on
-        disk names this checkout's real ``.git/worktrees/<id>``."""
+        """Make every worktree that still exists on disk name this checkout's REAL ``.git/worktrees/<id>``.
+
+        ``git worktree repair`` runs first for what git itself can fix. It leaves a worktree alone when its
+        ``.git`` file still resolves, and a path spelled through the ``hermes-agent`` junction resolves today
+        and would dangle the day the junction points at the other slot. So each pointer that is not the real
+        path is rewritten in git's own format (``gitdir: <path>``)."""
         proc = self._git(repo, "worktree", "repair")
         admin_root = Path(repo) / ".git" / "worktrees"
         if not admin_root.is_dir():
             return StepResult(True, "no registered worktrees")
-        good = missing = 0
-        bad: list[str] = []
+        good = rewritten = missing = 0
         for admin in sorted(p for p in admin_root.iterdir() if p.is_dir()):
             try:
                 dotgit = Path((admin / "gitdir").read_text(encoding="utf-8").strip())
@@ -586,15 +608,22 @@ class RealJumpIO:
             if not dotgit.is_file():
                 missing += 1
                 continue
+            real = Path(os.path.realpath(admin))
             pointer = dotgit.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()
-            if same_path(pointer, os.path.realpath(admin)):
+            if same_path(pointer, real):
                 good += 1
-            else:
-                bad.append(f"{admin.name} -> {pointer}")
-        if bad:
-            return StepResult(False, f"{len(bad)} worktree(s) still point elsewhere: {'; '.join(bad[:3])}")
+                continue
+            tmp = dotgit.with_name(".git.jump-tmp")
+            tmp.write_text(f"gitdir: {real.as_posix()}\n", encoding="utf-8")
+            os.replace(tmp, dotgit)
+            rewritten += 1
+            if not same_path(dotgit.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip(), real):
+                return StepResult(False, f"worktree {admin.name} still points elsewhere after the rewrite")
         suffix = f" (git exit {proc.returncode})" if proc.returncode != 0 else ""
-        return StepResult(True, f"{good} worktree(s) point at {repo}, {missing} missing on disk{suffix}")
+        return StepResult(
+            True,
+            f"{good + rewritten} worktree(s) point at {repo} ({rewritten} rewritten), {missing} missing on disk{suffix}",
+        )
 
 
 __all__ = ["SLOT_NAMES", "RealJumpIO", "install_key"]

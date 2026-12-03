@@ -965,7 +965,13 @@ def _run_via_helper(layout: Layout, action: str, args, *, spawn=None) -> int:
                              creationflags=flags, cwd=str(layout.slots_root))
         print(f"jump {action} started in the background; progress: {layout.switch_log_path}")
         return EXIT_OK
-    return subprocess.run(argv, env=env, creationflags=flags, cwd=str(layout.slots_root), check=False).returncode
+    done = subprocess.run(argv, env=env, creationflags=flags, cwd=str(layout.slots_root), check=False,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if done.stdout:
+        print(done.stdout, end="")
+    if done.stderr:
+        print(done.stderr, end="", file=sys.stderr)
+    return done.returncode
 
 
 def helper_main(argv: list[str]) -> int:
