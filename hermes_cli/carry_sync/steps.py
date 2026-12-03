@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from hermes_cli._subprocess_compat import kill_process_tree, windows_hide_flags
+from hermes_cli._subprocess_compat import bounded_probe_run, kill_process_tree, windows_hide_flags
 from hermes_cli.carry_sync.gitrun import MERGE_TIMEOUT, NETWORK_TIMEOUT, Git
 from hermes_cli.carry_sync.workflow import STEP_NAMES, Ref, VerifyCommand, Workflow
 
@@ -194,7 +194,9 @@ def prepare(run: Run) -> StepResult:
     if head == run.clean_head:
         run.clean = True
         return StepResult(f"{wf.sync_branch} holds an earlier merge that needed nobody and was not published")
-    if _adds_nothing(run, head, carry):
+    # Carry already in the branch means someone merged it on purpose (a resolution under review), so
+    # an equal tree is their call to make; carry missing from it is the squash-merged case.
+    if not git.is_ancestor(tree, carry, head) and _adds_nothing(run, head, carry):
         # Carry already has every file as this branch has it (its review was squash-merged, say).
         # Merging carry in changes no file on carry and brings upstream's history back with it.
         run.clean = True
@@ -252,11 +254,12 @@ def _open_card(run: Run, ref: Ref, sha: str, files: list[str]) -> str:
     title = f"Resolve {len(files)} conflicts merging {ref.name} into {wf.carry.branch}"
     argv = card_argv(wf, title, body, f"carry-sync:{sha[:12]}")
     try:
-        proc = subprocess.run(
-            argv, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-            stdin=subprocess.DEVNULL, timeout=CARD_TIMEOUT, creationflags=windows_hide_flags())
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = bounded_probe_run(argv, timeout=CARD_TIMEOUT, raise_on_spawn_failure=True)
+    except OSError as exc:
         run.facts["card"] = {"ok": False, "output": str(exc)}
+        return "; the kanban card could not be opened"
+    if proc is None:
+        run.facts["card"] = {"ok": False, "output": f"kanban create did not finish in {CARD_TIMEOUT:.0f}s"}
         return "; the kanban card could not be opened"
     opened = proc.returncode == 0
     run.facts["card"] = {"ok": opened, "output": (proc.stdout or proc.stderr or "").strip()[-400:]}

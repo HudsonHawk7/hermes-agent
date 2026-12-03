@@ -278,6 +278,30 @@ def test_after_a_squash_merged_review_the_next_clean_merge_reaches_carry(world):
     assert world.origin_has("force/carry", later)
 
 
+def test_resolution_that_keeps_carry_unchanged_still_waits_for_review(world):
+    before = world.origin_sha("force/carry")
+    world.conflicting_upstream_change()
+    wf = world.workflow()
+    assert run_sync(wf)["state"] == "conflicts"
+    _git(world.tree, "checkout", "--ours", "--", "shared.txt")  # drop upstream's change: a reviewer's call
+    _git(world.tree, "add", "shared.txt")
+    assert run_sync(wf)["state"] == "awaiting_review"
+    status = run_sync(wf)
+    assert status["state"] == "awaiting_review", status
+    assert world.origin_sha("force/carry") == before
+
+
+def test_unpublished_clean_merge_someone_added_to_goes_to_review(world):
+    before = world.origin_sha("force/carry")
+    world.land_upstream({"theirs.py": "value = 2\n"})
+    failing = {"name": "flaky", "argv": [sys.executable, "-c", "raise SystemExit(1)"]}
+    assert run_sync(world.workflow(verify={"commands": [failing]}))["state"] == "failed"
+    _commit(world.tree, {"carried.txt": "a hand fix\n"}, "hand fix")
+    status = run_sync(world.workflow())
+    assert status["state"] == "awaiting_review", status
+    assert world.origin_sha("force/carry") == before
+
+
 def test_publishing_to_carry_requires_verify(world):
     before = world.origin_sha("force/carry")
     world.land_upstream({"theirs.py": "value = 2\n"})

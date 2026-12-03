@@ -195,8 +195,12 @@ def _run_steps(wf: Workflow, say: Callable[[str], None]) -> dict[str, Any]:
             break
     status = _status(wf, run, previous, state or ("merged" if run.merged else "behind"), detail, steps)
     _write_json(wf.state_dir / STATUS_FILE, status)
-    _write_json(wf.state_dir / RUNS_FOLDER / f"{run.stamp}.json", status)
-    _prune_runs(wf.state_dir / RUNS_FOLDER)
+    try:
+        _write_json(wf.state_dir / RUNS_FOLDER / f"{run.stamp}.json", status)
+        _prune_runs(wf.state_dir / RUNS_FOLDER)
+    except OSError:
+        # The status above is the record that counts; housekeeping must not turn it into a failure.
+        logger.warning("upstream sync could not keep its run record", exc_info=True)
     return status
 
 
