@@ -41,16 +41,23 @@ def _copy_when_free(src: Path, target: Path, tries: int = 6) -> None:
     # in one gateway process, so several calls can land here at once; a shared temp
     # name would let them clobber each other's write before the atomic replace.
     tmp = target.with_name(f"{target.name}.{os.getpid()}-{time.time_ns()}.fm-tmp")
-    tmp.write_bytes(data)
-    for attempt in range(tries):
+    try:
+        tmp.write_bytes(data)
+        for attempt in range(tries):
+            try:
+                os.replace(tmp, target)
+                return
+            except PermissionError:
+                if attempt == tries - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        # os.replace consumes tmp on success; on every failure path (writes that
+        # raise, PermissionError exhausted, any other OSError) unlink the leftover.
         try:
-            os.replace(tmp, target)
-            return
-        except PermissionError:
-            if attempt == tries - 1:
-                tmp.unlink(missing_ok=True)
-                raise
-            time.sleep(0.05 * (attempt + 1))
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
