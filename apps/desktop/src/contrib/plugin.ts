@@ -30,6 +30,7 @@ import { clearPetMessages, type PetSayOptions, sayPetMessage } from '@/store/pet
 
 import { type GatewayEventListener, onGatewayEvent } from './events'
 import { createPluginFiles, type PluginFiles } from './plugin-files'
+import { withPluginPaneServedBanner } from './plugin-pane-served-banner'
 import { createPluginPreview, type PluginPreview } from './plugin-preview'
 import { $pluginRecords } from './plugins-store'
 import { registry } from './registry'
@@ -377,7 +378,19 @@ export function createPluginContext(
   capabilities: readonly string[] = []
 ): PluginContext {
   const source = `plugin:${pluginId}`
-  const scope = (c: PluginContribution): Contribution => ({ ...c, id: `${pluginId}:${c.id}`, source })
+
+  const scope = (c: PluginContribution): Contribution => {
+    const scoped: Contribution = { ...c, id: `${pluginId}:${c.id}`, source }
+
+    // A plugin pane answers from whichever profile actually serves the plugin.
+    // Say so above the pane so a chat whose own profile lacks it is never a
+    // silent 404. Inline bar items are untouched — only panes get the strip.
+    if (c.area === 'panes' && c.render) {
+      scoped.render = withPluginPaneServedBanner(pluginId, c.render)
+    }
+
+    return scoped
+  }
 
   const track = (dispose: () => void) => {
     onDispose?.(dispose)

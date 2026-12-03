@@ -25,11 +25,125 @@ export function getPluginRestOwner(): PluginRestOwner | null {
   return pluginRestOwner
 }
 
-function pluginRestScope(): { connectionId?: string; priority?: 'foreground'; profile?: string } {
+/** Which local profiles serve each plugin's backend, as the reconcile found
+ *  them (`plugins.manage list` per profile). `launch` is the launch profile,
+ *  which the fallback prefers. Null until the first sweep reports. */
+export interface PluginServingMap {
+  /** Plugin id (the namespace under `/api/plugins/`) -> profiles where it is enabled, launch first. */
+  served: Record<string, string[]>
+  launch: string
+}
+
+let pluginServingMap: PluginServingMap | null = null
+
+const pluginServingListeners = new Set<() => void>()
+
+/** Notified whenever the serving map is rebuilt, so pane banners repaint. */
+export function subscribePluginServingMap(listener: () => void): () => void {
+  pluginServingListeners.add(listener)
+
+  return () => {
+    pluginServingListeners.delete(listener)
+  }
+}
+
+export function setPluginServingMap(map: PluginServingMap | null): void {
+  pluginServingMap = map
+
+  pluginServingListeners.forEach(listener => listener())
+}
+
+export function getPluginServingMap(): PluginServingMap | null {
+  return pluginServingMap
+}
+
+/** The reconcile's serving scan while one is in flight. Plugin REST waits for it
+ *  before it picks a target: the scan reports a moment after the panes mount, and a
+ *  first call that guessed the chat's profile 404s exactly like 2026-12-01 — the pane
+ *  then sits on that error until something else refreshes it (the Kalshi desk stops
+ *  polling after a failed read). Null between scans, so later calls cost nothing. */
+let pluginServingScan: null | Promise<unknown> = null
+
+export function notePluginServingScan(scan: Promise<unknown>): void {
+  const settled = scan.then(
+    () => undefined,
+    () => undefined
+  )
+
+  pluginServingScan = settled
+  void settled.then(() => {
+    if (pluginServingScan === settled) {
+      pluginServingScan = null
+    }
+  })
+}
+
+/** A scan that cannot finish does not hold a pane hostage: past the deadline the call
+ *  goes out as it would have without the map. */
+const PLUGIN_SERVING_SCAN_WAIT_MS = 20_000
+
+async function awaitPluginServingScan(): Promise<void> {
+  const scan = pluginServingScan
+
+  if (!scan) {
+    return
+  }
+
+  await withTimeout(scan, PLUGIN_SERVING_SCAN_WAIT_MS, 'plugin serving scan').catch(() => undefined)
+}
+
+/** The backend's own refusal for a plugin that this profile does not enable — the
+ *  shape `_plugin_api_request_refused` answers with (#46435 / GHSA-mcfc-hp25-cjv7). */
+function pluginNotServedByProfile(error: unknown): boolean {
+  return /Plugin not found/.test(String((error as Error | undefined)?.message ?? error))
+}
+
+/** Thrown when no profile serves a plugin's backend. The pane shows this in words;
+ *  no request is sent, so nothing answers with a stale or blank result. */
+export class PluginNotServedError extends Error {
+  constructor(readonly pluginId: string) {
+    super(`The ${pluginId} plugin is not turned on in any profile, so there is no backend to read from.`)
+    this.name = 'PluginNotServedError'
+  }
+}
+
+/** The profile a plugin's REST and socket go to. The chat's profile when it
+ *  serves the plugin (or nothing is mapped yet); otherwise the launch profile
+ *  if it serves it, else the first profile the reconcile found. Never turns the
+ *  plugin on anywhere: it only chooses among profiles that already enabled it.
+ *  Returns null when no profile serves it. */
+export function servingProfileFor(pluginId: string, chatProfile: null | string): null | string {
+  const map = pluginServingMap
+  const served = map?.served[pluginId]
+
+  if (!map || !served) {
+    return chatProfile
+  }
+
+  if (served.length === 0) {
+    return null
+  }
+
+  if (chatProfile && served.includes(chatProfile)) {
+    return chatProfile
+  }
+
+  return served.includes(map.launch) ? map.launch : served[0]
+}
+
+function pluginRestScope(
+  pluginId: string
+): { connectionId?: string; priority?: 'foreground'; profile?: string } {
   const profile = pluginRestOwner?.profile?.trim()
 
   if (!profile) {
     return profileScoped()
+  }
+
+  const serving = servingProfileFor(pluginId, profile)
+
+  if (serving === null) {
+    throw new PluginNotServedError(pluginId)
   }
 
   const ambientConnection = getApiRequestConnection()
@@ -41,7 +155,7 @@ function pluginRestScope(): { connectionId?: string; priority?: 'foreground'; pr
       : {}
 
   return {
-    ...profileScoped(profile),
+    ...profileScoped(serving),
     ...connectionOverride
   }
 }
@@ -60,10 +174,10 @@ function pluginRestScope(): { connectionId?: string; priority?: 'foreground'; pr
  *  openSecondary bounds the same *For/plain pair.
  *
  *  Exported for tests. */
-export async function activeConnection(): Promise<HermesConnection> {
+export async function activeConnection(profileOverride?: string): Promise<HermesConnection> {
   const getConnectionFor = window.hermesDesktop.getConnectionFor
   const connectionId = getApiRequestConnection()
-  const profile = getApiRequestProfile()
+  const profile = profileOverride ?? getApiRequestProfile()
 
   if (connectionId && getConnectionFor) {
     return withTimeout(
@@ -119,14 +233,36 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
 
   const suffix = pluginPathSuffix('pluginRest', path)
 
-  return hermesApi<T>({
-    path: `/api/plugins/${pluginId}${suffix}`,
-    method: opts.method,
-    body: opts.body,
-    upload: opts.upload,
-    timeoutMs: opts.timeoutMs,
-    ...pluginRestScope()
-  })
+  const send = (scope: { connectionId?: string; profile?: string }) =>
+    hermesApi<T>({
+      path: `/api/plugins/${pluginId}${suffix}`,
+      method: opts.method,
+      body: opts.body,
+      upload: opts.upload,
+      timeoutMs: opts.timeoutMs,
+      ...scope
+    })
+
+  await awaitPluginServingScan()
+
+  let scope = pluginRestScope(pluginId)
+
+  try {
+    return await send(scope)
+  } catch (error) {
+    // A scan can also land while this call is in flight, and the profile it names can
+    // change the answer. Retry once against the profile that serves the plugin, and
+    // only for the backend's "not enabled here" refusal: anything else is the plugin's.
+    const retry = pluginRestScope(pluginId)
+
+    if (!pluginNotServedByProfile(error) || (retry.profile ?? '') === (scope.profile ?? '') || !retry.profile) {
+      throw error
+    }
+
+    scope = retry
+
+    return await send(scope)
+  }
 }
 
 /** Refusals in a row that do not clear by themselves before the socket stops for its current
@@ -138,15 +274,22 @@ type PluginSocketTarget = null | string | { refused: 'permission' }
 
 /** The URL a plugin socket dials, or null to stay on polling. A local gateway
  *  (`authMode: 'native'`, no static token) gets a fresh one-use URL from main:
- *  its native grant rides a request header main attaches to that one dial. */
-async function pluginSocketUrl(connection: HermesConnection, pluginId: string, suffix: string): Promise<PluginSocketTarget> {
+ *  its native grant rides a request header main attaches to that one dial, and
+ *  the dial is minted for `profile` — the profile that serves the plugin, which
+ *  is not necessarily the chat's. */
+async function pluginSocketUrl(
+  connection: HermesConnection,
+  pluginId: string,
+  suffix: string,
+  profile: null | string
+): Promise<PluginSocketTarget> {
   if (connection.authMode === 'native') {
     const mint = window.hermesDesktop.getPluginWsUrl
 
     // An IPC round-trip with no deadline of its own, bounded like activeConnection().
     return mint
       ? withTimeout(
-          mint({ connectionId: getApiRequestConnection(), path: suffix, pluginId, profile: getApiRequestProfile() }),
+          mint({ connectionId: getApiRequestConnection(), path: suffix, pluginId, profile }),
           RECONNECT_ATTEMPT_TIMEOUT_MS,
           `Timed out preparing plugin socket "${pluginId}"`
         )
@@ -159,11 +302,42 @@ async function pluginSocketUrl(connection: HermesConnection, pluginId: string, s
   return `${base}/api/plugins/${pluginId}${suffix}${join}token=${encodeURIComponent(connection.token)}`
 }
 
-const requestScopeKey = () => `${getApiRequestConnection() ?? ''}\n${getApiRequestProfile() ?? ''}`
+/** The profile a plugin's socket dials, and the scope key it re-dials on. The
+ *  chat's profile when it serves the plugin, otherwise the profile that does
+ *  (see `servingProfileFor`); null when nothing serves it — there is no backend
+ *  to dial, and the pane already says so. */
+function pluginSocketServing(pluginId: string): null | string {
+  const chatProfile = pluginRestOwner?.profile?.trim() || getApiRequestProfile()
+
+  return servingProfileFor(pluginId, chatProfile)
+}
+
+const pluginRequestScopeKey = (pluginId: string) =>
+  `${getApiRequestConnection() ?? ''}\n${pluginSocketServing(pluginId) ?? ''}`
+
+/** The host-owned line a plugin pane shows about where its data comes from. Null
+ *  when the chat's own profile serves the plugin (nothing to say). Words only:
+ *  the plugin cannot change it, so every pane says the same thing. */
+export function pluginServedFromLabel(pluginId: string): null | string {
+  const chatProfile = pluginRestOwner?.profile?.trim() || null
+  const serving = servingProfileFor(pluginId, chatProfile)
+
+  if (serving === null) {
+    return `No profile has the ${pluginId} plugin turned on, so this pane has nothing to read from.`
+  }
+
+  if (chatProfile && serving !== chatProfile) {
+    return `Served from ${serving}`
+  }
+
+  return null
+}
 
 /** The plugin WebSocket door — the live twin of `pluginRest`, scoped the same
  *  way: `path` is relative to `/api/plugins/<pluginId>` ('/events' → the
- *  plugin's own event stream). Token-mode backends auth via the same query
+ *  plugin's own event stream), and the dial follows the profile that serves the
+ *  plugin, not the chat's, when the chat's profile does not enable it. Nothing
+ *  serves it → no dial at all. Token-mode backends auth via the same query
  *  credential the app's own sockets use, a local gateway via the native grant
  *  its REST twin uses; OAuth remotes resolve null (callers keep their polling
  *  fallback — every consumer must have one anyway, since a socket can drop).
@@ -174,9 +348,9 @@ const requestScopeKey = () => `${getApiRequestConnection() ?? ''}\n${getApiReque
  *  restarting, draining or being re-ensured. It stops after
  *  MAX_REFUSED_PLUGIN_DIALS refusals in a row that do not clear by themselves:
  *  main refusing the grant mint for a permission reason, or a server that
- *  accepts and closes at once. A connection or profile change drops a dial
- *  still resolving for the old scope, closes a socket bound to it, resets the
- *  count and dials for the new scope. */
+ *  accepts and closes at once. A connection or serving-profile change drops a
+ *  dial still resolving for the old scope, closes a socket bound to it, resets
+ *  the count and dials for the new scope. */
 export function pluginSocket(pluginId: string, path: string, onMessage: (data: unknown) => void): () => void {
   const suffix = pluginPathSuffix('pluginSocket', path)
 
@@ -184,7 +358,7 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
   let disposed = false
   let attempt = 0
   let refused = 0
-  let scope = requestScopeKey()
+  let scope = pluginRequestScopeKey(pluginId)
   // Bumped on every connection or profile change. A lookup, backoff timer or socket started under an
   // older generation belongs to another scope: its result is dropped and never counts as a refusal.
   let generation = 0
@@ -221,10 +395,18 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
       return
     }
 
+    // Nothing serves this plugin: there is no backend to dial. The pane shows
+    // the host-owned "no profile has it" line instead of a socket that 404s.
+    const serving = pluginSocketServing(pluginId)
+
+    if (serving === null) {
+      return
+    }
+
     let connection: HermesConnection
 
     try {
-      connection = await activeConnection()
+      connection = await activeConnection(serving)
     } catch {
       // The descriptor can't be resolved yet or the lookup timed out (gateway starting, draining,
       // or re-ensured after a stale ticket): a connection failure, like a dial that never opened.
@@ -241,7 +423,7 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     let url: PluginSocketTarget
 
     try {
-      url = await pluginSocketUrl(connection, pluginId, suffix)
+      url = await pluginSocketUrl(connection, pluginId, suffix, serving)
     } catch {
       // The local mint failed or timed out (owner away, re-ensuring): a connection failure.
       return retry(dial, false)
@@ -297,11 +479,12 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     }
   }
 
-  // Another connection or profile is another gateway or another consent. A socket bound to the
-  // old scope would show that profile's stream in this view: close it, and dial for the new scope
-  // with a fresh count.
-  const unlisten = $apiRequestScope.listen(() => {
-    const next = requestScopeKey()
+  // Another connection, or a different profile serving the plugin (the chat changed, or the
+  // reconcile answered): another gateway or another consent. A socket bound to the old scope
+  // would show that profile's stream in this view: close it, and dial for the new scope with a
+  // fresh count.
+  const rescope = () => {
+    const next = pluginRequestScopeKey(pluginId)
 
     if (next === scope || disposed) {
       return
@@ -315,13 +498,19 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     socket = null
     old?.close()
     void connect()
-  })
+  }
+
+  const unlisten = $apiRequestScope.listen(rescope)
+  // The serving map lands after the first inventory sweep: a pane mounted before it
+  // knew who serves the plugin must redial the profile that does.
+  const unlistenServing = subscribePluginServingMap(rescope)
 
   void connect()
 
   return () => {
     disposed = true
     unlisten()
+    unlistenServing()
     socket?.close()
   }
 }
