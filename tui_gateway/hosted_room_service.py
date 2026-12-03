@@ -279,10 +279,11 @@ class HostedRoomService:
             store=self.store, placement=self.placement, rooms=self.bindings, rpc=self.rpc,
             transport_resolver=self._resolve_member_transport, turn_lock=self._turn_lock,
             prepare_room=self._prepare_tracked, publish_terminal=self.publish_terminal,
+            local_roster=self.local_profiles,
             pending_action=self._set_pending_action, task_progress=record_task_progress,
             retire_task_progress=forget_task_progress,
             remote_member=self._member_is_peer, confirm_deferred_stop=self._stop_deferred_peer,
-            maintain=self.retry_owed_revokes,
+            maintain=self._maintain,
             poll_interval_seconds=_HOSTED_ROOM_IDLE_FALLBACK_SECONDS,
             active_poll_interval_seconds=_HOSTED_ROOM_ACTIVE_POLL_SECONDS,
             turn_timeout_seconds=_hosted_room_turn_timeout_seconds())
@@ -473,7 +474,7 @@ class HostedRoomService:
         return gateway_id, epoch
 
     def _turn_lock(self, profile: str) -> contextlib.AbstractContextManager[Path]:
-        from tools.bot_relay import acquire_turn_lock
+        from bots.relay import acquire_turn_lock
         return acquire_turn_lock(self.root, profile)
 
     def start(self) -> None:
@@ -639,6 +640,12 @@ class HostedRoomService:
                 room.get("authority_gateway_id")) != hosted_rooms.local_authority_gateway_id():
             return None
         return room
+
+    def _maintain(self) -> bool:
+        """The runtime's per-cycle maintenance: True while revokes may still be owed, so their retries
+        keep the base poll cadence on a profile whose last room just went."""
+        self.retry_owed_revokes()
+        return self._may_owe_revokes
 
     def retry_owed_revokes(self) -> int:
         """Pay one due owed grant revoke per worker cycle, with backoff timed from when the attempt
@@ -931,7 +938,9 @@ class HostedRoomService:
                 "discussion_event_id": decision.discussion_event_id},
             authority_gateway_id=gateway_id, authority_epoch=epoch)
 
-    def prepare_room(self, binding: HostedRoomBinding) -> None:
+    def prepare_room(self, binding: HostedRoomBinding) -> str:
+        """Plan this room once and report what the plan decided, so the runtime can tell a room that
+        settled (nothing to do, and provably still nothing next cycle) from one that still owes work."""
         with self._policy_lock:
             room = self._room(binding.room_id)
             snapshot = self._policy_snapshot(room)  # sync() side effect feeds the publish below
@@ -939,7 +948,7 @@ class HostedRoomService:
                 changed = self._publish_terminal_tasks(room)
             except EventCursorConflictError:
                 # Rebuild publication next poll; the settled task is never readmitted.
-                return
+                return "conflict"
             if changed:
                 room = self._room(binding.room_id)
                 snapshot = self._policy_snapshot(room)
@@ -947,7 +956,7 @@ class HostedRoomService:
             driver.prune_published_terminal_tasks(
                 self.store, placement=self.placement, room_id=binding.room_id, clock=self.runtime.clock)
             if next(iter(self._list_tasks(binding.room_id, _LIVE_STATUSES)), None) is not None:
-                return
+                return "active"
             # The snapshot holds one active discussion; its latest user message opened it.
             source_seq = max(
                 (int(event["seq"]) for event in snapshot.events if event.get("kind") == "message.user"), default=None)
@@ -986,6 +995,7 @@ class HostedRoomService:
                 self._append_room_status(room, decision)
             elif decision.status == "route":
                 self._start_router(binding, room, snapshot, decision)
+            return decision.status
 
     def profile_homes(self) -> Mapping[str, Path]:
         """Profile name -> home, for the router's member roles (``profile.yaml`` descriptions)."""
@@ -1071,19 +1081,22 @@ class HostedRoomService:
                 continue
         raise hosted_rooms.HostedRoomError("The room kept changing; try Continue again.")
 
-    def _prepare_tracked(self, binding: HostedRoomBinding, *, retry_stalled: bool = False) -> None:
+    def _prepare_tracked(self, binding: HostedRoomBinding, *, retry_stalled: bool = False) -> str | None:
         """``prepare_room`` with its failures counted per room: a stalled room is skipped (not retried)
-        until the next Send or Retry, and is reported once in the room (hosted_room_prepare_stall)."""
+        until the next Send or Retry, and is reported once in the room (hosted_room_prepare_stall).
+
+        Returns the plan's outcome, or None when this room is stalled and was not planned at all."""
         stalls = self._prepare_stalls
         if stalls.stalled(binding.room_id) and not retry_stalled:
-            return
+            return None
         try:
-            self.prepare_room(binding)
+            outcome = self.prepare_room(binding)
         except Exception as exc:
             if stalls.failed(binding.room_id, exc):
                 prepare_stall.report_stall(self.store, binding.room_id, exc, placement=self.placement)
             raise
         stalls.clear(binding.room_id)
+        return outcome
 
     def publish_terminal(self, binding: HostedRoomBinding, task: Mapping[str, Any]) -> None:
         # A deferred peer still owns this generation; Retry resumes its existing run.

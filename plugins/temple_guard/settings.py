@@ -101,10 +101,10 @@ def _raw_section() -> dict[str, Any]:
         return _config_cache
     data: dict[str, Any] = {}
     try:
-        import yaml
+        from hermes_yaml import safe_load  # Hermes ships ruamel, not PyYAML
 
         if path.is_file():
-            parsed = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            parsed = safe_load(path.read_text(encoding="utf-8")) or {}
             section = parsed.get("templeguard")
             if isinstance(section, dict):
                 data = section

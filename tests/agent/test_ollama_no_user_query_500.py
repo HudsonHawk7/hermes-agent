@@ -272,6 +272,13 @@ def _loop_agent():
     agent._use_prompt_caching = False
     agent.compression_enabled = True
     agent.save_trajectories = False
+    # The prune floor is the rejected request plus its output runway, so the request's FIXED
+    # part (system prompt + tool schemas) has to leave room under the floor for the compressed
+    # replay. This agent is built with no tool definitions; empty the registry's schemas too,
+    # else the bundled catalogue alone is wider than the floor and the replay fails closed
+    # (honestly) instead of exercising the one-compression recovery this test is about. The
+    # infeasible-payload case keeps its own test further down this file.
+    agent.tools = []
     return agent
 
 

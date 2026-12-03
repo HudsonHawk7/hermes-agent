@@ -9,7 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 
 from hermes_cli.steward import UPDATE_MECHANISMS
@@ -99,8 +101,49 @@ def publish_launchers(project_root: Path, *, create: bool = True) -> None:
         logging.getLogger(__name__).warning("CLI exposure failed: %s", result["error"])
 
 
-def sync(project_root: Path | None = None, *, check: bool = False) -> dict:
-    """Report or sync dependencies. A malformed install stamp is a build error."""
+def _extra_name(name: str) -> str:
+    """The PEP 685 name an extra is matched by (``foo_bar`` is ``foo-bar``), as PM records declines."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def carried_selection(source: Path, root: Path) -> tuple[list[str], list[str], frozenset[str]]:
+    """What the install at *source* hands a checkout that takes over from it (*root*):
+    ``(recorded, held, declined)``.
+
+    ``recorded``: the selection PM recorded at *source*, kept as ``hermes update`` keeps it for an
+    install updated in place: the extras *root* still declares, minus the ones declined at *source*.
+    ``held``: what the committed generation at *source* holds beyond that record (PM's #96180
+    carry), which a sync leaves out with a warning if it no longer builds, as in place.
+    ``declined``: the extras the user dropped at *source*, which *root* must keep declining.
+    No record at *source* hands nothing over; a damaged one raises.
+    """
+    from pm.environments import runtime_facts_path
+    from pm.extras import committed_generation_extras, declined_extras
+    from pm.features import declared_extras
+    from pm.lock import Facts
+
+    declined = declined_extras(source)
+    fact = Facts(runtime_facts_path(source), strict=True).get("venv")
+    if fact is None:
+        return [], [], declined
+    extras = fact.get("extras") if isinstance(fact, dict) else None
+    if not isinstance(extras, list) or not all(isinstance(extra, str) for extra in extras):
+        raise ValueError(f"invalid recorded dependency state: {runtime_facts_path(source)}")
+    keep = {_extra_name(extra) for extra in declared_extras(root)} - declined
+    recorded = sorted({extra for extra in extras if _extra_name(extra) in keep})
+    keep -= {_extra_name(extra) for extra in recorded}
+    held = sorted({extra for extra in committed_generation_extras(source) if _extra_name(extra) in keep})
+    return recorded, held, declined
+
+
+def sync(project_root: Path | None = None, *, check: bool = False, carry_from: Path | None = None) -> dict:
+    """Report or sync dependencies. A malformed install stamp is a build error.
+
+    ``carry_from`` names the install this checkout takes over from: ``hermes jump prepare`` passes the
+    running slot, whose selection (``carried_selection``) the new slot keeps, as ``hermes update``
+    keeps it in place. A slot's first sync would otherwise select only ``all``, and the switch would
+    drop what the profiles use (local STT, a TTS engine, a provider SDK).
+    """
     from hermes_cli.update_stage import publish_stage
 
     root = Path(project_root) if project_root is not None else _project_root()
@@ -111,7 +154,21 @@ def sync(project_root: Path | None = None, *, check: bool = False) -> dict:
     try:
         import pm
 
-        if pm.venv_is_current(project_root=root):
+        recorded, held, declined = ([], [], frozenset()) if carry_from is None else carried_selection(
+            Path(carry_from), root)
+        carried = sorted({*recorded, *held})
+        if declined:
+            from pm.extras import declined_extras
+
+            if check and not declined <= declined_extras(root):
+                return {"state": "would-sync", "ok": True}
+            if not check:
+                from pm.extras import declined_reasons, record_declined_extras
+
+                record_declined_extras(add=declined, reasons=declined_reasons(Path(carry_from)), project_root=root)
+        current = (pm.venv_is_current(extras=carried, project_root=root) if carried
+                   else pm.venv_is_current(project_root=root))
+        if current:
             if not check:
                 publish_launchers(root)
             return {"state": "current", "ok": True}
@@ -121,8 +178,12 @@ def sync(project_root: Path | None = None, *, check: bool = False) -> dict:
         refuse_foreign_owned_venv(root)
         from pm.extras import first_generation_selection
 
-        pm.sync_venv(first_generation_selection(root), explicit=True, project_root=root,
-                     evict_incompatible_plugins=True)
+        selection = first_generation_selection(root)
+        if carried:
+            selection = sorted({*(selection or ()), *carried})
+        # Chosen for the user, never a request: a decline still wins, and only ``held`` may be left out.
+        pm.sync_venv(selection, explicit=True, project_root=root, evict_incompatible_plugins=True,
+                     automatic=carried or None, carried=held or None)
         collect_superseded_generations(root)
         publish_launchers(root)
         return {"state": "synced", "ok": True}
@@ -233,7 +294,9 @@ def _record_completion_attempt(root: Path, *, failed: bool, inputs: str | None =
     marker alone cannot distinguish "never tried" from "tried and failed N
     times". The attempts record can: success clears both, failure bumps it.
     *inputs* (a failed dependency sync's input digest) restarts the count when
-    the failures before it were for other inputs.
+    the failures before it were for other inputs. A tail attempt (no *inputs*)
+    is charged against the tree it runs on, so failed syncs of other inputs --
+    which ``completion_retry_state`` already ignores -- never carry into it.
     """
     record = _completion_attempts_path(root)
     if not failed:
@@ -243,12 +306,65 @@ def _record_completion_attempt(root: Path, *, failed: bool, inputs: str | None =
         attempts, recorded = _read_completion_attempts(record)
     except (OSError, ValueError):
         attempts, recorded = 0, None
-    if inputs is not None and recorded is not None and recorded != inputs:
+    if recorded is not None and recorded != (inputs or _sync_inputs_digest(root)):
         attempts = 0
     try:
         record.write_text(f"{attempts + 1}\n" + (f"{inputs}\n" if inputs else ""), encoding="utf-8")
     except OSError:
         pass  # a read-only install state degrades to unbounded retries, never blocks boot
+
+
+def _charge_completion_attempt(root: Path) -> tuple[bytes, int, int] | None:
+    """Charge the tail attempt BEFORE its child starts (#127284); returns the record it replaced.
+
+    A tail that dies with the launch that started it -- the Desktop stopping its backend at a
+    deadline, the kill-on-close job taking the child down with it, a power loss -- never returns
+    to be counted, so a charge taken only on a non-zero exit left every later launch at attempt
+    0 and the backoff and cap above never engaged. Only success (``clear_completion``) or the
+    user's own interrupt (``_refund_completion_attempt``) takes the charge back; re-arming the
+    pending marker on the stale-dependency path writes the marker alone and never touches it.
+    """
+    record = _completion_attempts_path(root)
+    try:
+        before = record.stat()
+        # Bytes, not text: a damaged record must not stop the owed tail from starting.
+        previous = (record.read_bytes(), before.st_atime_ns, before.st_mtime_ns)
+    except OSError:
+        previous = None
+    _record_completion_attempt(root, failed=True)
+    return previous
+
+
+def _refund_completion_attempt(root: Path, previous: tuple[bytes, int, int] | None) -> None:
+    """A tail the user interrupted (Ctrl+C) did not fail: restore the record its charge replaced,
+    age included, so the failures before it keep their backoff window."""
+    record = _completion_attempts_path(root)
+    try:
+        if previous is None:
+            record.unlink(missing_ok=True)
+            return
+        data, atime_ns, mtime_ns = previous
+        record.write_bytes(data)
+        os.utime(record, ns=(atime_ns, mtime_ns))
+    except OSError:
+        pass  # bookkeeping never blocks a launch; the charge stands
+
+
+def record_failed_sync(project_root: Path) -> None:
+    """A dependency sync of the tree's current inputs failed: count it against those inputs."""
+    root = Path(project_root)
+    _record_completion_attempt(root, failed=True, inputs=_sync_inputs_digest(root))
+
+
+def dependency_sync_failed(project_root: Path) -> bool:
+    """A sync of the tree's current dependency inputs is on record as failed (the attempts record
+    carries their digest until a completion clears or a tail charge replaces it)."""
+    root = Path(project_root)
+    try:
+        attempts, inputs = _read_completion_attempts(_completion_attempts_path(root))
+    except (OSError, ValueError):
+        return False
+    return attempts > 0 and inputs == _sync_inputs_digest(root)
 
 
 def completion_retry_state(project_root: Path, *, now=None) -> tuple[bool, int, int]:
@@ -515,6 +631,10 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
             if not lock.acquired and read_live_update(install_root=root) is not None:
                 if current:
                     return None
+                if dependency_sync_failed(root):
+                    # A sync of these inputs is on record as failed: a gateway the update resumes
+                    # now would repeat it before serving, inside the resume's readiness window (#145470).
+                    raise RuntimeError("a dependency sync for these inputs already failed")
                 # A process the update spawns before its dependencies are current (a restarted
                 # gateway) would boot on a tree built for another interpreter. Sync — never the
                 # tail, which is the updater's — then relaunch below into a current install.
@@ -610,7 +730,7 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
             # it, every Desktop relaunch bypasses the retry backoff and starts
             # the same expensive repair again.
             if not completed:
-                _record_completion_attempt(root, failed=True, inputs=_sync_inputs_digest(root))
+                record_failed_sync(root)
             raise
         if completed:
             clear_completion(root)
@@ -641,6 +761,7 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
     # fd; Windows: created suspended and bound to the lock owner's kill-on-close job), so a
     # contender never sees the checkout free while it builds. A child the job refuses never runs:
     # the tail stays owed.
+    charged_over = _charge_completion_attempt(root)
     try:
         code = run(
             [sys.executable, "-I", "-B", "-u",
@@ -652,8 +773,17 @@ def _finish_source_update(root: Path, *, current: bool, pending: Path) -> None:
     except CustodyRefused as exc:
         print(f"hermes: {exc.reason}", file=sys.stderr, flush=True)
         code = 1
+    except KeyboardInterrupt:
+        _refund_completion_attempt(root, charged_over)
+        raise
+    except OSError:
+        # A child that could not be spawned did not spend a completion attempt.
+        _refund_completion_attempt(root, charged_over)
+        raise
     if code != 0:
-        _record_completion_attempt(root, failed=True)
+        # Already charged; the backoff window runs from this failure, not from the start.
+        with suppress(OSError):
+            os.utime(_completion_attempts_path(root))
         raise RuntimeError(
             "source update completion failed; run `hermes update` to finish it"
         )
@@ -743,10 +873,15 @@ def main(argv: list | None = None) -> int:
         "--check", action="store_true", help="report; change nothing"
     )
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--carry-from", default=None,
+        help="the install this checkout takes over from; its dependency selection is kept",
+    )
     args = parser.parse_args(argv)
 
     result = sync(
-        Path(args.project_root) if args.project_root else None, check=args.check
+        Path(args.project_root) if args.project_root else None, check=args.check,
+        carry_from=Path(args.carry_from) if args.carry_from else None,
     )
 
     if args.json:

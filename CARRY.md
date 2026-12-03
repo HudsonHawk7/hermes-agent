@@ -167,6 +167,19 @@ The table above is generated from `carry.d/`. Add one new file per PR. Do not ed
 
 ## Automation
 
+### Upstream sync (no agent, no scheduled job)
+
+`hermes carry sync` keeps the carry branch up to date with upstream. Code: `hermes_cli/carry_sync/`.
+
+- **Turn it on:** `hermes carry sync init --repo <dev checkout> --upstream <remote>/<branch> --carry <remote>/<branch>` writes `carry-sync/workflow.yaml` under the Hermes root. Deleting that file turns the sync off. The repo is a development checkout, never the live install.
+- **What starts it:** every start of Hermes. With no workflow file that costs one `stat`. With one, a start reads a one-line stamp, and when a check is due (`check_every_hours`) it starts a detached child at idle priority that first waits `start_delay_seconds`.
+- **What the child does:** the steps the workflow file lists, in order: `fetch`, `measure`, `prepare`, `merge`, `verify`, `publish`. Each is one function in `steps.py`. No model runs.
+- **A merge with no conflicts** that passes `verify` (every carried Python file compiles, then the workflow's own check commands) is pushed to carry by the child (`publish.clean: push_carry`).
+- **A merge that conflicts** stays in the sync worktree, in the middle of the merge, and `status.json` lists the exact files. That is the agent's part: resolve, `git add`, then `hermes carry sync run`. The run commits the merge, runs the checks and pushes the review branch (`publish.resolved: push_branch`). A resolved merge never goes straight to carry.
+- **How a review ends:** merge the review branch into carry. A merge commit is best: carry then holds upstream's history and stops counting as behind. A squash is recognised too. Once carry holds every change the branch made, the next run merges carry in and pushes the history by itself. The review branch does not have to be deleted. One case needs the merge commit: a resolution that left every file as carry had it (it dropped upstream's change) has nothing a squash could show, so it stays in review until its history is merged. To throw a resolution away, reset the sync branch in the sync worktree to carry.
+- **Where to look:** `hermes carry sync status` (or `--json`). `status.json` beside the workflow file holds `state`, `behind`, `behind_days`, `conflicts` and `alarm`; `runs/` keeps the last 30 runs and the output of each check command. A run that fails, or a workflow file that cannot be read, is written there as `failed` with `failing_since`.
+- **On Windows** give a check command the full path of its program (for example Git Bash), so `bash` does not resolve to another one on `PATH`.
+
 Two helper scripts live in `scripts/`:
 
 - `carry-merge-upstream.ps1` (Windows, primary for this machine)

@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from typing import Callable
 
+from hermes_cli.carry_sync.cli import add_sync_parser
+
 _log = logging.getLogger(__name__)
 
 FORK_OWNER = "HudsonHawk7"
@@ -262,4 +264,5 @@ def build_carry_parser(
         help="Absolute path of the live install. Default: this install.",
     )
     merge.set_defaults(func=cmd_carry_merge)
+    add_sync_parser(nested)
     return parser

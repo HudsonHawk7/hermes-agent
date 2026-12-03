@@ -22,7 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from tools import voice_mode, voice_speaker
+from speech.voice import mode as voice_mode
+from tools import voice_speaker
 from tools.voice_speaker import (
     ENROL_MIN_SPEECH_S,
     MODEL_BYTES,

@@ -184,6 +184,11 @@ def build_plugins_parser(subparsers, *, cmd_plugins: Callable) -> None:
     plugins_doctor.add_argument(
         "--ci", action="store_true", help="Exit non-zero when validation reports an error")
 
+    plugins_audit = plugins_subparsers.add_parser(
+        "audit", help="List plugins a profile enables that the fork does not track (an update would wipe them)")
+    plugins_audit.add_argument(
+        "--ci", action="store_true", help="Exit non-zero when any enabled plugin is untracked")
+
     plugins_pack = plugins_subparsers.add_parser(
         "pack", help="Declarative, shareable plugin sets (hermes-pack.yaml)",
         description="Install, export, or inspect plugin packs — a single YAML file "

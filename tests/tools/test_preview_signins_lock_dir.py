@@ -12,6 +12,6 @@ from __future__ import annotations
 def test_preview_signins_shared_profile_root_uses_the_machine_lock_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path))
     import hermes_cli.browser_preview_signins  # the CLI the desktop child runs
-    from tools.browser_launcher import _shared_profiles_root
+    from browser.launcher import _shared_profiles_root
 
     assert _shared_profiles_root() == tmp_path / "browser-shared-profiles"

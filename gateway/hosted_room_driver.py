@@ -17,7 +17,7 @@ from typing import Any, Callable
 from gateway.hosted_rooms_common import bounded_int, canonical_json, compact_json, identifier, text
 from persistence.gateway.hosted_rooms import (
     SHOWN_TASK_STATUSES, TASK_STATUSES, DriverLease, DriverValidationError, HostedPlacement, HostedTaskIdentity,
-    RoomChangeRows, TaskAttempt, TaskStatus, TerminalStatus)
+    RoomChangeRows, RoomIdleFingerprint, TaskAttempt, TaskStatus, TerminalStatus)
 
 Clock = Callable[[], float]
 
@@ -411,6 +411,17 @@ def room_change_rows(
     membership or authority edit; the generations move a Retry that keeps its status. A disbanded room is
     left out (its key going away is the change)."""
     return dict(store.hosted_room_driver.room_change_rows(placement=placement, statuses=statuses))
+
+
+def room_idle_fingerprint(
+    store, *, placement: HostedPlacement, statuses: tuple[str, ...] = SHOWN_TASK_STATUSES,
+) -> dict[str, RoomIdleFingerprint]:
+    """Per live room in one store, one comparable value saying what that room's store holds:
+    ``RoomIdleFingerprint(RoomChangeRows(next_seq, revision, shown_tasks), terminal_counts)``. ``terminal_counts``
+    is the count of the room's tasks in each terminal status, so a task another process settled moves the value
+    even though it left the shown statuses. One call reads the whole placement: an idle room costs this one read
+    per worker cycle instead of a full re-plan."""
+    return dict(store.hosted_room_driver.room_idle_fingerprint(placement=placement, statuses=statuses))
 
 
 def prune_published_terminal_tasks(

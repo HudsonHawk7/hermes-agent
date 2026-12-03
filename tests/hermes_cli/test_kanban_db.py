@@ -575,19 +575,19 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     True here — still the real probe + real ``_degrade()`` raise — rather than
     skipping the card or charging a fake ``AssertionError`` as a card failure.
     """
-    from tools import process_registry
+    from gateway import systemd_scope
 
     # Topology under test is Linux systemd-user-bus refusal (#114720). Without
     # this pin, Windows short-circuits to in_process before _degrade() and the
     # spawn stub's trailing AssertionError is charged as a normal card failure.
-    monkeypatch.setattr(process_registry, "_IS_LINUX", True)
+    monkeypatch.setattr(systemd_scope, "_IS_LINUX", True)
     # The degrade detail string interpolates os.getuid(); Windows has no getuid.
     # Provide a stand-in so the real RestartSafeScopeUnavailable path runs.
     if not hasattr(os, "getuid"):
         monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
-    monkeypatch.setattr(process_registry, "_systemd_run_user_scope_available", lambda: False)
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: False)
     monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
 
     def spawn_via_real_boundary(task, workspace, board=None):

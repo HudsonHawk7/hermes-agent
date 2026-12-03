@@ -32,6 +32,7 @@ from persistence.gateway.hosted_rooms import (
     LeaseHeldError,
     LeaseRelease,
     RoomChangeRows,
+    RoomIdleFingerprint,
     RoomRecovery,
     RoomUnavailableError,
     StaleLeaseError,
@@ -875,6 +876,52 @@ class SQLiteHostedRoomDriverRepository:
                         WHERE room_id=? AND status IN ({','.join('?' * len(statuses))})"""
             return {room_id: RoomChangeRows(
                         next_seq, revision, tuple(sorted(tuple(row) for row in conn.execute(query, (room_id, *statuses)))))
+                    for room_id, next_seq, revision in rooms}
+        with translated():
+            if self._read_only:
+                # A reader sets nothing up: a shared file that does not exist and a file without the rooms table hold
+                # no rooms, as main's read of either answers; a rooms table that is there must be current.
+                if placement == "shared" and not self._bare_files.path(placement).is_file():
+                    return {}
+                if not self._bare_files._hosted_read(placement, lambda conn: table_exists(conn, "hosted_rooms")):
+                    return {}
+            return self._room_files._hosted_read(placement, _read)
+
+    def room_idle_fingerprint(self, *, placement: HostedPlacement,
+                              statuses: Collection[str] = SHOWN_TASK_STATUSES) -> Mapping[str, RoomIdleFingerprint]:
+        statuses = tuple(statuses)
+        terminal = tuple(sorted(TERMINAL_STATUSES))
+
+        # One call reads the placement, not one per room. The shown-status and terminal-count reads are limited
+        # to live rooms by a subquery on ``hosted_rooms``, so SQLite seeks the ``(room_id, status)`` index per
+        # live room instead of walking every retained task this store has ever held.
+        def _read(conn: sqlite3.Connection) -> dict[str, RoomIdleFingerprint]:
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('hosted_rooms', 'hosted_room_driver_tasks')")}
+            if "hosted_rooms" not in tables:
+                return {}
+            rooms = conn.execute(
+                "SELECT room_id, next_seq, revision FROM hosted_rooms WHERE disbanded_at IS NULL").fetchall()
+            if "hosted_room_driver_tasks" not in tables:
+                return {room_id: RoomIdleFingerprint(RoomChangeRows(next_seq, revision, ()), ())
+                        for room_id, next_seq, revision in rooms}
+            live = "room_id IN (SELECT room_id FROM hosted_rooms WHERE disbanded_at IS NULL)"
+            shown: dict[str, list[tuple[str, str, int, int]]] = {}
+            if statuses:
+                for row in conn.execute(
+                        f"""SELECT room_id, task_id, status, execution_generation, cancel_generation
+                            FROM hosted_room_driver_tasks
+                            WHERE {live} AND status IN ({','.join('?' * len(statuses))})""", statuses):
+                    shown.setdefault(row[0], []).append(tuple(row[1:]))
+            counts: dict[str, tuple[tuple[str, int], ...]] = {}
+            for room_id, status, count in conn.execute(
+                    f"""SELECT room_id, status, COUNT(*) FROM hosted_room_driver_tasks
+                        WHERE {live} AND status IN ({','.join('?' * len(terminal))})
+                        GROUP BY room_id, status""", terminal):
+                counts[room_id] = (*counts.get(room_id, ()), (str(status), int(count)))
+            return {room_id: RoomIdleFingerprint(
+                        RoomChangeRows(next_seq, revision, tuple(sorted(shown.get(room_id, ())))),
+                        tuple(sorted(counts.get(room_id, ()))))
                     for room_id, next_seq, revision in rooms}
         with translated():
             if self._read_only:

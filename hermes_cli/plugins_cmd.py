@@ -534,11 +534,12 @@ def _admit_and_save_plugin_sets(
         raise
     except AdmissionRefused as exc:
         if console is not None:
+            from pm.nix_admission import nix_package
+
             console.print(f"[red]✗[/red] {action} refused: {exc}")
-            console.print(
-                "[dim]config.yaml and the active environment are unchanged. "
-                "Run `hermes pm install` to resolve dependencies, then retry.[/dim]"
-            )
+            # A Nix refusal names its own remedy; `hermes pm install` cannot add to the package.
+            retry = "" if nix_package() is not None else " Run `hermes pm install` to resolve dependencies, then retry."
+            console.print(f"[dim]config.yaml and the active environment are unchanged.{retry}[/dim]")
         raise
 
 
@@ -604,12 +605,13 @@ def _disabled_by_update(key: str, aliases) -> bool:
     return isinstance(record, dict) and bool({key, *aliases} & set(record))
 
 
-def _forget_plugin_config(aliases: set) -> dict[str, Any]:
+def _forget_plugin_config(aliases: set, mcp_servers: set[str] | tuple[str, ...] = ()) -> dict[str, Any]:
     """Drop every trace of a removed plugin (its :func:`_plugin_aliases`, taken BEFORE the tree went)
-    from config.yaml: allow/deny-list entries, ``plugins.entries.<id>`` grants and a ``memory.provider``
-    selection naming it. A later reinstall under the same name must start from the "Enable now?"
-    decision, not inherit a stale enable or grant (#54336); a dangling ``memory.provider`` would make
-    the next agent init re-clone the plugin from the catalog, silently undoing the uninstall.
+    from config.yaml: allow/deny-list entries, ``plugins.entries.<id>`` grants, ``plugins.mcp_tools``
+    entries owned by the plugin, and a ``memory.provider`` selection naming it. A later reinstall under
+    the same name must start from the "Enable now?" decision, not inherit a stale enable or grant
+    (#54336); a dangling ``memory.provider`` would make the next agent init re-clone the plugin from
+    the catalog, silently undoing the uninstall.
     Returns ``{"cleared_memory_provider": True}`` when the selection was reset."""
     from hermes_cli.config import load_config, save_config
     config = load_config()
@@ -626,6 +628,12 @@ def _forget_plugin_config(aliases: set) -> dict[str, Any]:
         if isinstance(entries, dict) and aliases & set(entries):
             for alias in aliases & set(entries):
                 del entries[alias]
+            changed = True
+        mcp_tools = plugins_cfg.get("mcp_tools")
+        owned_servers = set(mcp_servers)
+        if isinstance(mcp_tools, dict) and owned_servers & set(mcp_tools):
+            for server_name in owned_servers & set(mcp_tools):
+                del mcp_tools[server_name]
             changed = True
     memory_cfg = config.get("memory")
     if isinstance(memory_cfg, dict) and str(memory_cfg.get("provider") or "").strip() in aliases:
@@ -1096,8 +1104,37 @@ def cmd_plugin_doctor(target: str = ".", *, ci: bool = False) -> None:
     """Validate one plugin through runtime discovery and registration."""
     from hermes_cli.plugin_dev import doctor_plugin
     report = doctor_plugin(target)
-    _console().print(report.format_text())
+    _console().print(report.format_text(), markup=False)  # a requirement's ``[extra]`` is not a Rich tag
     if ci and not report.ok:
+        raise SystemExit(1)
+
+
+def cmd_plugin_audit(*, ci: bool = False) -> None:
+    """Report plugins that are enabled but not tracked in the fork (wiped on update)."""
+    from hermes_cli.plugin_audit import at_risk, audit
+    from hermes_cli.plugins import get_bundled_plugins_dir
+    from hermes_constants import get_hermes_home
+
+    console = _console()
+    rows = audit(Path(get_hermes_home()), get_bundled_plugins_dir())
+    risky = at_risk(rows)
+    if not rows:
+        console.print("No plugins are enabled in any profile.")
+    elif risky:
+        console.print(
+            "[red]At-risk plugins — enabled but not tracked in the fork "
+            "(an update will wipe them):[/red]")
+        grouped: dict[str, tuple[str, list[str]]] = {}
+        for row in risky:
+            grouped.setdefault(row.name, (row.detail, []))[1].append(row.profile)
+        for name, (detail, profiles) in sorted(grouped.items()):
+            console.print(f"  [red]x[/red] {name} ({', '.join(profiles)}) — {detail}")
+        console.print(
+            "Fix: bundle it in the fork (plugins/<name>/) or record it as a pinned install.")
+    else:
+        kept = len({row.name for row in rows})
+        console.print(f"[green]ok[/green] All {kept} enabled plugin(s) are tracked in the fork or pinned.")
+    if ci and risky:
         raise SystemExit(1)
 
 
@@ -1186,6 +1223,7 @@ _PLUGIN_ACTIONS = {
     "list": lambda args: cmd_list(args),
     "ls": lambda args: cmd_list(args),
     "doctor": lambda args: cmd_plugin_doctor(args.target, ci=getattr(args, "ci", False)),
+    "audit": lambda args: cmd_plugin_audit(ci=getattr(args, "ci", False)),
     "pack": _action_pack,
     "show": lambda args: cmd_show(args.name),
     "info": lambda args: _catalog().cmd_info(args.name),

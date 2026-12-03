@@ -181,7 +181,7 @@ class CLIInfoMixin:
 
                 def _refresh_banner_snapshot() -> None:
                     try:
-                        from model_tools import get_toolset_for_tool
+                        from tools.schemas import get_toolset_for_tool
                         tools = get_tool_definitions(
                             enabled_toolsets=self.enabled_toolsets,
                             disabled_toolsets=self.disabled_toolsets, quiet_mode=True)
@@ -196,7 +196,7 @@ class CLIInfoMixin:
                 ).start()
             else:
                 # Cold path: compute live, then persist the snapshot for the next launch.
-                from model_tools import get_toolset_for_tool
+                from tools.schemas import get_toolset_for_tool
                 tools = get_tool_definitions(enabled_toolsets=self.enabled_toolsets,
                                              disabled_toolsets=self.disabled_toolsets, quiet_mode=True)
                 availability = compute_toolset_availability(self.enabled_toolsets)
@@ -429,7 +429,7 @@ class CLIInfoMixin:
             tools, get_toolset_for_tool = remote
         else:
             from cli import get_tool_definitions
-            from model_tools import get_toolset_for_tool
+            from tools.schemas import get_toolset_for_tool
             # Pre-assembly list: /tools is a discovery surface, so it must show the full catalog
             # including tools deferred behind the tool_search bridge (users verify MCP installs here).
             tools = get_tool_definitions(enabled_toolsets=self.enabled_toolsets,
@@ -518,6 +518,39 @@ class CLIInfoMixin:
         """Return True when /stop should be dispatched while the agent runs: its ``CommandDef`` declares
         ``busy_policy="interrupt_then_dispatch"``, and queued it would only run after the turn it stops."""
         return self._busy_inline_command(text, has_images, ("stop",))
+
+    def _quick_command(self, name: str) -> tuple[str, dict] | None:
+        """The ``quick_commands`` entry ``/name`` runs → ``(key, entry)``; the typed spelling first
+        (report_now ≠ report-now). Idle dispatch tries it before any plugin command, so a quick command
+        owns its name mid-turn too, where it never dispatches beside the turn."""
+        from hermes_cli.commands import registered_command_key
+        quick = self.config.get("quick_commands", {}) or {}
+        key = registered_command_key(quick, name)
+        return None if key is None else (key, quick[key])
+
+    def _should_handle_plugin_command_inline(self, text: str, has_images: bool = False) -> bool:
+        """True for a plugin command registered with ``busy_policy="dispatch"`` typed while the agent
+        runs (a side thread beside the turn); any other plugin command, or a quick command shadowing
+        one (:meth:`_quick_command`), still waits for the turn."""
+        from cli import _looks_like_slash_command
+        if not text or has_images or not getattr(self, "_agent_running", False) or not _looks_like_slash_command(text):
+            return False
+        name = text.split(None, 1)[0].lstrip("/").lower()
+        if self._quick_command(name) is not None:
+            return False
+        from hermes_cli import gateway_plugin_commands
+        try:
+            return gateway_plugin_commands.runs_mid_turn(self, name)
+        except Exception:  # health: allow BLE001 -- an unreadable registry keeps main's queueing
+            return False
+
+    def _run_plugin_command_beside_turn(self, text: str) -> None:
+        """Run ``text`` (a mid-turn plugin command) on a thread of its own, never the UI thread: its
+        handler (on the gateway: a ``slash.exec`` with no deadline) may ask a choice through the
+        clarify panel, which the UI thread must stay free to draw and answer. Several may run at once,
+        each holding its own Ctrl+C wait (``gateway_connection.hold_wait``)."""
+        from agent.memory_provider import spawn_context_thread
+        spawn_context_thread(self.process_command, args=(text,), name="hermes-plugin-command").start()
 
     def handle_bang_shell(self, text: str) -> bool:
         """Run a ``!<command>`` submission. Returns True when it was handled.
@@ -1025,10 +1058,10 @@ class CLIInfoMixin:
         if (connection := connection_for(self)) is not None:
             return self._reload_gateway_mcp(connection)
         try:
-            from tools.mcp_tool_lifecycle import shutdown_mcp_servers
-            from tools.mcp_tool_discovery import discover_mcp_tools
-            from tools.mcp_tool_agent import reprobe_tool_availability
-            from tools.mcp_tool import _servers, _lock
+            from tools.mcp.lifecycle import shutdown_mcp_servers
+            from tools.mcp.discovery import discover_mcp_tools
+            from agent.tool_snapshot import reprobe_tool_availability
+            from tools.mcp.client import _servers, _lock
             with _lock:
                 old_servers = set(_servers.keys())
             if not self._command_running:
@@ -1059,7 +1092,7 @@ class CLIInfoMixin:
             # gateway reload / late-binding paths (name-diff, thread-safe, additive-preserving so
             # memory-provider and context-engine tools survive the rebuild).
             if self.agent is not None:
-                from tools.mcp_tool_agent import refresh_agent_mcp_tools
+                from agent.tool_snapshot import refresh_agent_mcp_tools
                 # Pick up servers ENABLED in config this session: enabled_toolsets was resolved at
                 # startup, so merge now-connected names in (unless `all`/`*` is pinned) so a
                 # freshly-added server isn't filtered out. Mirrors startup (see __init__).

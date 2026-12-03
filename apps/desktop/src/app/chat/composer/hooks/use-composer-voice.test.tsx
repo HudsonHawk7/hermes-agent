@@ -30,19 +30,14 @@ vi.mock('@nanostores/react', () => ({
 vi.mock('nanostores', async () => {
   const actual = await vi.importActual<typeof Nanostores>('nanostores')
 
+  const isStore = (dep: unknown) => typeof (dep as { listen?: unknown } | null)?.listen === 'function'
+
+  // The stores mocked below are plain values, which a real `computed` cannot listen to: those
+  // derive to their function. Real stores loaded along the way keep the real `computed`.
   return {
     ...actual,
-    computed: (deps: unknown, fn: (...values: unknown[]) => unknown) => {
-      const list = (Array.isArray(deps) ? deps : [deps]) as Array<{ get: () => unknown }>
-
-      const store = {
-        get: () => fn(...list.map(dep => dep.get())),
-        listen: () => () => undefined,
-        subscribe: () => () => undefined
-      }
-
-      return store
-    }
+    computed: (deps: unknown, fn: unknown) =>
+      [deps].flat().every(isStore) ? actual.computed(deps as never, fn as never) : fn
   }
 })
 

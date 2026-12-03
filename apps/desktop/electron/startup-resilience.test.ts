@@ -53,7 +53,6 @@ test('probe timeout plus an existing checkout does not bootstrap and shows the r
   const backend = await resolveSourceInstallationBackend(root, [], {
     hermesHome: home,
     isWindows: process.platform === 'win32',
-    sleep: async () => undefined,
     log: line => logs.push(line),
     probe: async () => {
       calls += 1
@@ -76,7 +75,7 @@ test('probe timeout plus an existing checkout does not bootstrap and shows the r
   })
 
   expect(backend).toBeNull()
-  expect(calls).toBe(3)
+  expect(calls).toBe(1)
   expect(logs.join('\n')).toContain('timeout')
   expect(decision.action).toBe('still-starting')
 

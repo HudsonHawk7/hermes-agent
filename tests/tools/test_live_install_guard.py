@@ -10,9 +10,8 @@ import os
 from pathlib import Path
 
 import pytest
-import yaml
 
-from tools.approval import check_all_command_guards
+from approval.gate import check_all_command_guards
 
 WORKER = "architect"
 OWNER = "Architect_ClaudeCode"
@@ -44,7 +43,7 @@ def _assert_refused(blocked: dict | None) -> None:
 
 def test_worker_stop_of_hermes_exe_is_refused(monkeypatch):
     _profile(monkeypatch, WORKER)
-    from tools.approval import _floor_block
+    from approval.gate import _floor_block
 
     blocked = _floor_block(STOP)
     _assert_refused(blocked)
@@ -52,7 +51,7 @@ def test_worker_stop_of_hermes_exe_is_refused(monkeypatch):
 
 def test_yolo_does_not_bypass_a_worker_stop(monkeypatch):
     _profile(monkeypatch, WORKER)
-    monkeypatch.setattr("tools.approval._yolo_active", lambda: True)
+    monkeypatch.setattr("approval.gate._yolo_active", lambda: True)
     _assert_refused(check_all_command_guards(STOP, "local"))
 
 
@@ -224,7 +223,7 @@ def test_install_owner_setting_round_trips_through_ruamel(tmp_path, monkeypatch)
     home.mkdir()
     config_path = home / "config.yaml"
     config_path.write_text(snippet, encoding="utf-8")
-    round_tripped = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    round_tripped = YAML(typ="safe").load(config_path.read_text(encoding="utf-8"))
     assert round_tripped == loaded
 
     monkeypatch.setenv("HERMES_HOME", str(home))
