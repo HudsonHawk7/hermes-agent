@@ -353,3 +353,101 @@ class TestMigration:
         assert list(providers) == ["ollama"]
         assert set(providers["ollama"]["models"]) == {
             "architect:v8-5-9b", "solara:curated-20261101", "qwen3:8b"}
+
+
+class TestCronJobStore:
+    """The fold also moves a per-job provider pin in the profile's own cron store.
+
+    ``cron.jobs`` inside ``config.yaml`` has no reader: ``cron.jobs.load_jobs()`` reads
+    ``<home>/cron/jobs.json``, the store the Desktop cron editor writes from its model picker. A
+    fold that rewrote only the config left that pin naming the deleted key, and every run of the
+    job stopped with ``AuthError: Unknown provider 'ollama-launch'``.
+    """
+
+    PIN = {"provider": "ollama-launch", "model": "solara:candidate-20261127"}
+
+    def _create_job(self, home, **pin):
+        from cron.jobs import create_job, use_cron_store
+
+        with use_cron_store(home):
+            return create_job(prompt="say hi", schedule="0 9 * * *", name="pinned", **pin)
+
+    def _stored_jobs(self, home):
+        from cron.jobs import load_jobs, use_cron_store
+
+        with use_cron_store(home):
+            return load_jobs()
+
+    def test_migration_moves_the_job_pin_and_leaves_the_scheduler_alone(self, _isolate_hermes_home):
+        from hermes_constants import get_hermes_home
+        from hermes_cli.config import load_config, save_config
+        from hermes_cli.config_migrations import MIGRATIONS
+
+        home = get_hermes_home()
+        pinned = self._create_job(home, **self.PIN)
+        other = self._create_job(home, provider="deepseek", model="deepseek-chat")
+        cfg = load_config()
+        cfg.update(_duplicate_pair_model_config())
+        cfg["cron"] = {"provider": "chronos", "model_provider": "ollama-launch"}
+        save_config(cfg)
+
+        results = {"config_added": [], "warnings": []}
+        dict(MIGRATIONS)[56](results, True)
+
+        stored = {job["id"]: job for job in self._stored_jobs(home)}
+        assert stored[pinned["id"]]["provider"] == "ollama"
+        # Only the provider key moves: the pin's model is the user's choice and stays.
+        assert stored[pinned["id"]]["model"] == self.PIN["model"]
+        # A job pinned to an unrelated provider is untouched, field for field.
+        assert stored[other["id"]] == other
+        config = load_config()
+        assert config["cron"]["model_provider"] == "ollama"
+        # `cron.provider` names the SCHEDULER plugin, not an endpoint: never rewritten.
+        assert config["cron"]["provider"] == "chronos"
+        # The pin resolves now; the deleted key still fails loudly.
+        import pytest
+
+        from hermes_cli.runtime_provider import AuthError, resolve_runtime_provider
+
+        with pytest.raises(AuthError):
+            resolve_runtime_provider(requested=self.PIN["provider"])
+        assert resolve_runtime_provider(requested=stored[pinned["id"]]["provider"])
+
+    def test_migration_without_duplicates_leaves_the_job_store_byte_identical(self, _isolate_hermes_home):
+        from hermes_constants import get_hermes_home
+        from hermes_cli.config import load_config, save_config
+        from hermes_cli.config_migrations import MIGRATIONS
+
+        home = get_hermes_home()
+        self._create_job(home, **self.PIN)
+        jobs_file = home / "cron" / "jobs.json"
+        before = jobs_file.read_bytes()
+        cfg = load_config()
+        cfg["model"] = {"provider": "ollama", "default": "architect:v8-5-9b"}
+        cfg["providers"] = {"ollama": {"name": "Ollama", "base_url": OLLAMA_URL}}
+        save_config(cfg)
+
+        results = {"config_added": [], "warnings": []}
+        dict(MIGRATIONS)[56](results, True)
+
+        assert jobs_file.read_bytes() == before
+
+    def test_doctor_fix_moves_the_job_pin(self, tmp_path):
+        import contextlib
+        import io
+
+        from hermes_cli import doctor_config
+
+        config_path = tmp_path / "config.yaml"
+        config_path.write_text(TestDoctor.YAML, encoding="utf-8")
+        pinned = self._create_job(tmp_path, **self.PIN)
+
+        finding = doctor_config.Finding()
+        with contextlib.redirect_stdout(io.StringIO()):
+            doctor_config._drift_duplicate_endpoints(finding, True, config_path)
+
+        [stored] = self._stored_jobs(tmp_path)
+        assert stored["id"] == pinned["id"]
+        assert stored["provider"] == "ollama"
+        assert stored["model"] == self.PIN["model"]
+        assert finding.fixed == 1
