@@ -276,6 +276,124 @@ def test_desk_off_that_cannot_remove_the_secret_says_so(owner, monkeypatch):
     assert not owner.root.joinpath(*SEAL_PATH).exists()
 
 
+# ---------------------------------------------------------------- the desk's own arm / off (JocastaNu round 3)
+
+def _writer():
+    from hermes_cli.config import set_config_value
+    return set_config_value
+
+
+def _read(root):
+    import hermes_yaml
+    return hermes_yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8")) or {}
+
+
+def test_arm_from_desk_writes_config_first_then_seals(owner, keychain):
+    write_config(owner.root, {})
+    answer = seal.arm_from_desk(owner.root, _writer(), 500, 800)
+    assert answer["armed"] is True
+    section = _read(owner.root)["kalshi"]
+    assert section["live_orders_enabled"] is True
+    assert settings.live_cap_cents(_read(owner.root), settings.LIVE_ORDER_CAP) == 500
+    assert settings.live_cap_cents(_read(owner.root), settings.LIVE_DAILY_CAP) == 800
+    conn, _transport = owner(created())
+    assert _order(conn)["state"] == "accepted"
+
+
+def test_arm_needs_a_saved_key(homes, keychain):
+    root, _bot = homes
+    write_config(root, {})
+    with pytest.raises(KalshiError) as exc:
+        seal.arm_from_desk(root, _writer(), 500, 800)
+    assert exc.value.status == 409 and "key" in str(exc.value)
+    assert settings.live_orders_on(_read(root)) is False
+    assert not root.joinpath(*SEAL_PATH).exists()
+
+
+@pytest.mark.parametrize("caps", [(None, 800), (500, None), (0, 800), (500, -1), ("5", 800), (5.0, 800)])
+def test_arm_refuses_caps_that_are_not_exact_and_writes_nothing(owner, caps):
+    write_config(owner.root, {})
+    with pytest.raises(KalshiError) as exc:
+        seal.arm_from_desk(owner.root, _writer(), *caps)
+    assert exc.value.status == 400
+    assert _read(owner.root) == {}
+    assert not owner.root.joinpath(*SEAL_PATH).exists()
+
+
+def test_the_desks_own_off_revokes_so_config_on_with_no_read_in_between_stays_off(owner, keychain):
+    """Round 3 P3: OFF and back ON by config with no send or snapshot in between re-armed. The desk's OFF must
+    revoke by itself, not through a later read."""
+    seal.arm_from_desk(owner.root, _writer(), 500, 800)
+    answer = seal.disarm_from_desk(owner.root, _writer())
+    assert answer["armed"] is False
+    assert settings.live_orders_on(_read(owner.root)) is False
+    assert not owner.root.joinpath(*SEAL_PATH).exists() and _seal_secrets(keychain) == {}
+    _set(settings.LIVE_ORDERS, "true")  # no read between the desk's OFF and this
+    conn, transport = owner()
+    assert "Live orders are OFF" in _refused_off(conn, transport)
+
+
+def test_disarm_is_off_even_when_the_config_write_fails(owner, keychain):
+    seal.arm_from_desk(owner.root, _writer(), 500, 800)
+
+    def refusing(name, text):
+        raise SystemExit(1)
+    with pytest.raises(KalshiError):
+        seal.disarm_from_desk(owner.root, refusing)
+    assert not owner.root.joinpath(*SEAL_PATH).exists() and _seal_secrets(keychain) == {}
+    conn, transport = owner()
+    assert "Live orders are OFF" in _refused_off(conn, transport)
+
+
+@pytest.mark.parametrize("lock,survives", [("real", True), ("noop", False)])
+def test_a_poll_cannot_destroy_an_arm_in_progress(owner, keychain, monkeypatch, lock, survives):
+    """A snapshot poll reads config (still OFF) just before the owner's arm writes it, and settles just after.
+    With the seal lock the poll's read and settle are one step the arm waits out; without it the poll revokes the
+    seal the click just made."""
+    import threading
+    from contextlib import contextmanager
+
+    write_config(owner.root, {})
+    if lock == "noop":
+        @contextmanager
+        def no_lock(_home):
+            yield
+        monkeypatch.setattr(seal, "_lock", no_lock)
+    poll_read, arm_done = threading.Event(), threading.Event()
+
+    def read_config_then_wait():
+        cfg = _read(owner.root)
+        poll_read.set()
+        arm_done.wait(1.0)  # with the real lock the arm cannot finish while the poll holds it: this times out
+        return cfg
+
+    def poll():
+        seal.settle(owner.root, read_config_then_wait)
+
+    def arm():
+        poll_read.wait(5)
+        try:
+            seal.arm_from_desk(owner.root, _writer(), 500, 800)
+        finally:
+            arm_done.set()
+    threads = [threading.Thread(target=poll), threading.Thread(target=arm)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    conn, transport = owner(*([created()] if survives else []))
+    if survives:
+        assert _order(conn)["state"] == "accepted"
+    else:
+        assert "Live orders are OFF" in _refused_off(conn, transport)
+
+
+def test_settle_reads_config_inside_the_lock_and_hands_it_back(owner):
+    seal.seal_from_desk(owner.root, True, 500, 800)
+    cfg, revoked = seal.settle(owner.root, lambda: _read(owner.root))
+    assert revoked is None and settings.live_orders_on(cfg)
+
+
 def test_no_keychain_means_the_desk_cannot_seal(owner, no_keychain):
     with pytest.raises(KalshiError) as exc:
         seal.seal_from_desk(owner.root, True, 500, 800)

@@ -136,28 +136,30 @@ def live_key_clear():
     return _key_answer(lambda: _key_store().clear())
 
 
-def _settle_seal(cfg):
-    """On the owner's desk, every snapshot read revokes a live seal that config no longer matches (switched off,
-    cap changed), so a config-only OFF followed by a config-only ON stays OFF. A bot's desk has no seal to settle.
-    A revoke that cannot finish is logged, not shown: the pane is another slice, and the next send refuses in words."""
+def _settled_config():
+    """The config this snapshot shows. On the owner's desk it is read inside the seal lock, and a live seal that
+    config no longer matches (switched off, cap changed) is revoked in the same step, so a config-only OFF followed
+    by a config-only ON stays OFF and a read taken before an arm can never undo it. A bot's desk has no seal.
+    A revoke that cannot finish is logged, not shown: the next send refuses in words."""
     home = profile_home()
     errors = _part("errors")
     try:
         _part("owner").require_owner_home(home)
     except errors.KalshiError:
-        return
+        return config_reader()
     try:
-        _part("seal").settle(home, cfg)
+        cfg, _revoked = _part("seal").settle(home, config_reader)
+        return cfg
     except Exception as exc:
-        logger.warning("kalshi desk: the live seal could not be revoked on snapshot: %s", exc)
+        logger.warning("kalshi desk: the live seal could not be settled on snapshot: %s", exc)
+        return config_reader()
 
 
 @router.get("/snapshot")
 def snapshot():
     try:
         writer, _unsetter = settings_writers()
-        cfg = config_reader()
-        _settle_seal(cfg)
+        cfg = _settled_config()
         return _part("desk").snapshot(cfg, writable=writer is not None, key_presence=_owner_key_presence())
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None

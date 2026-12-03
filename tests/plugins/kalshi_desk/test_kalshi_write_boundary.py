@@ -73,7 +73,8 @@ def _is_signer_use(kind, name, aliases):
     if kind == "attr":
         return name in SIGNERS
     if kind in ("name", "import"):
-        return name == "signed_headers" or (name in SIGNERS and name in aliases) or (kind == "import" and name in SIGNERS)
+        return (name == "signed_headers" or (name in SIGNERS and name in aliases)
+                or (kind == "import" and name in SIGNERS))
     return False
 
 
@@ -106,7 +107,8 @@ def violations(sources):
 
 def _live_rules(tree):
     bad = []
-    functions = {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    functions = {node.name: node for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
     def where(predicate):
         return {name for name, fn in functions.items() for node in ast.walk(fn) if predicate(node)}

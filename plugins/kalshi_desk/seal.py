@@ -15,13 +15,15 @@ never an older entry left behind for an older seal to verify against:
   different from the seal, or the seal damaged. The connector runs it on every send and the owner's desk
   snapshot on every poll, so a config-only OFF followed by a config-only ON stays OFF once either has read it.
 
-``seal_from_desk`` is the function the owner's desk route calls on a person's click. That route is the next slice;
-in this one only tests call it. ``verify`` is the send gate's check: config values without a valid matching seal
-mean live orders are OFF, said in words.
+``arm_from_desk`` and ``disarm_from_desk`` are what the owner's desk routes call on a person's click: arm writes
+config first and seals second; off revokes the seal and its secret itself (no later read needed) and writes
+config off. Every seal operation (arm, off, seal, revoke, settle, verify) runs under one lock across threads and
+processes, and ``settle`` reads config inside it, so a poll can never undo a click in progress. ``verify`` is the
+send gate's check: config values without a valid matching seal mean live orders are OFF, said in words.
 
 NOT covered, stated plainly:
-- config turned OFF and back ON with no read in between (no send, no desk snapshot while it was off): the seal
-  still matches and verifies;
+- config turned OFF and back ON by hand (``hermes config set``, a file edit), not by the desk, with no send and
+  no desk snapshot in between: the seal still matches and verifies (the desk's own OFF does revoke);
 - code running as the same OS user (an agent's terminal or execute_code) can read the keychain secret, call
   ``seal_from_desk`` itself, or call the desk route with the session token the dashboard serves locally;
 - a revoke while the keychain cannot be reached removes seal.json but not the secret; a seal.json copy put back
@@ -35,15 +37,20 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 from pathlib import Path
 
 from . import settings
 from .errors import KalshiError
-from .keystore import SUBDIR
+from .filelock import exclusive
+from .keystore import SET, SUBDIR, KeyStore
 from .owner import require_owner_home
 
 SERVICE = "Hermes Kalshi desk seal"
 FILENAME = "seal.json"
+_THREAD_LOCK = threading.Lock()
+_BUSY = ("the desk seal is busy (another arm, off or check did not finish in time). Nothing changed; try again in "
+         "a moment.")
 _OFF = "Live orders are OFF:"
 _ONLY_THE_DESK = ("Only the switch in the owner's desk arms live orders or raises a cap; a config.yaml edit or "
                   "`hermes config set` cannot. Nothing was sent.")
@@ -87,6 +94,75 @@ def _path(home):
     return Path(home) / SUBDIR / FILENAME
 
 
+def _lock(home):
+    """One seal operation at a time, across threads and processes: arm (config write + seal), off (revoke +
+    config write), settle (config read + revoke) and verify never interleave, so a poll cannot undo a click."""
+    return exclusive(Path(home) / SUBDIR / ".seal.lock", _THREAD_LOCK, _BUSY, "seal")
+
+
+def _dollars(cents):
+    return f"{cents // 100}.{cents % 100:02d}"
+
+
+def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents):
+    """The owner's desk turns live orders ON: config first (both caps, then the switch), then the seal, as one
+    locked step. Needs a saved key and both caps; there is no default cap. A failed config write leaves it OFF."""
+    home = require_owner_home(home)
+    order_cap = _cap(order_cap_cents, "live_order_cap_cents")
+    daily_cap = _cap(daily_cap_cents, "live_daily_cap_cents")
+    if order_cap is None or daily_cap is None:
+        raise KalshiError(400, "live orders need both caps set; there is no default cap", field="live_order_cap_cents")
+    if writer is None:
+        raise KalshiError(409, "this Hermes cannot write settings from the desk; live orders stay OFF",
+                          field=settings.setting_name(settings.LIVE_ORDERS))
+    presence = KeyStore(home).presence()["private_key"]
+    if presence != SET:
+        raise KalshiError(409, f"live orders need a saved Kalshi key first (the key store says {presence}); "
+                               "live orders stay OFF", field="api_key_id")
+    with _lock(home):
+        try:
+            for key, text in ((settings.LIVE_ORDER_CAP, _dollars(order_cap)),
+                              (settings.LIVE_DAILY_CAP, _dollars(daily_cap)), (settings.LIVE_ORDERS, "true")):
+                settings.write_setting(writer, settings.setting_name(key), text)
+        except KalshiError as exc:
+            raise KalshiError(exc.status, f"{exc}. Live orders are OFF{_revoke_note(home)}.", field=exc.field) from None
+        _seal(home, order_cap, daily_cap)
+    return {"armed": True, "live_orders_enabled": True, "order_cap_cents": order_cap, "daily_cap_cents": daily_cap}
+
+
+def disarm_from_desk(home, writer):
+    """The owner's desk turns live orders OFF: the seal and its secret go first, then config says off. Both are
+    tried even if one fails, so a config-only ON afterwards stays OFF without any later read."""
+    home = require_owner_home(home)
+    failures = []
+    with _lock(home):
+        try:
+            _revoke(home)
+        except KalshiError as exc:
+            failures.append(exc)
+        try:
+            if writer is None:
+                raise KalshiError(409, "this Hermes cannot write settings from the desk",
+                                  field=settings.setting_name(settings.LIVE_ORDERS))
+            settings.write_setting(writer, settings.setting_name(settings.LIVE_ORDERS), "false")
+        except KalshiError as exc:
+            failures.append(exc)
+    if failures:
+        first = failures[0]
+        raise KalshiError(first.status, f"{'; '.join(str(f) for f in failures)}. The seal is gone, so live orders "
+                                        "are OFF.", field=first.field)
+    return {"armed": False, "live_orders_enabled": False}
+
+
+def _revoke_note(home):
+    """Revoke any earlier seal; say so in the caller's refusal if its secret could not be deleted."""
+    try:
+        _revoke(home)
+    except KalshiError as exc:
+        return f" (and: {exc})"
+    return ""
+
+
 def _read_or_none(path):
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
@@ -107,11 +183,17 @@ def seal_from_desk(home, live_orders_enabled, order_cap_cents, daily_cap_cents):
         raise KalshiError(400, "live_orders_enabled must be true or false", field="live_orders_enabled")
     order_cap = _cap(order_cap_cents, "live_order_cap_cents")
     daily_cap = _cap(daily_cap_cents, "live_daily_cap_cents")
-    if not live_orders_enabled:
-        revoke(home)
-        return {"live_orders_enabled": False, "sealed": False}
-    if order_cap is None or daily_cap is None:
+    if live_orders_enabled and (order_cap is None or daily_cap is None):
         raise KalshiError(400, "live orders need both caps set; there is no default cap", field="live_order_cap_cents")
+    with _lock(home):
+        if not live_orders_enabled:
+            _revoke(home)
+            return {"live_orders_enabled": False, "sealed": False}
+        return _seal(home, order_cap, daily_cap)
+
+
+def _seal(home, order_cap, daily_cap):
+    """Write a new secret, then an ON seal.json for these caps. The caller holds the seal lock."""
     kc = _keychain()
     ref = _ref(home)
     secret = base64.urlsafe_b64encode(os.urandom(32))
@@ -136,6 +218,11 @@ def seal_from_desk(home, live_orders_enabled, order_cap_cents, daily_cap_cents):
 
 def revoke(home):
     """Remove seal.json and its keychain secret. If a seal was there and the secret cannot be deleted, say so."""
+    with _lock(home):
+        _revoke(home)
+
+
+def _revoke(home):
     path = _path(home)
     existed = path.exists()
     path.unlink(missing_ok=True)
@@ -146,10 +233,19 @@ def revoke(home):
                            "keychain answers. Nothing was sent.", field="keychain")
 
 
-def settle(home, cfg):
-    """Revoke the seal unless config still says ON with exactly the sealed caps. Called with every config read the
-    connector's send makes and every owner's desk snapshot, so a config-only OFF cannot leave an armed seal.
-    Returns why it revoked (a refusal to show), or None when there was no seal or it still matches."""
+def settle(home, read_config):
+    """Read config and revoke the seal unless config still says ON with exactly the sealed caps, as one locked step:
+    a read taken before an arm can never revoke the seal that arm made. Called by every send and every owner's
+    desk snapshot. Returns ``(cfg, reason)``: the config it read, and why it revoked (a refusal to show) or None
+    when there was no seal or it still matches."""
+    if not (Path(home) / SUBDIR).exists():  # nothing was ever sealed here: no lock file to make on a fresh home
+        return read_config(), None
+    with _lock(home):
+        cfg = read_config()
+        return cfg, _settle(home, cfg)
+
+
+def _settle(home, cfg):
     path = _path(home)
     if not path.exists():
         return None
@@ -161,7 +257,7 @@ def settle(home, cfg):
     record = _read_or_none(path)
     if settings.live_orders_on(cfg) and caps and None not in caps and record and _sealed(record) == (True, *caps):
         return None
-    revoke(home)
+    _revoke(home)
     sealed = _describe(_sealed(record)) if record else "the seal file was damaged"
     return (f"{_OFF} config.yaml's live switch and caps do not match what the owner's desk sealed ({sealed}), so "
             f"the seal is revoked; setting config back does not re-arm it. {_ONLY_THE_DESK}")
@@ -170,6 +266,11 @@ def settle(home, cfg):
 def verify(home, order_cap_cents, daily_cap_cents):
     """Raise unless a valid desk seal says live orders are ON with exactly these caps (config's values)."""
     home = Path(home)
+    with _lock(home):
+        _verify(home, order_cap_cents, daily_cap_cents)
+
+
+def _verify(home, order_cap_cents, daily_cap_cents):
     path = _path(home)
     if not path.exists():
         raise KalshiError(403, f"{_OFF} kalshi.live_orders_enabled is on in config.yaml, but the owner's desk has "
