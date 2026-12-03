@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import contextmanager
 from types import SimpleNamespace
+import threading
 
 import pytest
 
@@ -63,6 +64,10 @@ async def test_unserve_stops_managed_worker_abi_running_agent(
     frames = []
     worker = ManagedWorker.__new__(ManagedWorker)
     worker.control = frames.append
+    # Upstream moved the "already closed / already stopped" skip into _stop_managed_worker, so a
+    # __new__-built worker must carry both latches the real constructor sets.
+    worker.closed = threading.Event()
+    worker.stop = asyncio.Event()
     live = LiveSession(SimpleNamespace(platform=None, user_id="human"), "route")
     live.event_stream.execution["execution_generation"] = 1
     authority.sessions["s"] = live

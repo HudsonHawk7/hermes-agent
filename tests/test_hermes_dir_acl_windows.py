@@ -58,7 +58,7 @@ _DROP_PRIVILEGES = textwrap.dedent(r"""
 """)
 
 # SeBackup/SeRestore are REMOVED from the process token first (as in
-# tests/tools/test_bot_live_delivery_windows_acl.py): CPython opens with FILE_FLAG_BACKUP_SEMANTICS, so an
+# tests/bots/test_bot_live_delivery_windows_acl.py): CPython opens with FILE_FLAG_BACKUP_SEMANTICS, so an
 # elevated runner token that kept either would bypass every ACE even under the restricted token.
 _FILTERED_TOKEN = _DROP_PRIVILEGES + textwrap.dedent(r"""
     import subprocess
@@ -238,11 +238,9 @@ def test_elevated_update_step_makes_a_stranded_home_usable(reporters_parent, mon
 def test_token_lock_on_an_unusable_lock_dir_parks_with_one_named_warning(tmp_path):
     """W2: the gateway meets a ``gateway-locks`` it may not create in.
 
-    Same shape as ``tests/tools/test_bot_live_delivery_windows_acl.py``: an Everyone (WD)
-    deny that no identity escapes, and a child with SeBackup/SeRestore removed so
-    ``os.open`` has no bypass. (F) is not used: on a Python 3.13 0o700 folder the owner
-    cannot lift it, and a killed run then leaves a folder the janitor cannot delete.
-    Needs no elevation."""
+    Same shape as ``tests/bots/test_bot_live_delivery_windows_acl.py`` (proven on the hosted
+    runner): an Everyone DENY ACE that no identity escapes, and a child with SeBackup/SeRestore
+    removed so ``os.open`` has no bypass. Needs no elevation."""
     lock_dir = tmp_path / "gateway-locks"
     lock_dir.mkdir()
     subprocess.run(["icacls", str(lock_dir), "/deny", "*S-1-1-0:(WD)"], check=True, capture_output=True)

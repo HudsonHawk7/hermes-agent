@@ -11,7 +11,7 @@ import { BillingBanner } from '@/components/billing-banner'
 import { composerDockCard } from '@/components/chat/composer-dock'
 import { StatusSection } from '@/components/chat/status-section'
 import { FreeTierNoticeStrip, useFreeTierNoticeOwner } from '@/components/free-tier/notice-strip'
-import { SharedMetricsConsentStrip } from '@/components/shared-metrics/consent-strip'
+import { SharedMetricsConsentStrip, useSharedMetricsStripShown } from '@/components/shared-metrics/consent-strip'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
@@ -26,7 +26,6 @@ import {
   type ComposerStatusItem,
   dismissBackgroundProcess,
   groupStatusItems,
-  refreshBackgroundProcesses,
   type StatusGroup,
   stopBackgroundProcess
 } from '@/store/composer-status'
@@ -34,7 +33,6 @@ import { $freeTierRoute, $freeTierStatus, freeTierStripPending } from '@/store/f
 import { $interfaceMode, shownInMode, type Tiered } from '@/store/interface-mode'
 import { $previewStatusBySession, dismissPreviewArtifact } from '@/store/preview-status'
 import { $sessionControlBySession, refreshSessionControl } from '@/store/session-control'
-import { $sharedMetricsConsent, sharedMetricsOfferPending } from '@/store/shared-metrics'
 import { $threadScrolledUpBySession } from '@/store/thread-scroll'
 import { $retainedTodosBySession } from '@/store/todos'
 import { openSessionInNewWindow } from '@/store/windows'
@@ -44,11 +42,8 @@ import { SessionControlSections } from './session-control'
 import { useSessionValue } from './session-control-utils'
 import { StatusItemRow } from './status-row'
 import { SubagentSection } from './subagent-section'
+import { useBackgroundProcessSync } from './use-background-process-sync'
 import { useSubagentSnapshot } from './use-subagent-snapshot'
-
-// Slow safety-net poll for silent exits (processes without notify_on_complete
-// emit no event when they die). Only armed while a running row is on screen.
-const BACKGROUND_POLL_MS = 5_000
 
 // A localhost/loopback preview is only meaningful while its dev server is up, so
 // we tie it to a live background process rather than persisting dismissals or
@@ -144,8 +139,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const ownsFreeTierNotice = useFreeTierNoticeOwner()
   const freeTierNotice = ownsFreeTierNotice && freeTierStripPending(freeTierStatus, freeTierRoute)
   // Same single owner, one offer at a time: the metrics question waits for the free-tier notice.
-  const sharedMetricsConsent = useStore($sharedMetricsConsent)
-  const sharedMetricsOffer = ownsFreeTierNotice && !freeTierNotice && sharedMetricsOfferPending(sharedMetricsConsent)
+  const sharedMetricsOffer = useSharedMetricsStripShown(ownsFreeTierNotice && !freeTierNotice)
 
   const isStructuredSupported = controlEntry?.capability === 'supported'
 
@@ -161,17 +155,10 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
     [allGroups, isStructuredSupported, shown]
   )
 
-  // Seed from the registry on session open; event-driven refreshes (terminal /
-  // process tool completions) live in use-message-stream. This must NOT reset
-  // the gone-polling latch: a mount/remount is not proof of a fresh runtime
-  // binding (a boot-restored tile can remount repeatedly while still bound to
-  // a dead runtime id), so clearing it here re-arms an endless 4001 storm
-  // against that id. The latch is reset at the actual rebind seams instead —
-  // gateway reconnect and runtime re-mint (see resetBackgroundPollingGuard
-  // call sites in use-gateway-boot.ts and store/gateway.ts).
+  useBackgroundProcessSync(sessionId, hasRunningBackground, storedSessionId)
+
   useEffect(() => {
     if (sessionId) {
-      void refreshBackgroundProcesses(sessionId)
       void refreshSessionControl(sessionId)
     }
   }, [sessionId])
@@ -179,25 +166,6 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   // Drop localhost previews once no dev server is left running — that's what made
   // dead `localhost:5174` chips stick around. On-disk file previews are kept.
   const visiblePreviews = previews.filter(item => hasRunningBackground || !isLocalhostPreview(item.target))
-
-  // Keep-alive mounts every ever-active tab, so we only arm this safety-net
-  // while a running background row is present — idle keep-alives stay quiet.
-  // Do NOT gate on paneVisible / document.visibilityState: a process notify
-  // can land before process.list shows the exit, and when the user (or e2e
-  // under HERMES_DESKTOP_E2E_HIDDEN) is on another tab the early refresh
-  // would stick forever without a follow-up poll. hasRunningBackground already
-  // bounds the set; once the exit reconciles the timer disarms.
-  useEffect(() => {
-    if (!sessionId || !hasRunningBackground) {
-      return
-    }
-
-    const timer = setInterval(() => {
-      void refreshBackgroundProcesses(sessionId)
-    }, BACKGROUND_POLL_MS)
-
-    return () => clearInterval(timer)
-  }, [hasRunningBackground, sessionId])
 
   const openAgents = () => navigate(AGENTS_ROUTE)
 
