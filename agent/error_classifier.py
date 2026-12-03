@@ -135,6 +135,12 @@ _LONG_QUOTA_WINDOW_PATTERNS = (
     "reached your session usage limit",
 )
 _QUOTA_WINDOW_PATTERNS = _LONG_QUOTA_WINDOW_PATTERNS + ("quota exceeded", "quota_exceeded", "upgrade for higher limits")
+# A gateway's per-key cap, in the gateway's own sentence: ForceRoute/OmniRoute answers "This API key
+# reached its daily usage quota (8%). Resets in 12m. Choose another allowed model after reset." (also
+# "weekly", and "daily USD usage quota ($50.00 of $50.00, 100%)"). It rides HTTP 400 on the Anthropic
+# Messages route, where every unknown 400 would otherwise read as a malformed request. Anchored on
+# "reached its" so a 400 that merely mentions a "quota" parameter stays a request-shape error.
+_KEY_USAGE_QUOTA_RE = re.compile(r"\breached its (?:daily|weekly|monthly)\s+(?:usd\s+)?usage quota\b")
 # An account wall on a 403, 404, 429 or status-less body; bare "billing" is not one.
 _ACCOUNT_WALL_PATTERNS = _BILLING_PATTERNS + _QUOTA_WINDOW_PATTERNS + (
     "key limit exceeded", "spending limit", "budget limit", "requires a subscription", "upgrade for access")
@@ -1284,12 +1290,26 @@ def _status_404(c: _Ctx) -> Verdict:
     return _V_MODEL_NOT_FOUND if _model_id_missing_known_prefix(c.model_slug, c.provider_slug) else _V_UNKNOWN
 
 
+def _key_usage_quota_verdict(c: _Ctx) -> Optional[Verdict]:
+    """A gateway key's usage cap is a billing wall on any status: not malformed, not retried in
+    place, and the fallback chain (or the card's loud block) takes over. The provider's own
+    "Resets in 12m" rides along so the block names the moment the key works again."""
+    if not _KEY_USAGE_QUOTA_RE.search(c.msg):
+        return None
+    reset = _rate_limit_reset_seconds(c.msg, c.body, c.headers)
+    if reset:
+        return _v(_R.billing, retryable=False, **_ROTATE_FALLBACK, error_context={"reset_at": time.time() + reset})
+    return _V_BILLING
+
+
 def _status_429(c: _Ctx) -> Verdict:
     # A structured billing code is decisive: LiteLLM stamps
     # ``terminal_quota_exhausted`` (a hard cap, not throttling) on 429s, and
     # this handler always returns, so _by_error_code never sees the code.
     if c.code in _BILLING_ERROR_CODES:
         return _V_BILLING
+    if (key_quota := _key_usage_quota_verdict(c)) is not None:
+        return key_quota
     # Z.AI/Zhipu reuse 429 for server-wide overload: back off on the same
     # key instead of burning the pool (#14038).
     if any(p in c.msg for p in _OVERLOADED_PATTERNS):
@@ -1431,6 +1451,10 @@ def _oversized_message_content_rejection(body: Any) -> bool:
 def _classify_400(c: _Ctx) -> Verdict:
     """400 Bad Request — image/tool shapes, request-shape rejections, overflow, or generic."""
     msg, code = c.msg, c.code
+    # A gateway key's usage cap rides a 400 on the Messages route; decisive, and before every
+    # request-shape rule below that would abort it as a malformed request.
+    if (key_quota := _key_usage_quota_verdict(c)) is not None:
+        return key_quota
     # A size cap reported *through* a message content field must beat the keyword
     # multimodal rule, which would otherwise claim "input should be a valid string".
     if _oversized_message_content_rejection(c.body):

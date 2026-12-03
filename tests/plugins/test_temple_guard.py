@@ -24,7 +24,10 @@ from pathlib import Path
 
 import pytest
 
-from plugins.temple_guard import audit, constants as C, explain, pin, second_check, sensors, service, settings
+from plugins.temple_guard import (
+    audit, constants as C, explain, materialize_desktop_half, pin, register,
+    second_check, sensors, service, settings,
+)
 from plugins.temple_guard.sensors import Autostart, Conn, FolderState, Proc, Sources
 
 
@@ -886,3 +889,134 @@ def test_watched_folder_change_becomes_one_alert(sandbox):
     assert second["new"] == 1
     assert second["alerts"][0]["kind"] == C.KIND_FOLDER
     assert "changed" in second["alerts"][0]["what"]
+
+
+# --------------------------------------------------------------------------- #
+# The desktop half must never shadow the bundled plugin
+# --------------------------------------------------------------------------- #
+
+TOOL_NAMES = ["temple_guard_chain", "temple_guard_scan", "temple_guard_status", "temple_guard_tap"]
+
+
+class ToolCtx:
+    """Stand-in for the loader context ``register()`` writes into."""
+
+    def __init__(self) -> None:
+        self.tools: dict[str, str] = {}
+        self.commands: list[str] = []
+        self.cli_commands: list[str] = []
+
+    def register_tool(self, *, name, toolset, schema, handler, emoji=""):
+        self.tools[name] = toolset
+
+    def register_command(self, *, name, handler, description="", args_hint=""):
+        self.commands.append(name)
+
+    def register_cli_command(self, *, name, help="", setup_fn=None, handler_fn=None):
+        self.cli_commands.append(name)
+
+
+def fresh_home(label: str) -> Path:
+    home = BASE / f"home-{label}-{uuid.uuid4().hex[:8]}"
+    home.mkdir(parents=True, exist_ok=True)
+    return home
+
+
+def discovered(home: Path):
+    """The real discovery sweep, exactly as a gateway start runs it."""
+    from hermes_cli.plugins_discovery import collect_directory_manifests, resolve_manifest_winners
+
+    return resolve_manifest_winners(collect_directory_manifests(user_home=home)).get("temple_guard")
+
+
+def test_the_desktop_half_never_shadows_the_bundled_plugin(monkeypatch):
+    """Two gateway starts in a row keep the bundled package, with its four tools.
+
+    The register-time materializer writes the desktop half into
+    ``$HERMES_HOME/plugins/temple_guard``. A ``plugin.yaml`` beside it makes plain
+    discovery read that folder as a same-named *user* plugin, and user beats
+    bundled (project > user > bundled) -- but the folder has no ``__init__.py``,
+    so from the second start on the plugin came back with zero tools.
+    """
+    import plugins.temple_guard as temple_guard_pkg
+
+    home = fresh_home("shadow")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(service, "start_watcher", lambda: None)
+    try:
+        # Start 1: discovery sees only the bundled package ...
+        first = discovered(home)
+        assert first is not None, "temple_guard is not discoverable at all"
+        assert first.source == "bundled", f"start 1 already shadowed: {first.source} at {first.path}"
+
+        # ... and register() then mirrors the desktop half into the home.
+        ctx = ToolCtx()
+        register(ctx)
+        assert sorted(ctx.tools) == TOOL_NAMES
+        assert (home / "plugins" / "temple_guard" / "desktop" / "plugin.js").is_file()
+
+        # Start 2: same home, fresh discovery. The home folder must stay a
+        # desktop-only copy that the Python loader ignores.
+        second = discovered(home)
+        assert second is not None, "temple_guard vanished from discovery on the second start"
+        assert second.source == "bundled", (
+            f"the home copy shadowed the bundled plugin on the second start: "
+            f"{second.source} at {second.path}"
+        )
+        assert second.path is not None
+        assert Path(second.path).resolve() == Path(temple_guard_pkg.__file__).resolve().parent
+        assert not (home / "plugins" / "temple_guard" / "plugin.yaml").exists()
+
+        # Start 2 registers the same four tools, so the plugin is not disabled.
+        ctx2 = ToolCtx()
+        register(ctx2)
+        assert sorted(ctx2.tools) == TOOL_NAMES
+    finally:
+        _rmtree(home)
+
+
+def test_a_stale_home_manifest_from_the_old_build_is_cleaned(monkeypatch):
+    """Installs the bug already touched carry the manifest in the home.
+
+    One register must remove it, so the next start resolves the bundled package
+    again instead of a folder that loads nothing.
+    """
+    home = fresh_home("stale")
+    stale_root = home / "plugins" / "temple_guard"
+    (stale_root / "desktop").mkdir(parents=True)
+    (stale_root / "plugin.yaml").write_text("name: temple_guard\nversion: 0.1.0\n", encoding="utf-8")
+    (stale_root / "README.md").write_text("old build copy\n", encoding="utf-8")
+    (stale_root / "desktop" / "plugin.js").write_text("// old half\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    try:
+        # The bug's footprint: a user-source winner with no code behind it.
+        broken = discovered(home)
+        assert broken is not None and broken.source == "user", broken
+        assert not (stale_root / "__init__.py").exists()
+
+        materialize_desktop_half(hermes_home=str(home))
+
+        assert not (stale_root / "plugin.yaml").exists(), "stale manifest still shadows the bundled plugin"
+        assert not (stale_root / "README.md").exists()
+        assert (stale_root / "desktop" / "plugin.js").is_file(), "the desktop half must stay for the pane"
+        repaired = discovered(home)
+        assert repaired is not None and repaired.source == "bundled", repaired
+    finally:
+        _rmtree(home)
+
+
+def test_a_real_user_installed_copy_keeps_its_manifest(monkeypatch):
+    """A user's own temple_guard install is code, not a shadow: leave it alone."""
+    home = fresh_home("user-copy")
+    user_root = home / "plugins" / "temple_guard"
+    user_root.mkdir(parents=True)
+    (user_root / "__init__.py").write_text("", encoding="utf-8")
+    (user_root / "plugin.yaml").write_text("name: temple_guard\nversion: 9.9.9\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    try:
+        materialize_desktop_half(hermes_home=str(home))
+        assert (user_root / "plugin.yaml").is_file()
+        assert (user_root / "README.md").exists() is False
+        assert (user_root / "desktop" / "plugin.js").is_file()
+    finally:
+        _rmtree(home)
