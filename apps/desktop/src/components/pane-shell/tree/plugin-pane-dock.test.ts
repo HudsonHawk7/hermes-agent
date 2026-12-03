@@ -175,9 +175,10 @@ describe('a plugin pane with an edge dock is never a tab of a chat zone', () => 
 
   describe('core panes are never lifted', () => {
     const coreStacked = () => {
-      const tree = savedTree({ chats: [COMPANIONS, 'files'] }) as { children: { id: string }[] }
+      const tree = savedTree({ chats: [COMPANIONS, 'files'] }) as { children: { id: string }[]; weights: number[] }
 
       tree.children = tree.children.filter(c => c.id !== 'g-files')
+      tree.weights = tree.weights.slice(0, tree.children.length)
 
       return tree
     }

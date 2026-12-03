@@ -37,30 +37,38 @@ const hasToggle = (pane: { data?: unknown; source?: string }) => {
  * re-notifies), and re-registering the same palette id replaces the row instead of stacking duplicates.
  */
 export function watchPaneToggles(): void {
-  const toggles = new Map<string, () => void>()
+  const toggles = new Map<string, { dispose: () => void; title: string }>()
 
   const sync = () => {
     const panes = registry.getArea('panes').filter(hasToggle)
     const wanted = new Set(panes.map(c => c.id))
+    const titles = panes.map(c => String(c.title ?? c.id))
 
-    for (const [paneId, dispose] of toggles) {
+    for (const [paneId, { dispose }] of toggles) {
       if (!wanted.has(paneId)) {
         dispose()
         toggles.delete(paneId)
       }
     }
 
-    for (const pane of panes) {
-      if (toggles.has(pane.id)) {
+    for (const [index, pane] of panes.entries()) {
+      const plugin = pane.source?.startsWith('plugin:') ? pane.source.slice('plugin:'.length) : ''
+      // Two panes with one title would read as the same row, so a plugin pane that shares its title names its plugin.
+      const shared = plugin && titles.filter(t => t === titles[index]).length > 1
+      const title = shared ? `${titles[index]} (${plugin})` : titles[index]
+      const current = toggles.get(pane.id)
+
+      if (current?.title === title) {
         continue
       }
 
-      const title = String(pane.title ?? pane.id)
+      current?.dispose()
+
       const hideOnly = Boolean((pane.data as PaneToggleData | undefined)?.hideOnly)
 
-      toggles.set(
-        pane.id,
-        registry.register(
+      toggles.set(pane.id, {
+        title,
+        dispose: registry.register(
           paletteToggle({
             id: `strip-tab.${pane.id}`,
             label: translateNow('zones.toggleStripTab', title),
@@ -79,7 +87,7 @@ export function watchPaneToggles(): void {
             }
           })
         )
-      )
+      })
     }
   }
 

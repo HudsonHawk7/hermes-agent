@@ -101,6 +101,7 @@ describe('pane palette toggles', () => {
 
   it('adds the plugin name to the labels of two plugin panes that share a title', async () => {
     const { registry, reg, row } = await boot()
+
     const same = (id: string, source: string) =>
       registry.register({ id, area: 'panes', title: 'Desk', data: { placement: 'right' }, render: () => null, source })
 
@@ -118,6 +119,7 @@ describe('pane palette toggles', () => {
 
   it('relabels a row when a later plugin pane takes its title', async () => {
     const { registry, row } = await boot()
+
     const same = (id: string, source: string) =>
       registry.register({ id, area: 'panes', title: 'Desk', data: { placement: 'right' }, render: () => null, source })
 

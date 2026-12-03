@@ -1435,9 +1435,11 @@ writeKey('hermes.desktop.paneDockHeals.v1', null)
 // until the next launch, so there is never a tug-of-war.
 const enforcedDocksThisBoot = new Set<string>()
 
-// Panes already lifted out of a chat zone this boot. A user-placed pane is
-// repaired once per boot (their drag within the session sticks); one the app
-// placed is repaired every time it is found stranded.
+// Plugin panes the unstrand pass has already examined this boot, stamped on the
+// first look whether or not a lift followed (like `enforcedDocksThisBoot`). A
+// user-placed pane is repaired at most once per boot, so a drag within the
+// session sticks even when nothing was stranded at boot; one the app placed is
+// repaired every time it is found stranded.
 const unstrandedThisBoot = new Set<string>()
 
 /**
@@ -1535,12 +1537,14 @@ const isChatTabPane = (paneId: string, placementOf: (id: string) => string | und
   isSessionStripPane(paneId) || paneId.startsWith('plugin-workspace:') || placementOf(paneId) === 'main'
 
 /**
- * A pane that declares an EDGE dock (`dock.pos` other than `center`) lives in a
- * zone of its own beside its anchor. When it is found stacked into a zone that
- * carries chat tabs (the workspace, a session tile, a group chat), it is lifted
- * back out to its declared edge: a chat opening fronts its own tab, so a
- * stranded pane is buried the moment any chat opens. Covers layouts saved in
- * that shape and any later app-driven stacking.
+ * A PLUGIN pane (`source` starting `plugin:`) that declares an EDGE dock
+ * (`dock.pos` other than `center`) lives in a zone of its own beside its
+ * anchor. When it is found stacked into a zone that carries chat tabs (the
+ * workspace, a session tile, a group chat), it is lifted back out to its
+ * declared edge: a chat opening fronts its own tab, so a stranded pane is buried
+ * the moment any chat opens. Covers layouts saved in that shape and any later
+ * app-driven stacking. Core panes (sessions, files, logs) are never touched: a
+ * user who tabs one into a chat zone means it.
  */
 function unstrandEdgeDockedPanes(
   tree: LayoutNode,
@@ -1553,13 +1557,21 @@ function unstrandEdgeDockedPanes(
     const data = dataOf(pane.id)
     const dock = data?.dock
 
-    if (!dock || dock.pos === 'center' || data?.placement === 'main' || data?.placement === FLOATING_PLACEMENT) {
+    if (
+      !pane.source?.startsWith('plugin:') ||
+      !dock ||
+      dock.pos === 'center' ||
+      data?.placement === 'main' ||
+      data?.placement === FLOATING_PLACEMENT
+    ) {
       continue
     }
 
     if ($userPlacedPanes.get().has(pane.id) && unstrandedThisBoot.has(pane.id)) {
       continue
     }
+
+    unstrandedThisBoot.add(pane.id)
 
     const from = findGroupOfPane(next, pane.id)
 
@@ -1573,7 +1585,6 @@ function unstrandEdgeDockedPanes(
       continue
     }
 
-    unstrandedThisBoot.add(pane.id)
     next = movePaneOp(next, pane.id, { groupId: anchor.id, pos: dock.pos, before: dock.before })
   }
 
