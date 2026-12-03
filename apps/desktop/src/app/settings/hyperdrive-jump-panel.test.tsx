@@ -427,6 +427,50 @@ describe('HyperdriveJumpPanel', () => {
     })
   })
 
+  it('shows a switch refusal or failure that main kept while the panel was closed', async () => {
+    install(vi.fn<Jump>().mockResolvedValue(ok(ready, { kind: 'refused', message: 'cards are running' })))
+    render(<HyperdriveJumpPanel />)
+
+    expect((await screen.findByRole('alert')).textContent).toBe(c.refused('cards are running'))
+    cleanup()
+
+    install(vi.fn<Jump>().mockResolvedValue(ok(ready, { kind: 'error', message: 'The switch did not start.' })))
+    render(<HyperdriveJumpPanel />)
+
+    expect((await screen.findByRole('alert')).textContent).toBe(`${c.failed}: The switch did not start.`)
+  })
+
+  it('takes the panel out of Closing if Desktop is still open 30 s after ACCEPTED', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    const jump = vi.fn<Jump>().mockImplementation(async request =>
+      request.action === 'status' ? ok(ready) : { kind: 'switching' }
+    )
+
+    install(jump)
+    render(<HyperdriveJumpPanel />)
+    await screen.findByTestId('jump-running')
+
+    fireEvent.click(button(c.switchNow))
+    await waitFor(() => expect($confirmRequest.get()).not.toBeNull())
+    settleConfirm(true)
+
+    expect(await screen.findByText(c.closing)).toBeTruthy()
+    expect(button(c.switchNow).disabled).toBe(true)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(29_000)
+    })
+    expect(screen.queryByText(c.closing)).not.toBeNull()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000)
+    })
+    expect(screen.queryByText(c.closing)).toBeNull()
+    expect((await screen.findByRole('alert')).textContent).toBe(c.closeStalled)
+    expect(button(c.switchNow).disabled).toBe(false)
+  })
+
   it('shows an unreadable status instead of buttons', async () => {
     install(vi.fn<Jump>().mockResolvedValue({ kind: 'error', message: 'boom' }))
     render(<HyperdriveJumpPanel />)

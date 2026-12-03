@@ -5,12 +5,14 @@ import { useI18n } from '@/i18n'
 import { Loader2, RefreshCw } from '@/lib/icons'
 import { confirm } from '@/store/confirm'
 
-import type { JumpResult, JumpStatus } from '../../../electron/hyperdrive-jump-types'
+import type { JumpLastResult, JumpResult, JumpStatus } from '../../../electron/hyperdrive-jump-types'
 
 import { deriveJumpPanel, newestHistoryEntry } from './hyperdrive-jump-state'
 import { SectionHeading } from './primitives'
 
 const POLL_MS = 2000
+// Desktop was told to close for a switch; if it is still here this long after ACCEPTED, stop saying it is closing.
+const CLOSE_STALL_MS = 30_000
 
 type PrepareState = Extract<JumpResult, { kind: 'status' }>['prepare']
 
@@ -31,6 +33,8 @@ export function HyperdriveJumpPanel(): ReactElement {
   const [notice, setNotice] = useState<null | string>(null)
   const [closing, setClosing] = useState(false)
   const [starting, setStarting] = useState(false)
+  // A switch refusal/failure main kept while this panel was closed (or that just happened).
+  const [kept, setKept] = useState<JumpLastResult | null>(null)
 
   const refresh = useCallback(async (fetch = false): Promise<void> => {
     const jump = window.hermesDesktop?.jump
@@ -47,6 +51,10 @@ export function HyperdriveJumpPanel(): ReactElement {
 
     if (result.kind === 'status') {
       setLoad({ kind: 'ready', prepare: result.prepare, status: result.status })
+
+      if (result.last) {
+        setKept(result.last)
+      }
     } else if (result.kind === 'no-slots') {
       setLoad({ kind: 'no-slots' })
     } else if (result.kind === 'refused') {
@@ -60,6 +68,19 @@ export function HyperdriveJumpPanel(): ReactElement {
   useEffect(() => {
     void refresh(true)
   }, [refresh])
+
+  useEffect(() => {
+    if (!closing) {
+      return
+    }
+
+    const timer = setTimeout(() => {
+      setClosing(false)
+      setNotice(c.closeStalled)
+    }, CLOSE_STALL_MS)
+
+    return () => clearTimeout(timer)
+  }, [closing, c.closeStalled])
 
   const busy = load.kind === 'ready' && (load.status.busy || load.prepare.running)
 
@@ -81,6 +102,7 @@ export function HyperdriveJumpPanel(): ReactElement {
     }
 
     setNotice(null)
+    setKept(null)
     setStarting(true)
 
     const result = await jump(request).catch(
@@ -129,7 +151,7 @@ export function HyperdriveJumpPanel(): ReactElement {
           <ReadyPanel
             busyAction={starting || closing}
             closing={closing}
-            notice={notice ?? (load.prepare.failure ? `${c.failed}: ${load.prepare.failure}` : null)}
+            notice={notice ?? (kept ? (kept.kind === 'refused' ? c.refused(kept.message) : `${c.failed}: ${kept.message}`) : null) ?? (load.prepare.failure ? `${c.failed}: ${load.prepare.failure}` : null)}
             onGoBack={subject => void switchTo('back', subject)}
             onPrepare={() => void run({ action: 'prepare' })}
             onSwitch={subject => void switchTo('switch', subject)}

@@ -7,6 +7,7 @@ import path from 'node:path'
 import type {
   JumpHistoryKind,
   JumpHistoryOutcome,
+  JumpLastResult,
   JumpRequest,
   JumpResult,
   JumpSlot,
@@ -227,6 +228,9 @@ export function normalizeJumpRequest(payload: unknown): JumpRequest | null {
   const raw = payload as { action?: unknown; fetch?: unknown; to?: unknown }
 
   switch (raw.action) {
+    case 'layout':
+      return { action: 'layout' }
+
     case 'status':
       return raw.fetch === true ? { action: 'status', fetch: true } : { action: 'status' }
 
@@ -267,6 +271,9 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
   // One launch at a time from this window: a double click must not start two helpers.
   let launching = false
   let prepare: { failure: null | string; running: boolean } = { failure: null, running: false }
+  // The last switch/back refusal or failure, held here because the panel may be closed when it happens. The next
+  // status read hands it over once.
+  let last: JumpLastResult | null = null
 
   function invocation(args: string[]): Invocation | null {
     if (!deps.isWindows) {
@@ -327,7 +334,11 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       }
     }
 
-    return { kind: 'status', last: null, prepare, status: parsed }
+    const handedOver = last
+
+    last = null
+
+    return { kind: 'status', last: handedOver, prepare, status: parsed }
   }
 
   interface Launched {
@@ -519,10 +530,22 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       case 'prepare':
         return startPrepare(['jump', 'prepare', ...(request.to ? ['--to', request.to] : []), '--apply'])
 
-      case 'switch':
+      case 'layout':
+        return { kind: 'layout', slotted: deps.fileExists(paths.stateFile) }
 
-      case 'back':
-        return startSwitch(request.action)
+      case 'switch':
+      case 'back': {
+        const result = await startSwitch(request.action)
+
+        last =
+          result.kind === 'refused'
+            ? { kind: 'refused', message: result.reason }
+            : result.kind === 'error'
+              ? { kind: 'error', message: result.message }
+              : null
+
+        return result
+      }
     }
   }
 }

@@ -217,6 +217,7 @@ describe('normalizeJumpRequest', () => {
     expect(normalizeJumpRequest({ action: 'prepare' })).toEqual({ action: 'prepare' })
     expect(normalizeJumpRequest({ action: 'prepare', to: 'ccc3333' })).toEqual({ action: 'prepare', to: 'ccc3333' })
     expect(normalizeJumpRequest({ action: 'status', fetch: true })).toEqual({ action: 'status', fetch: true })
+    expect(normalizeJumpRequest({ action: 'layout' })).toEqual({ action: 'layout' })
   })
 
   it('treats any fetch other than true as a plain status read', () => {
@@ -469,6 +470,54 @@ describe('the jump door', () => {
       expect(result).toEqual({ kind: 'refused', reason: '2 chats are still working. Let them finish, then switch.' })
       expect(h.launches).toHaveLength(0)
       expect(h.quit).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('the last switch result and the layout check', () => {
+    it('keeps a refused switch in main and hands it to the next status read, once', async () => {
+      const h = harness({ log: () => 'REFUSED: cards are running\n' })
+      const door = createJumpDoor(h.deps)
+
+      expect(await door({ action: 'switch' })).toEqual({ kind: 'refused', reason: 'cards are running' })
+
+      const first = await door({ action: 'status' })
+      const second = await door({ action: 'status' })
+
+      expect(first).toMatchObject({ kind: 'status', last: { kind: 'refused', message: 'cards are running' } })
+      expect(second).toMatchObject({ kind: 'status', last: null })
+    })
+
+    it('keeps a timeout (error) the same way, and an accepted switch leaves nothing behind', async () => {
+      const slow = harness({ log: () => 'still thinking\n' })
+      const door = createJumpDoor(slow.deps)
+
+      await door({ action: 'switch' })
+      expect(await door({ action: 'status' })).toMatchObject({
+        last: { kind: 'error', message: 'The switch did not start. still thinking' }
+      })
+
+      const fine = harness({ log: () => 'ACCEPTED\n' })
+      const fineDoor = createJumpDoor(fine.deps)
+
+      await fineDoor({ action: 'switch' })
+      expect(await fineDoor({ action: 'status' })).toMatchObject({ last: null })
+    })
+
+    it('layout says whether the slots state file exists, without running anything', async () => {
+      const slotted = harness()
+      const flat = harness({ slots: false })
+
+      expect(await createJumpDoor(slotted.deps)({ action: 'layout' })).toEqual({ kind: 'layout', slotted: true })
+      expect(await createJumpDoor(flat.deps)({ action: 'layout' })).toEqual({ kind: 'layout', slotted: false })
+      expect(slotted.runs).toHaveLength(0)
+      expect(slotted.launches).toHaveLength(0)
+    })
+
+    it('a flat install never reaches the CLI, so its plain-text no-slots output is never parsed', async () => {
+      const h = harness({ slots: false, statusOut: { code: 2, stderr: '', stdout: 'not on slots' } })
+
+      expect(await createJumpDoor(h.deps)({ action: 'status', fetch: true })).toEqual({ kind: 'no-slots' })
+      expect(h.runs).toHaveLength(0)
     })
   })
 
