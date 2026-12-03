@@ -1,0 +1,994 @@
+"""Hyperdrive Jump (J1): update Hermes without touching the copy that is running.
+
+Two full checkouts live side by side as ``<home>/slots/A`` and ``<home>/slots/B``. ``<home>/hermes-agent``
+is a directory junction to the active one, so every path that names ``hermes-agent`` (the launchers,
+``restart-gateway.vbs``) keeps working. ``prepare`` builds the next version in the INACTIVE slot only.
+``switch`` re-points the junction in a short window with the gateway stopped; ``back`` re-points it to the
+slot that last ran. Nothing the running Hermes uses is written by an update.
+
+This module is stdlib-only logic. Every side effect sits behind the ``io`` object, as in
+``force_live_update``: tests pass a fake, ``jump_io.RealJumpIO`` is the live adapter.
+
+``switch`` and ``back`` run from a helper copied to ``<home>/slots/.jump/<digest>/`` so the process that
+re-points the junction holds no file in either slot.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from hermes_cli import force_live_update as flu
+
+SLOT_NAMES = ("A", "B")
+HISTORY_LIMIT = 10
+STATUS_HISTORY = 5
+STATE_VERSION = 1
+DEFAULT_REMOTE = "origin"
+DEFAULT_BRANCH = "force/carry"
+CHECK_NAMES = ("version", "plugins", "gateway_import")
+CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+#: Files the helper needs, copied beside a stub ``hermes_cli`` package. ``_early_recovery`` is the
+#: pid probe ``update_lock`` calls: without it every marker owner would read as dead.
+HELPER_FILES = ("jump.py", "jump_io.py", "force_live_update.py", "update_lock.py", "_early_recovery.py")
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_REFUSED = 2
+EXIT_ROLLED_BACK = 4
+EXIT_RESUME_FAILED = 5
+
+
+class JumpRefused(Exception):
+    """A precondition failed. Nothing was changed."""
+
+
+@dataclass(frozen=True)
+class Layout:
+    home: Path
+
+    @property
+    def slots_root(self) -> Path:
+        return self.home / "slots"
+
+    @property
+    def junction(self) -> Path:
+        return self.home / "hermes-agent"
+
+    @property
+    def state_path(self) -> Path:
+        return self.slots_root / "state.json"
+
+    @property
+    def config_path(self) -> Path:
+        return self.slots_root / "jump-config.json"
+
+    @property
+    def active_slot_file(self) -> Path:
+        return self.slots_root / "ACTIVE_SLOT"
+
+    @property
+    def publish_log_path(self) -> Path:
+        return self.slots_root / "publish.log"
+
+    @property
+    def helper_root(self) -> Path:
+        return self.slots_root / ".jump"
+
+    @property
+    def restart_pending_path(self) -> Path:
+        return self.slots_root / "restart-pending.json"
+
+    @property
+    def switch_log_path(self) -> Path:
+        return self.slots_root / "switch.log"
+
+    @property
+    def last_switch_path(self) -> Path:
+        return self.slots_root / "last-switch.json"
+
+    @property
+    def desktop_plugins(self) -> Path:
+        return self.home / "desktop-plugins"
+
+    @property
+    def desktop_plugins_next(self) -> Path:
+        return self.home / "desktop-plugins.next"
+
+    @property
+    def desktop_plugins_prev(self) -> Path:
+        return self.home / "desktop-plugins.prev"
+
+    def slot_path(self, slot: str) -> Path:
+        if slot not in SLOT_NAMES:
+            raise ValueError(f"unknown slot {slot!r}")
+        return self.slots_root / slot
+
+
+@dataclass
+class JumpOutcome:
+    exit_code: int
+    summary: str
+    notes: list[str] = field(default_factory=list)
+    rolled_back: bool = False
+    from_sha: str = ""
+    to_sha: str = ""
+
+
+def other(slot: str) -> str:
+    return "B" if slot == "A" else "A"
+
+
+# --- links ---------------------------------------------------------------------------------
+
+
+def is_link(path: Path) -> bool:
+    """A symlink or a Windows junction."""
+    path = Path(path)
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    return bool(isjunction and isjunction(path))
+
+
+def make_junction(link: Path, target: Path) -> None:
+    """``mklink /J``: a directory junction needs no admin. A symlink stands in off Windows."""
+    link, target = Path(link), Path(target)
+    if not target.is_dir():
+        raise OSError(f"junction target is not a folder: {target}")
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def remove_junction(link: Path) -> None:
+    """Remove the link only, never the folder it points at. Refuses a real folder."""
+    link = Path(link)
+    if not is_link(link):
+        raise OSError(f"refusing to remove {link}: it is not a junction")
+    if os.name == "nt":
+        os.rmdir(link)
+    else:
+        os.unlink(link)
+
+
+def _plain(path: str | Path) -> str:
+    text = str(path)
+    text = text.removeprefix("\\\\?\\")
+    return os.path.normcase(os.path.normpath(text))
+
+
+def same_path(a: str | Path, b: str | Path) -> bool:
+    return _plain(a) == _plain(b)
+
+
+# --- state ---------------------------------------------------------------------------------
+
+
+def _empty_slot() -> dict:
+    return {"sha": None, "prepared_at": None, "ready": False, "checks": {}, "last_ran_sha": None}
+
+
+def new_state(active: str, *, active_sha: str, now: str, remote: str = DEFAULT_REMOTE,
+              branch: str = DEFAULT_BRANCH) -> dict:
+    """The state of a fresh pair of slots: the active one holds ``active_sha``, the other is empty."""
+    slots = {name: _empty_slot() for name in SLOT_NAMES}
+    slots[active].update({"sha": active_sha, "prepared_at": now, "ready": True, "last_ran_sha": active_sha})
+    return {
+        "schemaVersion": STATE_VERSION,
+        "active": active,
+        "remote": remote,
+        "branch": branch,
+        "slots": slots,
+        "history": [],
+    }
+
+
+def load_state(layout: Layout) -> dict:
+    try:
+        raw = layout.state_path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise JumpRefused(f"no slot state at {layout.state_path}: this install has no slots yet (J3 adopt)") from None
+    except OSError as exc:
+        raise JumpRefused(f"cannot read {layout.state_path}: {exc}") from exc
+    try:
+        state = json.loads(raw)
+    except ValueError as exc:
+        raise JumpRefused(f"{layout.state_path} is not valid JSON: {exc}") from exc
+    if not isinstance(state, dict) or state.get("active") not in SLOT_NAMES or not isinstance(state.get("slots"), dict):
+        raise JumpRefused(f"{layout.state_path} is malformed (need active A|B and a slots map)")
+    for name in SLOT_NAMES:
+        state["slots"].setdefault(name, _empty_slot())
+        for key, value in _empty_slot().items():
+            state["slots"][name].setdefault(key, value)
+    state.setdefault("history", [])
+    state.setdefault("remote", DEFAULT_REMOTE)
+    state.setdefault("branch", DEFAULT_BRANCH)
+    return state
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def save_state(layout: Layout, state: dict) -> None:
+    state["history"] = list(state.get("history", []))[-HISTORY_LIMIT:]
+    atomic_write_json(layout.state_path, state)
+
+
+def stamp(io) -> str:
+    return io.now().isoformat(timespec="seconds")
+
+
+def read_active_file(layout: Layout) -> str | None:
+    try:
+        return layout.active_slot_file.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def write_active_file(layout: Layout, slot: str) -> None:
+    layout.slots_root.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="ACTIVE_SLOT.", suffix=".tmp", dir=str(layout.slots_root))
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(slot + "\n")
+    os.replace(tmp, layout.active_slot_file)
+
+
+def append_publish_log(layout: Layout, io, entry: dict) -> None:
+    """One JSON line per prepare, switch, back, adopt and refusal worth remembering. Never raises."""
+    line = json.dumps({"at_utc": io.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"), **entry}, sort_keys=True)
+    with contextlib.suppress(OSError):
+        layout.slots_root.mkdir(parents=True, exist_ok=True)
+        with open(layout.publish_log_path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line + "\n")
+
+
+def require_agreement(io, layout: Layout, state: dict) -> str:
+    """The live slot is the junction's target. ``state.json`` and ``ACTIVE_SLOT`` must name the same
+    slot or every step refuses (as Publish-Comms does): a disagreement means a hand edit or a half move."""
+    active = state["active"]
+    linked = io.junction_target()
+    if linked is None:
+        raise JumpRefused(f"{layout.junction} is missing or not a junction; refusing to guess the live slot")
+    live = next((name for name in SLOT_NAMES if same_path(linked, layout.slot_path(name))), None)
+    if live is None:
+        raise JumpRefused(f"{layout.junction} points at {linked}, which is not one of the slots; refusing")
+    recorded = read_active_file(layout)
+    if live != active or recorded != active:
+        raise JumpRefused(
+            f"state.json says {active}, ACTIVE_SLOT says {recorded}, hermes-agent points at slot {live}; "
+            "refusing until they agree"
+        )
+    return active
+
+
+# --- prepare -------------------------------------------------------------------------------
+
+
+def run_prepare(io, layout: Layout, *, to: str | None = None, skip_desktop: bool = False) -> JumpOutcome:
+    """Build the next version in the inactive slot. Never writes the active slot; never stops
+    the gateway or Desktop. Holds the update lock throughout."""
+    try:
+        lock = io.lock()
+        with lock:
+            return _prepare_locked(io, layout, to=to, skip_desktop=skip_desktop)
+    except JumpRefused as exc:
+        return JumpOutcome(EXIT_REFUSED, f"jump prepare refused: {exc}")
+
+
+def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool) -> JumpOutcome:
+    state = load_state(layout)
+    active = require_agreement(io, layout, state)
+    slot = other(active)
+
+    notes: list[str] = []
+    prior = state["slots"][slot]
+    record = _empty_slot()
+    record["last_ran_sha"] = prior.get("last_ran_sha")
+    record["state"] = "preparing"
+    record["started_at"] = stamp(io)
+    state["slots"][slot] = record
+    save_state(layout, state)
+
+    sha = ""
+    checks: dict[str, dict] = {}
+    desktop = {"packed": False, "skipped": bool(skip_desktop), "plugins_staged": False}
+    failure: str | None = None
+    try:
+        io.ensure_slot(slot)
+        io.fetch(slot, state["remote"], state["branch"])
+        sha = io.resolve_sha(slot, to, state["remote"], state["branch"])
+        notes.append(f"slot {slot} -> {sha}")
+        io.checkout(slot, sha)
+        for label, step in (
+            ("python deps", lambda: io.install_python(slot)),
+            ("first launch", lambda: io.complete_source(slot, sha)),
+        ):
+            result = step()
+            notes.append(f"{label}: {result.line}")
+            if not result.ok:
+                raise JumpRefused(f"{label} failed: {result.line}")
+        if skip_desktop:
+            notes.append("desktop pack skipped (--skip-desktop)")
+        else:
+            packed = io.install_desktop(slot)
+            notes.append(f"desktop: {packed.line}")
+            if not packed.ok:
+                raise JumpRefused(f"desktop pack failed: {packed.line}")
+            desktop["packed"] = True
+        staged = io.stage_desktop_plugins(slot)
+        notes.append(f"desktop plugins: {staged.line}")
+        if not staged.ok:
+            raise JumpRefused(f"desktop plugin staging failed: {staged.line}")
+        desktop["plugins_staged"] = True
+        for name in CHECK_NAMES:
+            result = io.run_check(slot, name)
+            checks[name] = {"ok": result.ok, "detail": result.line}
+            notes.append(f"check {name}: {'ok' if result.ok else 'FAILED'} {result.line}")
+    except JumpRefused as exc:
+        failure = str(exc)
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+
+    ready = failure is None and bool(checks) and all(c["ok"] for c in checks.values())
+    if failure is None and not ready:
+        failure = "checks failed: " + ", ".join(n for n, c in checks.items() if not c["ok"])
+    state = load_state(layout)
+    state["slots"][slot] = {
+        "sha": sha or None,
+        "prepared_at": stamp(io),
+        "ready": ready,
+        "checks": checks,
+        "desktop": desktop,
+        "last_ran_sha": prior.get("last_ran_sha"),
+        **({"error": failure} if failure else {}),
+    }
+    save_state(layout, state)
+    append_publish_log(layout, io, {
+        "step": "prepare", "slot": slot, "sha": sha or None, "skip_desktop": bool(skip_desktop),
+        "outcome": "ready" if ready else "failed", **({"error": failure} if failure else {}),
+    })
+    if not ready:
+        return JumpOutcome(EXIT_FAILED, f"jump prepare FAILED slot {slot}: {failure}", notes, to_sha=sha)
+    return JumpOutcome(EXIT_OK, f"jump prepare ok slot {slot} sha={sha}", notes, to_sha=sha)
+
+
+# --- switch / back -------------------------------------------------------------------------
+
+
+def _check_switchable(io, layout: Layout, state: dict, kind: str) -> tuple[str, str]:
+    active = require_agreement(io, layout, state)
+    target = other(active)
+    record = state["slots"][target]
+    sha = record.get("sha")
+    if not sha:
+        raise JumpRefused(f"slot {target} holds no prepared version")
+    if not record.get("ready"):
+        failed = [n for n, c in (record.get("checks") or {}).items() if not c.get("ok")]
+        why = f" (failed: {', '.join(failed)})" if failed else ""
+        raise JumpRefused(f"slot {target} is not prepared{why}")
+    head = io.slot_head(target)
+    if head != sha:
+        raise JumpRefused(f"slot {target} holds {head}, state recorded {sha}")
+    if kind == "back":
+        ran = record.get("last_ran_sha")
+        if not ran:
+            raise JumpRefused(f"slot {target} never ran here, so there is nothing to go back to")
+        if ran != sha:
+            raise JumpRefused(
+                f"slot {target} no longer holds the version it last ran ({ran[:12]}); it was re-prepared as {sha[:12]}"
+            )
+    elif sha == state["slots"][active].get("sha"):
+        raise JumpRefused(f"both slots hold {sha[:12]}: nothing to switch to")
+    return active, target
+
+
+def run_switch(io, layout: Layout, *, kind: str = "switch", now: bool = False,
+               relaunch_desktop: bool = False, by: str = "") -> JumpOutcome:
+    """Re-point ``hermes-agent`` to the other slot. ``kind`` is ``switch`` or ``back``. Runs in the helper."""
+    try:
+        lock = io.lock()
+        with lock:
+            return _switch_locked(io, layout, kind=kind, now=now, relaunch_desktop=relaunch_desktop, by=by)
+    except JumpRefused as exc:
+        return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {exc}")
+
+
+def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: bool, by: str) -> JumpOutcome:
+    state = load_state(layout)
+    active, target = _check_switchable(io, layout, state, kind)
+    from_sha = state["slots"][active]["sha"]
+    to_sha = state["slots"][target]["sha"]
+
+    paused = io.pause()
+    if not paused.ok:
+        return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {paused.line}", from_sha=from_sha, to_sha=to_sha)
+    try:
+        outcome = _switch_paused(io, layout, state, active, target, kind=kind, now=now, by=by)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            io.resume()
+        raise
+    try:
+        resumed = io.resume()
+    except Exception as exc:
+        resumed = flu.StepResult(False, f"hermes resume failed ({exc})")
+    if not resumed.ok:
+        outcome.notes.append(resumed.line)
+        if outcome.exit_code == EXIT_OK:
+            outcome.exit_code = EXIT_RESUME_FAILED
+            outcome.summary = f"jump {kind} done but {resumed.line}"
+    if outcome.exit_code == EXIT_OK and relaunch_desktop:
+        relaunch = io.relaunch_desktop(target)
+        outcome.notes.append(relaunch.line)
+        if relaunch.ok:
+            with contextlib.suppress(Exception):
+                io.clear_restart_pending()
+    return outcome
+
+
+def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *, kind: str,
+                   now: bool, by: str) -> JumpOutcome:
+    from_sha = state["slots"][active]["sha"]
+    to_sha = state["slots"][target]["sha"]
+    cards = io.running_cards()
+    gate = flu.evaluate_gate(cards, [])
+    if not gate.ok and not now:
+        return JumpOutcome(
+            EXIT_REFUSED, f"jump {kind} refused: {gate.line} (pass --now to switch anyway)",
+            from_sha=from_sha, to_sha=to_sha,
+        )
+    notes = [f"{len(cards)} running card(s) overridden by --now"] if cards else []
+
+    smoke = io.run_check(target, "version")
+    if not smoke.ok:
+        append_publish_log(layout, io, {"step": kind, "slot": target, "outcome": "smoke-failed", "error": smoke.line})
+        return JumpOutcome(
+            EXIT_REFUSED, f"jump {kind} refused: smoke test of slot {target} failed, live slot unchanged: {smoke.line}",
+            from_sha=from_sha, to_sha=to_sha,
+        )
+    notes.append(f"smoke slot {target}: {smoke.line}")
+
+    old_pid = io.gateway_pid()
+    stopped = repointed = swapped = False
+    try:
+        stopped = True
+        step = io.stop_gateway()
+        notes.append(step.line)
+        if not step.ok:
+            raise RuntimeError(step.line)
+        io.repoint(layout.slot_path(target))
+        repointed = True
+        notes.append(f"hermes-agent -> slot {target}")
+        swapped = io.swap_desktop_plugins(kind)
+        notes.append("desktop-plugins swapped" if swapped else "desktop-plugins unchanged")
+        step = io.start_gateway()
+        notes.append(step.line)
+        if not step.ok:
+            raise RuntimeError(step.line)
+        proof = io.prove_gateway(old_pid, to_sha)
+        notes.append(proof.line)
+        if not proof.ok:
+            raise RuntimeError(proof.line)
+        state = load_state(layout)
+        state["slots"][active]["last_ran_sha"] = from_sha
+        state["active"] = target
+        state.pop("last_failure", None)
+        state["history"].append({
+            "at": stamp(io), "kind": kind, "by": by or "unknown",
+            "from_slot": active, "to_slot": target, "from_sha": from_sha, "to_sha": to_sha,
+        })
+        save_state(layout, state)
+        write_active_file(layout, target)
+        append_publish_log(layout, io, {
+            "step": kind, "slot": target, "sha": to_sha, "previous": active, "previous_sha": from_sha,
+            "by": by or "unknown", "outcome": "switched",
+        })
+        io.write_restart_pending({
+            "slot": target, "sha": to_sha, "at": stamp(io), "kind": kind,
+            "reason": "Hermes Desktop is still running the previous slot; restart it to switch",
+        })
+        notes.append("wrote restart-pending.json (Desktop was not touched)")
+    except Exception as exc:
+        reason = f"{type(exc).__name__}: {exc}" if not isinstance(exc, RuntimeError) else str(exc)
+        notes.append(f"FAILED: {reason}")
+        notes.extend(_rollback(io, layout, active, from_sha, old_pid, stopped=stopped, repointed=repointed, swapped=swapped))
+        with contextlib.suppress(Exception):
+            failed = load_state(layout)
+            failed["last_failure"] = {"at": stamp(io), "kind": kind, "error": reason}
+            save_state(layout, failed)
+        append_publish_log(layout, io, {"step": kind, "slot": target, "outcome": "rolled-back", "error": reason})
+        return JumpOutcome(
+            EXIT_ROLLED_BACK, f"jump {kind} FAILED and rolled back: {reason}", notes,
+            rolled_back=True, from_sha=from_sha, to_sha=to_sha,
+        )
+    return JumpOutcome(
+        EXIT_OK, f"jump {kind} ok slot {active} -> {target} sha={to_sha}", notes,
+        from_sha=from_sha, to_sha=to_sha,
+    )
+
+
+def _rollback(io, layout: Layout, active: str, from_sha: str, old_pid, *, stopped: bool, repointed: bool, swapped: bool) -> list[str]:
+    """Undo in reverse: plugins, junction, then bring the old gateway back. Each step is attempted."""
+    notes: list[str] = []
+
+    def attempt(label: str, call):
+        try:
+            result = call()
+        except Exception as exc:
+            notes.append(f"rollback {label} failed: {exc}")
+            return None
+        if isinstance(result, flu.StepResult):
+            notes.append(f"rollback {label}: {result.line}")
+        return result
+
+    if stopped:
+        attempt("stop half-started gateway", io.stop_gateway)
+    if swapped:
+        attempt("desktop-plugins restore", lambda: io.restore_desktop_plugins() or flu.StepResult(True, "restored"))
+    if repointed:
+        attempt("junction", lambda: io.repoint(layout.slot_path(active)) or flu.StepResult(True, f"back on slot {active}"))
+    if stopped:
+        attempt("start old gateway", io.start_gateway)
+        attempt("prove old gateway", lambda: io.prove_gateway(old_pid, from_sha))
+    return notes
+
+
+
+# --- plans (no --apply) --------------------------------------------------------------------
+
+
+def _plan(lines: list[str], summary: str) -> JumpOutcome:
+    return JumpOutcome(EXIT_OK, summary, [f"PLAN {line}" for line in lines])
+
+
+def plan_prepare(io, layout: Layout, *, to: str | None, skip_desktop: bool) -> JumpOutcome:
+    try:
+        state = load_state(layout)
+        active = require_agreement(io, layout, state)
+    except JumpRefused as exc:
+        return JumpOutcome(EXIT_REFUSED, f"jump prepare refused: {exc}")
+    slot = other(active)
+    want = to or f"{state['remote']}/{state['branch']} tip"
+    lines = [
+        "take the update lock (hermes update and other jumps are excluded)",
+        f"slot {slot} only (active is {active}; its files are not written): create if missing, fetch {state['remote']} "
+        f"{state['branch']}, check out {want}",
+        "build the Python environment through Hermes' own PM path (own installs/<key> for this slot)",
+        "first launch of the slot (source completion), then stage desktop plugins into desktop-plugins.next",
+        "skip the Desktop build (--skip-desktop)" if skip_desktop else "pnpm install, build and pack Desktop into the slot's apps/desktop/release",
+        "checks on the slot: " + ", ".join(CHECK_NAMES),
+        f"record the result in {layout.state_path}",
+        "the gateway and Desktop keep running; re-run with --apply to do it",
+    ]
+    return _plan(lines, f"jump prepare plan for slot {slot}")
+
+
+def plan_switch(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: bool) -> JumpOutcome:
+    try:
+        state = load_state(layout)
+        active, target = _check_switchable(io, layout, state, kind)
+    except JumpRefused as exc:
+        return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {exc}")
+    cards = io.running_cards()
+    lines = [
+        f"{kind}: slot {active} ({state['slots'][active]['sha']}) -> slot {target} ({state['slots'][target]['sha']})",
+        "take the update lock; smoke `hermes --version` from the target slot",
+        "hermes pause (quiet window); " + (
+            f"{len(cards)} card(s) running: --now would override" if cards and not now else
+            "board clear" if not cards else f"{len(cards)} card(s) running, overridden by --now"),
+        "stop the gateway",
+        f"build {layout.junction}.next, swap it in (the live junction is restored if anything fails)",
+        "swap desktop-plugins from desktop-plugins.next (or .prev on back)",
+        "start the gateway; prove a new pid, /health 200 and the new sha",
+        "on any failure after the junction moved: put it back and restart the old gateway",
+        "hermes resume; write state.json, ACTIVE_SLOT, publish.log, restart-pending.json (Desktop is not touched)",
+    ]
+    if relaunch_desktop:
+        lines.append("wait for Desktop to exit, then launch the new slot's Hermes.exe")
+    lines.append("re-run with --apply to do it")
+    return _plan(lines, f"jump {kind} plan")
+
+
+# --- adopt (J3) ----------------------------------------------------------------------------
+
+ADOPT_SLOT = "A"
+
+
+def _adopt_preflight(io, layout: Layout) -> None:
+    if layout.state_path.exists():
+        raise JumpRefused(f"{layout.state_path} exists: this install is already adopted")
+    live = layout.junction
+    if is_link(live):
+        raise JumpRefused(f"{live} is already a junction; nothing to adopt")
+    if not live.is_dir():
+        raise JumpRefused(f"{live} is not a folder")
+    if not (live / ".git").exists():
+        raise JumpRefused(f"{live} is not a git checkout")
+    if layout.slot_path(ADOPT_SLOT).exists():
+        raise JumpRefused(f"{layout.slot_path(ADOPT_SLOT)} already exists; refusing to overwrite it")
+    if io.head_of(live) is None:
+        raise JumpRefused(f"cannot read the commit of {live}")
+    if io.gateway_running():
+        raise JumpRefused("the gateway is running: stop it first")
+    if io.desktop_running():
+        raise JumpRefused("Hermes Desktop is running: close it first")
+
+
+def plan_adopt(io, layout: Layout) -> JumpOutcome:
+    try:
+        _adopt_preflight(io, layout)
+        inside = io.processes_inside(layout.junction)
+        if inside:
+            raise JumpRefused("processes still run from inside the live folder: " + "; ".join(inside))
+    except JumpRefused as exc:
+        return JumpOutcome(EXIT_REFUSED, f"jump adopt refused: {exc}")
+    slot = layout.slot_path(ADOPT_SLOT)
+    lines = [
+        f"preconditions hold: gateway and Desktop stopped, no process inside {layout.junction}",
+        "take the update lock",
+        f"rename {layout.junction} -> {slot} (same volume; if it fails nothing has changed)",
+        f"junction {layout.junction} -> {slot}",
+        "seed the environment: installs/<key of the new path> -> installs/<key of the old path> (a junction; nothing is copied)",
+        f"git -C {slot} worktree repair (agent worktrees then name {slot} by its real path)",
+        "verify from the new layout: " + ", ".join(CHECK_NAMES) + "; any failure undoes every step above",
+        "write state.json (active A), ACTIVE_SLOT, publish.log; the gateway stays stopped for the operator to start",
+        "re-run with --apply to do it",
+    ]
+    return _plan(lines, "jump adopt plan")
+
+
+def run_adopt(io, layout: Layout, *, wait_seconds: float = 0.0) -> JumpOutcome:
+    """Turn today's real ``hermes-agent`` folder into slot A and put a junction in its place."""
+    try:
+        with io.lock():
+            _adopt_preflight(io, layout)
+            if not io.wait_until_nothing_inside(layout.junction, wait_seconds):
+                raise JumpRefused(
+                    "processes still run from inside the live folder: " + "; ".join(io.processes_inside(layout.junction))
+                )
+            return _adopt_locked(io, layout)
+    except JumpRefused as exc:
+        return JumpOutcome(EXIT_REFUSED, f"jump adopt refused: {exc}")
+
+
+def _adopt_locked(io, layout: Layout) -> JumpOutcome:
+    live = layout.junction
+    slot_a = layout.slot_path(ADOPT_SLOT)
+    sha = io.head_of(live)
+    keys = io.env_keys(live, slot_a)
+    notes: list[str] = []
+    layout.slots_root.mkdir(parents=True, exist_ok=True)
+    done: list[str] = []
+
+    def undo() -> None:
+        # The worktree repair goes last: it must see the old path as a real folder again.
+        for label in [*(x for x in reversed(done) if x != "verify-repair"), *(x for x in done if x == "verify-repair")]:
+            try:
+                if label == "verify-repair":
+                    io.repair_worktrees(live)
+                elif label == "seed":
+                    io.unseed_env(keys)
+                elif label == "junction":
+                    io.remove_junction()
+                elif label == "rename":
+                    io.rename(slot_a, live)
+                notes.append(f"undo {label}: ok")
+            except Exception as exc:
+                notes.append(f"undo {label} FAILED: {exc}")
+
+    try:
+        io.rename(live, slot_a)
+        done.append("rename")
+        notes.append(f"{live} -> {slot_a}")
+    except OSError as exc:
+        return JumpOutcome(EXIT_REFUSED, f"jump adopt refused: could not rename the live folder, nothing changed: {exc}")
+    try:
+        io.repoint(slot_a)
+        done.append("junction")
+        notes.append(f"hermes-agent -> {slot_a}")
+        seeded = io.seed_env(keys)
+        notes.append(f"env seed: {seeded.line}")
+        if not seeded.ok:
+            raise RuntimeError(seeded.line)
+        done.append("seed")
+        repaired = io.repair_worktrees(slot_a)
+        notes.append(f"worktree repair: {repaired.line}")
+        done.append("verify-repair")
+        if not repaired.ok:
+            raise RuntimeError(repaired.line)
+        checks = {}
+        for name in CHECK_NAMES:
+            result = io.run_check(ADOPT_SLOT, name)
+            checks[name] = {"ok": result.ok, "detail": result.line}
+            notes.append(f"verify {name}: {'ok' if result.ok else 'FAILED'} {result.line}")
+        failed = [n for n, c in checks.items() if not c["ok"]]
+        if failed:
+            raise RuntimeError("verification failed: " + ", ".join(failed))
+        state = new_state(ADOPT_SLOT, active_sha=sha, now=stamp(io))
+        state["slots"][ADOPT_SLOT]["checks"] = checks
+        state["slots"][ADOPT_SLOT]["adopted"] = True
+        save_state(layout, state)
+        write_active_file(layout, ADOPT_SLOT)
+        append_publish_log(layout, io, {"step": "adopt", "slot": ADOPT_SLOT, "sha": sha, "outcome": "adopted"})
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, RuntimeError) else f"{type(exc).__name__}: {exc}"
+        notes.append(f"FAILED: {reason}")
+        undo()
+        for leftover in (layout.state_path, layout.active_slot_file):
+            with contextlib.suppress(OSError):
+                leftover.unlink()
+        append_publish_log(layout, io, {"step": "adopt", "outcome": "undone", "error": reason})
+        return JumpOutcome(EXIT_ROLLED_BACK, f"jump adopt FAILED and undone: {reason}", notes, rolled_back=True, to_sha=sha)
+    return JumpOutcome(
+        EXIT_OK, f"jump adopt ok: slot {ADOPT_SLOT} sha={sha}; the gateway is still stopped (start it with restart-gateway.vbs)",
+        notes, to_sha=sha,
+    )
+
+
+# --- status --------------------------------------------------------------------------------
+
+
+def status_report(layout: Layout, io) -> dict:
+    state = load_state(layout)
+    active = state["active"]
+    inactive = other(active)
+    linked = io.junction_target()
+    report = {
+        "active": active,
+        "active_sha": state["slots"][active].get("sha"),
+        "junction_ok": linked is not None and same_path(linked, layout.slot_path(active)),
+        "junction_target": str(linked) if linked else None,
+        "other": inactive,
+        "other_state": state["slots"][inactive],
+        "history": state["history"][-STATUS_HISTORY:][::-1],
+        "last_failure": state.get("last_failure"),
+        "restart_pending": layout.restart_pending_path.is_file(),
+    }
+    return report
+
+
+def format_status(report: dict) -> str:
+    other_state = report["other_state"]
+    lines = [
+        f"active slot : {report['active']}  sha {report['active_sha']}",
+        f"hermes-agent: {'ok' if report['junction_ok'] else 'MISMATCH'} -> {report['junction_target']}",
+    ]
+    sha = other_state.get("sha")
+    if sha:
+        state = "ready" if other_state.get("ready") else "NOT READY"
+        lines.append(f"slot {report['other']}      : sha {sha}  {state}  prepared {other_state.get('prepared_at')}")
+        for name, check in (other_state.get("checks") or {}).items():
+            lines.append(f"  check {name}: {'ok' if check.get('ok') else 'FAILED'} {check.get('detail', '')}".rstrip())
+        if other_state.get("error"):
+            lines.append(f"  error: {other_state['error']}")
+    elif other_state.get("state") == "preparing":
+        lines.append(f"slot {report['other']}      : preparing since {other_state.get('started_at')}")
+    else:
+        lines.append(f"slot {report['other']}      : empty (run `hermes jump prepare`)")
+    if report["restart_pending"]:
+        lines.append("Desktop restart is pending (it still runs the previous slot)")
+    if report.get("last_failure"):
+        failure = report["last_failure"]
+        lines.append(f"last failed {failure.get('kind')} at {failure.get('at')}: {failure.get('error')}")
+    lines.append("recent switches:" if report["history"] else "recent switches: none")
+    for entry in report["history"]:
+        lines.append(
+            f"  {entry['at']}  {entry['kind']:6} {entry['from_slot']}->{entry['to_slot']} "
+            f"{str(entry['from_sha'])[:12]} -> {str(entry['to_sha'])[:12]}  by {entry['by']}"
+        )
+    return "\n".join(lines)
+
+
+# --- helper outside the slots --------------------------------------------------------------
+
+
+def _source_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def install_helper(layout: Layout, *, source_dir: Path | None = None) -> Path:
+    """Copy the switch helper under ``slots/.jump/<digest>`` and return the folder to put on ``sys.path``.
+
+    Keyed by the digest of its own files, so a newer version never overwrites a helper another
+    switch is still running."""
+    source = Path(source_dir) if source_dir is not None else _source_dir()
+    blobs = {name: (source / name).read_bytes() for name in HELPER_FILES}
+    digest = hashlib.sha256(b"".join(blobs[name] for name in HELPER_FILES)).hexdigest()[:12]
+    root = layout.helper_root / digest
+    package = root / "hermes_cli"
+    if (root / ".complete").is_file():
+        return root
+    staging = layout.helper_root / f".{digest}.{os.getpid()}.tmp"
+    shutil.rmtree(staging, ignore_errors=True)
+    (staging / "hermes_cli").mkdir(parents=True)
+    (staging / "hermes_cli" / "__init__.py").write_text('"""Jump helper copy."""\n', encoding="utf-8")
+    for name, data in blobs.items():
+        (staging / "hermes_cli" / name).write_bytes(data)
+    (staging / ".complete").write_text(digest, encoding="utf-8")
+    shutil.rmtree(root, ignore_errors=True)
+    os.replace(staging, root)
+    del package
+    return root
+
+
+def helper_python() -> str:
+    """An interpreter that is not inside a slot: the base of the venv this process runs in."""
+    return getattr(sys, "_base_executable", None) or sys.executable
+
+
+_HELPER_BOOT = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from hermes_cli.jump import helper_main; sys.exit(helper_main(sys.argv[2:]))"
+)
+
+
+def helper_argv(package_root: Path, args: list[str], *, python: str | None = None) -> list[str]:
+    return [python or helper_python(), "-I", "-c", _HELPER_BOOT, str(package_root), *args]
+
+
+def helper_env(layout: Layout) -> dict[str, str]:
+    env = dict(os.environ)
+    env["HERMES_HOME"] = str(layout.home)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    return env
+
+
+def default_actor() -> str:
+    return os.environ.get("HERMES_JUMP_BY") or os.environ.get("HERMES_KANBAN_TASK") or _user()
+
+
+def _user() -> str:
+    try:
+        import getpass
+
+        return getpass.getuser()
+    except Exception:
+        return "unknown"
+
+
+# --- CLI -----------------------------------------------------------------------------------
+
+
+def current_layout() -> Layout:
+    from hermes_constants import get_default_hermes_root
+
+    return Layout(Path(get_default_hermes_root()))
+
+
+def main(args, *, layout: Layout | None = None, io=None, spawn=None) -> int:
+    """``hermes jump`` entry. ``io`` and ``spawn`` are test seams. Without ``--apply`` it only plans."""
+    layout = layout or current_layout()
+    action = getattr(args, "jump_command", None)
+    if action is None:
+        print("usage: hermes jump {status,prepare,switch,back,adopt} (see --help)")
+        return EXIT_REFUSED
+    if io is None:
+        from hermes_cli.jump_io import RealJumpIO
+
+        io = RealJumpIO(layout)
+    apply = bool(getattr(args, "apply", False))
+    if action == "status":
+        try:
+            report = status_report(layout, io)
+        except JumpRefused as exc:
+            print(f"jump status: {exc}")
+            return EXIT_REFUSED
+        print(json.dumps(report, indent=2, sort_keys=True) if getattr(args, "json", False) else format_status(report))
+        return EXIT_OK
+    if action == "prepare":
+        to, skip = getattr(args, "to", None), bool(getattr(args, "skip_desktop", False))
+        outcome = run_prepare(io, layout, to=to, skip_desktop=skip) if apply else plan_prepare(
+            io, layout, to=to, skip_desktop=skip)
+        _print_outcome(outcome)
+        return outcome.exit_code
+    if action in ("switch", "back", "adopt"):
+        if not apply:
+            plan = (plan_adopt(io, layout) if action == "adopt" else plan_switch(
+                io, layout, kind=action, now=bool(getattr(args, "now", False)),
+                relaunch_desktop=bool(getattr(args, "relaunch_desktop", False))))
+            _print_outcome(plan)
+            return plan.exit_code
+        return _run_via_helper(layout, action, args, spawn=spawn)
+    print(f"jump: unknown command {action!r}")
+    return EXIT_REFUSED
+
+
+def _print_outcome(outcome: JumpOutcome) -> None:
+    for line in outcome.notes:
+        print(f"  {line}")
+    print(outcome.summary)
+
+
+def _helper_cli_args(action: str, args) -> list[str]:
+    out = [action, "--by", getattr(args, "by", None) or default_actor()]
+    if getattr(args, "now", False):
+        out.append("--now")
+    if getattr(args, "relaunch_desktop", False):
+        out.append("--relaunch-desktop")
+    if action == "adopt":
+        out += ["--wait-seconds", str(getattr(args, "wait_seconds", 60))]
+    return out
+
+
+def _inside(layout: Layout) -> bool:
+    """True when this process runs from inside the live folder: it must not wait for itself."""
+    target = os.path.normcase(str(layout.junction))
+    return any(os.path.normcase(str(p)).startswith(target) for p in (sys.executable, os.getcwd(), sys.prefix))
+
+
+def _run_via_helper(layout: Layout, action: str, args, *, spawn=None) -> int:
+    package_root = install_helper(layout)
+    argv = helper_argv(package_root, _helper_cli_args(action, args))
+    env = helper_env(layout)
+    detach = bool(getattr(args, "detach", False)) or (action == "adopt" and _inside(layout))
+    if spawn is not None:
+        return spawn(argv, env, detach)
+    flags = 0
+    if os.name == "nt":
+        flags = (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if detach else CREATE_NO_WINDOW
+    if detach:
+        layout.slots_root.mkdir(parents=True, exist_ok=True)
+        with open(layout.switch_log_path, "ab") as log:
+            subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,  # detached-spawn: ok
+                             creationflags=flags, cwd=str(layout.slots_root))
+        print(f"jump {action} started in the background; progress: {layout.switch_log_path}")
+        return EXIT_OK
+    return subprocess.run(argv, env=env, creationflags=flags, cwd=str(layout.slots_root), check=False).returncode
+
+
+def helper_main(argv: list[str]) -> int:
+    """Runs from ``slots/.jump/<digest>/``: switch, back and adopt (the operations that move the junction)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="jump-helper")
+    parser.add_argument("kind", choices=("switch", "back", "adopt"))
+    parser.add_argument("--by", default="")
+    parser.add_argument("--now", action="store_true")
+    parser.add_argument("--relaunch-desktop", action="store_true")
+    parser.add_argument("--wait-seconds", type=float, default=60.0)
+    args = parser.parse_args(argv)
+    from hermes_cli.jump_io import RealJumpIO
+
+    layout = Layout(Path(os.environ["HERMES_HOME"]))
+    io = RealJumpIO(layout)
+    if args.kind == "adopt":
+        outcome = run_adopt(io, layout, wait_seconds=args.wait_seconds)
+    else:
+        outcome = run_switch(io, layout, kind=args.kind, now=args.now,
+                             relaunch_desktop=args.relaunch_desktop, by=args.by)
+    with contextlib.suppress(OSError):
+        atomic_write_json(layout.last_switch_path, {
+            "at": stamp(io), "kind": args.kind, "exit_code": outcome.exit_code, "summary": outcome.summary,
+            "notes": outcome.notes, "rolled_back": outcome.rolled_back,
+            "from_sha": outcome.from_sha, "to_sha": outcome.to_sha,
+        })
+    _print_outcome(outcome)
+    return outcome.exit_code
+

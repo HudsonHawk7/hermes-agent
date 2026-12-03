@@ -1,0 +1,526 @@
+"""``hermes jump`` core: prepare, switch, back, adopt, plans and the helper, against a fake io.
+
+Every branch here runs the real protocol code; only the side effects are faked. The real junction, git and
+lock are exercised in test_jump_io.py and test_jump_sandbox.py.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import force_live_update as flu
+from hermes_cli import jump
+from hermes_cli.subcommands.jump import build_jump_parser
+from tests.hermes_cli.jump_support import (
+    NOW, SHA_A, SHA_B, SHA_C, FakeIO, fake_layout, mark_prepared,
+)
+
+
+def parse(*argv: str) -> argparse.Namespace:
+    root = argparse.ArgumentParser()
+    build_jump_parser(root.add_subparsers(dest="command"), cmd_jump=lambda a: 0)
+    return root.parse_args(["jump", *argv])
+
+
+def core(io: FakeIO) -> list[str]:
+    return [n for n in io.names() if ":" not in n]
+
+
+@pytest.fixture
+def layout(tmp_path):
+    return fake_layout(tmp_path)
+
+
+@pytest.fixture
+def io(layout):
+    return FakeIO(layout)
+
+
+# --- prepare -------------------------------------------------------------------------------
+
+
+def test_prepare_touches_only_the_inactive_slot(layout, io):
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_OK, outcome
+    assert io.slots_touched() == {"B"}
+    forbidden = {"pause", "resume", "stop_gateway", "start_gateway", "repoint", "swap_desktop_plugins",
+                 "write_restart_pending"}
+    assert not forbidden & set(io.names())
+    state = jump.load_state(layout)
+    assert state["active"] == "A"
+    assert state["slots"]["B"]["sha"] == SHA_B and state["slots"]["B"]["ready"] is True
+    assert set(state["slots"]["B"]["checks"]) == set(jump.CHECK_NAMES)
+    assert state["slots"]["A"]["sha"] == SHA_A
+    assert core(io)[0] == "lock" and core(io)[-1] == "unlock"
+
+
+def test_prepare_with_to_builds_that_sha_and_skip_desktop_skips_the_pack(layout, io):
+    outcome = jump.run_prepare(io, layout, to=SHA_C, skip_desktop=True)
+    assert outcome.exit_code == jump.EXIT_OK
+    assert "install_desktop" not in io.names()
+    assert ("checkout", "B", SHA_C) in io.calls
+    state = jump.load_state(layout)
+    assert state["slots"]["B"]["sha"] == SHA_C
+    assert state["slots"]["B"]["desktop"] == {"packed": False, "skipped": True, "plugins_staged": True}
+
+
+def test_prepare_in_slot_b_active_builds_slot_a(tmp_path):
+    layout = fake_layout(tmp_path, active="B")
+    io = FakeIO(layout, active="B")
+    assert jump.run_prepare(io, layout).exit_code == jump.EXIT_OK
+    assert io.slots_touched() == {"A"}
+
+
+def test_second_prepare_refuses_while_the_lock_is_held(layout, io):
+    io.busy = True
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED
+    assert "another update holds the lock" in outcome.summary
+    assert io.slots_touched() == set()
+    assert jump.load_state(layout)["slots"]["B"]["sha"] is None
+
+
+@pytest.mark.parametrize("step", ["install_python", "complete_source", "install_desktop", "stage_desktop_plugins"])
+def test_a_failed_prepare_step_leaves_the_slot_not_ready(layout, io, step):
+    io.fail[step] = flu.StepResult(False, f"{step} broke")
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_FAILED
+    record = jump.load_state(layout)["slots"]["B"]
+    assert record["ready"] is False and f"{step} broke" in record["error"]
+    refused = jump.run_switch(io, layout)
+    assert refused.exit_code == jump.EXIT_REFUSED and "not prepared" in refused.summary
+
+
+def test_a_failed_check_is_recorded_and_blocks_switch(layout, io):
+    io.fail["run_check:plugins"] = flu.StepResult(False, "plugin x refused")
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_FAILED and "plugins" in outcome.summary
+    checks = jump.load_state(layout)["slots"]["B"]["checks"]
+    assert checks["plugins"] == {"ok": False, "detail": "plugin x refused"}
+    assert checks["version"]["ok"] and checks["gateway_import"]["ok"]
+    assert "(failed: plugins)" in jump.run_switch(io, layout).summary
+
+
+def test_prepare_exception_is_recorded_not_raised(layout, io):
+    io.fail["fetch"] = jump.JumpRefused("git fetch origin force/carry failed: offline")
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_FAILED and "offline" in outcome.summary
+    assert jump.load_state(layout)["slots"]["B"]["ready"] is False
+
+
+def test_prepare_refuses_when_state_junction_and_active_file_disagree(layout, io):
+    jump.write_active_file(layout, "B")
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "refusing until they agree" in outcome.summary
+    assert io.slots_touched() == set()
+
+
+def test_prepare_refuses_when_the_junction_points_outside_the_slots(layout, io):
+    io.link = None
+    assert "missing or not a junction" in jump.run_prepare(io, layout).summary
+
+
+def test_prepare_marks_the_slot_preparing_so_back_cannot_use_it_mid_build(layout, io):
+    seen = {}
+    original = io.checkout
+
+    def spy(slot, sha):
+        seen.update(jump.load_state(layout)["slots"][slot])
+        original(slot, sha)
+
+    io.checkout = spy
+    jump.run_prepare(io, layout)
+    assert seen["state"] == "preparing" and seen["sha"] is None and seen["ready"] is False
+
+
+# --- switch --------------------------------------------------------------------------------
+
+
+def prepared(layout, io, sha=SHA_B):
+    io.heads["B"] = sha
+    mark_prepared(layout, "B", sha)
+
+
+def test_switch_runs_the_steps_in_order_and_records_everything(layout, io):
+    prepared(layout, io)
+    outcome = jump.run_switch(io, layout, by="tester")
+    assert outcome.exit_code == jump.EXIT_OK, outcome
+    assert core(io) == [
+        "lock", "pause", "running_cards", "run_check", "stop_gateway", "repoint", "swap_desktop_plugins",
+        "start_gateway", "prove_gateway", "write_restart_pending", "resume", "unlock",
+    ]
+    assert ("run_check", "B", "version") in io.calls
+    assert ("repoint", "B") in io.calls and ("prove_gateway", 100, SHA_B) in io.calls
+    state = jump.load_state(layout)
+    assert state["active"] == "B" and jump.read_active_file(layout) == "B"
+    assert state["slots"]["A"]["last_ran_sha"] == SHA_A
+    entry = state["history"][-1]
+    assert (entry["kind"], entry["from_slot"], entry["to_slot"], entry["by"]) == ("switch", "A", "B", "tester")
+    assert (entry["from_sha"], entry["to_sha"]) == (SHA_A, SHA_B) and entry["at"]
+    pending = json.loads(layout.restart_pending_path.read_text(encoding="utf-8"))
+    assert pending["slot"] == "B" and pending["sha"] == SHA_B
+    log = [json.loads(x) for x in layout.publish_log_path.read_text(encoding="utf-8").splitlines()]
+    assert log[-1]["outcome"] == "switched" and log[-1]["slot"] == "B" and log[-1]["previous"] == "A"
+    assert not any(name in io.names() for name in ("relaunch_desktop", "clear_restart_pending"))
+
+
+def test_switch_refuses_an_unprepared_slot_and_changes_nothing(layout, io):
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "holds no prepared version" in outcome.summary
+    assert not {"pause", "stop_gateway", "repoint"} & set(io.names())
+
+
+def test_switch_refuses_when_the_slot_on_disk_is_not_what_state_recorded(layout, io):
+    prepared(layout, io)
+    io.heads["B"] = SHA_C
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "state recorded" in outcome.summary
+
+
+def test_switch_refuses_when_both_slots_hold_the_same_version(layout, io):
+    prepared(layout, io, sha=SHA_A)
+    assert "nothing to switch to" in jump.run_switch(io, layout).summary
+
+
+def test_running_cards_refuse_the_switch_unless_now_and_the_pause_is_lifted(layout, io):
+    prepared(layout, io)
+    io.cards = [flu.RunningCard("default", "t_1", "card one")]
+    refused = jump.run_switch(io, layout)
+    assert refused.exit_code == jump.EXIT_REFUSED and "pass --now" in refused.summary
+    assert "stop_gateway" not in io.names() and core(io)[-2:] == ["resume", "unlock"]
+    io.calls.clear()
+    forced = jump.run_switch(io, layout, now=True)
+    assert forced.exit_code == jump.EXIT_OK and "overridden by --now" in " ".join(forced.notes)
+
+
+def test_a_failed_pause_refuses_before_touching_anything(layout, io):
+    prepared(layout, io)
+    io.fail["pause"] = flu.StepResult(False, "hermes pause failed (boom)")
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED
+    assert not {"stop_gateway", "repoint", "resume"} & set(io.names())
+
+
+def test_a_failed_smoke_test_refuses_with_the_live_slot_unchanged(layout, io):
+    prepared(layout, io)
+    io.fail["run_check:version"] = flu.StepResult(False, "version FAILED")
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "smoke test of slot B failed" in outcome.summary
+    assert not {"stop_gateway", "repoint"} & set(io.names())
+    assert core(io)[-2:] == ["resume", "unlock"]
+    assert jump.load_state(layout)["active"] == "A"
+    assert json.loads(layout.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])["outcome"] == "smoke-failed"
+
+
+@pytest.mark.parametrize(
+    "failing, expected_after",
+    [
+        ("stop_gateway", ["stop_gateway", "stop_gateway", "start_gateway", "prove_gateway"]),
+        ("repoint", ["repoint", "stop_gateway", "start_gateway", "prove_gateway"]),
+        ("swap_desktop_plugins", ["swap_desktop_plugins", "stop_gateway", "repoint", "start_gateway", "prove_gateway"]),
+        ("start_gateway", ["start_gateway", "stop_gateway", "restore_desktop_plugins", "repoint", "start_gateway", "prove_gateway"]),
+        ("prove_gateway", ["prove_gateway", "stop_gateway", "restore_desktop_plugins", "repoint", "start_gateway", "prove_gateway"]),
+    ],
+)
+def test_switch_rolls_back_in_reverse_when_a_step_fails(layout, io, failing, expected_after):
+    prepared(layout, io)
+    failure = flu.StepResult(False, "forced") if failing in ("stop_gateway", "start_gateway", "prove_gateway") \
+        else OSError("forced")
+    io.fail[failing] = failure
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_ROLLED_BACK and outcome.rolled_back
+    assert "forced" in outcome.summary
+    names = core(io)
+    first = names.index(failing)
+    after = names[first:]
+    # the failing call, then the undo calls in order; resume always closes it
+    assert after[: len(expected_after)] == expected_after, after
+    assert after[-2:] == ["resume", "unlock"]
+    assert io.link == "A", "the junction is back on the old slot"
+    assert io.gateway_up and not io.swapped
+    state = jump.load_state(layout)
+    assert state["active"] == "A" and jump.read_active_file(layout) == "A"
+    assert state["last_failure"]["error"].endswith("forced") and state["history"] == []
+    assert json.loads(layout.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])["outcome"] == "rolled-back"
+    assert not layout.restart_pending_path.exists()
+
+
+def test_a_failed_resume_after_a_good_switch_is_exit_5(layout, io):
+    prepared(layout, io)
+    io.fail["resume"] = flu.StepResult(False, "hermes resume failed (x)")
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_RESUME_FAILED
+    assert jump.load_state(layout)["active"] == "B"
+
+
+def test_relaunch_desktop_runs_after_a_good_switch_and_clears_the_pending_file(layout, io):
+    prepared(layout, io)
+    outcome = jump.run_switch(io, layout, relaunch_desktop=True)
+    assert outcome.exit_code == jump.EXIT_OK
+    assert core(io)[-4:] == ["resume", "relaunch_desktop", "clear_restart_pending", "unlock"]
+
+
+def test_the_switch_lock_refusal_changes_nothing(layout, io):
+    prepared(layout, io)
+    io.busy = True
+    outcome = jump.run_switch(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "lock" in outcome.summary
+    assert core(io) == ["lock"]
+
+
+# --- back ----------------------------------------------------------------------------------
+
+
+def test_back_returns_to_the_slot_that_last_ran(layout, io):
+    prepared(layout, io)
+    assert jump.run_switch(io, layout).exit_code == jump.EXIT_OK
+    io.calls.clear()
+    back = jump.run_switch(io, layout, kind="back")
+    assert back.exit_code == jump.EXIT_OK, back
+    assert ("repoint", "A") in io.calls and ("swap_desktop_plugins", "back") in io.calls
+    state = jump.load_state(layout)
+    assert state["active"] == "A" and [h["kind"] for h in state["history"]] == ["switch", "back"]
+    assert state["slots"]["B"]["last_ran_sha"] == SHA_B
+
+
+def test_back_refuses_a_slot_that_was_re_prepared(layout, io):
+    prepared(layout, io)
+    jump.run_switch(io, layout)
+    assert jump.run_prepare(io, layout, to=SHA_C).exit_code == jump.EXIT_OK
+    io.calls.clear()
+    back = jump.run_switch(io, layout, kind="back")
+    assert back.exit_code == jump.EXIT_REFUSED
+    assert "no longer holds the version it last ran" in back.summary
+    assert not {"pause", "stop_gateway", "repoint"} & set(io.names())
+
+
+def test_back_refuses_when_nothing_ever_ran_in_the_other_slot(layout, io):
+    prepared(layout, io)
+    assert "never ran here" in jump.run_switch(io, layout, kind="back").summary
+
+
+def test_history_keeps_only_the_last_ten_switches(layout, io):
+    prepared(layout, io)
+    for _ in range(6):
+        assert jump.run_switch(io, layout).exit_code == jump.EXIT_OK
+        assert jump.run_switch(io, layout, kind="back").exit_code == jump.EXIT_OK
+    assert len(jump.load_state(layout)["history"]) == jump.HISTORY_LIMIT
+
+
+# --- plans, status, cli --------------------------------------------------------------------
+
+
+def test_without_apply_every_command_only_prints_a_plan(layout, io, capsys):
+    prepared(layout, io)
+    for argv in (("prepare",), ("switch",), ("back",), ("prepare", "--dry-run")):
+        io.calls.clear()
+        code = jump.main(parse(*argv), layout=layout, io=io, spawn=pytest.fail)
+        out = capsys.readouterr().out
+        assert code in (jump.EXIT_OK, jump.EXIT_REFUSED)
+        assert "PLAN" in out or "refused" in out
+        assert not {"lock", "pause", "stop_gateway", "repoint", "checkout", "fetch"} & set(io.names())
+    assert jump.load_state(layout)["active"] == "A"
+
+
+def test_prepare_with_apply_runs_it(layout, io, capsys):
+    assert jump.main(parse("prepare", "--apply"), layout=layout, io=io) == 0
+    assert "jump prepare ok slot B" in capsys.readouterr().out
+
+
+def test_apply_and_dry_run_are_exclusive():
+    with pytest.raises(SystemExit):
+        parse("prepare", "--apply", "--dry-run")
+
+
+def test_status_reports_both_slots_and_the_last_five_switches(layout, io, capsys):
+    prepared(layout, io)
+    for _ in range(4):
+        jump.run_switch(io, layout, by="tester")
+        jump.run_switch(io, layout, kind="back", by="tester")
+    assert jump.main(parse("status"), layout=layout, io=io) == 0
+    out = capsys.readouterr().out
+    assert "active slot : A" in out and f"sha {SHA_A}" in out and f"slot B      : sha {SHA_B}" in out
+    assert "ready" in out and out.count("by tester") == jump.STATUS_HISTORY
+    assert jump.main(parse("status", "--json"), layout=layout, io=io) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["active"] == "A" and report["junction_ok"] and len(report["history"]) == jump.STATUS_HISTORY
+
+
+def test_status_without_slots_says_so(tmp_path, capsys):
+    bare = jump.Layout(tmp_path / "home")
+    assert jump.main(parse("status"), layout=bare, io=FakeIO(bare)) == jump.EXIT_REFUSED
+    assert "no slots yet" in capsys.readouterr().out
+
+
+def test_switch_and_back_with_apply_run_from_the_helper_outside_the_slots(layout, io):
+    seen = []
+
+    def spawn(argv, env, detach):
+        seen.append((argv, env, detach))
+        return 0
+
+    assert jump.main(parse("switch", "--apply", "--now", "--by", "gm"), layout=layout, io=io, spawn=spawn) == 0
+    argv, env, detach = seen[0]
+    helper_dir = Path(argv[4])
+    assert helper_dir.parent == layout.helper_root
+    for slot in jump.SLOT_NAMES:
+        assert layout.slot_path(slot) not in helper_dir.parents
+    assert argv[:3] == [jump.helper_python(), "-I", "-c"]
+    assert argv[5:] == ["switch", "--by", "gm", "--now"]
+    assert env["HERMES_HOME"] == str(layout.home) and "PYTHONPATH" not in env and detach is False
+    jump.main(parse("back", "--apply", "--detach", "--relaunch-desktop"), layout=layout, io=io, spawn=spawn)
+    assert seen[1][2] is True and "--relaunch-desktop" in seen[1][0]
+
+
+# --- the helper copy -----------------------------------------------------------------------
+
+
+def test_install_helper_copies_the_needed_files_once_and_keys_them_by_content(layout, tmp_path):
+    source = Path(jump.__file__).resolve().parent
+    first = jump.install_helper(layout)
+    assert (first / ".complete").is_file()
+    for name in jump.HELPER_FILES:
+        assert (first / "hermes_cli" / name).read_bytes() == (source / name).read_bytes()
+    assert (first / "hermes_cli" / "__init__.py").read_text(encoding="utf-8").startswith('"""Jump helper')
+    assert jump.install_helper(layout) == first
+    changed = tmp_path / "src"
+    changed.mkdir()
+    for name in jump.HELPER_FILES:
+        (changed / name).write_bytes((source / name).read_bytes() + (b"# x\n" if name == "jump.py" else b""))
+    second = jump.install_helper(layout, source_dir=changed)
+    assert second != first and first.is_dir(), "a newer helper never overwrites one a switch may still run"
+
+
+def test_the_helper_runs_in_its_own_python_with_no_slot_on_its_path(layout, tmp_path):
+    import subprocess
+
+    root = jump.install_helper(layout)
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); import hermes_cli.jump as j, hermes_cli.jump_io as io, "
+        "hermes_cli.update_lock as u, hermes_cli.force_live_update as f; "
+        "print(j.__file__); print(io.__file__)"
+    )
+    proc = subprocess.run([jump.helper_python(), "-I", "-c", code, str(root)], capture_output=True, text=True,
+                          cwd=str(layout.slots_root), check=False)
+    assert proc.returncode == 0, proc.stderr
+    paths = proc.stdout.split()
+    assert all(Path(p).is_relative_to(root) for p in paths), paths
+
+
+def test_adopt_run_from_inside_the_live_folder_detaches(layout, io, monkeypatch):
+    monkeypatch.setattr(jump.sys, "executable", str(layout.junction / "venv" / "python.exe"))
+    seen = []
+    jump.main(parse("adopt", "--apply"), layout=layout, io=io, spawn=lambda a, e, d: seen.append(d) or 0)
+    assert seen == [True]
+
+
+# --- adopt ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def live(tmp_path):
+    """A real ``hermes-agent`` folder with a .git, and no state yet."""
+    layout = jump.Layout(tmp_path / "home")
+    (layout.junction / ".git").mkdir(parents=True)
+    return layout
+
+
+def adopt_io(live) -> FakeIO:
+    io = FakeIO(live)
+    io.link = None
+    io.gateway_up = False
+    return io
+
+
+def test_adopt_renames_junctions_seeds_repairs_verifies_then_writes_state(live):
+    io = adopt_io(live)
+    io.heads["hermes-agent"] = SHA_C
+    outcome = jump.run_adopt(io, live)
+    assert outcome.exit_code == jump.EXIT_OK, outcome
+    assert core(io) == [
+        "lock", "wait_until_nothing_inside", "rename", "repoint", "seed_env", "repair_worktrees",
+        "run_check", "run_check", "run_check", "unlock",
+    ]
+    assert ("rename", "hermes-agent", "A") in io.calls and ("repoint", "A") in io.calls
+    assert [c[2] for c in io.calls if c[0] == "run_check"] == list(jump.CHECK_NAMES)
+    state = jump.load_state(live)
+    assert state["active"] == "A" and state["slots"]["A"]["sha"] == SHA_C and state["slots"]["A"]["adopted"]
+    assert state["slots"]["B"]["sha"] is None
+    assert jump.read_active_file(live) == "A"
+    assert json.loads(live.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])["outcome"] == "adopted"
+    assert "gateway is still stopped" in outcome.summary
+
+
+CHECKS = ["run_check", "run_check", "run_check"]
+
+
+@pytest.mark.parametrize(
+    "failing, calls",
+    [
+        ("repoint", ["rename", "repoint", "rename"]),
+        ("seed_env", ["rename", "repoint", "seed_env", "remove_junction", "rename"]),
+        ("repair_worktrees",
+         ["rename", "repoint", "seed_env", "repair_worktrees", "unseed_env", "remove_junction", "rename",
+          "repair_worktrees"]),
+        ("run_check:plugins",
+         ["rename", "repoint", "seed_env", "repair_worktrees", *CHECKS, "unseed_env", "remove_junction", "rename",
+          "repair_worktrees"]),
+    ],
+)
+def test_adopt_undoes_every_step_in_reverse_when_one_fails(live, failing, calls):
+    io = adopt_io(live)
+    io.fail[failing] = OSError("forced") if failing == "repoint" else flu.StepResult(False, "forced")
+    outcome = jump.run_adopt(io, live)
+    assert outcome.exit_code == jump.EXIT_ROLLED_BACK and outcome.rolled_back, outcome
+    assert [n for n in core(io) if n not in ("lock", "unlock", "wait_until_nothing_inside")] == calls
+    assert not live.state_path.exists() and not live.active_slot_file.exists()
+    assert json.loads(live.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])["outcome"] == "undone"
+
+
+def test_adopt_rename_failure_changes_nothing(live):
+    io = adopt_io(live)
+    io.fail["rename"] = PermissionError("a file inside is open")
+    outcome = jump.run_adopt(io, live)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "nothing changed" in outcome.summary
+    assert "repoint" not in io.names() and not live.state_path.exists()
+
+
+@pytest.mark.parametrize(
+    "setup, message",
+    [
+        (lambda io, layout: setattr(io, "gateway_up", True), "gateway is running"),
+        (lambda io, layout: setattr(io, "gateway_up", False) or setattr(io, "desktop_up", True), "Desktop is running"),
+        (lambda io, layout: setattr(io, "gateway_up", False) or setattr(io, "inside", ["pid 9 python.exe"]),
+         "processes still run from inside"),
+        (lambda io, layout: setattr(io, "gateway_up", False) or layout.slot_path("A").mkdir(parents=True), "already exists"),
+        (lambda io, layout: setattr(io, "gateway_up", False) or jump.save_state(layout, jump.new_state("A", active_sha=SHA_A, now="t")),
+         "already adopted"),
+    ],
+)
+def test_adopt_refuses_unless_everything_is_quiet(live, setup, message):
+    io = adopt_io(live)
+    setup(io, live)
+    outcome = jump.run_adopt(io, live)
+    assert outcome.exit_code == jump.EXIT_REFUSED and message in outcome.summary, outcome
+    assert not {"rename", "repoint", "seed_env"} & set(io.names())
+
+
+def test_adopt_refuses_a_folder_that_is_already_a_junction(layout, io):
+    assert "already" in jump.run_adopt(io, layout).summary
+
+
+def test_adopt_plan_changes_nothing(live, capsys):
+    io = adopt_io(live)
+    assert jump.main(parse("adopt"), layout=live, io=io, spawn=pytest.fail) == 0
+    out = capsys.readouterr().out
+    assert "PLAN rename" in out and "PLAN junction" in out and "worktree repair" in out
+    assert not {"rename", "repoint", "lock"} & set(io.names())
+
+
+def test_flu_helpers_are_reused_not_copied():
+    assert jump.flu is flu
