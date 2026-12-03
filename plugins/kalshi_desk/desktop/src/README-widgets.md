@@ -195,6 +195,26 @@ said it) at once. When the host unloads the plugin, the desk lets go of the host
 "Kalshi desk"), and a sidebar row "Kalshi desk" (`SIDEBAR_NAV_AREA`, codicon `graph-line`) that opens it. The pane's
 top bar has "Open full desk", which calls `host.navigate('/kalshi')`; a host without `navigate` gets no button.
 
+## The web dashboard page (the phone)
+
+The same sources build a second bundle for the web dashboard: `dashboard/dist/index.js` and `dashboard/dist/style.css`,
+named by `dashboard/manifest.json` (tab `/kalshi`, "Kalshi desk", in the dashboard's Plugins group). build.mjs writes
+all three outputs from one `ORDER`; the dashboard bundle swaps `plugin.mjs` for `phone.mjs` + `dashboard-entry.mjs`,
+runs as a classic script, and takes React and `fetchJSON` from `window.__HERMES_PLUGIN_SDK__`, so a widget added to
+`ORDER` is on both hosts with no other step.
+
+- Backend: every read and write goes through the SDK's `fetchJSON` on `/api/plugins/kalshi_desk/<path>`, the
+  dashboard's own sign-in (session token on loopback, the sign-in cookie behind the password gate).
+- Timers: as above, on screen meaning the page is mounted AND `document.visibilityState` is `visible`; a hidden tab or
+  a locked phone reads nothing, and the timers come back at once when it is visible again.
+- Under 700 px (`PHONE_QUERY` in phone.mjs) the canvas is one column in the saved order, no grip or resize; each
+  widget header has Move up, Move down and Close; the top bar wraps with the mode switch and the LIVE chip first;
+  tables scroll in their own box with the first column pinned; controls are 44 px; no text under 14 px (style.css
+  re-states every desk font size under `.kd-phone`, raised to 14 where smaller); a `title` note shows on tap or focus.
+- The phone layout is its own: `phone.layout.v1` (localStorage `hermes.plugin.kalshi_desk.phone.layout.v1`), apart
+  from the wide one.
+- style.css maps the desk's `--ui-*` tokens onto the dashboard theme (dashboard-css.mjs); the bundle carries none.
+
 ## Add a widget
 
 1. Write `src/widgets/<id>.mjs` and end it with `registerWidget(...)`. Build views with `h()` from jsx.mjs.
@@ -210,7 +230,9 @@ top bar has "Open full desk", which calls `host.navigate('/kalshi')`; a host wit
 6. A control that cannot work yet is not drawn.
 7. `node plugins/kalshi_desk/desktop/build.mjs`, then the same with `--check`, then
    `node --test "plugins/kalshi_desk/desktop/tests/*.test.mjs"`. mount.test.mjs drives the bundle through Desktop's
-   React and jsdom and fails on any console.error, React warning or unread rejection.
+   React and jsdom and fails on any console.error, React warning or unread rejection; dashboard.test.mjs does the
+   same for the dashboard bundle at 390 x 844, and checks every registered widget renders on the phone.
+8. A dashboard bundle change moves the pins in `dashboard/e2e/kalshi-phone.spec.ts` (`git hash-object` of each file).
 
 The layout is kept through `ctx.storage` under `layout.v1` (localStorage `hermes.plugin.kalshi_desk.layout.v1`).
 Bump `LAYOUT_VERSION` in layout.mjs only when an old saved layout can no longer be read; a new widget does not need it.
