@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
 from fastapi import FastAPI
@@ -87,7 +87,11 @@ def market_row(ticker, yes_bid="0.5200", yes_ask="0.5400", no_bid="0.4600", no_a
 
 
 @pytest.fixture
-def api():
+def api(monkeypatch):
+    # loading plugin_api starts the Cup runner's thread; here it is made and never started
+    import agent.memory_provider
+    monkeypatch.setattr(agent.memory_provider, "spawn_context_thread",
+                        lambda target, name, daemon: Threads()(target, name))
     for name in [n for n in sys.modules if n.startswith("hermes_plugins_kalshi_desk_api")]:
         sys.modules.pop(name)
     spec = importlib.util.spec_from_file_location("kalshi_desk_plugin_api_under_test", API_FILE)
@@ -122,8 +126,10 @@ def kalshi_answer(url):
         return {"data": {"amount": "53056.10"}}
     if path == "/markets" and "tickers" in query:
         return {"markets": [market_row(name) for name in query["tickers"].split(",")]}
-    if path.endswith("/orderbook"):
-        return {"orderbook_fp": {"yes_dollars": [["0.5200", "140.00"]], "no_dollars": [["0.4600", "75.00"]]}}
+    if path == "/markets/orderbooks":
+        levels = {"yes_dollars": [["0.5200", "140.00"]], "no_dollars": [["0.4600", "75.00"]]}
+        return {"orderbooks": [{"ticker": name, "orderbook_fp": levels}
+                               for name in parse_qs(urlsplit(url).query)["tickers"]]}
     return AssertionError(f"unexpected read {url}")
 
 
@@ -673,8 +679,9 @@ def test_live_takes_a_books_query_and_returns_each_book_it_holds(api, monkeypatc
     assert first.status_code == 200, first.text
     assert first.json()["books"] == {}, "asked for, not read yet"
     feed.read_book_once()
-    assert sorted(split(url)[0] for url in http.urls) == sorted(
-        f"/markets/{name}/orderbook" for name in (HOURLY, WINDOW, HOURLY_2))
+    url, = http.urls
+    assert (split(url)[0], parse_qs(urlsplit(url).query)["tickers"]) == (
+        "/markets/orderbooks", [HOURLY, WINDOW, HOURLY_2]), "one read for every asked book"
     body = client.get(PREFIX + "/live", params={"ticker": HOURLY, "books": f"{WINDOW},{HOURLY_2}"}).json()
     assert sorted(body["books"]) == sorted([WINDOW, HOURLY_2])
     assert body["book"]["ticker"] == HOURLY

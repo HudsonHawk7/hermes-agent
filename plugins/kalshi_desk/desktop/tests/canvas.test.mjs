@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRegistry } from '../src/registry.mjs'
 import {
-  LAYOUT_KEY, MAX_ROWS, MIN_ROWS, ROW_GAP_PX, ROW_PX, addWidget, arrange, cleanLayout, closeWidget, defaultLayout, moveWidget,
+  FIRST_DEFAULTS, LAYOUT_KEY, MAX_ROWS, MIN_ROWS, ROW_GAP_PX, ROW_PX, addWidget, arrange, cleanLayout, closeWidget, defaultLayout, moveWidget,
   nudgeWidget, readLayout, resizeWidget, rowsFor, rowsHeight, sizeOf, sizeWords, stepSize, toggleExpand, writeLayout,
 } from '../src/layout.mjs'
 import {
@@ -206,7 +206,43 @@ test('reset, move, nudge, close, add and expand each change exactly what they na
   assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null, known: KNOWN })
 })
 
-const MARKET = { ...DESK[0], minSpan: 3, maxSpan: 12 }
+// A later build: one new default-on widget and one new widget that is off by default.
+const LATER = [...DESK, widget('contest', { defaultOn: true, span: 12 }), widget('notes', { span: 6 })]
+
+test('a default-on widget the saved layout has never seen is added once at the end and recorded in known', () => {
+  const saved = { v: 1, order: ['review', 'market'], expanded: null, known: KNOWN }
+  const opened = cleanLayout(saved, LATER)
+  assert.deepEqual(opened, { v: 1, order: ['review', 'market', 'contest'], expanded: null, known: [...KNOWN, 'contest', 'notes'] })
+  assert.deepEqual(cleanLayout(opened, LATER), opened, 'read again: added once, never twice')
+  assert.deepEqual(arrange(LATER, opened).closed.map(item => item.id), ['orderbook', 'watchlist', 'portfolio', 'research', 'opening', 'realticket', 'notes'],
+    'a widget off by default is recorded as seen and stays closed')
+})
+
+test('a new widget the person closed stays closed on every later read', () => {
+  const closed = closeWidget(cleanLayout({ v: 1, order: ['market'], expanded: null, known: KNOWN }, LATER), 'contest')
+  assert.deepEqual(closed.order, ['market'])
+  const storage = memoryStorage()
+  writeLayout(storage, closed)
+  assert.deepEqual(readLayout(storage, LATER), { v: 1, order: ['market'], expanded: null, known: [...KNOWN, 'contest', 'notes'] })
+  assert.deepEqual(readLayout(storage, LATER), readLayout(storage, LATER))
+})
+
+test('an old saved layout without known knows its own widgets and the four first defaults, so only new ones open', () => {
+  assert.deepEqual(FIRST_DEFAULTS, ['market', 'orderbook', 'review', 'paperbook'])
+  const old = { v: 1, order: ['market', 'research', 'paperbook'], expanded: 'research' }
+  assert.deepEqual(readLayout(memoryStorage({ 'layout.v1': old }), LATER), {
+    v: 1, order: ['market', 'research', 'watchlist', 'portfolio', 'contest'], expanded: 'research',
+    known: ['market', 'research', 'watchlist', 'portfolio', 'orderbook', 'review', 'opening', 'realticket', 'contest', 'notes'],
+  }, 'the Paper book is the Portfolio with the rail before it; the closed Order book and Market review stay closed; the new Contest opens; Opening limits and Real ticket stay off')
+  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null }, LATER).order, ['watchlist', 'contest'], 'every first widget closed: only the new ones open')
+})
+
+test('the default layout knows every canvas widget of its build, so a reset never reopens anything later', () => {
+  assert.deepEqual(defaultLayout(LATER), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio', 'contest'], expanded: null, known: [...KNOWN, 'contest', 'notes'] })
+  assert.deepEqual(cleanLayout(closeWidget(defaultLayout(LATER), 'contest'), LATER).order, ['market', 'orderbook', 'review', 'watchlist', 'portfolio'])
+})
+
+const MARKET ={ ...DESK[0], minSpan: 3, maxSpan: 12 }
 
 test('K: a resize is clamped to the widget\'s span limits and the grid\'s rows, and back to the default it is no size at all', () => {
   const start = defaultLayout(DESK)

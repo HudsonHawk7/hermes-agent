@@ -8,15 +8,16 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DASHBOARD_CSS, phoneTextFloor } from './src/dashboard-css.mjs'
 import { CANVAS_CSS } from './src/canvas-css.mjs'
+import { CONTEST_CSS } from './src/contest-css.mjs'
 import { DESK_CSS } from './src/desk-theme.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 // desk-theme.mjs is the shared desk stylesheet, carried here byte for byte from the bundle: the fork has no
 // plugins/desktop_shared, and a plugins/ folder without a plugin would sit in the plugin loader's scan.
 const ORDER = [
-  'desk-theme.mjs', 'pane.mjs', 'format.mjs', 'jsx.mjs', 'ui.mjs', 'paper-ui.mjs', 'registry.mjs', 'layout.mjs', 'store.mjs', 'portfolio-model.mjs', 'canvas-css.mjs',
+  'desk-theme.mjs', 'pane.mjs', 'format.mjs', 'jsx.mjs', 'ui.mjs', 'paper-ui.mjs', 'registry.mjs', 'layout.mjs', 'store.mjs', 'portfolio-model.mjs', 'canvas-css.mjs', 'contest-css.mjs', 'cup.mjs',
   'widgets/market.mjs', 'widgets/orderbook.mjs', 'widgets/review.mjs', 'widgets/watchlist.mjs', 'widgets/ticket.mjs', 'widgets/portfolio.mjs',
-  'widgets/research.mjs', 'widgets/opening.mjs', 'widgets/realticket.mjs',
+  'widgets/research.mjs', 'widgets/opening.mjs', 'widgets/realticket.mjs', 'widgets/contest.mjs',
   'topbar.mjs', 'canvas.mjs', 'plugin.mjs',
 ]
 const ALLOWED = ['@hermes/plugin-sdk', 'react', 'react/jsx-runtime']
@@ -98,7 +99,7 @@ function dashboardBundle() {
 
 // The floor first: the dashboard's own phone sizes (16 px inputs, the move arrows) come later and win at equal weight.
 function dashboardStyle() {
-  return `/* Kalshi desk, web dashboard page. Built by plugins/kalshi_desk/desktop/build.mjs; do not edit. */\n${phoneTextFloor(DESK_CSS + CANVAS_CSS)}${DASHBOARD_CSS}`
+  return `/* Kalshi desk, web dashboard page. Built by plugins/kalshi_desk/desktop/build.mjs; do not edit. */\n${phoneTextFloor(DESK_CSS + CANVAS_CSS + CONTEST_CSS)}${DASHBOARD_CSS}`
 }
 
 const DASHBOARD_DIST = join(HERE, '..', 'dashboard', 'dist')

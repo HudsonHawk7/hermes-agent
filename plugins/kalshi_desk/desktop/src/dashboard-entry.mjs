@@ -11,6 +11,7 @@ import { h } from './jsx.mjs'
 import { PLUGIN_ID } from './pane.mjs'
 import { widgetList } from './registry.mjs'
 import { createDesk } from './store.mjs'
+import { bindCup, createCup } from './cup.mjs'
 import { useDesk } from './ui.mjs'
 import { Desk } from './canvas.mjs'
 import { PHONE_QUERY, PhoneDesk } from './phone.mjs'
@@ -81,9 +82,18 @@ export function mountDashboard({ rest, storage, win, now = () => Date.now() }) {
     storage,
     widgets: widgetList(),
   })
+  // the Contest widget's own source, on the same door and the same rule: read only while it is mounted and on screen
+  const cup = bindCup(desk, createCup({
+    rest,
+    visible,
+    schedule: (fn, ms) => win.setInterval(fn, ms),
+    clear: id => win.clearInterval(id),
+    now,
+  }))
   const follow = () => {
     if (visible()) desk.arm()
     else desk.stop()
+    cup.follow()
   }
   win.document.addEventListener('visibilitychange', follow)
   const onView = () => {

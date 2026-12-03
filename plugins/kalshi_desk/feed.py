@@ -6,8 +6,9 @@ Lazy. Nothing runs until ``touch`` (the ``/live`` route) asks for it, and every 
 - spot: Coinbase Exchange's public WebSocket ticker; while the stream is down it polls the REST spot once a
   second and reconnects with backoff;
 - quotes: one ``GET /markets?tickers=...`` a second for every watched market;
-- book: up to ``BOOKS_PER_READ`` ``GET /markets/{ticker}/orderbook`` a second, the most recently selected market
-  every time and every other selected or asked-for book in turn.
+- book: one ``GET /markets/orderbooks`` a second (Kalshi's multi-market order book read, one answer per ticker) for
+  up to ``BOOKS_PER_READ`` books: the most recently selected market and every priority book each time, every other
+  selected or asked-for book in turn.
 
 Each loop reads through its own kept-open HTTPS connection (``public.KeepAliveGet``) with a ``READ_TIMEOUT``, never
 starts a read while its last one is still out, and says how long its last read took (``last_read_ms``).
@@ -36,7 +37,7 @@ from collections import deque
 from decimal import Decimal, InvalidOperation
 
 from .errors import KalshiError, UpstreamAnswer
-from .markets import BOOK_DEPTH, book_from, clean_ticker, list_lag, listed_quote, markets_from, quote_from_book
+from .markets import book_from, books_from, clean_ticker, list_lag, listed_quote, markets_from, quote_from_book
 from .public import REAL_ENDPOINTS, KeepAliveGet, PublicClient
 
 IDLE_SECONDS = 30.0
@@ -46,7 +47,11 @@ CLEAN_SECONDS = 30.0
 # loop's current retry interval is.
 STALE_MS = 3000
 DROP_MS = 15000
-BOOKS_PER_READ = 4
+# Books in one /markets/orderbooks read (Kalshi takes up to 100). Kalshi does not say whether a multi-market read
+# is billed per market, as its batch writes are; 16 a second plus the quotes read stays under the 20 reads a second
+# of its lowest documented tier even if it is.
+BOOKS_PER_READ = 16
+BOOKS_PATH = "/markets/orderbooks"
 MAX_BOOKS = 8
 HALT_RETRY_FIRST = 5.0
 HALT_RETRY_MAX = 60.0
@@ -75,6 +80,10 @@ def _context_thread(target, name):
     # a bare threading.Thread would drop the profile and secret scope (plugins/AGENTS.md)
     from agent.memory_provider import spawn_context_thread
     return spawn_context_thread(target, name=name, daemon=True)
+
+
+def _newest_first(table):
+    return sorted(table, key=lambda name: table[name], reverse=True)
 
 
 def _clean_list(text, field, keep=()):
@@ -176,6 +185,7 @@ class Feed:
         self._watch = {}
         self._selected = {}
         self._booked = {}
+        self._priority = {}
         self._markets = {}
         self._books = {}
         self._book_turn = 0
@@ -203,16 +213,19 @@ class Feed:
         """``(tickers to quote, books to read)`` for one /live ask. The pane's own come first (its books are its held
         positions, then the selected market); the pinned markets follow, newest pin first, quoted up to
         ``MAX_WATCHED`` and booked while ``MAX_BOOKS`` has room. A pinned market left without a book shows the listed
-        quote, and its row says so (``quote_source: "list"``)."""
+        quote, and its row says so (``quote_source: "list"``). ``MAX_BOOKS`` is what keeps these in the same
+        ``BOOKS_PER_READ`` read as the contest's priority legs of an open 15-minute and hourly window; at a window's
+        turn, when the next windows' legs are booked too, they take turns and the lane says how often each is read."""
         with self._lock:
             pinned = list(self._pinned)
         quoted = list(dict.fromkeys([*tickers, *(name for name in pinned if name != ticker)]))
         booked = list(dict.fromkeys([*books, *pinned]))
         return quoted[:MAX_WATCHED], booked[:MAX_BOOKS]
 
-    def touch(self, ticker=None, tickers=(), books=()):
-        """Watch these markets for ``IDLE_SECONDS``, read the books of ``ticker`` and ``books``, and start any loop
-        that is not running. Never blocks on I/O.
+    def touch(self, ticker=None, tickers=(), books=(), priority_books=()):
+        """Watch these markets for ``IDLE_SECONDS``, read the books of ``ticker``, ``books`` and ``priority_books``,
+        and start any loop that is not running. Never blocks on I/O. When more books are asked for than one read
+        takes, ``priority_books`` are read every time after the newest selected market, before the others.
 
         A loop that crashed or could not start is restarted only once its retry time has passed, so a loop that
         fails at once is not respawned on every request and its reason stays on the lane until a good read."""
@@ -223,12 +236,14 @@ class Feed:
                 for name, lane in self._lanes.items():
                     self._forget(name, lane)
             self._last_touch = now
-            for name in ([ticker] if ticker else []) + list(tickers or ()) + list(books or ()):
+            for name in ([ticker] if ticker else []) + list(tickers or ()) + list(books or ()) + list(priority_books or ()):
                 self._watch[name] = now
             if ticker:
                 self._selected[ticker] = now
-            for name in books or ():
+            for name in list(books or ()) + list(priority_books or ()):
                 self._booked[name] = now
+            for name in priority_books or ():
+                self._priority[name] = now
             starting = []
             for name in () if self._stop.is_set() else LANES:
                 lane = self._lanes[name]
@@ -282,44 +297,53 @@ class Feed:
             lane.mode = "stream" if self._stream_unusable is None else "poll"
 
     def _watched(self):
-        """``(tickers to quote, books to read)``: the selected markets newest first, then the other asked-for
-        books newest first. Forgets markets nobody has asked for lately."""
+        """``(tickers to quote, books to read, how many of those lead every read)``: the newest selected market,
+        then the priority books, then the other selected and asked-for books, each newest first. Forgets markets
+        nobody has asked for lately."""
         with self._lock:
             now = self._clock()
-            for table in (self._watch, self._selected, self._booked):
+            for table in (self._watch, self._selected, self._booked, self._priority):
                 for name in [name for name, seen in table.items() if now - seen > IDLE_SECONDS]:
                     del table[name]
             for name in [name for name in self._markets if name not in self._watch]:
                 del self._markets[name]
             for name in [name for name in self._books if name not in self._selected and name not in self._booked]:
                 del self._books[name]
-            chosen = sorted(self._selected, key=lambda name: self._selected[name], reverse=True)
-            chosen += sorted((name for name in self._booked if name not in self._selected),
-                             key=lambda name: self._booked[name], reverse=True)
+            selected = _newest_first(self._selected)
+            lead = selected[:1] + [name for name in _newest_first(self._priority) if name not in selected[:1]]
+            chosen = lead + [name for name in selected[1:] + _newest_first(self._booked) if name not in lead]
+            chosen = list(dict.fromkeys(chosen))
             rest = sorted((name for name in self._watch if name not in chosen),
                           key=lambda name: self._watch[name], reverse=True)
             ordered = chosen + rest
             self._watch_note = (f"watching {len(ordered)} markets; reading the {MAX_WATCHED} asked for most recently"
                                 if len(ordered) > MAX_WATCHED else None)
-            self._book_note = self._books_note(len(chosen))
-            return ordered[:MAX_WATCHED], chosen
+            self._book_note = self._books_note(len(chosen), len(lead))
+            return ordered[:MAX_WATCHED], chosen, len(lead)
 
-    def _books_note(self, count):
-        """More books than one read serves: the newest selection is read every time, the others share the rest."""
+    def _books_note(self, count, lead):
+        """More books than one read serves: the leading ones are read every time, the others share the rest."""
         if count <= BOOKS_PER_READ:
             return None
-        rounds = math.ceil((count - 1) / (BOOKS_PER_READ - 1))
+        slots = BOOKS_PER_READ - min(lead, BOOKS_PER_READ)
+        if not slots:
+            return f"{count} books; only the first {BOOKS_PER_READ} are read"
+        rounds = math.ceil((count - lead) / slots)
         return f"{count} books, each read every {rounds * self._lanes['book'].every} s"
 
-    def _book_round(self, chosen):
-        """The newest selection every read; the others take the remaining slots in turn."""
+    def _book_round(self, chosen, lead):
+        """The leading books every read; the others take the remaining slots in turn."""
         if len(chosen) <= BOOKS_PER_READ:
             return chosen
-        rest = chosen[1:]
+        head = chosen[:min(lead, BOOKS_PER_READ)]
+        rest = chosen[len(head):]
+        slots = BOOKS_PER_READ - len(head)
+        if not slots:
+            return head
         with self._lock:
             start = self._book_turn % len(rest)
-            self._book_turn = start + BOOKS_PER_READ - 1
-        return [chosen[0], *(rest[start:] + rest[:start])[:BOOKS_PER_READ - 1]]
+            self._book_turn = start + slots
+        return [*head, *(rest[start:] + rest[:start])[:slots]]
 
     # ---- the loops ------------------------------------------------------------------------------------------
 
@@ -365,7 +389,7 @@ class Feed:
         return self._one_at_a_time("quotes", self._read_quotes)
 
     def _read_quotes(self):
-        tickers, _chosen = self._watched()
+        tickers, _chosen, _lead = self._watched()
         if not tickers:
             return self._lanes["quotes"].every
         try:
@@ -383,24 +407,26 @@ class Feed:
         return self._good("quotes")
 
     def read_book_once(self):
-        """``GET /markets/{ticker}/orderbook?depth=15`` for up to ``BOOKS_PER_READ`` books, the newest selection
-        first. Returns the seconds until the next read; the first failure ends the round and slows the lane."""
+        """One ``GET /markets/orderbooks?tickers=...`` for up to ``BOOKS_PER_READ`` books, each kept to ``BOOK_DEPTH``
+        levels a side. Returns the seconds until the next read; a failed read slows the lane."""
         return self._one_at_a_time("book", self._read_books)
 
     def _read_books(self):
-        _tickers, chosen = self._watched()
+        _tickers, chosen, lead = self._watched()
         if not chosen:
             return self._lanes["book"].every
-        for name in self._book_round(chosen):
-            try:
-                levels = book_from(self._timed("book", lambda name=name: self._clients["book"].get_json(
-                    f"/markets/{name}/orderbook", {"depth": BOOK_DEPTH})))
-            except Exception as exc:
-                return self._failed("book", "Kalshi", exc)
-            with self._lock:
+        names = self._book_round(chosen, lead)
+        try:
+            read = books_from(self._timed("book", lambda: self._clients["book"].get_json(
+                BOOKS_PATH, {"tickers": names})), names)
+        except Exception as exc:
+            return self._failed("book", "Kalshi", exc)
+        with self._lock:
+            now_ms = self._ms()
+            for name, levels in read.items():
                 if name in self._selected or name in self._booked:
-                    self._books[name] = {"ticker": name, "ts_ms": self._ms(), **levels}
-                self._seq += 1
+                    self._books[name] = {"ticker": name, "ts_ms": now_ms, **levels}
+            self._seq += 1
         return self._good("book")
 
     def read_spot_once(self):

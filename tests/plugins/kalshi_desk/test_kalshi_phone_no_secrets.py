@@ -12,6 +12,7 @@ import importlib.util
 import json
 import re
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -19,6 +20,8 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+from plugins.kalshi_desk.cup.lock import cup_dir
 
 API_FILE = Path(__file__).resolve().parents[3] / "plugins" / "kalshi_desk" / "dashboard" / "plugin_api.py"
 PREFIX = "/api/plugins/kalshi_desk"
@@ -45,8 +48,20 @@ def quarter(now):
     return start, start + timedelta(minutes=15)
 
 
-OPEN, CLOSE = quarter(datetime.now(UTC))
-WINDOW = f"KXBTC15M-{CLOSE:%y%b%d%H%M}-{CLOSE:%M}".upper()
+def open_window():
+    """``(open, close, ticker)`` of the 15-minute window open now. Taken when a test starts, not when the module is
+    imported: a full run can take longer than a window lasts. A window closing within 20 s would close mid-test, so
+    the next one is waited for."""
+    now = datetime.now(UTC)
+    start, close = quarter(now)
+    if close - now < timedelta(seconds=20):
+        time.sleep((close - now).total_seconds() + 0.5)
+        start, close = quarter(datetime.now(UTC))
+    return start, close, f"KXBTC15M-{close:%y%b%d%H%M}-{close:%M}".upper()
+
+
+# set again by the desk fixture for each test (open_window)
+OPEN, CLOSE, WINDOW = quarter(datetime.now(UTC)) + (None,)
 
 
 def iso(when):
@@ -97,8 +112,16 @@ class Http:
         return json.dumps(body)
 
 
+class _Never:
+    def start(self):
+        pass
+
+
 @pytest.fixture
 def desk(monkeypatch, tmp_path):
+    # loading plugin_api makes the Cup runner's thread; here it is made and never started
+    import agent.memory_provider
+    monkeypatch.setattr(agent.memory_provider, "spawn_context_thread", lambda target, name, daemon: _Never())
     for name in [n for n in sys.modules if n.startswith("hermes_plugins_kalshi_desk_api")]:
         sys.modules.pop(name)
     spec = importlib.util.spec_from_file_location("kalshi_desk_plugin_api_under_test", API_FILE)
@@ -133,6 +156,9 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(module, "settings_writers",
                         lambda: (lambda name, value: writes.append((name, value)), lambda name: writes.append((name, None))))
 
+    module_self = sys.modules[__name__]
+    for name, value in zip(("OPEN", "CLOSE", "WINDOW"), open_window(), strict=True):
+        monkeypatch.setattr(module_self, name, value)
     http = Http()
     monkeypatch.setattr(module._part("public"), "urllib_get", http)
     feed_mod = module._part("feed")
@@ -149,9 +175,12 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(feed_mod, "_SHARED", feed)
     # a fresh search index, so it is built from this test's fake Kalshi and not one another test left behind
     monkeypatch.setattr(module._part("search"), "_SHARED", None)
+    cup = cup_dir(tmp_path)
+    monkeypatch.setattr(module, "cup_folder", lambda: cup)
+    monkeypatch.setattr(module, "cup_default_root", lambda: tmp_path)
     app = FastAPI()
     app.include_router(module.router, prefix=PREFIX)
-    return TestClient(app), feed, http, writes
+    return TestClient(app), feed, http, writes, cup
 
 
 def scan(answers):
@@ -168,7 +197,7 @@ def scan(answers):
 
 
 def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_password(desk):
-    client, feed, http, writes = desk
+    client, feed, http, writes, cup = desk
     answers = []
 
     def call(method, path, expect, **kwargs):
@@ -221,9 +250,20 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
         "daily_dollar_cap": 10, "place_within_seconds": 5,
     })
 
+    # the Contest widget's reads and its three posts, on an empty cup folder in tmp_path
+    assert call("GET", "/cup", 200)["cup"]["status"] == "not started"
+    assert call("GET", "/cup/rules", 200)["rules"]
+    call("GET", "/cup/now", 404)
+    call("GET", "/cup/window", 404, params={"id": "m15-none"})
+    call("GET", "/cup/strategy", 404, params={"id": "rule-none"})
+    assert call("POST", "/cup/start", 200, json={"confirm": True})["posted"]["command"] == "start"
+    assert call("POST", "/cup/pause", 200)["posted"]["command"] == "pause"
+    assert call("POST", "/cup/resume", 200)["posted"]["command"] == "resume"
+    assert sorted(path.name for path in cup.iterdir()) == ["control.jsonl", "control.lock"]
+
     # the refusals: a key in a body is turned away without echoing it
     for path in ("/paper", "/paper/close", "/paper/setup", "/mode", "/opening/rule", "/paper/cancel", "/paper/edit",
-                 "/watchlist"):
+                 "/watchlist", "/cup/start"):
         call("POST", path, 400, json={"private_key": PLANTED_PEM, "api_key_id": PLANTED["KALSHI_API_KEY_ID"]})
     call("GET", "/live", 400, params={"ticker": "../portfolio/balance"})
     call("POST", "/paper/close", 404, json={"id": "paper-none"})
@@ -232,9 +272,10 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
     call("POST", "/watchlist", 400, json={"ticker": WINDOW, "pinned": "yes"})
     call("GET", "/markets/search", 400, params={"q": "b"})
 
-    assert len(answers) == 33, "every call above was answered and scanned"
+    assert len(answers) == 42, "every call above was answered and scanned"
     routes = {label.split(" ")[1] for label, _text in answers}
-    assert {"/portfolio", "/paper/cancel", "/paper/edit", "/watchlist", "/markets/search"} <= routes
+    assert {"/portfolio", "/paper/cancel", "/paper/edit", "/watchlist", "/markets/search", "/cup", "/cup/now",
+            "/cup/rules", "/cup/window", "/cup/strategy", "/cup/start", "/cup/pause", "/cup/resume"} <= routes
     assert all(not url.startswith("wss:") for url in http.urls)
     assert scan(answers) == []
 

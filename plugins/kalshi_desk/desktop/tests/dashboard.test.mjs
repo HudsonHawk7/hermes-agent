@@ -10,6 +10,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { CONTEST_CSS } from '../src/contest-css.mjs'
 import { PHONE_TEXT_PX, TOUCH_PX, styleRules } from '../src/dashboard-css.mjs'
 import { shortClock } from '../src/format.mjs'
 
@@ -108,6 +109,10 @@ window.clearInterval = id => { clock.timers.delete(id) }
 window.setTimeout = (fn, ms = 0) => { const id = clock.nextId++; clock.timers.set(id, { fn, ms, at: clock.now + ms, repeat: false }); return id }
 window.clearTimeout = id => { clock.timers.delete(id) }
 const intervals = () => [...clock.timers.values()].filter(timer => timer.repeat).map(timer => timer.ms).sort((a, b) => a - b)
+// The page's clock (mountDashboard's now, Date.now) moves with these timers, so a read paced by elapsed time (the
+// Contest's /cup/now every 2 s and /cup every 30 s) is counted as a phone would make it.
+const WALL_MS = Date.now()
+Date.now = () => WALL_MS + clock.now
 
 async function advance(ms) {
   const end = clock.now + ms
@@ -170,6 +175,60 @@ const HELD_M1 = {
   id: 'paper-7', ticker: M1, side: 'yes', action: 'buy', limit_cents: 62, contracts: 2, filled: 2, cost_cents: 124, fee_cents: 4,
   before_fees: false, outcome: 'filled', status: 'filled', mark_cents: 60, unrealized_cents: -4, opened_at: iso(OPEN_MS),
   fills: [{ at: iso(OPEN_MS + 60000), contracts: 2, price_cents: 62, fee_centicents: 330 }],
+}
+
+// The Kalshi Cup as its routes answer (contest.test.mjs has the full shapes): a running cup, three players, one open
+// 15-minute window, one scored one.
+const CUP_PRIMARY = 'alpha-double-down'
+const CUP_STAMP = SERVER_MS - 20000
+const CUP_WINDOW = { id: 'm15-a', family: 'm15', n: 1, opens_ms: OPEN_MS - QUARTER, closes_ms: OPEN_MS, closed: true, settled: true, void: null, scored: true }
+
+function cupRow(id, owner, extra) {
+  return {
+    id, owner, says: `${id} rule.`, control: false, family: 'both', status: 'traded', rank: null, windows: 12, trades: 10, wins: 6, losses: 4,
+    skips: 2, skip_reasons: { 'thin book': 2 }, net_cc: 0, net_per_contract_cc: 0, fees_cc: 900, peak_stake: 2, peak_stake_cc: 8200,
+    longest_losing_run: 2, standing: 'ahead', standing_text: 'ahead but not proven yet', best_luck: false, ...extra,
+  }
+}
+
+function cupWorld() {
+  const rows = [
+    cupRow(CUP_PRIMARY, 'alpha', { rank: 1, net_cc: 4200, net_per_contract_cc: 120 }),
+    cupRow('house-trend', 'house', { rank: 2, net_cc: 1500, net_per_contract_cc: 50 }),
+    cupRow('luck-coin', 'luck', { rank: 3, control: true, net_cc: -300, net_per_contract_cc: -10, standing: 'luck', standing_text: 'best luck control', best_luck: true }),
+  ]
+  const playing = { id: CUP_PRIMARY, state: 'holding', side: 'yes', contracts: 2, entry_price: '0.4100', why: null, gap: false, at_risk_cc: 8200, pnl_at_bid_cc: 400, bid: null, last: null, waiting_for: null, entry_ms: null, next_bet: null }
+  return {
+    board: {
+      cup: { status: 'running', scored: 1, target: 100, in_flight: 1, starts_at: OPEN_MS - QUARTER, sha: 'abc', primary: CUP_PRIMARY, primary_group: [CUP_PRIMARY], paused: false, test_data: false, about_hours: 20 },
+      runner: { state: 'running', owner_pid: 4100, heartbeat_age_s: 1, problems: [] },
+      void_rate_by_hour: [], tables: { combined: rows, m15: [], hourly: [] }, ladder: [],
+      verdict: { state: 'running', text: 'no strategy has 30 traded windows yet', leader: null, primary: CUP_PRIMARY }, verdicts: {},
+      windows: [CUP_WINDOW], standings_as_of_window: 1, standings_ts_ms: CUP_STAMP, standings_ms: 900, standings_behind: false, standings_note: null,
+    },
+    now: {
+      ts_ms: SERVER_MS, age_ms: 0, stale: false, epoch: 1, pid: 4100, status: 'running', paused: false, scored: 1, in_flight: 1, closed: 1, target: 100,
+      standings: { ts_ms: CUP_STAMP, as_of_window: 1, ms: 900, busy: false, error: null },
+      feed: { quotes: { ok: true }, book: { ok: true }, spot: { ok: true } }, problems: [],
+      windows: [{ id: 'm15-b', family: 'm15', n: 2, opens_ms: OPEN_MS, closes_ms: CLOSE_MS, left_s: 400, legs: [], void: false, strategies: [playing] }],
+    },
+    rules: {
+      frozen: true, primary: CUP_PRIMARY, primary_group: [CUP_PRIMARY],
+      rules: rows.map(row => ({ id: row.id, owner: row.owner, control: row.control, family: 'both', says: row.says, rule: { id: row.id } })),
+    },
+    strategy: {
+      id: CUP_PRIMARY, says: `${CUP_PRIMARY} rule.`, rule: { id: CUP_PRIMARY }, ladder_path: [1],
+      windows: [{ window: CUP_WINDOW.id, family: 'm15', n: 1, opens_ms: CUP_WINDOW.opens_ms, closes_ms: CUP_WINDOW.closes_ms, net_cc: 5200, bet: 1, result: 'won', void: null, skip_reason: null, next_bet: 1, at_cap: false }],
+    },
+    window: {
+      summary: {
+        id: CUP_WINDOW.id, family: 'm15', n: 1, opens_ms: CUP_WINDOW.opens_ms, closes_ms: CUP_WINDOW.closes_ms, closed: true, void: null, file: null,
+        legs: [{ ticker: 'KXBTC15M-CUP-T93250', role: 'm15', line: '93250.5', cap: null }],
+        settles: { 'KXBTC15M-CUP-T93250': 'yes' }, nets_cc: { [CUP_PRIMARY]: 5200 },
+      },
+      events: [{ kind: 'window_open', window: CUP_WINDOW.id, ts_ms: CUP_WINDOW.opens_ms }],
+    },
+  }
 }
 
 function world() {
@@ -252,7 +311,7 @@ function world() {
     series: [{ ticker: 'KXBTC15M', label: 'BTC 15 min' }, { ticker: 'KXETH15M', label: 'ETH 15 min' }],
     selected_series: 'KXBTC15M',
   }
-  return { shot, live, list, portfolio, search, history: { bars: [], rows: [] } }
+  return { shot, live, list, portfolio, search, history: { bars: [], rows: [] }, cup: cupWorld() }
 }
 
 // The dashboard's fetchJSON for this plugin: every call is logged; each answer goes back as a fresh copy, the way a
@@ -275,6 +334,11 @@ function deskHost(answers = world()) {
     else if (method === 'GET' && path === '/markets/search') answer = answers.search
     else if (method === 'POST' && path === '/paper/cancel') answer = { cancelled: [JSON.parse(init.body).id], placements: [] }
     else if (method === 'POST' && path === '/paper/edit') answer = { placement: { ...answers.portfolio.orders[0], ...JSON.parse(init.body), status: 'open' } }
+    else if (method === 'GET' && path === '/cup') answer = answers.cup.board
+    else if (method === 'GET' && path === '/cup/now') answer = answers.cup.now
+    else if (method === 'GET' && path === '/cup/rules') answer = answers.cup.rules
+    else if (method === 'GET' && path === '/cup/strategy') answer = answers.cup.strategy
+    else if (method === 'GET' && path === '/cup/window') answer = answers.cup.window
     else if (method === 'POST' && path === '/watchlist') {
       const { ticker, pinned } = JSON.parse(init.body)
       const rest = answers.shot.watchlist.tickers.filter(item => item !== ticker)
@@ -337,6 +401,13 @@ const canvasTitles = () => all('.kd-canvas [data-widget] .kd-w-head h2').map(nod
 const phoneLayout = () => JSON.parse(window.localStorage.getItem('hermes.plugin.kalshi_desk.phone.layout.v1'))
 const byLabel = label => window.document.querySelector(`button[aria-label="${label}"]`)
 const buttonText = text => all('button').find(node => node.textContent === text)
+
+// Close a widget by tap; a widget with its own <style> (the Contest) takes it out first, as dropDeskSheets does.
+async function closeByTap(title) {
+  const close = byLabel(`Close ${title} widget`)
+  dropDeskSheets(close.closest('[data-widget]'))
+  await press(close)
+}
 
 async function press(node) {
   assert.ok(node, 'nothing to press')
@@ -428,10 +499,10 @@ function smallTargets(nodes) {
 }
 
 // A wide table on the phone scrolls in its own box, its first column pinned (the phone branch's table rule).
-function assertPhoneTable(table) {
+function assertPhoneTable(table, box = 'fdesk-table-wrap') {
   assert.ok(table, 'the table is on the page')
   const wrap = table.parentElement
-  assert.equal(wrap.classList.contains('fdesk-table-wrap'), true, 'the table sits in the scrolling box')
+  assert.equal(wrap.classList.contains(box), true, 'the table sits in the scrolling box')
   assert.equal(getComputedStyle(wrap).getPropertyValue('overflow-x'), 'auto')
   for (const cell of [table.querySelector('th:first-child'), table.querySelector('tbody td:first-child')]) {
     assert.equal(getComputedStyle(cell).getPropertyValue('position'), 'sticky', describe(cell))
@@ -555,6 +626,26 @@ test('the 14 px floor restates every font-size rule the Portfolio added, raised 
     else if (found.decls['font-size'] !== `${size}px`) missing.push(`${selector}: ${found.decls['font-size']}, wanted ${size}px`)
   }
   assert.deepEqual(missing, [])
+})
+
+// The Contest branch's font-size rules (contest-css.mjs), the same way; the last sits in its narrow-container query.
+const CONTEST_FONT_RULES = [
+  ['.kd-cup', 14], ['.kd-cup h3', 14], ['.kd-cup .kd-cup-fine', 14], ['.kd-cup-clock', 16], ['.kd-cup-tabs button', 14],
+  ['.kd-cup-table', 14], ['.kd-cup-table th', 14], ['.kd-cup-table th button', 14], ['.kd-cup-tag', 14], ['.kd-cup-name', 14],
+  ['.kd-cup-live', 14], ['.kd-cup-facts dt', 14], ['.kd-cup-events', 14], ['.kd-cup-table tbody td[data-label]::before', 14, '@container (max-width:640px)'],
+]
+
+test('the 14 px floor restates every font-size rule the Contest added, raised to 14 px where it was smaller', () => {
+  const rules = styleRules(readFileSync(DASHBOARD_STYLE, 'utf8'))
+  const missing = []
+  for (const [selector, size, at = null] of CONTEST_FONT_RULES) {
+    const found = rules.find(rule => rule.at === at && rule.selectors.includes(`.kd-phone ${selector}`) && rule.decls['font-size'] !== undefined)
+    if (!found) missing.push(`${selector}: not restated`)
+    else if (found.decls['font-size'] !== `${size}px`) missing.push(`${selector}: ${found.decls['font-size']}, wanted ${size}px`)
+  }
+  assert.deepEqual(missing, [])
+  const sizes = styleRules(CONTEST_CSS).filter(rule => rule.decls['font-size'] !== undefined).flatMap(rule => rule.selectors)
+  assert.deepEqual(sizes.sort(), CONTEST_FONT_RULES.map(([selector]) => selector).sort(), 'the list is every font-size rule contest-css.mjs has')
 })
 
 test('the manifest shows the tab at /kalshi and names files and an icon the dashboard has', () => {
@@ -859,13 +950,40 @@ test('on the phone the Positions and watchlist rail is full width with 44 px row
   }
 })
 
+test('the Contest on the phone: its leaderboard, stake ladder and window tables stay tables that scroll in their own box with the first column pinned; every control is a 44 px target', async () => {
+  resetWindow()
+  const host = deskHost()
+  const view = await openPage(host)
+  try {
+    const frame = () => window.document.querySelector('.kd-canvas > [data-widget="contest"]')
+    assert.ok(frame(), 'the Contest is on the phone\'s default canvas')
+    const phoneTable = label => {
+      const table = frame().querySelector(`table[aria-label="${label}"]`)
+      assertPhoneTable(table, 'kd-cup-wrap')
+      assert.equal(getComputedStyle(table).getPropertyValue('width'), 'max-content', `${label}: as wide as its columns, inside the box`)
+      for (const row of table.querySelectorAll('tr')) assert.equal(getComputedStyle(row).getPropertyValue('display'), 'table-row', `${label}: rows, not stacked cards`)
+      assert.deepEqual(smallTargets(all('button', frame())), [])
+    }
+    phoneTable('Contest leaderboard')
+    assert.deepEqual(all('[data-player]', frame()).map(row => row.dataset.player), [CUP_PRIMARY, 'house-trend', 'luck-coin'])
+    await press(frame().querySelector('button[aria-label="Open Double down"]'))
+    assert.equal(host.calls.at(-1).url, `${PREFIX}/cup/strategy?id=${CUP_PRIMARY}`)
+    phoneTable('Stake ladder')
+    await press(frame().querySelector('table[aria-label="Stake ladder"] button.kd-cup-name'))
+    assert.equal(host.calls.at(-1).url, `${PREFIX}/cup/window?id=${CUP_WINDOW.id}`)
+    phoneTable('Markets in this window')
+  } finally {
+    await view.unmount()
+  }
+})
+
 // ---- saved layouts: the phone's and the wide one --------------------------------------------------------------------
 
 for (const [where, key, other, size] of [
   ['phone', 'phone.layout.v1', 'layout.v1', PHONE],
   ['wide', 'layout.v1', 'phone.layout.v1', { width: 1280, height: 800 }],
 ]) {
-  test(`${where} layout: an old Paper book opens as the Portfolio; a new default widget joins once; one the user closed stays closed`, async () => {
+  test(`${where} layout: an old Paper book opens as the Portfolio; the rail and the Contest join once; one the user closed stays closed`, async () => {
     const saved = `hermes.plugin.kalshi_desk.${key}`
     const open = async () => {
       setViewport(size.width, size.height)
@@ -876,7 +994,13 @@ for (const [where, key, other, size] of [
     let view = await open()
     try {
       assert.equal(window.document.querySelector('.kd-dash').dataset.layout, where)
-      assert.deepEqual(canvasIds(), ['market', 'watchlist', 'portfolio'], 'the Paper book is the Portfolio, the rail just before it')
+      assert.deepEqual(canvasIds(), ['market', 'watchlist', 'portfolio', 'contest'], 'the Paper book is the Portfolio, the rail just before it; the Contest, new since, at the end')
+    } finally {
+      await view.unmount()
+    }
+    view = await open()
+    try {
+      assert.deepEqual(canvasIds(), ['market', 'watchlist', 'portfolio', 'contest'], 'reopened, the Contest is there once')
     } finally {
       await view.unmount()
     }
@@ -885,18 +1009,19 @@ for (const [where, key, other, size] of [
     window.localStorage.setItem(saved, JSON.stringify({ v: 1, order: ['review', 'market'], expanded: null }))
     view = await open()
     try {
-      assert.deepEqual(canvasIds(), ['review', 'market', 'watchlist'], 'a layout from before the rail gains it at the end; the Paper book it closed stays closed as the Portfolio')
+      assert.deepEqual(canvasIds(), ['review', 'market', 'watchlist', 'contest'], 'a layout from before the rail and the Contest gains both at the end; the Paper book it closed stays closed as the Portfolio')
       await press(byLabel('Close Positions and watchlist widget'))
+      await closeByTap('Contest')
       assert.deepEqual(canvasIds(), ['review', 'market'])
       const kept = JSON.parse(window.localStorage.getItem(saved))
       assert.deepEqual(kept.order, ['review', 'market'])
-      assert.ok(kept.known.includes('watchlist') && kept.known.includes('portfolio'), 'the saved layout records what it has seen')
+      assert.ok(['watchlist', 'portfolio', 'contest'].every(id => kept.known.includes(id)), 'the saved layout records what it has seen')
     } finally {
       await view.unmount()
     }
     view = await open()
     try {
-      assert.deepEqual(canvasIds(), ['review', 'market'], 'reopened, the closed rail stays closed')
+      assert.deepEqual(canvasIds(), ['review', 'market'], 'reopened, the closed rail and Contest stay closed')
       assert.equal(window.localStorage.getItem(`hermes.plugin.kalshi_desk.${other}`), null, 'the other layout is untouched')
     } finally {
       await view.unmount()
@@ -941,8 +1066,9 @@ test('the page polls /live every second, and /snapshot with /portfolio, only whi
     // selection-change re-ask Desktop makes too); /portfolio rides each snapshot read; the watchlist comes in the
     // snapshot and its quotes in /live, so /watchlist is only ever a pin's POST
     assert.deepEqual([host.count('/snapshot'), host.count('/portfolio'), host.count('/live'), host.count('/markets/list')], [1, 1, 2, 1], 'the reads when the page opens')
+    assert.deepEqual([host.count('/cup'), host.count('/cup/now'), host.count('/cup/rules')], [1, 1, 1], 'and the open Contest\'s three')
     assert.match(host.calls.filter(call => call.url.startsWith(`${PREFIX}/live`)).at(-1).url, new RegExp(M1), 'the second /live quotes the picked strike')
-    assert.deepEqual(intervals(), [1000, 10000, 30000], '/live 1 s, /snapshot the backend\'s 10 s default, /markets/list 30 s')
+    assert.deepEqual(intervals(), [1000, 1000, 10000, 30000], '/live 1 s, the Contest\'s 1 s clock, /snapshot the backend\'s 10 s default, /markets/list 30 s')
     const live = host.count('/live')
     const all10 = host.calls.length
     await advance(10_000)
@@ -958,16 +1084,17 @@ test('the page polls /live every second, and /snapshot with /portfolio, only whi
     t.diagnostic('hidden: 0 reads in 60 s')
 
     await setTab('visible')
-    assert.deepEqual(intervals(), [1000, 10000, 30000])
-    assert.equal(host.calls.length - hiddenFrom, 4, 'back on screen: one snapshot with its portfolio, one /live and one list read at once')
+    assert.deepEqual(intervals(), [1000, 1000, 10000, 30000])
+    assert.equal(host.calls.length - hiddenFrom, 6, 'back on screen: one snapshot with its portfolio, one /live, one list read, and the Contest\'s /cup/now and /cup at once')
     const minuteFrom = host.calls.length
-    const liveFrom = host.count('/live')
-    const portfolioFrom = host.count('/portfolio')
+    const before = ['/live', '/portfolio', '/cup/now', '/cup', '/cup/rules'].map(path => host.count(path))
     await advance(60_000)
-    t.diagnostic(`visible: ${host.count('/live') - liveFrom} /live and ${host.calls.length - minuteFrom} reads in all in 60 s`)
-    assert.equal(host.count('/live') - liveFrom, 60)
-    assert.equal(host.count('/portfolio') - portfolioFrom, 6, 'the portfolio with each snapshot')
-    assert.equal(host.calls.length - minuteFrom, 74, 'a visible minute: 60 /live, 6 /snapshot, 6 /portfolio, 2 /markets/list')
+    const [live60, portfolio60, cupNow60, cup60, rules60] = ['/live', '/portfolio', '/cup/now', '/cup', '/cup/rules'].map((path, index) => host.count(path) - before[index])
+    t.diagnostic(`visible: ${live60} /live, ${cupNow60} /cup/now, ${cup60} /cup and ${host.calls.length - minuteFrom} reads in all in 60 s`)
+    assert.equal(live60, 60)
+    assert.equal(portfolio60, 6, 'the portfolio with each snapshot')
+    assert.deepEqual([cupNow60, cup60, rules60], [30, 2, 0], 'the Contest: /cup/now every 2 s, /cup every 30 s, its rules read once already')
+    assert.equal(host.calls.length - minuteFrom, 106, 'a visible minute: 60 /live, 6 /snapshot, 6 /portfolio, 2 /markets/list, 30 /cup/now, 2 /cup')
     assert.deepEqual([host.count('/watchlist'), host.count('/markets/search')], [0, 0], 'neither is polled')
   } finally {
     await view.unmount()
@@ -976,6 +1103,38 @@ test('the page polls /live every second, and /snapshot with /portfolio, only whi
   const after = host.calls.length
   await advance(60_000)
   assert.equal(host.calls.length - after, 0, 'nothing is read after the page is left')
+})
+
+test('the Contest\'s reads run only while its widget is open and the page on screen', async t => {
+  resetWindow()
+  const host = deskHost()
+  const view = await openPage(host)
+  const cupReads = () => host.calls.filter(call => call.url.startsWith(`${PREFIX}/cup`)).length
+  try {
+    await closeByTap('Contest')
+    assert.deepEqual(intervals(), [1000, 10000, 30000], 'closing the Contest clears its clock')
+    let from = cupReads()
+    await advance(60_000)
+    assert.equal(cupReads() - from, 0, 'no /cup read in a minute with the Contest closed')
+    t.diagnostic('visible, Contest closed: 0 /cup* reads in 60 s')
+
+    await press(buttonText('+ Widget'))
+    await press(byLabel('Add Contest'))
+    assert.deepEqual(intervals(), [1000, 1000, 10000, 30000], 'opened again, its clock runs')
+    from = cupReads()
+    await advance(60_000)
+    const open = cupReads() - from
+    assert.equal(open, 32, '30 /cup/now and 2 /cup a visible minute')
+    t.diagnostic(`visible, Contest open: ${open} /cup* reads in 60 s`)
+
+    await setTab('hidden')
+    from = cupReads()
+    await advance(60_000)
+    assert.equal(cupReads() - from, 0)
+    t.diagnostic('hidden, Contest open: 0 /cup* reads in 60 s')
+  } finally {
+    await view.unmount()
+  }
 })
 
 test('on a wide window the same page is the full canvas, and narrowing it to a phone switches layouts in place', async () => {
@@ -1020,9 +1179,14 @@ test('a storage that refuses writes is said on the phone, and the layout still m
 test('no answer any route gave the page carries a private key or a password', () => {
   assert.ok(ANSWERED.length >= 50, 'the scan reads the real answers')
   const routes = new Set(ANSWERED.map(item => item.url.slice(PREFIX.length).split('?')[0]))
-  const known = ['/live', '/market/history', '/markets/list', '/markets/search', '/paper', '/paper/cancel', '/paper/close', '/paper/edit', '/portfolio', '/snapshot', '/watchlist']
+  const known = [
+    '/cup', '/cup/now', '/cup/rules', '/cup/strategy', '/cup/window', '/live', '/market/history', '/markets/list', '/markets/search',
+    '/paper', '/paper/cancel', '/paper/close', '/paper/edit', '/portfolio', '/snapshot', '/watchlist',
+  ]
   assert.deepEqual([...routes].sort(), known.filter(route => routes.has(route)))
-  for (const route of ['/portfolio', '/paper/cancel', '/paper/edit', '/watchlist', '/markets/search']) assert.ok(routes.has(route), `${route} was answered and is scanned`)
+  for (const route of ['/portfolio', '/paper/cancel', '/paper/edit', '/watchlist', '/markets/search', '/cup', '/cup/now', '/cup/rules', '/cup/strategy', '/cup/window']) {
+    assert.ok(routes.has(route), `${route} was answered and is scanned`)
+  }
   for (const { url, text } of ANSWERED) {
     assert.doesNotMatch(text, PEM_PRIVATE, url)
     assert.doesNotMatch(text, /"(password|password_hash|secret|basic_auth)"\s*:/i, url)

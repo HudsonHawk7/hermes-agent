@@ -6,7 +6,8 @@
 //    first), 44 px touch targets, wide tables scrolling in their own box with the first column pinned, 16 px inputs
 //    (a phone browser zooms the page into a smaller field), and, from phoneTextFloor, no text under 14 px. The
 //    Portfolio's summary is two tiles a row and its tabs scroll sideways; a grid of order tables gets a 0 minimum
-//    so a wide table scrolls in its box instead of widening the page.
+//    so a wide table scrolls in its box instead of widening the page. The Contest's tables, which turn into
+//    stacked cards in a narrow container, stay tables on the phone under the same rule as every other table.
 
 export const PHONE_TEXT_PX = 14
 export const TOUCH_PX = 44
@@ -51,6 +52,12 @@ export const DASHBOARD_CSS = `
 .kd-phone .kd-order-groups{grid-template-columns:minmax(0,1fr)}
 .kd-phone .kd-order-group{min-width:0}
 .kd-phone .kd-rail-row{min-height:${TOUCH_PX}px}
+.kd-phone .kd-cup-wrap{overflow-x:auto;max-width:100%}
+.kd-phone .kd-cup-table{width:max-content;min-width:100%}
+.kd-phone .kd-cup-table thead tr,.kd-phone .kd-cup-table tbody tr{display:table-row}
+.kd-phone .kd-cup-table thead th,.kd-phone .kd-cup-table tbody td{padding:5px 8px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.kd-phone .kd-cup-table tbody td[data-label]::before{content:none}
+.kd-phone .kd-cup-table th:first-child,.kd-phone .kd-cup-table td:first-child{position:sticky;left:0;z-index:1;background:var(--ui-bg-card)}
 .kd-tip{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:6px 6px 6px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-card)}
 .kd-tip p{flex:1;min-width:0;font-size:${PHONE_TEXT_PX}px;overflow-wrap:anywhere}
 `

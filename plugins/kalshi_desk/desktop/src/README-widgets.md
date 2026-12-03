@@ -30,6 +30,7 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 | `research` | Research | 12 | 3 | | |
 | `opening` | Opening limits | 12 | 4 | | |
 | `realticket` | Real ticket | 6 | 3 | | |
+| `contest` | Contest | 12 | 6 | on | |
 
 `realticket` has no controls: it says "Live trading is not installed in this build." (`LIVE_NOT_INSTALLED` in ui.mjs)
 and what a live ticket would need. Opening limits keeps the paper rule only (the "Paper rule" switch); its live box
@@ -217,6 +218,12 @@ runs as a classic script, and takes React and `fetchJSON` from `window.__HERMES_
 - On the phone the Portfolio's summary is two tiles a row, its tabs scroll sideways, its order tables follow the table
   rule above, and its edit fields are 16 px; the Positions and watchlist rail's rows are 44 px. `/portfolio` is read
   with each snapshot and the watchlist comes in the snapshot, so neither is read while the page is off screen.
+- The Contest has its own source on the page (`createCup` in cup.mjs, bound in dashboard-entry.mjs as plugin.mjs binds
+  it on Desktop): it reads only while a Contest widget is open and the page is on screen, `/cup/now` every 2 s and
+  `/cup` every 30 s. Its stylesheet is contest-css.mjs, so the phone floor raises its sizes too; on the phone its
+  tables stay tables (the narrow-container card layout is for Desktop) and follow the table rule above.
+- A widget with its own stylesheet keeps it in a module of its own (as contest-css.mjs) and build.mjs adds that to
+  the `phoneTextFloor` call, or its text is drawn under 14 px on the phone.
 
 ## Add a widget
 
