@@ -164,6 +164,28 @@ def disarm_from_desk(home, writer):
     return {"armed": False, "live_orders_enabled": False}
 
 
+def set_environment(home, writer, environment):
+    """The owner's desk switches ``kalshi.live_environment``, only while no environment is sealed: a switch never
+    moves an armed desk from demo money to real money or back. Same lock as arm and off."""
+    home = require_owner_home(home)
+    subdir(environment)
+    name = settings.setting_name(settings.LIVE_ENVIRONMENT)
+    if writer is None:
+        raise KalshiError(409, "this Hermes cannot write settings from the desk", field=name)
+    with _lock(home):
+        armed = armed_environments(home)
+        if armed:
+            raise KalshiError(409, f"live orders are armed for Kalshi {', '.join(armed)}; turn them off from the "
+                                   f"desk before switching {name}. Nothing changed.", field=name)
+        settings.write_setting(writer, name, environment)
+    return {"setting": name, "environment": environment}
+
+
+def armed_environments(home):
+    """The environments that have a seal file now (verified or not). Read only."""
+    return [env for env in settings.ENVIRONMENTS if _path(home, env).exists()]
+
+
 def _revoke_note(home, environment):
     """Revoke any earlier seal; say so in the caller's refusal if its secret could not be deleted."""
     try:

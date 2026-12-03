@@ -24,6 +24,7 @@ from .settings import (
     raw,
     setting_name,
 )
+from .settings import opening_side
 
 SOURCE = "opening"
 
@@ -97,7 +98,7 @@ def rule_view(cfg):
             f"{missing[0]} is NULL. Opening limits are off.",
             live, missing, within,
         )
-    side = str(raw(cfg, OPENING_SIDE)).lower()
+    side = opening_side(raw(cfg, OPENING_SIDE))
     price = int(str(raw(cfg, OPENING_MAX_PRICE_CENTS)))
     contracts = int(str(raw(cfg, OPENING_CONTRACTS)))
     markets_per_day = int(str(raw(cfg, OPENING_MAX_MARKETS)))

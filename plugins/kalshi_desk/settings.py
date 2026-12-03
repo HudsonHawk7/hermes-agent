@@ -109,6 +109,14 @@ def live_orders_on(cfg):
     return isinstance(value, str) and value.strip().lower() == "true"
 
 
+def opening_side(value):
+    """``kalshi.opening_side`` as yes/no. Hermes's ``config set`` (and a hand edit in YAML) stores yes/no as the
+    booleans true/false, so a stored boolean is that side, not a third value."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value).strip().lower()
+
+
 def live_environment(cfg):
     """Which Kalshi the live desk talks to: "production" (NULL too) or "demo". Anything else is refused by name,
     never guessed: a typo must not land a demo order on production or the other way round."""
