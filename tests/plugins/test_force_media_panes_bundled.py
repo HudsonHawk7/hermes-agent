@@ -106,8 +106,38 @@ def test_materialize_drops_plugin_js(tmp_path):
         landed = home / "plugins" / pane / "desktop" / "plugin.js"
         assert landed.is_file(), pane
         assert landed.read_bytes() == (PLUGINS / pane / "desktop" / "plugin.js").read_bytes(), pane
-        # the manifest marker rides along so the loader recognizes the folder
-        assert (home / "plugins" / pane / "plugin.yaml").is_file(), pane
+        # No manifest in the home dir: a plugin.yaml there would make the Python
+        # loader treat this as a same-named user plugin that shadows the bundled
+        # one (it has no __init__.py) and load zero tools on the next start.
+        assert not (home / "plugins" / pane / "plugin.yaml").exists(), pane
+
+
+def test_materialize_does_not_shadow_the_bundled_pane_on_reload(tmp_path):
+    # The run-2 regression: the materializer writes the desktop half into the home
+    # plugins dir on every register. A second discovery must still resolve each
+    # pane to the BUNDLED copy — not a home copy that would fail to load. This runs
+    # the real discovery (collect_directory_manifests + resolve_manifest_winners)
+    # twice, the exact path that broke when the materializer also wrote plugin.yaml.
+    from hermes_cli.plugins_discovery import (
+        collect_directory_manifests,
+        resolve_manifest_winners,
+    )
+
+    home = tmp_path / "home"
+    (home / "plugins").mkdir(parents=True)
+    for pane in PANES:
+        shim = _load(pane, "_desktop_bundle")
+        shim.materialize_desktop_half(hermes_home=str(home))
+        shim.materialize_desktop_half(hermes_home=str(home))  # a second register pass
+
+    winners = resolve_manifest_winners(collect_directory_manifests(user_home=home))
+    for pane in PANES:
+        assert pane in winners, f"{pane} fell out of discovery after materialize"
+        assert winners[pane].source == "bundled", (
+            f"{pane} resolved to a {winners[pane].source} copy at {winners[pane].path}; "
+            "a home manifest shadowed the bundled pane and it would load zero tools"
+        )
+        assert not (home / "plugins" / pane / "plugin.yaml").exists(), pane
 
 
 def test_copy_lands_new_content_even_with_old_source_mtime(tmp_path):

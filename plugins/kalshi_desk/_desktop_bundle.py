@@ -8,6 +8,16 @@ register time. In Force_2.1 that same copy was done by ``install.py`` at install
 time -- which is exactly what left these panes untracked in the home and wiped
 on every ``hermes update``.
 
+Copy ONLY the desktop half (``desktop/plugin.js``), never ``plugin.yaml``. The
+host's ``reconcile_desktop_halves`` publishes a pane to the desktop from
+``$HERMES_HOME/plugins/<name>/desktop/plugin.js`` and needs no manifest there. A
+``plugin.yaml`` in that home dir, though, makes the Python loader treat the home
+copy as a same-named *user* plugin that outranks the bundled one
+(project > user > bundled) yet has no ``__init__.py`` -- so the pane would load
+zero tools and disable itself on the second process start. Dropping the manifest
+keeps it a desktop-only home copy the loader ignores, so the bundled pane keeps
+loading on every start.
+
 This file is byte-identical in each pane (a drift test guards that). It derives
 the plugin's name from its own directory, so one body serves all three.
 """
@@ -61,11 +71,12 @@ def _copy_when_free(src: Path, target: Path, tries: int = 6) -> None:
 
 
 def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
-    """Copy this pane's built ``desktop/plugin.js`` into ``$HERMES_HOME/plugins/<name>/``.
+    """Copy this pane's built ``desktop/plugin.js`` into ``$HERMES_HOME/plugins/<name>/desktop/``.
 
     Returns the destination path, or ``None`` when there is nothing to do (no
     built half) or no resolvable home. Never raises: a desktop-copy failure must
-    not stop the backend half from registering.
+    not stop the backend half from registering. Deliberately copies no
+    ``plugin.yaml`` -- see the module docstring.
     """
     here = Path(__file__).resolve().parent
     entry = here / "desktop" / "plugin.js"
@@ -85,9 +96,6 @@ def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
     dest = Path(home) / "plugins" / name
     try:
         _copy_when_free(entry, dest / "desktop" / "plugin.js")
-        marker = here / "plugin.yaml"
-        if marker.is_file():
-            _copy_when_free(marker, dest / "plugin.yaml")
         return str(dest / "desktop" / "plugin.js")
     except Exception as exc:
         logger.warning("%s desktop half not materialized: %s", name, type(exc).__name__)
