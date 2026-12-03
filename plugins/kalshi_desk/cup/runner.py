@@ -61,6 +61,8 @@ SKEW_MS = 2000
 SETTLE_LATE_MS = 15 * 60_000
 NO_RESULT_MS = 24 * 3_600_000
 BOOK_LEAD_MS = 30_000
+# A needed order book not fresh (under fills.STALE_MS) for this long is a red problem on the screen.
+BOOKS_STALE_MS = 5000
 HISTORY_MS = 10 * 60_000
 M15_HORIZON_S = 1800
 READ_TIMEOUT_S = 5
@@ -74,8 +76,10 @@ _MAIN_ROLES = ("m15", "strike")
 class FeedAdapter:
     """The runner's one call site into the desk's feed, so it is easy to check against the feed's contract.
 
-    ``watch`` asks the feed to quote every ticker and to read the order book of every ``books`` ticker (each
-    book ticker is also quoted, so its row comes back from ``live``); ``read`` is one ``live`` copy."""
+    ``watch`` asks the feed to quote every ticker and to read the order book of every ``books`` ticker as a
+    priority book (read every time, after the desk's selected market and before its other asked-for books; each
+    book ticker is also quoted, so its row comes back from ``live``); ``read`` is one ``live`` copy with those
+    books; ``test_data`` says whether the feed reads a stand-in instead of Kalshi."""
 
     def __init__(self, feed):
         self.feed = feed
@@ -83,10 +87,13 @@ class FeedAdapter:
     def watch(self, books, tickers):
         books = list(dict.fromkeys(books))
         quoted = list(dict.fromkeys([*books, *tickers]))
-        self.feed.touch(tickers=tuple(quoted), books=tuple(books))
+        self.feed.touch(tickers=tuple(quoted), priority_books=tuple(books))
 
-    def read(self, tickers):
-        return self.feed.live(tickers=tuple(dict.fromkeys(tickers)))
+    def read(self, tickers, books=()):
+        return self.feed.live(tickers=tuple(dict.fromkeys(tickers)), books=tuple(dict.fromkeys(books)))
+
+    def test_data(self):
+        return self.feed.endpoints["test_data"] is True
 
 
 def _decimal(value):
@@ -102,9 +109,10 @@ def _decimal(value):
 
 
 def tick_from(row, leg, window, now, server_ms, spot, spot_age_ms):
-    """The engine's tick for one leg from one ``live`` market row, or None when the row is missing or its quote
-    did not come from the order book (a listed quote trails the book by seconds and is never traded on)."""
-    if not isinstance(row, dict) or row.get("quote_source") != "book":
+    """The engine's tick for one leg from one ``live`` market row, or None when the row is missing, is marked stale,
+    or its quote did not come from the order book (a listed quote trails the book by seconds and is never traded
+    on). With no tick the engine records its own ``stale`` / ``book too thin`` skips."""
+    if not isinstance(row, dict) or row.get("quote_source") != "book" or row.get("stale"):
         return None
     quote_ts = row.get("quote_ts_ms")
     if not isinstance(quote_ts, int) or isinstance(quote_ts, bool):
@@ -401,6 +409,9 @@ class Runner:
         self.history: deque = deque()
         self.quotes_good_ms = None
         self._watched_books: list[str] = []
+        self._book_fresh_ms: dict[str, int] = {}
+        self.books_view = {"books_needed": 0, "books_fresh": 0, "books_missing": 0, "oldest_book_age_ms": None}
+        self.data_mismatch = None
         self._due: dict[str, int] = {}
         self.board = None
 
@@ -419,6 +430,8 @@ class Runner:
             return self.halt_reason
         if self.finished:
             return "finished"
+        if self.data_mismatch:
+            return self.data_mismatch
         return "paused" if self.paused else "running"
 
     def _every(self, name, now, period):
@@ -587,6 +600,7 @@ class Runner:
             self._apply_controls(now)
         if self.cup is None or self.finished:
             return
+        self._check_data(now)
         if self._every("search", now, SEARCH_EVERY_MS):
             self._search(now)
         self._read_feed(now)
@@ -637,7 +651,8 @@ class Runner:
         try:
             self.cup = self.store.start(rules, str(SCHEDULE_TAKER_RATE), TARGET, now, engine.ENGINE_VERSION,
                                         self._git_sha, extra={"primary": PRIMARY, "primary_group": list(PRIMARY_GROUP),
-                                                              "control_seq": record["seq"]})
+                                                              "control_seq": record["seq"],
+                                                              "test_data": self.feed.test_data()})
         except CupExists as exc:
             self._problem("start_refused", f"Start refused: {exc}", "amber", now)
             return
@@ -722,6 +737,25 @@ class Runner:
             self.skewed = False
             self._clear("clock_skew")
 
+    def _check_data(self, now):
+        """A cup plays on the data it started on: real prices or test data, never a mix. While the feed reads the
+        other kind the cup admits no window and makes no decision; it carries on when the feed is back."""
+        if "test_data" not in self.cup:
+            return
+        if self.feed.test_data() == self.cup["test_data"]:
+            if self.data_mismatch:
+                self.data_mismatch = None
+                self._clear("test_data")
+            return
+        text = ("paused: this contest started on test data and the feed now reads Kalshi's real market; no new "
+                "windows or bets until it reads test data again" if self.cup["test_data"] else
+                "paused: this contest started on Kalshi's real market and the feed now reads test data; no new "
+                "windows or bets until it reads the real market again")
+        if self.data_mismatch is None:
+            self._append({"kind": "problem", "code": "test_data", "text": text, "level": "red", "ts_ms": now})
+        self.data_mismatch = text
+        self._problem("test_data", text, "red", now)
+
     @staticmethod
     def _window_id(family, closes):
         return windows.window_id(family, closes)
@@ -765,12 +799,13 @@ class Runner:
             if self._every("touch", now, TOUCH_EVERY_MS) or set(books) - set(self._watched_books):
                 self.feed.watch(books, quoted)
                 self._watched_books = list(books)
-            self.live = self.feed.read([*books, *quoted])
+            self.live = self.feed.read([*books, *quoted], books)
         except Exception as exc:
             self.live = None
             self._problem("feed", f"The desk's feed could not be read: {type(exc).__name__}: {exc}", "red", now)
         else:
             self._clear("feed")
+        self._check_books(books, now)
         lane = ((self.live or {}).get("feed") or {}).get("kalshi") or {}
         fresh = bool(lane.get("ok")) and lane.get("age_ms") is not None
         if fresh:
@@ -779,6 +814,38 @@ class Runner:
         self.history.append((now, fresh, spot[0] if spot else None, spot[1] if spot else None))
         while self.history and self.history[0][0] < now - HISTORY_MS:
             self.history.popleft()
+
+    def _check_books(self, needed, now):
+        """How many of the books the cup needs now are fresh enough to trade on (a book-priced row under
+        ``fills.STALE_MS``), the oldest one's age, and a red problem once any has not been fresh for
+        ``BOOKS_STALE_MS``. A book first needed this second gets that long to arrive."""
+        live = self.live or {}
+        server_ms = live.get("server_ms")
+        rows = live.get("markets") or {}
+        held = live.get("books") or {}
+        fresh, missing, ages = 0, 0, []
+        for ticker in needed:
+            book = held.get(ticker)
+            if isinstance(book, dict) and isinstance(server_ms, int) and isinstance(book.get("ts_ms"), int):
+                ages.append(server_ms - book["ts_ms"])
+            else:
+                missing += 1
+            row = rows.get(ticker)
+            if (isinstance(row, dict) and row.get("quote_source") == "book" and not row.get("stale")
+                    and isinstance(server_ms, int) and isinstance(row.get("quote_ts_ms"), int)
+                    and server_ms - row["quote_ts_ms"] <= STALE_MS):
+                fresh += 1
+                self._book_fresh_ms[ticker] = now
+            else:
+                self._book_fresh_ms.setdefault(ticker, now)
+        self._book_fresh_ms = {ticker: self._book_fresh_ms[ticker] for ticker in needed}
+        self.books_view = {"books_needed": len(needed), "books_fresh": fresh, "books_missing": missing,
+                           "oldest_book_age_ms": max(ages, default=None)}
+        stale = sum(1 for seen in self._book_fresh_ms.values() if now - seen > BOOKS_STALE_MS)
+        if stale:
+            self._problem("books_stale", f"Not trading: {stale} of {len(needed)} order books are stale", "red", now)
+        else:
+            self._clear("books_stale")
 
     def _at_open(self, opens_ms):
         """The runner's own record of the first second at or after *opens_ms*, within the quote limit."""
@@ -806,6 +873,8 @@ class Runner:
             return "this runner did not hold the lock at its open"
         if self.paused:
             return "the cup is paused"
+        if self.data_mismatch:
+            return self.data_mismatch
         if self.halt_reason:
             return self.halt_reason
         if self.log.scored() + self.log.in_flight() >= self.cup["target"]:
@@ -888,7 +957,7 @@ class Runner:
             self._append({"kind": "void", "window": window.id, "strategy": None, "reason": "feed outage",
                           "ts_ms": now})
         ticks = self._ticks(window, now)
-        if ticks and not self.skewed and logged.void_all_ms is None:
+        if ticks and not self.skewed and not self.data_mismatch and logged.void_all_ms is None:
             known = self._known(window, now, opened.states)
             opened.states, events = engine.advance(window, opened.rules, opened.states, ticks, known)
             self._append_engine(events, window, {rule["id"]: rule for rule in opened.rules})
@@ -944,8 +1013,15 @@ class Runner:
 
     # ---- writing ---------------------------------------------------------------------------------------------------
 
+    def _stamped(self, event):
+        """Every event of a cup that records ``test_data`` carries it, so a line of the log says what it was played
+        on. A cup from before the flag existed has none, and its events stay as they were logged."""
+        if self.cup is None or "test_data" not in self.cup:
+            return event
+        return dict(event, test_data=self.cup["test_data"])
+
     def _append(self, event):
-        stored = self.store.append(event, n=self.log.n_for(event))
+        stored = self.store.append(self._stamped(event), n=self.log.n_for(event))
         self.log.add(stored)
         return stored
 
@@ -1014,7 +1090,7 @@ class Runner:
     def _store_settle(self, window, index, ticker, result, value, now):
         event = {"kind": "settle", "window": window.id, "ticker": ticker, "result": result,
                  "expiration_value": value, "settled_ms": now, "ts_ms": now}
-        self.log.add(self.store.append(event, n=index))
+        self.log.add(self.store.append(self._stamped(event), n=index))
 
     # ---- now.json --------------------------------------------------------------------------------------------------
 
@@ -1026,7 +1102,9 @@ class Runner:
                 "scored": self.log.scored(), "in_flight": self.log.in_flight(), "closed": self.log.closed(),
                 "target": self.cup["target"] if self.cup else TARGET,
                 "standings": self.board.view() if self.board is not None else None,
-                "feed": {"quotes": lanes.get("kalshi"), "book": lanes.get("book"), "spot": lanes.get("spot")},
+                "feed": {"quotes": lanes.get("kalshi"), "book": lanes.get("book"), "spot": lanes.get("spot"),
+                         **self.books_view},
+                "test_data": self.cup.get("test_data") if self.cup else None,
                 "problems": sorted(self.problems.values(), key=lambda item: (item["since_ms"], item["code"])),
                 "windows": [self._window_now(opened, now) for opened in
                             sorted(self.open.values(), key=lambda item: (item.window.opens_ms, item.window.id))]}
@@ -1137,11 +1215,16 @@ def _context_thread(target, name):
     return spawn_context_thread(target, name=name, daemon=True)
 
 
-def _default_runner(thread_factory):
-    from .. import feed
+def _default_runner(thread_factory, config_reader=None):
+    """The runner on the process's one feed, made from the saved read addresses exactly as the desk's routes make it
+    (whichever asks first makes it), and a client reading the same Kalshi address the feed reads."""
+    from .. import feed, settings
     from ..public import PublicClient
-    return Runner(cup_dir(), feed=feed.shared(), client=PublicClient(timeout=READ_TIMEOUT_S),
-                  thread_factory=thread_factory, git_sha=read_git_sha(Path(__file__).resolve().parent))
+    from ..tools import hermes_config
+    shared = feed.shared(lambda: settings.saved_endpoints((config_reader or hermes_config)()))
+    client = PublicClient(base=shared.endpoints["public_base"], timeout=READ_TIMEOUT_S)
+    return Runner(cup_dir(), feed=shared, client=client, thread_factory=thread_factory,
+                  git_sha=read_git_sha(Path(__file__).resolve().parent))
 
 
 def ensure_running(ctx=None, *, thread_factory=None, runner_factory=None):

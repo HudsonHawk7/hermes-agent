@@ -588,6 +588,30 @@ test('running: no open window says how many are scored; a runner gone quiet and 
   }
 })
 
+test('test data: a contest started on test data says TEST DATA (not the market) in the widget; a real-market contest does not; a data switch is said in red', async () => {
+  const real = await openDesk({ '/cup': () => boardBody({ cup: { test_data: false } }), '/cup/now': (_path, _opts, at) => nowBody(at), '/cup/rules': rulesBody() })
+  try {
+    assert.equal(widget().querySelector('.kd-testdata'), null, 'a real-market contest carries no label')
+  } finally {
+    await real.close()
+  }
+  const switched = 'paused: this contest started on test data and the feed now reads Kalshi\'s real market; no new windows or bets until it reads test data again'
+  const desk = await openDesk({
+    '/cup': () => boardBody({ cup: { test_data: true } }),
+    '/cup/now': (_path, _opts, at) => nowBody(at, { problems: [{ code: 'test_data', text: switched, level: 'red', since_ms: at }] }),
+    '/cup/rules': rulesBody(),
+  })
+  try {
+    const label = widget().querySelector('.kd-testdata')
+    assert.equal(label.textContent, 'TEST DATA (not the market)')
+    assert.equal(label.getAttribute('role'), 'note')
+    assert.deepEqual(texts('.kd-cup-health p'), [switched])
+    assert.equal(widget().querySelector('.kd-cup-health p').className, 'kd-cup-red')
+  } finally {
+    await desk.close()
+  }
+})
+
 // ---- the leaderboard -------------------------------------------------------------------------------------------------
 
 const COLUMN_LABELS = ['Rank', 'Player', 'Net $', 'Windows traded', 'Wins–losses', 'At risk now', 'Biggest stake', 'Longest losing run', 'Status', 'This window']

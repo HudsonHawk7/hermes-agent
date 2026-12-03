@@ -72,7 +72,8 @@ def _text(value):
 
 
 class FakeFeed:
-    """The desk feed's two members the runner uses. Every asked ticker has a book-derived row at ``price``."""
+    """The desk feed's members the runner uses. Every asked ticker has a book-derived row at ``price``, its book
+    ``book_age_ms`` old; ``endpoints`` says whether the feed reads test data."""
 
     def __init__(self, clock):
         self.clock = clock
@@ -81,29 +82,37 @@ class FakeFeed:
         self.spot = "60050"
         self.price = ("0.49", "0.50")
         self.source = "book"
+        self.book_age_ms = 100
+        self.endpoints = {"test_data": False}
 
-    def touch(self, ticker=None, tickers=(), books=()):
-        assert ticker is None
-        self.touches.append((tuple(tickers), tuple(books)))
+    def touch(self, ticker=None, tickers=(), books=(), priority_books=()):
+        assert ticker is None and books == ()
+        self.touches.append((tuple(tickers), tuple(priority_books)))
 
-    def live(self, ticker=None, tickers=(), since_seq=None, owner=None):
+    def live(self, ticker=None, tickers=(), since_seq=None, owner=None, books=()):
         now = self.clock()
         self.reads.append(tuple(tickers))
         bid, ask = self.price
         markets = {}
+        stale = self.book_age_ms > 3000
         for name in tickers:
             markets[name] = {
-                "ticker": name, "line": 60000, "quote_source": self.source, "quote_ts_ms": now - 100,
+                "ticker": name, "line": 60000, "quote_source": "list" if stale else self.source,
+                "quote_ts_ms": now - self.book_age_ms,
                 "yes_bid_dollars": _text(bid), "yes_ask_dollars": _text(ask),
                 "no_bid_dollars": _text(1 - Decimal(ask)), "no_ask_dollars": _text(1 - Decimal(bid)),
                 "yes_bid_size": 100, "yes_ask_size": 100, "no_bid_size": 100, "no_ask_size": 100}
+        held = {} if self.source != "book" else {
+            name: dict({"ticker": name, "ts_ms": now - self.book_age_ms, "yes_bids": [], "no_bids": []},
+                       **({"stale": True, "age_ms": self.book_age_ms} if stale else {})) for name in books}
         lane = {"mode": "poll", "every_ms": 1000, "age_ms": 300 if self.quotes_ok else 61_000,
                 "ok": self.quotes_ok, "note": None if self.quotes_ok else "Kalshi read failed"}
         return {"server_ms": now, "feed": {"running": True, "kalshi": lane,
                                            "book": {"mode": "poll", "every_ms": 1000, "age_ms": 200, "ok": True,
                                                     "note": None},
                                            "spot": {"mode": "stream", "age_ms": 100, "ok": True, "note": None}},
-                "spot": {"price": self.spot, "ts_ms": now - 100} if self.spot else None, "markets": markets}
+                "spot": {"price": self.spot, "ts_ms": now - 100} if self.spot else None, "markets": markets,
+                "books": held}
 
 
 def m15_market(closes_ms, line=60000):
@@ -650,11 +659,15 @@ def test_now_json_has_its_shape_and_is_written_every_2_s(tmp_path):
 
     assert now["ts_ms"] == T0 + 2 * SECOND
     assert set(now) == {"ts_ms", "epoch", "pid", "status", "paused", "scored", "in_flight", "closed", "target",
-                        "standings", "feed", "problems", "windows"}
+                        "standings", "feed", "test_data", "problems", "windows"}
     assert (now["epoch"], now["pid"], now["status"], now["paused"], now["scored"], now["in_flight"], now["closed"],
             now["target"], now["problems"]) == (1, 4242, "running", False, 0, 1, 0, 100, [])
     assert now["standings"] == {"ts_ms": None, "as_of_window": None, "ms": None, "busy": True, "error": None}
-    assert now["feed"]["quotes"]["ok"] is True and set(now["feed"]) == {"quotes", "book", "spot"}
+    assert now["feed"]["quotes"]["ok"] is True and set(now["feed"]) == {
+        "quotes", "book", "spot", "books_needed", "books_fresh", "books_missing", "oldest_book_age_ms"}
+    assert {key: now["feed"][key] for key in ("books_needed", "books_fresh", "books_missing", "oldest_book_age_ms")} == {
+        "books_needed": 1, "books_fresh": 1, "books_missing": 0, "oldest_book_age_ms": 100}
+    assert now["test_data"] is False
     window, = now["windows"]
     assert {key: window[key] for key in ("id", "family", "n", "opens_ms", "closes_ms", "left_s", "void")} == {
         "id": m15_id(T0 + QUARTER), "family": "m15", "n": 1, "opens_ms": T0, "closes_ms": T0 + QUARTER,
@@ -778,9 +791,9 @@ def test_the_feed_adapter_asks_for_books_on_the_open_legs_and_quotes_on_both():
 
     adapter = runner_mod.FeedAdapter(Feed())
     adapter.watch(["A", "B", "A"], ["C"])
-    adapter.read(["A", "B", "C", "A"])
-    assert calls == [("touch", {"tickers": ("A", "B", "C"), "books": ("A", "B")}),
-                     ("live", {"tickers": ("A", "B", "C")})]
+    adapter.read(["A", "B", "C", "A"], ["A", "B", "A"])
+    assert calls == [("touch", {"tickers": ("A", "B", "C"), "priority_books": ("A", "B")}),
+                     ("live", {"tickers": ("A", "B", "C"), "books": ("A", "B")})]
 
 
 def test_the_git_sha_is_read_from_the_checkout_files(tmp_path):
@@ -880,3 +893,172 @@ def test_a_slow_standings_run_never_holds_up_the_tick(tmp_path):
     assert not workers[0].is_alive()
     assert _standings_file(rig)["scored"] == 0
     assert [thread.name for thread in workers] == [board.THREAD_NAME]
+
+
+# ---- 19. the join: ticks only from fresh books, books the cup needs, test data ---------------------------------------------
+
+def _row(source, age, now, **extra):
+    return {"ticker": "K", "quote_source": source, "quote_ts_ms": now - age, "yes_bid_dollars": "0.4900",
+            "yes_ask_dollars": "0.5000", "no_bid_dollars": "0.5000", "no_ask_dollars": "0.5100", "yes_bid_size": 10,
+            "yes_ask_size": 10, "no_bid_size": 10, "no_ask_size": 10, **extra}
+
+
+def test_a_tick_is_built_only_from_a_book_priced_row_that_is_not_stale():
+    from plugins.kalshi_desk.cup.types import Leg, Window
+    window = Window(id=m15_id(T0 + QUARTER), family="m15", opens_ms=T0, closes_ms=T0 + QUARTER,
+                    legs=(Leg("K", "m15", Decimal(60000), None),), n=1)
+    now = T0 + SECOND
+    tick = runner_mod.tick_from(_row("book", 300, now), window.legs[0], window, now, now, Decimal(60050), 100)
+    assert (tick.ticker, tick.yes_ask, tick.yes_ask_size, tick.quote_age_ms) == ("K", Decimal("0.5000"), Decimal(10), 300)
+    for row in (_row("list", 300, now), _row("book", 4000, now, stale=True, age_ms=4000), _row(None, 300, now), None,
+                {k: v for k, v in _row("book", 300, now).items() if k != "quote_ts_ms"}):
+        assert runner_mod.tick_from(row, window.legs[0], window, now, now, Decimal(60050), 100) is None, row
+
+
+@pytest.mark.parametrize(("book_age_ms", "reason"), [(2500, "stale"), (4000, "no quote")])
+def test_a_leg_without_a_fresh_book_makes_no_trade_and_the_skip_is_the_engines_own(tmp_path, book_age_ms, reason):
+    rig = Rig(tmp_path)
+    rig.feed.book_age_ms = book_age_ms
+    rig.start()
+    rig.to(T0 + QUARTER + 5 * SECOND, step=5 * SECOND)
+    assert rig.events("decision") == [] and rig.events("fill") == []
+    # a book 2.5 s old still prices the row and the engine finds it stale; past 3 s the row is listed, no tick is
+    # made, and the engine closes the window with its own "no quote"
+    assert {(event["strategy"], event["reason"]) for event in rig.events("skip")} == {
+        (rule["id"], reason) for rule in RULES if rule["family"] in ("m15", "both")}
+    assert not any("list" in event["reason"] for event in rig.events("skip"))
+
+
+def test_a_book_stale_over_5_s_is_a_red_problem_with_the_count_and_clears_when_fresh(tmp_path):
+    rig = Rig(tmp_path)
+    rig.start()
+    rig.to(T0 + 10 * SECOND)
+    rig.feed.book_age_ms = 4000
+    rig.to(T0 + 15 * SECOND)
+    assert "books_stale" not in {problem["code"] for problem in rig.now_json()["problems"]}, "5 s is not over 5 s"
+    rig.to(T0 + 17 * SECOND)
+    now = rig.now_json()
+    problem, = [problem for problem in now["problems"] if problem["code"] == "books_stale"]
+    assert (problem["level"], problem["text"]) == ("red", "Not trading: 1 of 1 order books are stale")
+    assert {key: now["feed"][key] for key in ("books_needed", "books_fresh", "books_missing", "oldest_book_age_ms")} == {
+        "books_needed": 1, "books_fresh": 0, "books_missing": 0, "oldest_book_age_ms": 4000}
+    rig.feed.book_age_ms = 100
+    rig.to(T0 + 19 * SECOND)
+    assert "books_stale" not in {problem["code"] for problem in rig.now_json()["problems"]}
+    assert rig.now_json()["feed"]["books_fresh"] == 1
+
+
+def _two_hours_of_markets(client):
+    events, markets = {"KXBTCD": [], "KXBTC": []}, {}
+    for closes in (T0 + HOUR, T0 + 2 * HOUR):
+        _hourly_markets(client, closes)
+        for series in events:
+            events[series] += client.events[series]
+        markets.update(client.event_markets)
+    client.events, client.event_markets = events, markets
+
+
+def test_the_worst_case_is_ten_books_in_the_30_s_before_the_top_of_the_hour(tmp_path):
+    rig = Rig(tmp_path)
+    _two_hours_of_markets(rig.client)
+    rig.start()
+    rig.to(T0 + 5 * SECOND)
+    assert rig.now_json()["feed"]["books_needed"] == 5, "the open quarter hour and the open hour's four legs"
+    rig.to(T0 + 15 * SECOND)
+    rig.to(T0 + HOUR - 30 * SECOND, step=15 * SECOND)
+    rig.to(T0 + HOUR - 20 * SECOND)
+    now = rig.now_json()
+    # the quarter hour closing at the top of the hour and the next one; the hour closing and the next hour (strike
+    # nearest spot plus the bracket holding spot and both neighbours): 1 + 1 + 4 + 4
+    assert now["feed"]["books_needed"] == 10 and now["feed"]["books_fresh"] == 10
+    assert len(rig.feed.touches[-1][1]) == 10
+
+
+def test_ten_cup_books_with_the_desks_eight_stay_under_2_s_on_the_real_feed(tmp_path):
+    """The measured worst case through the real Feed: the desk's selected market and seven held markets (the most
+    /live asks for) and the cup's ten legs. Over one read's 16 books, the cup's legs still ride every read."""
+    from plugins.kalshi_desk import feed as feed_mod
+    from urllib.parse import parse_qs, urlsplit
+    clock = Clock(T0)
+    desk = [f"KXBTCD-26DEC0310-T5{n}699.99" for n in range(8)]
+    cup = [f"KXBTC15M-26DEC03{n:02d}-30" for n in range(10)]
+    read_at = {}
+
+    def answer(url, timeout):
+        parts = urlsplit(url)
+        names = parse_qs(parts.query)["tickers"]
+        if parts.path.endswith("/markets/orderbooks"):
+            for name in names:
+                read_at.setdefault(name, []).append(clock())
+            return json.dumps({"orderbooks": [{"ticker": name, "orderbook_fp": {
+                "yes_dollars": [["0.4900", "100.00"]], "no_dollars": [["0.5000", "100.00"]]}} for name in names]})
+        return json.dumps({"markets": [{"ticker": name, "yes_bid_dollars": "0.3000", "yes_ask_dollars": "0.3100",
+                                        "no_bid_dollars": "0.6900", "no_ask_dollars": "0.7000"}
+                                       for name in names[0].split(",")]})
+
+    feed = feed_mod.Feed(http_get=answer, ws_connect=lambda url: None, clock=lambda: clock() / 1000,
+                         sleeper=lambda seconds: False, thread_factory=lambda target, name: _Thread(target, name))
+    adapter = runner_mod.FeedAdapter(feed)
+    for second in range(12):
+        feed.touch(desk[0], [], books=desk[1:])
+        adapter.watch(cup, [])
+        feed.read_quotes_once()
+        feed.read_book_once()
+        clock.now += SECOND - 1
+        shot = adapter.read(cup, cup)
+        for name in cup:
+            row = shot["markets"][name]
+            assert row["quote_source"] == "book" and shot["server_ms"] - row["quote_ts_ms"] < 2000, (second, name)
+        clock.now += 1
+    assert all(len(read_at[name]) == 12 for name in [desk[0], *cup]), "the selected market and every leg, every read"
+    assert all(len(read_at[name]) >= 6 for name in desk[1:]), "the desk's other books share what is left"
+    assert feed.live(desk[0], [])["feed"]["book"]["note"] == "18 books, each read every 2 s"
+
+
+def test_a_cup_started_on_test_data_says_so_in_cup_json_now_json_and_on_every_event(tmp_path):
+    rig = Rig(tmp_path)
+    rig.feed.endpoints = {"test_data": True}
+    cup = rig.start()
+    rig.to(T0 + 3 * SECOND)
+    assert cup["test_data"] is True and rig.now_json()["test_data"] is True
+    events = rig.events()
+    assert events and {event["test_data"] for event in events} == {True}
+    assert {"window_open", "decision", "fill"} <= {event["kind"] for event in events}
+
+
+def test_a_real_data_cup_pauses_in_plain_words_while_the_feed_reads_test_data_and_carries_on_after(tmp_path):
+    rig = Rig(tmp_path)
+    cup = rig.start()
+    assert cup["test_data"] is False
+    rig.to(T0 + 3 * SECOND)
+    rig.feed.endpoints = {"test_data": True}
+    rig.to(T0 + QUARTER + 5 * SECOND, step=5 * SECOND)
+    text = ("paused: this contest started on Kalshi's real market and the feed now reads test data; no new windows or "
+            "bets until it reads the real market again")
+    now = rig.now_json()
+    assert now["status"] == text
+    assert [(problem["code"], problem["level"], problem["text"]) for problem in now["problems"]] == [
+        ("test_data", "red", text)]
+    logged, = [event for event in rig.events("problem") if event["code"] == "test_data"]
+    assert (logged["text"], logged["test_data"]) == (text, False)
+    assert [event["n"] for event in rig.events("window_open")] == [1], "no window admitted while the data differs"
+    assert not [event for event in rig.events("decision") if event["ts_ms"] > T0 + 3 * SECOND]
+    assert not [event for event in rig.events("window_open") if event.get("test_data") is not False]
+
+    rig.feed.endpoints = {"test_data": False}
+    rig.to(T0 + 2 * QUARTER + 5 * SECOND, step=5 * SECOND)
+    assert rig.now_json()["status"] == "running"
+    assert [(event["window"], event["n"]) for event in rig.events("window_open")] == [
+        (m15_id(T0 + QUARTER), 1), (m15_id(T0 + 3 * QUARTER), 2)]
+
+
+def test_a_test_data_cup_pauses_when_the_feed_reads_the_real_market(tmp_path):
+    rig = Rig(tmp_path)
+    rig.feed.endpoints = {"test_data": True}
+    rig.start()
+    rig.feed.endpoints = {"test_data": False}
+    rig.to(T0 + 3 * SECOND)
+    assert rig.now_json()["status"] == (
+        "paused: this contest started on test data and the feed now reads Kalshi's real market; no new windows or "
+        "bets until it reads test data again")
+    assert rig.events("window_open") == []

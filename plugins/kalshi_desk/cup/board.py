@@ -8,9 +8,12 @@ say when it is behind the runner's own counts.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
+import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -98,6 +101,59 @@ def mark_standing(rows: list[dict], verdict: dict) -> list[dict]:
     return marked
 
 
+THREAD_PRIORITY_BELOW_NORMAL = -1
+THREAD_PRIORITY_ERROR_RETURN = 0x7FFFFFFF
+LINUX_NICE_STEP = 5
+
+
+@contextlib.contextmanager
+def below_normal():
+    """Run the block with this thread below normal scheduling priority, where Python can ask for it without a new
+    package; yields what was done, in words, or None.
+
+    Windows: ``SetThreadPriority`` on the current thread, put back after the block. Linux: the thread's nice value
+    raised by ``LINUX_NICE_STEP`` (``setpriority`` on the thread id changes that thread only); a thread without
+    privilege cannot lower it again, so it stays raised until the thread ends, and the standings worker's thread
+    ends when its runs are done. Anywhere else the block runs at normal priority."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentThread.restype = wintypes.HANDLE
+            kernel32.GetThreadPriority.argtypes = (wintypes.HANDLE,)
+            kernel32.GetThreadPriority.restype = ctypes.c_int
+            kernel32.SetThreadPriority.argtypes = (wintypes.HANDLE, ctypes.c_int)
+            kernel32.SetThreadPriority.restype = wintypes.BOOL
+            handle = kernel32.GetCurrentThread()
+            before = kernel32.GetThreadPriority(handle)
+            lowered = before != THREAD_PRIORITY_ERROR_RETURN and kernel32.SetThreadPriority(
+                handle, THREAD_PRIORITY_BELOW_NORMAL)
+            problem = None if lowered else f"Windows error {ctypes.get_last_error()}"
+        except (OSError, AttributeError) as exc:
+            problem = str(exc)
+        if problem:
+            logger.warning("Kalshi Cup: the standings thread runs at normal priority (%s)", problem)
+            yield None
+            return
+        try:
+            yield "below normal"
+        finally:
+            kernel32.SetThreadPriority(handle, before)
+        return
+    if sys.platform.startswith("linux"):
+        try:
+            thread_id = threading.get_native_id()
+            os.setpriority(os.PRIO_PROCESS, thread_id, os.getpriority(os.PRIO_PROCESS, thread_id) + LINUX_NICE_STEP)
+        except OSError as exc:
+            logger.warning("Kalshi Cup: the standings thread runs at normal priority (%s)", exc)
+            yield None
+            return
+        yield f"nice +{LINUX_NICE_STEP}"
+        return
+    yield None
+
+
 def _default_compute(events, cup):
     return standings_mod.standings(events, cup["rules"], says=rules_mod.says, target=cup["target"])
 
@@ -109,8 +165,10 @@ class Board:
     a runner that lost the lock never writes; *compute* is ``(events, cup) -> standings``."""
 
     def __init__(self, folder: Path, *, thread_factory, fence=None, clock=now_ms, compute=None,
-                 timer=time.perf_counter):
+                 timer=time.perf_counter, priority=below_normal):
         self.dir = Path(folder)
+        self._priority = priority
+        self.priority: str | None = None
         self._thread_factory = thread_factory
         self._fence = fence
         self._clock = clock
@@ -154,19 +212,22 @@ class Board:
             logger.exception("Kalshi Cup: the standings worker did not start")
 
     def _drain(self) -> None:
-        while True:
-            with self._lock:
-                if self._done >= self._wanted:
-                    self._busy = False
-                    return
-                seq = self._wanted
-            try:
-                self.write_once(seq)
-            except Exception as exc:
-                self.error = f"The standings could not be worked out: {exc}"
-                logger.exception("Kalshi Cup: the standings run failed")
-            with self._lock:
-                self._done = max(self._done, seq)
+        # One run is seconds of CPU on a machine someone is working on: the worker yields to everything else.
+        with self._priority() as applied:
+            self.priority = applied
+            while True:
+                with self._lock:
+                    if self._done >= self._wanted:
+                        self._busy = False
+                        return
+                    seq = self._wanted
+                try:
+                    self.write_once(seq)
+                except Exception as exc:
+                    self.error = f"The standings could not be worked out: {exc}"
+                    logger.exception("Kalshi Cup: the standings run failed")
+                with self._lock:
+                    self._done = max(self._done, seq)
 
     def write_once(self, seq: int = 0) -> dict | None:
         """One run: read the cup and its log, work out the tables, write the file atomically. None when fenced or

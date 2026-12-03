@@ -76,7 +76,8 @@ class PublicClient:
             raise KalshiError(400, "public read refuses that path", field="path")
         url = self.base + path
         if query:
-            url = url + "?" + urlencode(query)
+            # a list value is the key repeated (?tickers=A&tickers=B): Kalshi's multi-market reads take it that way
+            url = url + "?" + urlencode(query, doseq=True)
         return url
 
     def get_json(self, path, query=None, timeout=None):

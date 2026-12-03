@@ -61,7 +61,7 @@ mode: the handle is always there. A docked widget has no handle. The frame carri
 - `selection`: `{ series, event, ticker, range }`; `range` is one of `RANGES`: `live`, `5m`, `15m`, `1h`.
 - `ticket`: the shared paper draft `{ side: 'yes'|'no', count, limit, auto }`. While `auto`, `limit` is the selected
   market's ask on `side`, rounded up to a whole cent; it is blank when there is no ask to follow.
-- `layout`: `{ v, order, expanded }`; `layoutKept` is false when the host gave no storage or a write failed.
+- `layout`: `{ v, order, expanded, known, sizes? }`; `layoutKept` is false when the host gave no storage or a write failed.
 - `switching`: the owner whose desk is being read after a bot switch, else `null`.
 
 Selectors in store.mjs: `selectedTicker`, `selectedMarket` (the row with its /live quote laid over it),
@@ -146,6 +146,9 @@ top bar has "Open full desk", which calls `host.navigate('/kalshi')`; a host wit
 
 The layout is kept through `ctx.storage` under `layout.v1` (localStorage `hermes.plugin.kalshi_desk.layout.v1`).
 Bump `LAYOUT_VERSION` in layout.mjs only when an old saved layout can no longer be read; a new widget does not need it.
+A saved layout records every canvas widget id it has seen in `known`. On read, a `defaultOn` widget not in `known` is
+added once at the end of `order` (and to `known`); one in `known` but not in `order` was closed and stays closed. A
+layout saved before `known` existed knows the widgets in its `order` plus `FIRST_DEFAULTS` (the four first defaults).
 
 ## Deliberately not in this build
 

@@ -157,7 +157,7 @@ def test_cup_with_no_cup_says_not_started(api):
     assert response.status_code == 200, response.text
     assert response.json() == {
         "cup": {"status": "not started", "scored": 0, "target": 100, "in_flight": 0, "starts_at": None, "sha": None,
-                "primary": None, "primary_group": [], "paused": False, "about_hours": 20},
+                "primary": None, "primary_group": [], "paused": False, "test_data": False, "about_hours": 20},
         "runner": {"state": "no runner", "owner_pid": None, "heartbeat_age_s": None, "problems": []},
         "void_rate_by_hour": [], "tables": {"combined": [], "m15": [], "hourly": []}, "ladder": [],
         "verdict": {"state": "not started", "text": "No cup has been started.", "leader": None, "primary": None},
@@ -177,7 +177,7 @@ def test_cup_shows_the_counts_the_runner_the_tables_the_ladder_and_the_verdict(a
     assert body["cup"] == {"status": "running", "scored": 1, "target": 100, "in_flight": 1,
                            "starts_at": T0 - 2 * MINUTE, "sha": rules_mod.rules_sha256(DEFAULTS),
                            "primary": "gm-blackjack-a-early", "primary_group": PRIMARY_GROUP, "paused": False,
-                           "about_hours": 20}
+                           "test_data": False, "about_hours": 20}
     written = board.read(folder)
     assert (body["standings_as_of_window"], body["standings_ts_ms"], body["standings_ms"], body["standings_behind"],
             body["standings_note"]) == (1, clock() - 30 * SECOND, written["standings_ms"], False, None)
@@ -202,6 +202,15 @@ def test_cup_shows_the_counts_the_runner_the_tables_the_ladder_and_the_verdict(a
             ladder["gm-blackjack-a-early"]["stale_ladder_bets"]) == (NET, NET, 0)
     assert body["verdict"]["primary"] == "gm-blackjack-a-early"
     assert {"state", "text", "leader"} <= set(body["verdict"])
+
+
+def test_cup_says_test_data_when_the_cup_was_started_on_test_data(api, tmp_path):
+    _module, client, folder, _clock = api
+    folder.mkdir(parents=True)
+    _store(folder, T0).start(DEFAULTS, "0.07", 100, T0, "cup-engine-1", None,
+                             extra={"primary": "gm-blackjack-a-early", "primary_group": PRIMARY_GROUP,
+                                    "control_seq": 1, "test_data": True})
+    assert client.get(PREFIX + "/cup").json()["cup"]["test_data"] is True
 
 
 def test_cup_status_without_a_fresh_now_json_says_it_is_waiting_for_a_runner(api, tmp_path):

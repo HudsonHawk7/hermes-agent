@@ -437,6 +437,7 @@ function ContestWidget({ store }) {
   }
   return h('section', { className: 'kd-cup' },
     h('style', null, CONTEST_CSS),
+    board && board.cup.test_data ? h('div', { className: 'kd-cup-bar' }, h('span', { className: 'kd-testdata', role: 'note' }, 'TEST DATA (not the market)')) : null,
     board ? h(ReadErrors, { cupState }) : null,
     body,
     h('p', { className: 'kd-cup-fine' }, 'Paper money only. Nothing is sent to Kalshi.'),

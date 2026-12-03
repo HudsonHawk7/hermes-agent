@@ -10,18 +10,30 @@ function canvasIds(widgets) {
   return widgets.filter(widget => !widget.dock).map(widget => widget.id)
 }
 
+// The default canvas before layouts recorded `known`: a layout saved then had seen exactly these and its own widgets.
+export const FIRST_DEFAULTS = Object.freeze(['market', 'orderbook', 'review', 'paperbook'])
+
+// `known` is every canvas widget id the layout has seen. A default-on widget it has not seen is new in this build:
+// it is added once at the end. One it has seen and is not in `order` was closed, and stays closed.
 export function defaultLayout(widgets) {
-  return { v: LAYOUT_VERSION, order: widgets.filter(widget => widget.defaultOn && !widget.dock).map(widget => widget.id), expanded: null }
+  return { v: LAYOUT_VERSION, order: widgets.filter(widget => widget.defaultOn && !widget.dock).map(widget => widget.id), expanded: null, known: canvasIds(widgets) }
 }
 
 export function cleanLayout(saved, widgets) {
   if (!saved || typeof saved !== 'object' || saved.v !== LAYOUT_VERSION || !Array.isArray(saved.order)) return null
-  const known = new Set(canvasIds(widgets))
+  const ids = new Set(canvasIds(widgets))
   const order = []
   for (const id of saved.order) {
-    if (known.has(id) && !order.includes(id)) order.push(id)
+    if (ids.has(id) && !order.includes(id)) order.push(id)
   }
-  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(saved.expanded) ? saved.expanded : null }
+  const seen = Array.isArray(saved.known) ? saved.known : [...order, ...FIRST_DEFAULTS]
+  const known = [...new Set(seen.filter(id => typeof id === 'string'))]
+  for (const widget of widgets) {
+    if (widget.dock || known.includes(widget.id)) continue
+    known.push(widget.id)
+    if (widget.defaultOn && !order.includes(widget.id)) order.push(widget.id)
+  }
+  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(saved.expanded) ? saved.expanded : null, known }
   const sizes = cleanSizes(saved.sizes, widgets)
   return sizes ? { ...layout, sizes } : layout
 }

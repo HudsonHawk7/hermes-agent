@@ -1644,6 +1644,8 @@ test('P24: market rows pick the market, ranges read its one-minute bars with the
 
 // The host's ctx.storage: window.localStorage under hermes.plugin.<plugin id>.<key>, values as JSON.
 const LAYOUT_STORAGE_KEY = 'hermes.plugin.kalshi_desk.layout.v1'
+// Every canvas widget of the real registry, in load order: what a layout written by this build has seen.
+const REAL_KNOWN = ['market', 'orderbook', 'review', 'paperbook', 'research', 'opening', 'realticket', 'contest']
 
 function hostStorage() {
   const full = key => `hermes.plugin.kalshi_desk.${key}`
@@ -1741,7 +1743,7 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     assert.equal(said(), 'Paper book back to its size')
     assert.equal(expand().getAttribute('aria-pressed'), 'false')
     await press(expand())
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'paperbook', 'contest'], expanded: 'paperbook' })
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'paperbook', 'contest'], expanded: 'paperbook', known: REAL_KNOWN })
     await view.unmount()
     view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
     assert.deepEqual(widgetTitles(), ['Market', 'Research', 'Market review', 'Paper book', 'Contest'], 'the reloaded pane reads the saved order')
@@ -1750,7 +1752,7 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     await press(button('Reset layout'))
     assert.equal(said(), 'Layout reset to the default')
     assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book', 'Contest'])
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook', 'contest'], expanded: null })
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook', 'contest'], expanded: null, known: REAL_KNOWN })
   } finally {
     if (view) await view.unmount()
     window.localStorage.clear()
@@ -1774,6 +1776,30 @@ test('P26: a saved layout that is not JSON opens the default canvas; a storage t
     await closeWidget('Order book')
     assert.deepEqual(widgetTitles(), ['Market', 'Market review', 'Paper book', 'Contest'], 'the close applies though the write failed')
     assert.equal(text('.kd-nokeep'), 'This Hermes gives the pane no storage, so the layout resets when the pane reloads.')
+  } finally {
+    if (view) await view.unmount()
+    window.localStorage.clear()
+    loaded.cleanup()
+  }
+})
+
+test('a layout saved before the Contest widget existed opens with Contest added at the end, the closed widget still closed, and Contest closed stays closed', async () => {
+  window.localStorage.clear()
+  window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({ v: 1, order: ['paperbook', 'market', 'review'], expanded: null }))
+  const loaded = await loadBundle()
+  let view
+  try {
+    const shot = shotWith(ON_RULE)
+    view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
+    assert.deepEqual(widgetTitles(), ['Paper book', 'Market', 'Market review', 'Contest'], 'Order book was closed and stays closed')
+    await closeWidget('Contest')
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), {
+      v: 1, order: ['paperbook', 'market', 'review'], expanded: null,
+      known: ['paperbook', 'market', 'review', 'orderbook', 'research', 'opening', 'realticket', 'contest'],
+    })
+    await view.unmount()
+    view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
+    assert.deepEqual(widgetTitles(), ['Paper book', 'Market', 'Market review'], 'a Contest the person closed is not reopened')
   } finally {
     if (view) await view.unmount()
     window.localStorage.clear()
@@ -2013,7 +2039,7 @@ test('K: a widget resizes by dragging its corner or by the arrow keys on it, cla
     await press(button('Reset layout'))
     assert.equal(frame().dataset.size, '6xauto')
     assert.equal(frame().classList.contains('sized'), false)
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook', 'contest'], expanded: null })
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook', 'contest'], expanded: null, known: REAL_KNOWN })
   } finally {
     if (view) await view.unmount()
     window.localStorage.clear()

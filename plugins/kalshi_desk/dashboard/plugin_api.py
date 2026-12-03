@@ -360,6 +360,7 @@ def cup_status():
         return {
             "cup": {"status": "not started", "scored": 0, "target": target, "in_flight": 0,
                     "starts_at": None, "sha": None, "primary": None, "primary_group": [], "paused": False,
+                    "test_data": False,
                     "about_hours": _cup_about_hours(target)},
             "runner": runner_view, "void_rate_by_hour": [], "tables": {name: [] for name in CUP_TABLES},
             "ladder": [], "verdict": {"state": "not started", "text": "No cup has been started.", "leader": None,
@@ -392,6 +393,7 @@ def cup_status():
         "cup": {"status": status, "scored": scored, "target": cup["target"], "in_flight": in_flight,
                 "starts_at": cup["starts_ms"], "sha": cup["rules_sha256"], "primary": cup.get("primary"),
                 "primary_group": cup.get("primary_group", []), "paused": _cup_paused(cup, store),
+                "test_data": cup.get("test_data") is True,
                 "about_hours": _cup_about_hours(cup["target"])},
         "runner": runner_view,
         "void_rate_by_hour": board["void_rate_by_hour"] if board else [],

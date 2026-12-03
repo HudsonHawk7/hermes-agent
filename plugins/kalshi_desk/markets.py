@@ -102,6 +102,21 @@ def book_from(body, depth=BOOK_DEPTH):
     return {"yes_bids": _bids(book.get("yes_dollars"), depth), "no_bids": _bids(book.get("no_dollars"), depth)}
 
 
+def books_from(body, names, depth=BOOK_DEPTH):
+    """``GET /markets/orderbooks``: ``{ticker: levels}`` for each asked ticker Kalshi answered for, as ``book_from``
+    gives them. An asked ticker missing from the answer is left out (its book then ages); one not asked is ignored."""
+    rows = body.get("orderbooks") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("orderbooks payload has no orderbooks list")
+    asked = set(names)
+    books = {}
+    for row in rows:
+        ticker = row.get("ticker") if isinstance(row, dict) else None
+        if ticker in asked:
+            books[ticker] = book_from(row, depth)
+    return books
+
+
 LISTED_FIELDS = ("yes_bid_dollars", "yes_ask_dollars", "no_bid_dollars", "no_ask_dollars")
 CENT = Decimal("0.0001")
 

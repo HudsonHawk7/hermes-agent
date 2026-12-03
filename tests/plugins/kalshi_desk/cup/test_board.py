@@ -3,8 +3,11 @@ request winning, an atomic write a reader never sees half of, and the measured t
 and every default rule. Every test works in its own tmp_path; worker threads run only when the test runs them."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import sys
+import threading
 import time
 from pathlib import Path
 
@@ -266,3 +269,51 @@ def test_a_runner_given_no_thread_says_so_and_does_not_compute_on_the_caller(tmp
     assert worker.view()["error"] == ("The standings could not be started: the runner was given no thread to work "
                                       "out the standings on")
     assert worker.view()["busy"] is False
+
+
+def test_the_standings_worker_runs_inside_the_lowered_priority_and_still_one_run_at_a_time(tmp_path):
+    folder = cup_dir(tmp_path)
+    folder.mkdir(parents=True)
+    _cup(folder)
+    steps = []
+
+    @contextlib.contextmanager
+    def lowered():
+        steps.append("lowered")
+        yield "below normal"
+        steps.append("restored")
+
+    def compute(events, cup):
+        steps.append("run")
+        return standings.standings(events, cup["rules"], says=rules_mod.says, target=cup["target"])
+
+    threads = Held()
+    worker = board.Board(folder, thread_factory=threads, clock=lambda: T0, compute=compute, priority=lowered)
+    worker.request()
+    worker.request()
+    assert len(threads.queued) == 1, "a request while a run is queued or working never starts a second one"
+    threads.run_all()
+    assert steps == ["lowered", "run", "restored"]
+    assert worker.priority == "below normal"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows thread priority call")
+def test_below_normal_lowers_the_calling_thread_on_windows_and_puts_it_back():
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    kernel32.GetThreadPriority.argtypes = (wintypes.HANDLE,)
+    seen = {}
+
+    def worker():
+        seen["before"] = kernel32.GetThreadPriority(kernel32.GetCurrentThread())
+        with board.below_normal() as applied:
+            seen["applied"] = applied
+            seen["inside"] = kernel32.GetThreadPriority(kernel32.GetCurrentThread())
+        seen["after"] = kernel32.GetThreadPriority(kernel32.GetCurrentThread())
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(10)
+    assert seen == {"before": 0, "applied": "below normal", "inside": -1, "after": 0}
