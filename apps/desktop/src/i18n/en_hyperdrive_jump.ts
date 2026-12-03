@@ -24,6 +24,7 @@ export const enHyperdriveJump: HyperdriveJumpCopy = {
   confirmBackTitle: 'Go back to the previous version?',
   confirmBack: subject => `Desktop will close and reopen on ${subject}. Running cards finish first.`,
   confirmBackAction: 'Close and go back',
+  starting: 'Starting…',
   closing: 'Switching. Desktop is closing and will reopen on the new version.',
   refused: reason => `Not started: ${reason}`,
   failed: 'The update step failed'

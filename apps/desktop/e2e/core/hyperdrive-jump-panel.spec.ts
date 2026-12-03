@@ -46,11 +46,17 @@ const FAKE_LAUNCHER = [
   String.raw`  copy /y "%FAKE%\status-ready.json" "%FAKE%\status.json" >nul`,
   '  exit /b 0',
   ')',
+  String.raw`if "%1 %2"=="jump switch" (`,
+  String.raw`  echo %* > "%FAKE%\switch-argv.txt"`,
+  String.raw`  if exist "%FAKE%\accept.flag" (echo ACCEPTED& exit /b 0)`,
+  '  echo REFUSED: cards are running 1>&2',
+  '  exit /b 2',
+  ')',
   'exit /b 1',
   ''
 ].join('\r\n')
 
-test('Hermes updates panel: status, Get update ready, progress, then Switch now becomes available', async () => {
+test('Hermes updates panel: Get update ready, progress, then a refused and an accepted switch', async () => {
   // A cold sandbox gateway can take most of 180 s to attach; the test needs that plus the prepare walk.
   test.setTimeout(360_000)
   test.skip(process.platform !== 'win32', 'the staged helper is a Windows .cmd launcher')
@@ -114,6 +120,29 @@ test('Hermes updates panel: status, Get update ready, progress, then Switch now 
     await expect(panel.getByRole('button', { name: 'Get update ready' })).toBeDisabled()
 
     await page.screenshot({ path: test.info().outputPath('hermes-updates-panel.png') })
+
+    // A refused switch: the CLI says REFUSED and exits 2. The reason is shown verbatim and Desktop stays open.
+    // process.pid of Electron's main process (the launched wrapper's pid can differ).
+    const electronPid = await app.evaluate(() => process.pid)
+    const switchNow = panel.getByRole('button', { name: 'Switch now' })
+
+    await switchNow.click()
+    await page.getByRole('button', { name: 'Close and switch' }).click()
+    await expect(panel.getByRole('alert')).toHaveText('Not started: cards are running')
+    expect(await app.evaluate(() => process.pid), 'Desktop stayed open after a refusal').toBe(electronPid)
+
+    // An accepted switch: ACCEPTED on stdout, then Desktop quits. The CLI is told which pid to wait for.
+    fs.writeFileSync(path.join(fake, 'accept.flag'), '')
+
+    const closed = new Promise<void>(resolve => app.once('close', () => resolve()))
+
+    await switchNow.click()
+    await page.getByRole('button', { name: 'Close and switch' }).click()
+    await closed
+
+    expect(fs.readFileSync(path.join(fake, 'switch-argv.txt'), 'utf8').trim()).toBe(
+      `jump switch --apply --relaunch-desktop --desktop-pid ${electronPid}`
+    )
   } finally {
     await app.close().catch(() => undefined)
     await provider.close()

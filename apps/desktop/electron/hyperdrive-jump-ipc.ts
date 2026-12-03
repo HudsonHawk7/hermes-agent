@@ -14,6 +14,24 @@ export const JUMP_CHANNEL = 'hermes:jump'
 export function realJumpDeps(hermesHome: string, host: { activeChatCount: () => number; quit: () => void }): JumpDeps {
   return {
     activeChatCount: host.activeChatCount,
+    desktopPid: process.pid,
+    killTree: child => {
+      if (child.pid === undefined) {
+        return
+      }
+
+      if (process.platform === 'win32') {
+        execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => undefined)
+
+        return
+      }
+
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        // Already gone.
+      }
+    },
     comSpec: process.env.ComSpec,
     ensureHelper: (source, dest) => {
       fs.mkdirSync(path.dirname(dest), { recursive: true })

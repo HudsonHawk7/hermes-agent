@@ -41,6 +41,8 @@ const wentBack = status({
   upstream: { behind_count: 0, sha: 'aaa1111222', subject: 'running subject' }
 })
 
+const IDLE = { failure: null, running: false }
+
 type Jump = (request: JumpRequest) => Promise<JumpResult>
 
 function install(jump: Jump | undefined): void {
@@ -116,7 +118,7 @@ describe('HyperdriveJumpPanel', () => {
   })
 
   it('shows the running version, an empty spare, and only Get update ready enabled', async () => {
-    install(vi.fn<Jump>().mockResolvedValue({ kind: 'status', status: status() }))
+    install(vi.fn<Jump>().mockResolvedValue({ kind: 'status', prepare: IDLE, status: status() }))
     render(<HyperdriveJumpPanel />)
 
     expect((await screen.findByTestId('jump-running')).textContent).toContain('running subject')
@@ -128,7 +130,7 @@ describe('HyperdriveJumpPanel', () => {
 
   it('shows a ready spare and enables only Switch now, behind a confirm naming the subject', async () => {
     const jump = vi.fn<Jump>().mockImplementation(async request =>
-      request.action === 'status' ? { kind: 'status', status: ready } : { kind: 'switching' }
+      request.action === 'status' ? { kind: 'status', prepare: IDLE, status: ready } : { kind: 'switching' }
     )
 
     install(jump)
@@ -155,7 +157,7 @@ describe('HyperdriveJumpPanel', () => {
   })
 
   it('a declined confirm sends nothing', async () => {
-    const jump = vi.fn<Jump>().mockResolvedValue({ kind: 'status', status: ready })
+    const jump = vi.fn<Jump>().mockResolvedValue({ kind: 'status', prepare: IDLE, status: ready })
 
     install(jump)
     render(<HyperdriveJumpPanel />)
@@ -173,7 +175,7 @@ describe('HyperdriveJumpPanel', () => {
 
   it('enables only Go back after a switch, and sends back after the confirm', async () => {
     const jump = vi.fn<Jump>().mockImplementation(async request =>
-      request.action === 'status' ? { kind: 'status', status: wentBack } : { kind: 'switching' }
+      request.action === 'status' ? { kind: 'status', prepare: IDLE, status: wentBack } : { kind: 'switching' }
     )
 
     install(jump)
@@ -207,7 +209,7 @@ describe('HyperdriveJumpPanel', () => {
         return { kind: 'started' }
       }
 
-      return { kind: 'status', status: phases[Math.min(reads++, phases.length - 1)] }
+      return { kind: 'status', prepare: IDLE, status: phases[Math.min(reads++, phases.length - 1)] }
     })
 
     install(jump)
@@ -242,7 +244,7 @@ describe('HyperdriveJumpPanel', () => {
   it('shows a refusal reason verbatim', async () => {
     const jump = vi.fn<Jump>().mockImplementation(async request =>
       request.action === 'status'
-        ? { kind: 'status', status: status() }
+        ? { kind: 'status', prepare: IDLE, status: status() }
         : { kind: 'refused', reason: 'another update is running' }
     )
 
@@ -253,6 +255,59 @@ describe('HyperdriveJumpPanel', () => {
     fireEvent.click(button(c.getReady))
 
     expect((await screen.findByRole('alert')).textContent).toBe(c.refused('another update is running'))
+  })
+
+  it('keeps polling while the helper this window started is alive, and shows how it failed', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    const phases = [
+      { failure: null, running: true },
+      { failure: 'another update is running', running: false }
+    ]
+
+    let reads = 0
+
+    const jump = vi.fn<Jump>().mockImplementation(async () => ({
+      kind: 'status',
+      prepare: phases[Math.min(reads++, phases.length - 1)],
+      status: status()
+    }))
+
+    install(jump)
+    render(<HyperdriveJumpPanel />)
+    await screen.findByTestId('jump-running')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+
+    expect((await screen.findByRole('alert')).textContent).toBe(`${c.failed}: another update is running`)
+  })
+
+  it('shows Starting while a switch waits for the helper to accept, with every button off', async () => {
+    let release: (value: JumpResult) => void = () => undefined
+
+    const jump = vi.fn<Jump>().mockImplementation(request =>
+      request.action === 'status'
+        ? Promise.resolve({ kind: 'status', prepare: IDLE, status: ready })
+        : new Promise<JumpResult>(resolve => {
+            release = resolve
+          })
+    )
+
+    install(jump)
+    render(<HyperdriveJumpPanel />)
+    await screen.findByTestId('jump-running')
+
+    fireEvent.click(button(c.switchNow))
+    await waitFor(() => expect($confirmRequest.get()).not.toBeNull())
+    settleConfirm(true)
+
+    expect((await screen.findByTestId('jump-step')).textContent).toContain(c.starting)
+    expect(button(c.switchNow).disabled).toBe(true)
+
+    release({ kind: 'refused', reason: 'cards are running' })
+    expect((await screen.findByRole('alert')).textContent).toBe(c.refused('cards are running'))
   })
 
   it('shows an unreadable status instead of buttons', async () => {

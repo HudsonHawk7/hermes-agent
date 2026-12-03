@@ -27,6 +27,8 @@ export interface HyperdriveJumpCopy {
   confirmBack: (subject: string) => string
   confirmBackAction: string
   closing: string
+  /** A step was asked for and the helper has not answered yet. */
+  starting: string
   refused: (reason: string) => string
   failed: string
 }

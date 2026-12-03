@@ -14,9 +14,11 @@ const CMD_UNSAFE_PATH = /["%&|<>^\r\n]/
 const REFUSED_PATTERN = /^REFUSED:\s*(.+?)\s*$/m
 const REFUSED_EXIT_CODE = 2
 const STATUS_TIMEOUT_MS = 15_000
-// A refusal (not prepared, another update running, cards running) arrives at once. A launch still alive
-// after this long is the long-running work itself.
-const REFUSAL_GRACE_MS = 4_000
+const ACCEPTED_PATTERN = /^ACCEPTED\s*$/m
+const HANDSHAKE_POLL_MS = 250
+// The CLI answers ACCEPTED or REFUSED once its prechecks finish (quiet window, board check); a helper that
+// says neither in this long is stuck.
+const HANDSHAKE_TIMEOUT_MS = 120_000
 const LOG_TAIL_CHARS = 600
 
 export interface JumpPaths {
@@ -43,6 +45,7 @@ export function jumpPaths(hermesHome: string, isWindows: boolean): JumpPaths {
 
 /** The part of a spawned child the door needs. `child_process.ChildProcess` satisfies it. */
 export interface JumpChild {
+  pid?: number
   once(event: 'error', listener: (error: Error) => void): unknown
   once(event: 'exit', listener: (code: null | number) => void): unknown
   unref(): void
@@ -79,6 +82,10 @@ export interface JumpDeps {
   isWindows: boolean
   /** Open a fresh log file for a launch's stdout and stderr; returns its descriptor. */
   openLog: (file: string) => number
+  /** The Electron main pid, handed to the CLI so it waits for exactly this process to exit. */
+  desktopPid: number
+  /** Kill a helper and everything it started. */
+  killTree: (child: JumpChild) => void
   /** Run a command to completion with piped output (status only). */
   runCapture: (command: string, args: string[], options: JumpCaptureOptions) => Promise<JumpCaptureResult>
   quit: () => void
@@ -222,6 +229,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
   const sleep = deps.sleepMs ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
   // One launch at a time from this window: a double click must not start two helpers.
   let launching = false
+  let prepare: { failure: null | string; running: boolean } = { failure: null, running: false }
 
   function invocation(args: string[]): Invocation | null {
     if (!deps.isWindows) {
@@ -292,80 +300,171 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       }
     }
 
-    return { kind: 'status', status: parsed }
+    return { kind: 'status', prepare, status: parsed }
   }
 
-  async function launch(args: string[], logName: string, onAlive: JumpResult): Promise<JumpResult> {
+  interface Launched {
+    child: JumpChild
+    logFile: string
+  }
+
+  function spawnHelper(args: string[], logName: string): { error: JumpResult } | Launched {
+    const run = invocation(args)
+
+    if (!run) {
+      return { error: { kind: 'error', message: 'The update helper path contains characters Windows cannot run safely.' } }
+    }
+
+    const logFile = path.join(paths.jumpDir, logName)
+    const fd = deps.openLog(logFile)
+
+    const options: JumpSpawnOptions = {
+      cwd: paths.jumpDir,
+      detached: true,
+      stdio: ['ignore', fd, fd],
+      windowsHide: true,
+      ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
+    }
+
+    try {
+      return { child: deps.spawn(run.command, run.args, options), logFile }
+    } catch (error) {
+      return { error: { kind: 'error', message: error instanceof Error ? error.message : String(error) } }
+    }
+  }
+
+  function precheck(): JumpResult | null {
     if (!deps.fileExists(paths.stateFile)) {
       return { kind: 'no-slots' }
+    }
+
+    const failure = prepareHelper()
+
+    return failure ? { kind: 'error', message: failure } : null
+  }
+
+  // prepare is long-running and has no handshake: the door reports what it can see (is the helper alive, how
+  // did it end) and the panel polls status for the rest.
+  function startPrepare(args: string[]): JumpResult {
+    const blocked = precheck()
+
+    if (blocked) {
+      return blocked
+    }
+
+    if (prepare.running) {
+      return { kind: 'refused', reason: 'An update is already being prepared.' }
+    }
+
+    const launched = spawnHelper(args, 'prepare.log')
+
+    if ('error' in launched) {
+      return launched.error
+    }
+
+    prepare = { failure: null, running: true }
+
+    launched.child.once('error', error => {
+      prepare = { failure: error.message, running: false }
+    })
+    launched.child.once('exit', code => {
+      const log = deps.readLog(launched.logFile)
+      const refused = refusal(log)
+
+      prepare = {
+        failure: code === 0 ? null : (refused ?? (tail(log) || `The update helper exited with code ${code}.`)),
+        running: false
+      }
+    })
+    launched.child.unref()
+
+    return { kind: 'started' }
+  }
+
+  // switch / back: the CLI prints ACCEPTED once every precheck passed, or REFUSED: <reason> (exit 2) before
+  // that. Desktop quits only on ACCEPTED; there is no guess from elapsed time.
+  async function startSwitch(action: 'back' | 'switch'): Promise<JumpResult> {
+    const running = deps.activeChatCount()
+
+    if (running > 0) {
+      return {
+        kind: 'refused',
+        reason:
+          running === 1
+            ? '1 chat is still working. Let it finish, then switch.'
+            : `${running} chats are still working. Let them finish, then switch.`
+      }
+    }
+
+    const blocked = precheck()
+
+    if (blocked) {
+      return blocked
     }
 
     if (launching) {
       return { kind: 'refused', reason: 'An update step is already starting.' }
     }
 
-    const failure = prepareHelper()
-
-    if (failure) {
-      return { kind: 'error', message: failure }
-    }
-
-    const run = invocation(args)
-
-    if (!run) {
-      return { kind: 'error', message: 'The update helper path contains characters Windows cannot run safely.' }
-    }
-
     launching = true
 
     try {
-      const logFile = path.join(paths.jumpDir, logName)
-      const fd = deps.openLog(logFile)
+      const launched = spawnHelper(
+        ['jump', action, '--apply', '--relaunch-desktop', '--desktop-pid', String(deps.desktopPid)],
+        `${action}.log`
+      )
 
-      const options: JumpSpawnOptions = {
-        cwd: paths.jumpDir,
-        detached: true,
-        stdio: ['ignore', fd, fd],
-        windowsHide: true,
-        ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
+      if ('error' in launched) {
+        return launched.error
       }
 
-      let child: JumpChild
+      const { child, logFile } = launched
+      let exit: { code: null | number } | { error: Error } | null = null
 
-      try {
-        child = deps.spawn(run.command, run.args, options)
-      } catch (error) {
-        return { kind: 'error', message: error instanceof Error ? error.message : String(error) }
-      }
-
-      const early = await new Promise<{ code: null | number } | { error: Error } | null>(resolve => {
-        child.once('error', error => resolve({ error }))
-        child.once('exit', code => resolve({ code }))
-        void sleep(REFUSAL_GRACE_MS).then(() => resolve(null))
+      child.once('error', error => {
+        exit = { error }
+      })
+      child.once('exit', code => {
+        exit = { code }
       })
 
-      child.unref()
+      for (let waited = 0; ; waited += HANDSHAKE_POLL_MS) {
+        const log = deps.readLog(logFile)
+        const refused = refusal(log)
 
-      if (early === null) {
-        return onAlive
+        if (refused) {
+          return { kind: 'refused', reason: refused }
+        }
+
+        if (ACCEPTED_PATTERN.test(log)) {
+          child.unref()
+          deps.quit()
+
+          return { kind: 'switching' }
+        }
+
+        const ended = exit as { code: null | number } | { error: Error } | null
+
+        if (ended) {
+          if ('error' in ended) {
+            return { kind: 'error', message: ended.error.message }
+          }
+
+          if (ended.code === REFUSED_EXIT_CODE) {
+            return { kind: 'refused', reason: tail(log) || 'Refused.' }
+          }
+
+          return { kind: 'error', message: tail(log) || `The update helper exited with code ${ended.code}.` }
+        }
+
+        if (waited >= HANDSHAKE_TIMEOUT_MS) {
+          deps.killTree(child)
+
+          return { kind: 'error', message: `The switch did not start. ${tail(log)}`.trim() }
+        }
+
+        await sleep(HANDSHAKE_POLL_MS)
       }
-
-      if ('error' in early) {
-        return { kind: 'error', message: early.error.message }
-      }
-
-      const log = deps.readLog(logFile)
-      const refused = refusal(log)
-
-      if (early.code === REFUSED_EXIT_CODE || refused) {
-        return { kind: 'refused', reason: refused ?? (tail(log) || 'Refused.') }
-      }
-
-      if (early.code !== 0) {
-        return { kind: 'error', message: tail(log) || `The update helper exited with code ${early.code}.` }
-      }
-
-      return onAlive
     } finally {
       launching = false
     }
@@ -377,36 +476,12 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
         return status()
 
       case 'prepare':
-        return launch(
-          ['jump', 'prepare', ...(request.to ? ['--to', request.to] : []), '--apply'],
-          'prepare.log',
-          { kind: 'started' }
-        )
+        return startPrepare(['jump', 'prepare', ...(request.to ? ['--to', request.to] : []), '--apply'])
 
       case 'switch':
-      case 'back': {
-        const running = deps.activeChatCount()
 
-        if (running > 0) {
-          return {
-            kind: 'refused',
-            reason: running === 1 ? '1 chat is still working. Let it finish, then switch.' : `${running} chats are still working. Let them finish, then switch.`
-          }
-        }
-
-        const result = await launch(
-          ['jump', request.action, '--apply', '--relaunch-desktop'],
-          `${request.action}.log`,
-          { kind: 'switching' }
-        )
-
-        // The helper waits for this process to exit, then switches and reopens Desktop on the new slot.
-        if (result.kind === 'switching') {
-          deps.quit()
-        }
-
-        return result
-      }
+      case 'back':
+        return startSwitch(request.action)
     }
   }
 }

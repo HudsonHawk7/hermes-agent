@@ -12,11 +12,13 @@ import { SectionHeading } from './primitives'
 
 const POLL_MS = 2000
 
+type PrepareState = Extract<JumpResult, { kind: 'status' }>['prepare']
+
 type Load =
   | { kind: 'error'; message: string }
   | { kind: 'loading' }
   | { kind: 'no-slots' }
-  | { kind: 'ready'; status: JumpStatus }
+  | { kind: 'ready'; prepare: PrepareState; status: JumpStatus }
 
 const label = (sha: null | string, subject: null | string): string =>
   [sha?.slice(0, 9), subject].filter(Boolean).join('  ')
@@ -44,7 +46,7 @@ export function HyperdriveJumpPanel(): ReactElement {
     )
 
     if (result.kind === 'status') {
-      setLoad({ kind: 'ready', status: result.status })
+      setLoad({ kind: 'ready', prepare: result.prepare, status: result.status })
     } else if (result.kind === 'no-slots') {
       setLoad({ kind: 'no-slots' })
     } else if (result.kind === 'refused') {
@@ -58,7 +60,7 @@ export function HyperdriveJumpPanel(): ReactElement {
     void refresh()
   }, [refresh])
 
-  const busy = load.kind === 'ready' && load.status.busy
+  const busy = load.kind === 'ready' && (load.status.busy || load.prepare.running)
 
   useEffect(() => {
     if (!busy) {
@@ -126,7 +128,7 @@ export function HyperdriveJumpPanel(): ReactElement {
           <ReadyPanel
             busyAction={starting || closing}
             closing={closing}
-            notice={notice}
+            notice={notice ?? (load.prepare.failure ? `${c.failed}: ${load.prepare.failure}` : null)}
             onGoBack={subject => void switchTo('back', subject)}
             onPrepare={() => void run({ action: 'prepare' })}
             onSwitch={subject => void switchTo('switch', subject)}
@@ -188,7 +190,7 @@ function ReadyPanel({
       {(status.busy || (busyAction && !closing)) && (
         <p className="flex items-center gap-2 text-sm" data-testid="jump-step" role="status">
           <Loader2 className="size-3.5 animate-spin" />
-          {status.step ?? c.spareBuilding}
+          {status.busy ? (status.step ?? c.spareBuilding) : c.starting}
         </p>
       )}
       {!status.busy && upstream && (

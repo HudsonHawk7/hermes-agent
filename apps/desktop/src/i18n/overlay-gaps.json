@@ -1099,6 +1099,7 @@
   "settings.about.jump.spareEmpty": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "settings.about.jump.sparePrevious": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "settings.about.jump.spareReady": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
+  "settings.about.jump.starting": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "settings.about.jump.switchNow": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "settings.about.jump.title": ["ar","de","es","fr","ja","ru","zh","zh-hant"],
   "settings.about.jump.unreadable": ["ar","de","es","fr","ja","ru","zh","zh-hant"],

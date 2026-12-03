@@ -49,6 +49,7 @@ export type JumpResult =
   | { kind: 'no-slots' }
   | { kind: 'refused'; reason: string }
   | { kind: 'started' }
-  | { kind: 'status'; status: JumpStatus }
+  /** `prepare`: the helper this window started (alive, or how it ended). Status itself is the CLI's. */
+  | { kind: 'status'; prepare: { failure: null | string; running: boolean }; status: JumpStatus }
   /** The helper is running and Desktop is closing; it relaunches from the new slot. */
   | { kind: 'switching' }
