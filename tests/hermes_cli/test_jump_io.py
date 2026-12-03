@@ -440,6 +440,32 @@ def test_the_desktop_pack_starts_the_packaged_pnpm_exe_that_is_really_on_disk(ho
     assert steps[1][0][0] == str(node / "npm.cmd") and steps[2][0][0] == str(node / "npm.cmd")
 
 
+def test_the_modern_tools_node_leads_the_path_when_a_legacy_home_node_is_still_there(home, io):
+    # The live home on 12/3 had both: <home>\node (node 22, the old corepack shim folder) and
+    # <home>\tools\node-26.12.1-win32-x64. With the legacy one first, pnpm refused the pack ("wanted node >=26").
+    legacy = home.home / "node"
+    modern = home.home / "tools" / "node-26.12.1-win32-x64"
+    legacy.mkdir()
+    modern.mkdir(parents=True)
+    io.install_desktop("B")
+    path = io.run.calls[0][1]["env"]["PATH"].split(os.pathsep)
+    assert path[0] == str(modern)
+    assert path.index(str(modern)) < path.index(str(legacy))
+
+
+def test_the_newest_pinned_node_leads_the_path_and_runs_npm_by_version_not_by_spelling(home, io):
+    older = home.home / "tools" / "node-9.11.2-win32-x64"
+    newer = home.home / "tools" / "node-26.12.1-win32-x64"
+    for folder in (older, newer):
+        folder.mkdir(parents=True)
+        (folder / "npm.cmd").write_text("@echo off\n", encoding="utf-8")
+    io.install_desktop("B")
+    path = io.run.calls[0][1]["env"]["PATH"].split(os.pathsep)
+    assert path.index(str(newer)) < path.index(str(older))
+    steps = io.commands("desktop", "B")
+    assert steps[1][0][0] == str(newer / "npm.cmd") and steps[2][0][0] == str(newer / "npm.cmd")
+
+
 def test_install_key_matches_pms(home):
     from pm.environments import install_key as pm_key
 
