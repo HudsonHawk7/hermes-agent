@@ -23,7 +23,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { _electron, test, expect, type ElectronApplication, type Page } from '@playwright/test'
 
-const BUNDLE_BLOB = '041e7d4966369fd9e6e126033fcedd59f741b661'
+const BUNDLE_BLOB = '74fc08e0384617d8837a2f38e3d7a2d91ebfb242'
 const PLUGIN_ID = 'kalshi_desk'
 const DESKTOP = process.env.HERMES_DESKTOP_ROOT || ''
 const WT = process.env.KALSHI_PROOF_WT || path.resolve(__dirname, '..', '..', '..', '..', '..')

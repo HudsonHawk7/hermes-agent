@@ -2572,11 +2572,12 @@ test('the bundle loads against Desktop React, and adding and closing widgets kee
 // ---- one mode (Part C) and the Account widget (Part D) ------------------------------------------------------------
 
 const CONNECT_FIRST = 'Connect your Kalshi account first.'
+const NO_SEND_SCREEN = 'This build cannot send a real order: it has no Send screen.'
 const PUBLIC_PEM = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtest0public0key0only0for0the0mount0test000=\n-----END PUBLIC KEY-----\n'
 const FINGERPRINT = 'SHA256:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ'
 
 function liveModes(live) {
-  return { paper: { available: true, reason: null }, live: { environment: 'production', order_cap_usd: null, daily_cap_usd: null, ...live } }
+  return { paper: { available: true, reason: null }, live: { environment: 'production', order_cap_usd: null, daily_cap_usd: null, send_reason: NO_SEND_SCREEN, ...live } }
 }
 
 function accountOf(state, extra = {}) {
@@ -2591,8 +2592,8 @@ function accountOf(state, extra = {}) {
 
 function statusOf(account, extra = {}) {
   return {
-    mode: 'paper', environment: 'production', armed: false, send_ready: false, send_reason: 'The desk is in Paper mode. Paper sends nothing.',
-    order_cap_cents: null, daily_cap_cents: null, account, ...extra,
+    mode: 'paper', environment: 'production', armed: false, armed_reason: 'The desk is in Paper mode. Paper sends nothing.',
+    send_ready: false, send_reason: NO_SEND_SCREEN, order_cap_cents: null, daily_cap_cents: null, account, ...extra,
   }
 }
 
@@ -2655,7 +2656,7 @@ test('C: one Paper | Live control with exactly one choice checked in every state
     // 3. Live is the mode: still one choice checked, and Paper stays pressable
     assert.deepEqual(radios(), [['Paper', 'false', false], ['Live', 'true', false]])
     assert.equal(checkedRadios(), 1)
-    assert.match(text('.kd-status'), /Live: your Kalshi account is read here/)
+    assert.match(text('.kd-status'), /Live: your Kalshi account is read here\. This build cannot send a real order: it has no Send screen\.$/, 'the server\'s sentence, not one of the bar\'s own')
     await press([...document.querySelectorAll('[aria-label="Trading mode"] [role="radio"]')][0])
     assert.deepEqual(posts(view).at(-1), ['/mode', { mode: 'paper' }])
     assert.deepEqual(radios(), [['Paper', 'true', false], ['Live', 'false', false]])
@@ -2891,11 +2892,11 @@ test('D: a failed test and a refused write each say one sentence; in Live the ca
     const readOnly = accountOf('connected', { scopes: ['read'], can_trade: false, scopes_text: 'Can read your account. Cannot place orders.' })
     const { world, answer } = ownerDesk({
       live: { available: true, reason: null },
-      status: statusOf(readOnly, { mode: 'live', send_reason: 'This key is read-only.' }),
+      status: statusOf(readOnly, { mode: 'live', armed_reason: 'This key is read-only.' }),
       post: (path, body) => {
         if (path === '/live/key/test') return { ok: false, message: 'Kalshi production did not answer within 10 seconds. Nothing changed; test again.', account: readOnly }
         if (path === '/live/arm') {
-          world.status = statusOf(readOnly, { mode: 'live', order_cap_cents: 500, daily_cap_cents: 2000, send_reason: 'This key is read-only.' })
+          world.status = statusOf(readOnly, { mode: 'live', order_cap_cents: 500, daily_cap_cents: 2000, armed_reason: 'This key is read-only.' })
           return world.status
         }
         throw new Error(`unexpected ${path} ${JSON.stringify(body)}`)
@@ -2905,7 +2906,8 @@ test('D: a failed test and a refused write each say one sentence; in Live the ca
     await addWidget('Account')
     let body = accountBody()
     assert.equal(text('[data-scopes]', body), 'Can read your account. Cannot place orders.')
-    assert.equal(text('[data-send]', body), 'Send is off: This key is read-only.')
+    assert.equal(text('[data-armed]', body), 'Not armed: This key is read-only.')
+    assert.equal(text('[data-send]', body), NO_SEND_SCREEN)
     await press(button('Test again', body))
     assert.equal(text('[data-test-result]', body), 'Kalshi production did not answer within 10 seconds. Nothing changed; test again.')
     assert.equal(body.querySelector('[data-test-result]').dataset.testResult, 'failed')
@@ -2919,6 +2921,33 @@ test('D: a failed test and a refused write each say one sentence; in Live the ca
     body = accountBody()
     assert.equal(text('[role="alert"]', body), 'The Kalshi key cannot be read: the OS keychain did not answer')
     assert.equal(body.querySelectorAll('[role="alert"]').length, 1, 'one sentence')
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('A1: armed, the Account says the caps and the server\'s no-Send sentence, never that a send is ready; the top bar and the Real ticket draw the same sentence', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const { world, answer } = ownerDesk({
+      live: { available: true, reason: null, order_cap_usd: '5.00', daily_cap_usd: '8.00' },
+      status: statusOf(accountOf('connected'), { mode: 'live', armed: true, armed_reason: null, order_cap_cents: 500, daily_cap_cents: 800 }),
+      post: () => { throw new Error('unexpected write') },
+    })
+    world.shot = { ...world.shot, mode: 'live' }
+    view = await mountWithRest(loaded.plugin, answer)
+    await addWidget('Account')
+    await addWidget('Real ticket')
+    const body = accountBody()
+    assert.equal(text('[data-armed]', body), 'Armed: caps $5.00 per order, $8.00 per day.')
+    assert.equal(text('[data-send]', body), NO_SEND_SCREEN)
+    assert.equal(body.querySelector('[data-send]').dataset.send, 'off')
+    assert.doesNotMatch(document.body.textContent, /Send is ready|cannot place it|no screen in this build/)
+    assert.match(text('.kd-status'), /This build cannot send a real order: it has no Send screen\.$/)
+    const real = document.querySelector('[data-widget="realticket"] .kd-w-body')
+    assert.equal(text('.kd-live-missing', real), NO_SEND_SCREEN)
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()

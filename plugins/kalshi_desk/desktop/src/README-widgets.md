@@ -37,7 +37,8 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 | `account` | Account | 6 | 3 | | |
 
 `realticket` has no controls: it says the top bar's reason Live cannot be chosen (`shot.modes.live.reason`), else
-"Live trading is not installed in this build." (`LIVE_NOT_INSTALLED` in ui.mjs), and what a live ticket would need.
+the desk's own sentence on sending a real order (`shot.modes.live.send_reason`, the words the top bar and Account
+draw), else, before the first read, `LIVE_NOT_INSTALLED` (ui.mjs); and what a real order like the draft would cost.
 Opening limits keeps the paper rule only (the "Paper rule" switch); its live box says `LIVE_NOT_INSTALLED` and has no
 button.
 
@@ -50,7 +51,9 @@ writes (`store.liveRead` / `store.liveWrite`), never on a timer. Not connected, 
    link);
 3. the Key ID box and "Save and test" (POST /live/key/id, then POST /live/key/test: reads only).
 Connected, it shows the environment, fingerprint, the key's scopes in words, the last test, "Test again" and
-"Disconnect" (asks first; POST /live/key/clear). Caps are edited here only in Live mode (POST /live/arm). It never
+"Disconnect" (asks first; POST /live/key/clear). Caps are edited here only in Live mode (POST /live/arm). In Live
+it says "Armed: caps $X per order, $Y per day." or "Not armed: " and the status's `armed_reason`, then the status's
+`send_reason` as it comes (this build: it cannot send a real order; it never says a send is ready). It never
 asks for, shows or accepts a private key, and uses nothing a phone browser lacks: controls are at least 44 px.
 The top bar's "Connect account" opens it; Reset layout in Live mode keeps it.
 
@@ -124,7 +127,8 @@ mode: the handle is always there. A docked widget has no handle. The frame carri
   sleep, or reads that kept failing). The LIVE chip then says "Reconnecting" and no old number is drawn.
 - `shot.mode` / `shot.modes`: the desk's one mode (`paper`) and every mode with `available` and, when not, `reason`.
   On the owner's desk `modes.live` also names what a Live click sends back: `environment`, `order_cap_usd` and
-  `daily_cap_usd`; Live is available once that environment's key is connected. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
+  `daily_cap_usd`; Live is available once that environment's key is connected. `modes.live.send_reason` is the
+  desk's one sentence on sending a real order, drawn by the top bar's status line and the Real ticket. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
   sentences about a refused address or a change that needs a restart.
 - `markets`, `marketsError`: the last /markets/list (`null` while a list is loading).
 - `history`: `{ ticker, minutes, market, bars, error, rows, rowsError }` from /market/history, or `null`. `rows` are

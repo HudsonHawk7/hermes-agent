@@ -813,7 +813,8 @@ def test_the_snapshot_says_the_mode_the_modes_and_where_it_reads_from_and_writes
     assert (body["mode"], body["notes"]) == ("paper", [])
     assert body["modes"] == {"paper": {"available": True, "reason": None},
                              "live": {"available": False, "reason": "Connect your Kalshi account first.",
-                                      "environment": "production", "order_cap_usd": None, "daily_cap_usd": None}}
+                                      "environment": "production", "order_cap_usd": None, "daily_cap_usd": None,
+                                      "send_reason": "This build cannot send a real order: it has no Send screen."}}
     assert body["endpoints"]["test_data"] is False
     paper = body["paper"]
     assert (paper["on"], paper["cash_cents"], paper["in_use"]["max_contracts"], paper["in_use"]["starting"]) == (

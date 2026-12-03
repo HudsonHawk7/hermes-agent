@@ -99,6 +99,7 @@ export function TopBar({ state, store, onOpenPage = null }) {
   const owner = shot.owner || (state.live && state.live.owner) || null
   const status = liveStatus(state, store.now(), shot.timezone)
   const testData = readingTestData(state)
+  const sendReason = shot.modes && shot.modes.live && shot.modes.live.send_reason
   return h('div', { className: 'kd-head' },
     h('header', { className: 'kd-top' },
       h('h1', null, 'Desk'),
@@ -117,6 +118,6 @@ export function TopBar({ state, store, onOpenPage = null }) {
     status.banner ? h('p', { className: 'kd-amber', role: 'status' }, status.banner) : null,
     ...(read && Array.isArray(shot.notes) ? shot.notes : []).map((note, index) => h('p', { key: `note-${index}`, className: 'kd-amber kd-note' }, note)),
     h('p', { className: 'kd-status' },
-      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? 'Live: your Kalshi account is read here; no screen in this build sends an order yet' : 'paper only, nothing here sends an order'}`),
+      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? `Live: your Kalshi account is read here.${sendReason ? ` ${sendReason}` : ''}` : 'paper only, nothing here sends an order'}`),
   )
 }

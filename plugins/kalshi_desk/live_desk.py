@@ -71,6 +71,17 @@ SET_CAPS_FIRST = "Set a per-order and a per-day dollar cap first."
 IN_PAPER = "The desk is in Paper mode. Paper sends nothing."
 READ_ONLY = "This key is read-only."
 
+# The one switch for real orders. A code constant on purpose: config.yaml and the environment are writable by any
+# agent on this machine, and so is anything a request carries. Until a Send screen ships, the desk refuses to
+# prepare or send a real order, and every screen draws this sentence.
+SEND_INSTALLED = False
+NO_SEND_SCREEN = "This build cannot send a real order: it has no Send screen."
+
+
+def _refuse_without_send_screen():
+    if not SEND_INSTALLED:
+        raise KalshiError(410, NO_SEND_SCREEN, field="send")
+
 
 def _presence(home):
     found = {}
@@ -114,14 +125,15 @@ def _cap_text(cents):
 def live_mode(home, cfg):
     """Whether the owner's desk can choose Live now, and what a Live click must name: the configured Kalshi
     environment and the caps config holds (each "5.00" or None). Live needs only a connected key for that
-    environment; caps and the key's trade scope gate the Send, not the mode."""
+    environment; caps and the key's trade scope gate the Send, not the mode. ``send_reason`` is the sentence every
+    screen draws about sending a real order."""
     try:
         env = settings.live_environment(cfg)
     except ValueError as exc:
-        return {"available": False, "reason": f"{exc}. Fix it in the Account widget."}
+        return {"available": False, "reason": f"{exc}. Fix it in the Account widget.", "send_reason": _send_reason()}
     caps, _problem = _caps(cfg)
     shown = {"environment": env, "order_cap_usd": _cap_text(caps[settings.LIVE_ORDER_CAP]),
-             "daily_cap_usd": _cap_text(caps[settings.LIVE_DAILY_CAP])}
+             "daily_cap_usd": _cap_text(caps[settings.LIVE_DAILY_CAP]), "send_reason": _send_reason()}
     if not _connected(home, env):
         return {"available": False, "reason": CONNECT_FIRST, **shown}
     return {"available": True, "reason": None, **shown}
@@ -132,8 +144,8 @@ def status(home, read_config, writer):
     what a send would meet.
 
     ``armed`` is True only when config says Live and ON for this environment with both caps and a valid desk seal
-    matches them: exactly the gate a send passes before its per-order checks. ``send_reason`` is the one sentence
-    the Send button shows while it is off."""
+    matches them: exactly the gate a send passes before its per-order checks; ``armed_reason`` says why not.
+    ``send_ready`` is False and ``send_reason`` is ``NO_SEND_SCREEN`` in this build, armed or not."""
     cfg, reason = settled_config(home, read_config)
     answer = {"mode": "live" if settings.mode_is_live(cfg) else "paper", "environment": None,
               "environment_setting": settings.setting_name(settings.LIVE_ENVIRONMENT),
@@ -147,7 +159,7 @@ def status(home, read_config, writer):
         env = settings.live_environment(cfg)
     except ValueError as exc:
         answer.update(environment_problem=str(exc), armed_reason=f"Live orders are OFF: {exc}",
-                      send_reason=f"Live orders are OFF: {exc}")
+                      send_reason=_send_reason(f"Live orders are OFF: {exc}"))
         return answer
     caps, cap_problem = _caps(cfg)
     order_cap, daily_cap = caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP]
@@ -179,9 +191,13 @@ def status(home, read_config, writer):
             answer["armed"] = True
         except KalshiError as exc:
             answer["armed_reason"] = str(exc)
-    answer["send_ready"] = answer["armed"]
-    answer["send_reason"] = None if answer["armed"] else answer["armed_reason"]
+    answer["send_ready"] = SEND_INSTALLED and answer["armed"]
+    answer["send_reason"] = _send_reason(None if answer["armed"] else answer["armed_reason"])
     return answer
+
+
+def _send_reason(armed_reason=None):
+    return armed_reason if SEND_INSTALLED else NO_SEND_SCREEN
 
 
 def _body_caps(body, required):
@@ -330,13 +346,17 @@ def positions(read_config):
 
 
 def prepare(read_config, body):
+    """Refused in this build (``SEND_INSTALLED``) before config, the journal or a transport is touched."""
+    _refuse_without_send_screen()
     conn = connector_for_click(read_config, body)
     return conn.prepare_order(body["ticker"], body["side"], body["price_cents"], body["count"])
 
 
 def send(read_config, body):
-    """The environment is in the digest of the terms the person saw, and the send refuses a confirm prepared for
-    another environment than config names now."""
+    """Refused in this build (``SEND_INSTALLED``) before config, the journal or a transport is touched. With a Send
+    screen: the environment is in the digest of the terms the person saw, and the send refuses a confirm prepared
+    for another environment than config names now."""
+    _refuse_without_send_screen()
     return connector(read_config).send_prepared(body["client_order_id"], body["terms_digest"])
 
 

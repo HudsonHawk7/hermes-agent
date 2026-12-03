@@ -30,6 +30,7 @@ from tests.plugins.kalshi_desk.test_kalshi_desk_routes import (  # noqa: F401  (
 SEAL = ("kalshi_desk", "live", "seal.json")
 CONNECT_FIRST = "Connect your Kalshi account first."
 SET_CAPS_FIRST = "Set a per-order and a per-day dollar cap first."
+NO_SEND_SCREEN = "This build cannot send a real order: it has no Send screen."
 
 
 def _shot_modes(desk, token, monkeypatch):
@@ -65,14 +66,14 @@ def test_with_a_key_live_is_available_and_names_what_a_click_must_echo(desk, tok
     _save_key(desk, token)
     live = _shot_modes(desk, token, monkeypatch)["modes"]["live"]
     assert live == {"available": True, "reason": None, "environment": "production", "order_cap_usd": None,
-                    "daily_cap_usd": None}
+                    "daily_cap_usd": None, "send_reason": NO_SEND_SCREEN}
 
 
 def test_live_without_caps_reads_the_account_and_the_send_says_the_caps_come_first(desk, token):
     _save_key(desk, token)
     status = _call(desk.client, "post", "/mode", GO_LIVE, token).json()
     assert (status["mode"], status["armed"], status["send_ready"]) == ("live", False, False)
-    assert status["send_reason"] == SET_CAPS_FIRST
+    assert (status["armed_reason"], status["send_reason"]) == (SET_CAPS_FIRST, NO_SEND_SCREEN)
     assert not desk.root.joinpath(*SEAL).exists()
     desk.answers((200, {"balance": 18792, "balance_dollars": "187.92", "portfolio_value_dollars": "0.00",
                         "updated_ts": 1}))
@@ -80,25 +81,25 @@ def test_live_without_caps_reads_the_account_and_the_send_says_the_caps_come_fir
     assert balance.status_code == 200 and balance.json()["balance_cents"] == 18792
     desk.answers(NO_POSITION)
     prepare = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token)
-    assert prepare.status_code == 403 and "kalshi.live_orders_enabled is off" in prepare.json()["detail"]
+    assert prepare.status_code == 410 and prepare.json()["detail"] == NO_SEND_SCREEN
 
 
 def test_saving_caps_in_live_arms_and_choosing_paper_disarms_on_the_server(desk, token):
+    """What a send would meet after Paper (live.py's gate) is held in test_kalshi_connector; here, the seal goes with
+    the click on Paper and a config-only edit back to live does not bring it back."""
     status = _arm(desk, token)
-    assert (status["mode"], status["armed"], status["send_ready"], status["send_reason"]) == ("live", True, True, None)
-    desk.answers(NO_POSITION)
-    confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
+    assert (status["mode"], status["armed"], status["send_ready"], status["send_reason"]) == (
+        "live", True, False, NO_SEND_SCREEN)
     off = _call(desk.client, "post", "/mode", PAPER, token)
     assert off.status_code == 200 and off.json()["mode"] == "paper" and off.json()["armed"] is False
     assert not desk.root.joinpath(*SEAL).exists()
-    transport = desk.answers(created())
-    sent = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
-    assert sent.status_code == 403 and "Paper mode" in sent.json()["detail"]
-    assert transport.calls == []
-    # a config-only edit back to live cannot re-arm: the seal went with the click on Paper
     write_config(desk.root, {"kalshi": {**_config(desk.root)["kalshi"], "mode": "live", "live_orders_enabled": True}})
-    again = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
-    assert again.status_code == 403 and transport.calls == []
+    again = _call(desk.client, "get", "/live/status", headers=token).json()
+    assert again["armed"] is False and "not sealed" in again["armed_reason"]
+    transport = desk.answers(created())
+    sent = _call(desk.client, "post", "/live/ticket/send", _send_body({"client_order_id": "desk-0123456789abcdef",
+                                                                       "terms_digest": "0" * 64}), token)
+    assert sent.status_code == 410 and transport.calls == []
 
 
 def test_choosing_live_again_with_the_caps_the_desk_showed_arms_in_one_click(desk, token):

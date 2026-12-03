@@ -241,7 +241,8 @@ const KEY_ID = 'a952bcbe-ec3b-4b5b-b8f9-11dae589608c'
 function liveStatus(state, extra = {}) {
   const made = state !== 'none'
   return {
-    mode: 'paper', environment: 'production', armed: false, send_ready: false, send_reason: 'The desk is in Paper mode. Paper sends nothing.',
+    mode: 'paper', environment: 'production', armed: false, armed_reason: 'The desk is in Paper mode. Paper sends nothing.', send_ready: false,
+    send_reason: 'This build cannot send a real order: it has no Send screen.',
     order_cap_cents: null, daily_cap_cents: null,
     account: {
       environment: 'production', state, problem: null, public_key_pem: made ? PUBLIC_PEM : null, fingerprint: made ? FINGERPRINT : null,
