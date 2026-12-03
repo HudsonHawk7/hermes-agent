@@ -38,8 +38,12 @@ const LOG_TAIL_CHARS = 600
 
 export interface JumpPaths {
   jumpDir: string
-  /** The published launcher, run in place: it names absolute paths, so it needs no copy and no slot. */
+  /** The published launcher the door tries first, run in place: it names absolute paths, so it needs no copy and no slot. */
   launcher: string
+  /** Every launcher a home may publish, in the order the door tries them: a fresh home ships ``bin\hermes.exe``;
+   *  a home converted from the older layout may only have ``bin\hermes.cmd`` (and that one can name a tool
+   *  folder an upgrade has since removed). */
+  launchers: string[]
   slotsDir: string
   stateFile: string
 }
@@ -47,11 +51,13 @@ export interface JumpPaths {
 export function jumpPaths(hermesHome: string, isWindows: boolean): JumpPaths {
   const slotsDir = path.join(hermesHome, 'slots')
   const jumpDir = path.join(slotsDir, '.jump')
-  const ext = isWindows ? '.cmd' : ''
+  const bin = path.join(hermesHome, 'bin')
+  const launchers = isWindows ? [path.join(bin, 'hermes.exe'), path.join(bin, 'hermes.cmd')] : [path.join(bin, 'hermes')]
 
   return {
     jumpDir,
-    launcher: path.join(hermesHome, 'bin', `hermes${ext}`),
+    launcher: launchers[0],
+    launchers,
     slotsDir,
     stateFile: path.join(slotsDir, 'state.json')
   }
@@ -276,23 +282,34 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
   let last: JumpLastResult | null = null
 
   function invocation(args: string[]): Invocation | null {
-    if (!deps.isWindows) {
-      return { args, command: paths.launcher, verbatim: false }
+    const launcher = resolveLauncher()
+
+    if (!launcher) {
+      return null
     }
 
-    if (CMD_UNSAFE_PATH.test(paths.launcher)) {
+    if (!deps.isWindows) {
+      return { args, command: launcher, verbatim: false }
+    }
+
+    if (CMD_UNSAFE_PATH.test(launcher)) {
       return null
     }
 
     return {
-      args: ['/d', '/s', '/c', `""${paths.launcher}" ${args.join(' ')}"`],
+      args: ['/d', '/s', '/c', `""${launcher}" ${args.join(' ')}"`],
       command: deps.comSpec ?? 'cmd.exe',
       verbatim: true
     }
   }
 
+  /** The home's published launcher: ``bin\hermes.exe`` on a fresh install, else an older ``bin\hermes.cmd``. */
+  function resolveLauncher(): null | string {
+    return paths.launchers.find(candidate => deps.fileExists(candidate)) ?? null
+  }
+
   function launcherMissing(): null | string {
-    return deps.fileExists(paths.launcher) ? null : `The Hermes launcher was not found at ${paths.launcher}.`
+    return resolveLauncher() ? null : `The Hermes launcher was not found at ${paths.launchers.join(' or ')}.`
   }
 
   async function status(fetch: boolean): Promise<JumpResult> {

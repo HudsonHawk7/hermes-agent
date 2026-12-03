@@ -132,14 +132,41 @@ function harness(opts: HarnessOptions = {}) {
     }
   }
 
-  return { deps, fire, killed, launches, quit, runs, unref }
+  return { deps, files, fire, killed, launches, quit, runs, unref }
 }
 
 const cmdLine = (rest: string) => `""${paths.launcher}" ${rest}"`
 
 describe('jump paths', () => {
+  it('prefers the published exe, and falls back to an older home\'s cmd', async () => {
+    const both = harness()
+
+    both.files.add(paths.launchers[1])
+    await createJumpDoor(both.deps)({ action: 'status' })
+    expect(both.runs[0]?.args.join(' ')).toContain(paths.launchers[0])
+    expect(both.runs[0]?.args.join(' ')).not.toContain(paths.launchers[1])
+
+    const legacy = harness()
+
+    legacy.files.delete(paths.launcher)
+    legacy.files.add(paths.launchers[1])
+    expect(await createJumpDoor(legacy.deps)({ action: 'status' })).toMatchObject({ kind: 'status' })
+    expect(legacy.runs[0]?.args.join(' ')).toContain(paths.launchers[1])
+  })
+
+  it('names both launchers when a home has neither', async () => {
+    const h = harness()
+
+    h.files.delete(paths.launcher)
+    expect(await createJumpDoor(h.deps)({ action: 'status' })).toEqual({
+      kind: 'error',
+      message: `The Hermes launcher was not found at ${paths.launchers.join(' or ')}.`
+    })
+  })
+
   it('runs the published launcher in place, outside both slots, with no staged copy', () => {
-    expect(paths.launcher).toBe(path.join(HOME, 'bin', 'hermes.cmd'))
+    expect(paths.launcher).toBe(path.join(HOME, 'bin', 'hermes.exe'))
+    expect(paths.launchers).toEqual([path.join(HOME, 'bin', 'hermes.exe'), path.join(HOME, 'bin', 'hermes.cmd')])
     expect(paths.launcher.startsWith(path.join(HOME, 'slots'))).toBe(false)
     expect(paths.launcher.startsWith(path.join(HOME, 'hermes-agent'))).toBe(false)
     expect('helper' in paths).toBe(false)
