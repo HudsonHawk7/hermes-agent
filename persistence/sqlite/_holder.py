@@ -27,7 +27,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 
-from hermes_constants import mkdir_under_hermes_home
+from hermes_constants import canonical_home_path, mkdir_under_hermes_home
 from persistence.sqlite._state.common import escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity
 from persistence.sqlite._state.holders import read_only_db_uri
 from persistence.sqlite._state.health import (
@@ -108,13 +108,13 @@ def _ensure_test_isolation(db_path: Path) -> None:
     if _STATE_DB_GUARD_BYPASS or os.environ.get(_STATE_DB_GUARD_BYPASS_ENV) or not _in_test_context():
         return
     try:
-        resolved = Path(db_path).expanduser().resolve()
+        resolved = canonical_home_path(db_path)
     except Exception:  # health: allow BLE001 -- the guard checks only a path that resolves
         return
     roots = [r for r in (_real_platform_state_root(),) if r is not None]
     for extra in _STATE_DB_GUARD_EXTRA_DENY_ROOTS:
         try:
-            roots.append(Path(extra).expanduser().resolve())
+            roots.append(canonical_home_path(extra))
         except Exception:  # health: allow BLE001 -- a deny root that does not resolve is skipped
             continue
     for root in roots:

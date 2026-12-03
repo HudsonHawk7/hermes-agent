@@ -11,6 +11,7 @@ import json
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
+from hermes_constants import canonical_home_path
 from utils import atomic_json_write
 
 if TYPE_CHECKING:
@@ -371,9 +372,13 @@ class SessionPersistenceMixin:
 
     def _routing_scope(self) -> str:
         """Namespace for this store's gateway_routing rows: the resolved sessions_dir, so stores
-        with different dirs never share entries."""
+        with different dirs never share entries.
+
+        Through the home memo: the same string as before, answered from one stat per call instead
+        of a full resolve, checked so a repointed directory is never served stale.
+        """
         try:
-            return str(Path(self.sessions_dir).resolve())
+            return str(canonical_home_path(self.sessions_dir))
         except Exception:
             return str(self.sessions_dir)
 

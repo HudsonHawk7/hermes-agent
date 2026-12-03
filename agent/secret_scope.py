@@ -518,10 +518,15 @@ def _expand_dotenv_templates(secrets: dict[str, str], hermes_home: Path, raw: di
 def _is_process_home(hermes_home: Path) -> bool:
     """Is *hermes_home* the profile this process serves as its own? Same launch-home identity as
     ``serves_routed_profile()``: a host that mirrors a served profile into ``HERMES_HOME`` would
-    otherwise seed the launch profile's bridged allow-all grant into that profile's scope."""
-    from hermes_constants import get_routing_process_hermes_home
+    otherwise seed the launch profile's bridged allow-all grant into that profile's scope.
+
+    The paths are compared on every call: only the resolve of each side is remembered (one stat
+    each), never the answer. A remembered True would hand the launch profile's env-only secrets to
+    whatever home a repointed symlink leads to.
+    """
+    from hermes_constants import get_routing_process_hermes_home, hermes_home_key
     try:
-        return Path(hermes_home).resolve() == get_routing_process_hermes_home().resolve()
+        return hermes_home_key(hermes_home) == hermes_home_key(get_routing_process_hermes_home())
     except OSError:
         return False
 

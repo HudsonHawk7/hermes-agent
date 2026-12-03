@@ -162,18 +162,24 @@ def local_bots(runner) -> list[LocalBot]:
     registry = getattr(runner, 'session_authorities', None)
     if registry is None:
         authority = getattr(runner, 'session_authority', None)
-        pairs = [(served_profile_name(authority.profile_id), authority)] if authority is not None else []
+        authorities = [authority] if authority is not None else []
     else:
         # A snapshot: hosted-room coordinator threads read the served set while the loop hot-serves.
-        pairs = [(registry.profile_name(a) or served_profile_name(a.profile_id), a)
-                 for a in list(registry._by_key.values()) if a is not None]
-    counts = Counter(name for name, _ in pairs)
+        authorities = [a for a in list(registry._by_key.values()) if a is not None]
+    # One canonical-name resolve per authority, not two: this runs on every Bots roster poll and
+    # every group-seating decision, and served_profile_name() walks the home path each time.
+    pairs = []
+    for authority in authorities:
+        own = served_profile_name(authority.profile_id)
+        reserved = own if registry is None else (registry.profile_name(authority) or own)
+        pairs.append((reserved, own, authority))
+    counts = Counter(name for name, _own, _authority in pairs)
     bots = []
-    for name, authority in pairs:
+    for name, own, authority in pairs:
         problem = None
         if counts[name] > 1:
             problem = 'two served homes answer to that name'
-        elif name != served_profile_name(authority.profile_id):
+        elif name != own:
             problem = 'a linked profile home is not supported yet'
         bots.append(LocalBot(name, Path(authority.profile_id), authority, problem,
                              bool(getattr(authority, 'retiring', False))))
