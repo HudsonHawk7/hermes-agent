@@ -176,6 +176,86 @@ export function createStaleGatewayRestarter(
   }
 }
 
+/** What an ensure verdict said when it refused, carried on the error so the Desktop classifies by
+ * value. Message text is human-facing and changes; this is not. */
+export interface GatewayEnsureVerdict {
+  /** The client's exit code. 7 means it was killed on its own deadline with no verdict at all. */
+  exit: number
+  /** The protocol state that refused (`starting`, `draining`, `incompatible`, ...). */
+  state?: string
+  /** Python's `reason_code` for that state (`deadline`, `restart_wait`, `update_paused`, ...). */
+  reason?: string
+}
+
+export interface GatewayEnsureFailure extends Error {
+  gatewayEnsure?: GatewayEnsureVerdict
+}
+
+function gatewayEnsureFailure(message: string, verdict: GatewayEnsureVerdict): GatewayEnsureFailure {
+  return Object.assign(new Error(message), { gatewayEnsure: verdict })
+}
+
+/** Delays before each re-ensure, in order, while a gateway is bouncing: 1 s, 3 s, 8 s, 15 s. */
+export const GATEWAY_RESTART_RETRY_DELAYS_MS = [1_000, 3_000, 8_000, 15_000]
+
+/** How long the Desktop is willing to wait for a bouncing gateway before it reports the last verdict.
+ * A restart that has not answered in this window is not a restart any more, and the person waiting
+ * needs the error rather than a frozen pane. */
+export const GATEWAY_RESTART_RETRY_BUDGET_MS = 180_000
+
+export interface GatewayRestartRetryOptions {
+  /** Delay before each retry, in order; running out of delays stops the retries. */
+  delaysMs?: number[]
+  /** Wall-clock budget for the whole wait, measured from the first attempt. */
+  budgetMs?: number
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+  /** Aborted when this attempt is superseded (a newer boot, a quit): no further ensure is spawned. */
+  signal?: AbortSignal
+  onWaiting?: (info: { attempt: number; delayMs: number; error: unknown }) => void
+}
+
+/** A verdict that says the gateway is bouncing (a restart, the tail of an update) rather than that
+ * this install is broken: the same ensure answers once the replacement owner is up. */
+export function isGatewayRestartingFailure(error: unknown): boolean {
+  const verdict = (error as GatewayEnsureFailure | undefined)?.gatewayEnsure
+
+  if (!verdict) {return false}
+
+  if (verdict.exit === 7) {return true}
+
+  return (
+    (verdict.state === 'starting' || verdict.state === 'draining') &&
+    (verdict.reason === 'deadline' || verdict.reason === 'restart_wait' || verdict.reason === 'update_paused')
+  )
+}
+
+async function pause(ms: number, sleep?: (ms: number) => Promise<void>, signal?: AbortSignal) {
+  if (signal?.aborted) {throw new Error('Hermes gateway ensure was superseded before it could retry')}
+
+  if (sleep) {
+    await sleep(ms)
+
+    return
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort)
+
+      resolve()
+    }, ms)
+
+    const abort = () => {
+      clearTimeout(timer)
+
+      reject(new Error('Hermes gateway ensure was superseded before it could retry'))
+    }
+
+    signal?.addEventListener('abort', abort, { once: true })
+  })
+}
+
 /** The single-line JSON `hermes gateway ensure --json` prints, or a diagnosis of why there is none.
  *
  * Every protocol outcome (ready/starting/incompatible/...) is JSON on stdout. Empty or
@@ -192,7 +272,10 @@ export function parseGatewayEnsureOutput(result: { code: number; stdout: string;
 
   const reason = String(result.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop()
 
-  throw new Error(`hermes gateway ensure produced no result (exit ${result.code})${reason ? `: ${reason}` : ''}. Update Hermes or check the profile, then retry.`)
+  throw gatewayEnsureFailure(
+    `hermes gateway ensure produced no result (exit ${result.code})${reason ? `: ${reason}` : ''}. Update Hermes or check the profile, then retry.`,
+    { exit: result.code }
+  )
 }
 
 /** `{ gateway, client }` commits when a ready owner provably runs other code than the ensure
@@ -258,6 +341,38 @@ async function reensureDuringRestart(
 export async function ensureLocalGateway(
   run: () => Promise<{ code: number; stdout: string; stderr?: string }>,
   beforeEnsure?: () => Promise<void>,
+  restartStale?: StaleGatewayRestart,
+  retry?: GatewayRestartRetryOptions
+) {
+  const delays = retry?.delaysMs ?? GATEWAY_RESTART_RETRY_DELAYS_MS
+  const budgetMs = retry?.budgetMs ?? GATEWAY_RESTART_RETRY_BUDGET_MS
+  const now = retry?.now ?? Date.now
+  const startedAt = now()
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await ensureLocalGatewayOnce(run, beforeEnsure, restartStale)
+    } catch (error) {
+      // A gateway that is bouncing answers nothing on this attempt, and the next one lands on the
+      // replacement. Anything else (no profile, legacy CLI, incompatible protocol) is a person's fix,
+      // so it surfaces on the first verdict instead of costing more ensures.
+      if (!isGatewayRestartingFailure(error)) {throw error}
+
+      const delayMs = delays[attempt]
+
+      // Out of delays, or past the budget: a gateway that has not answered by now is a real failure
+      // and its last verdict is the honest answer.
+      if (delayMs === undefined || now() - startedAt + delayMs > budgetMs) {throw error}
+
+      retry?.onWaiting?.({ attempt: attempt + 1, delayMs, error })
+      await pause(delayMs, retry?.sleep, retry?.signal)
+    }
+  }
+}
+
+async function ensureLocalGatewayOnce(
+  run: () => Promise<{ code: number; stdout: string; stderr?: string }>,
+  beforeEnsure?: () => Promise<void>,
   restartStale?: StaleGatewayRestart
 ) {
   await beforeEnsure?.()
@@ -284,7 +399,10 @@ export async function ensureLocalGateway(
     const detail = typeof payload.detail === 'string' && payload.detail.trim() ? ` ${payload.detail.trim().split(/\r?\n/)[0]}.` : ''
     const recovery = payload.reason_code === 'update_paused' ? 'restart' : 'status'
 
-    throw new Error(`Gateway ${payload.state || 'inaccessible'} (${payload.reason_code || 'ensure_failed'}).${detail} Use hermes gateway ${recovery} for recovery.`)
+    throw gatewayEnsureFailure(
+      `Gateway ${payload.state || 'inaccessible'} (${payload.reason_code || 'ensure_failed'}).${detail} Use hermes gateway ${recovery} for recovery.`,
+      { exit: result.code, state: typeof payload.state === 'string' ? payload.state : undefined, reason: typeof payload.reason_code === 'string' ? payload.reason_code : undefined }
+    )
   }
 
   const endpoint: GatewayEndpoint = payload.endpoint
