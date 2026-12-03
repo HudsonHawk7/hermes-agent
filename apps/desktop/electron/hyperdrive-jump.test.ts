@@ -56,6 +56,10 @@ interface FakeLaunch {
 
 interface HarnessOptions {
   activeChats?: number
+  /** Chat counts for the 2nd, 3rd... call to activeChatCount (the first call uses `activeChats`). */
+  chatsLater?: number
+  /** Did the process-tree kill succeed? Default true. */
+  killOk?: boolean
   /** The helper ends with this code once fake time reaches `atMs` (seen on the next log read). */
   end?: { atMs: number; code: number }
   /** The helper's log as a function of fake elapsed milliseconds. */
@@ -73,6 +77,7 @@ function harness(opts: HarnessOptions = {}) {
   const listeners: Record<string, Listener[]> = {}
   let elapsed = 0
   let ended = false
+  let chatCalls = 0
 
   const files = new Set<string>([paths.launcher])
 
@@ -83,14 +88,16 @@ function harness(opts: HarnessOptions = {}) {
   const fire = (event: string, arg: unknown) => (listeners[event] ?? []).forEach(l => (l as (a: unknown) => void)(arg))
 
   const deps: JumpDeps = {
-    activeChatCount: () => opts.activeChats ?? 0,
+    activeChatCount: () => (chatCalls++ === 0 ? (opts.activeChats ?? 0) : (opts.chatsLater ?? opts.activeChats ?? 0)),
     comSpec: 'cmd.exe',
     desktopPid: 4321,
     fileExists: file => files.has(file),
     hermesHome: HOME,
     isWindows: true,
-    killTree: child => {
+    killTree: async child => {
       killed.push(child.pid)
+
+      return opts.killOk ?? true
     },
     openLog: () => 7,
     quit,
@@ -407,6 +414,52 @@ describe('the jump door', () => {
 
       expect(result).toEqual({ kind: 'switching' })
       expect(h.killed).toEqual([])
+    })
+
+    it('re-checks chats when ACCEPTED arrives: a chat started during the wait cancels the switch and keeps Desktop open', async () => {
+      const h = harness({ chatsLater: 1, log: ms => (ms >= 5_000 ? 'ACCEPTED\n' : 'waiting\n') })
+      const result = await createJumpDoor(h.deps)({ action: 'switch' })
+
+      expect(result).toEqual({ kind: 'refused', reason: 'A chat started; switch cancelled' })
+      expect(h.killed).toEqual([4242])
+      expect(h.quit).not.toHaveBeenCalled()
+    })
+
+    it('a chat-cancelled switch whose helper cannot be stopped says so', async () => {
+      const h = harness({ chatsLater: 2, killOk: false, log: () => 'ACCEPTED\n' })
+      const result = await createJumpDoor(h.deps)({ action: 'back' })
+
+      expect(result.kind).toBe('error')
+      expect(JSON.stringify(result)).toContain('A chat started; switch cancelled')
+      expect(JSON.stringify(result)).toContain('could not stop the switch helper (pid 4242)')
+      expect(h.quit).not.toHaveBeenCalled()
+    })
+
+    it('a failed kill after the 120 s timeout is reported with the pid', async () => {
+      const h = harness({ killOk: false, log: () => 'still thinking\n' })
+      const result = await createJumpDoor(h.deps)({ action: 'switch' })
+
+      expect(result.kind).toBe('error')
+      expect(JSON.stringify(result)).toContain('The switch did not start')
+      expect(JSON.stringify(result)).toContain('could not stop the switch helper (pid 4242)')
+      expect(h.quit).not.toHaveBeenCalled()
+    })
+
+    it('a REFUSED line counts only once it is newline-terminated', async () => {
+      const h = harness({
+        log: ms => (ms < 1_000 ? 'REFUSED: the spare cop' : 'REFUSED: the spare copy was re-prepared\n')
+      })
+
+      const result = await createJumpDoor(h.deps)({ action: 'switch' })
+
+      expect(result).toEqual({ kind: 'refused', reason: 'the spare copy was re-prepared' })
+    })
+
+    it('a partial REFUSED line is taken as written once the helper has exited', async () => {
+      const h = harness({ end: { atMs: 500, code: 2 }, log: () => 'REFUSED: cards are runn' })
+      const result = await createJumpDoor(h.deps)({ action: 'switch' })
+
+      expect(result).toEqual({ kind: 'refused', reason: 'cards are runn' })
     })
 
     it('refuses while a chat turn is running, before spawning anything', async () => {

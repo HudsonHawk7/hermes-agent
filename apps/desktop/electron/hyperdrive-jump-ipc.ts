@@ -11,27 +11,36 @@ import type { JumpResult } from './hyperdrive-jump-types'
 
 export const JUMP_CHANNEL = 'hermes:jump'
 
+const TASKKILL_NO_SUCH_PROCESS = 128
+
 export function realJumpDeps(hermesHome: string, host: { activeChatCount: () => number; quit: () => void }): JumpDeps {
   return {
     activeChatCount: host.activeChatCount,
     desktopPid: process.pid,
-    killTree: child => {
-      if (child.pid === undefined) {
-        return
-      }
+    killTree: child =>
+      new Promise(resolve => {
+        if (child.pid === undefined) {
+          resolve(true)
 
-      if (process.platform === 'win32') {
-        execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => undefined)
+          return
+        }
 
-        return
-      }
+        if (process.platform === 'win32') {
+          execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, error => {
+            // taskkill exits 128 when there is no such process: the helper is already gone.
+            resolve(!error || (typeof error.code === 'number' && error.code === TASKKILL_NO_SUCH_PROCESS))
+          })
 
-      try {
-        process.kill(-child.pid, 'SIGKILL')
-      } catch {
-        // Already gone.
-      }
-    },
+          return
+        }
+
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+          resolve(true)
+        } catch (error) {
+          resolve((error as NodeJS.ErrnoException).code === 'ESRCH')
+        }
+      }),
     comSpec: process.env.ComSpec,
     fileExists: file => fs.existsSync(file),
     hermesHome,

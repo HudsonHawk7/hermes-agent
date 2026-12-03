@@ -1,7 +1,10 @@
-import { expect, it, vi } from 'vitest'
+import { spawn } from 'node:child_process'
+import os from 'node:os'
+
+import { describe, expect, it, vi } from 'vitest'
 
 import type { JumpDeps } from './hyperdrive-jump'
-import { JUMP_CHANNEL, registerHyperdriveJumpIpc } from './hyperdrive-jump-ipc'
+import { JUMP_CHANNEL, realJumpDeps, registerHyperdriveJumpIpc } from './hyperdrive-jump-ipc'
 
 it('answers one channel, and an untrusted payload never reaches the CLI', async () => {
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
@@ -20,4 +23,22 @@ it('answers one channel, and an untrusted payload never reaches the CLI', async 
   expect(await handle({}, 'switch')).toEqual({ kind: 'error', message: 'Unknown update request.' })
   expect(fileExists).not.toHaveBeenCalled()
   expect(await handle({}, { action: 'status' })).toEqual({ kind: 'no-slots' })
+})
+
+describe('the real killTree', () => {
+  const deps = () => realJumpDeps(os.tmpdir(), { activeChatCount: () => 0, quit: () => undefined })
+
+  it('stops a live process and reports true, and treats an already-gone process as stopped', async () => {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      detached: process.platform !== 'win32',
+      stdio: 'ignore',
+      windowsHide: true
+    })
+
+    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
+
+    expect(await deps().killTree(child)).toBe(true)
+    await exited
+    expect(await deps().killTree(child)).toBe(true)
+  })
 })

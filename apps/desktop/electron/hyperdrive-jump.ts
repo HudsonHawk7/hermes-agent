@@ -19,7 +19,11 @@ const SLOT_NAMES: readonly JumpSlotName[] = ['A', 'B']
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i
 // cmd.exe re-parses its command line, so a path with any of these would change the command.
 const CMD_UNSAFE_PATH = /["%&|<>^\r\n]/
-const REFUSED_PATTERN = /^REFUSED:\s*(.+?)\s*$/m
+// While the helper runs, a REFUSED line counts only once its newline is written (a cut-off reason is not shown);
+// once the helper has exited the log is complete, so a last line without a newline counts too.
+const REFUSED_LINE = /^REFUSED:[ \t]*(.+?)[ \t]*\r?\n/m
+const REFUSED_FINAL = /^REFUSED:[ \t]*(.+?)[ \t]*$/m
+const CHAT_STARTED = 'A chat started; switch cancelled'
 const REFUSED_EXIT_CODE = 2
 const STATUS_TIMEOUT_MS = 15_000
 // --fetch asks git for upstream first, which can take a while on a slow link.
@@ -92,8 +96,8 @@ export interface JumpDeps {
   openLog: (file: string) => number
   /** The Electron main pid, handed to the CLI so it waits for exactly this process to exit. */
   desktopPid: number
-  /** Kill a helper and everything it started. */
-  killTree: (child: JumpChild) => void
+  /** Kill a helper and everything it started. Resolves true when it is stopped (or already gone), false when the kill failed. */
+  killTree: (child: JumpChild) => Promise<boolean>
   /** Run a command to completion with piped output (status only). */
   runCapture: (command: string, args: string[], options: JumpCaptureOptions) => Promise<JumpCaptureResult>
   quit: () => void
@@ -243,8 +247,12 @@ export function normalizeJumpRequest(payload: unknown): JumpRequest | null {
   }
 }
 
-function refusal(log: string): null | string {
-  return REFUSED_PATTERN.exec(log)?.[1] ?? null
+function refusal(log: string, finished: boolean): null | string {
+  return (REFUSED_LINE.exec(log) ?? (finished ? REFUSED_FINAL.exec(log) : null))?.[1] ?? null
+}
+
+function stopFailure(child: JumpChild): string {
+  return `could not stop the switch helper (pid ${child.pid ?? 'unknown'})`
 }
 
 function tail(log: string): string {
@@ -304,7 +312,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
     })
 
-    const refused = refusal(result.stderr)
+    const refused = refusal(result.stderr, true)
 
     if (refused) {
       return { kind: 'refused', reason: refused }
@@ -392,7 +400,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
     })
     launched.child.once('exit', code => {
       const log = deps.readLog(launched.logFile)
-      const refused = refusal(log)
+      const refused = refusal(log, true)
 
       prepare = {
         failure: code === 0 ? null : (refused ?? (tail(log) || `The update helper exited with code ${code}.`)),
@@ -453,20 +461,29 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
 
       for (let waited = 0; ; waited += HANDSHAKE_POLL_MS) {
         const log = deps.readLog(logFile)
-        const refused = refusal(log)
+        const ended = exit as { code: null | number } | { error: Error } | null
+        const refused = refusal(log, ended !== null)
 
         if (refused) {
           return { kind: 'refused', reason: refused }
         }
 
         if (ACCEPTED_PATTERN.test(log)) {
+          // A chat can start while the helper was deciding. Quitting now would kill its turn with no prompt
+          // (the handoff quit skips the active-work hold), so look again and cancel the switch instead.
+          if (deps.activeChatCount() > 0) {
+            const stopped = await deps.killTree(child)
+
+            return stopped
+              ? { kind: 'refused', reason: CHAT_STARTED }
+              : { kind: 'error', message: `${CHAT_STARTED}, but ${stopFailure(child)}.` }
+          }
+
           child.unref()
           deps.quit()
 
           return { kind: 'switching' }
         }
-
-        const ended = exit as { code: null | number } | { error: Error } | null
 
         if (ended) {
           if ('error' in ended) {
@@ -481,9 +498,10 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
         }
 
         if (waited >= HANDSHAKE_TIMEOUT_MS) {
-          deps.killTree(child)
+          const stopped = await deps.killTree(child)
+          const stopNote = stopped ? '' : ` Also ${stopFailure(child)}.`
 
-          return { kind: 'error', message: `The switch did not start. ${tail(log)}`.trim() }
+          return { kind: 'error', message: `The switch did not start.${stopNote} ${tail(log)}`.trim() }
         }
 
         await sleep(HANDSHAKE_POLL_MS)
