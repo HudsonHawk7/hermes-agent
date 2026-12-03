@@ -132,7 +132,10 @@ says "<Title> is already at position N of M".
   sleep, or reads that kept failing). The LIVE chip then says "Reconnecting" and no old number is drawn.
 - `shot.mode` / `shot.modes`: the desk's one mode (`paper`) and every mode with `available` and, when not, `reason`.
   On the owner's desk `modes.live` also names what a Live click sends back: `environment`, `order_cap_usd` and
-  `daily_cap_usd`; Live is available once that environment's key is connected. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
+  `daily_cap_usd`; Live is available once that environment's key is connected. On any other desk Live is never
+  available, `modes.live` names `owner_desk` (the default profile's display name) and `here`, and its reason says
+  "Live trading is on <owner_desk>'s desk. You are on <here>'s." The host gives a plugin no profile switch, so
+  the desk offers no button to go there. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
   sentences about a refused address or a change that needs a restart.
 - `markets`, `marketsError`: the last /markets/list (`null` while a list is loading). `markets.partial` is true when
   `open` may lack markets Kalshi has open (a read failed or ran out of its time budget, or Kalshi lists more than one

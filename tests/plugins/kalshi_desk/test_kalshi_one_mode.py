@@ -173,12 +173,29 @@ def test_a_mode_body_is_exact(desk, token, body):
     assert (_config(desk.root), _live_files(desk.root)) == before
 
 
+def test_15_each_desk_says_where_live_trading_is_in_its_own_words(desk, token, monkeypatch):
+    """The owner's desk says what Live needs there; a bot's desk says which desk Live is on and which one this is,
+    by the owner desk's display name once it has one."""
+    assert _shot_modes(desk, token, monkeypatch)["modes"]["live"]["reason"] == CONNECT_FIRST
+    monkeypatch.setenv("HERMES_HOME", str(desk.bot))
+    here = desk.bot.name
+    shot = _shot_modes(desk, token, monkeypatch)
+    assert shot["owner"] == here
+    assert shot["modes"]["live"] == {"available": False, "owner_desk": "the default profile", "here": here,
+                                     "reason": f"Live trading is on the default profile's desk. You are on {here}'s."}
+    (desk.root / "profile.yaml").write_text("display_name: Front Office\n", encoding="utf-8")
+    named = _shot_modes(desk, token, monkeypatch)["modes"]["live"]
+    assert (named["owner_desk"], named["reason"]) == ("Front Office", f"Live trading is on Front Office's desk. You are on {here}'s.")
+
+
 def test_a_bot_desk_is_paper_only_and_never_reaches_the_owners_seal(desk, token, monkeypatch):
     _arm(desk, token)
     monkeypatch.setenv("HERMES_HOME", str(desk.bot))
     owner_before = (_config(desk.root), _live_files(desk.root))
+    here = desk.bot.name
     live = _call(desk.client, "post", "/mode", GO_LIVE, token)
-    assert live.status_code == 403 and live.json()["detail"].startswith("Live trading is only on the owner's desk.")
+    assert (live.status_code, live.json()["detail"]) == (
+        403, f"Live trading is on the default profile's desk. You are on {here}'s. The desk stays on paper.")
     paper = _call(desk.client, "post", "/mode", PAPER, token)
     assert paper.status_code == 200, paper.text
     assert (_config(desk.root), _live_files(desk.root)) == owner_before

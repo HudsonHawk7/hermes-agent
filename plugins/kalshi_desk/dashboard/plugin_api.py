@@ -128,11 +128,11 @@ def _settled_config():
     by a config-only ON stays OFF and a read taken before an arm can never undo it. A bot's desk has no seal.
     A revoke that cannot finish is logged, not shown: the next send refuses in words.
 
-    Returns ``(cfg, live_mode)``: ``live_mode`` is whether this desk can choose Live (``live_desk.live_mode``), or
-    None on a desk that is not the owner's."""
+    Returns ``(cfg, live_mode)``: ``live_mode`` is whether this desk can choose Live (``live_desk.live_mode``); on a
+    desk that is not the owner's it is never available and says which desk Live is on (``desk.live_elsewhere``)."""
     home = profile_home()
     if not _is_owner(home):
-        return config_reader(), None
+        return config_reader(), _live_elsewhere(home)
     desk = _part("live_desk")
     try:
         cfg, _revoked = desk.settled_config(home, config_reader)
@@ -143,6 +143,10 @@ def _settled_config():
         return cfg, desk.live_mode(home, cfg)
     except Exception as exc:
         return cfg, {"available": False, "reason": f"The desk could not read its key store ({type(exc).__name__})."}
+
+
+def _live_elsewhere(home):
+    return _part("desk").live_elsewhere(_part("desk").owner_name(home), _part("owner").owner_desk_name())
 
 
 def _is_owner(home):
@@ -311,7 +315,7 @@ async def mode(request: Request):
     home = profile_home()
     if _is_owner(home):
         return await run_in_threadpool(_live_answer, lambda: _desk().set_mode(home, config_reader, writer, body))
-    return _live_answer(lambda: _part("desk").set_mode(config_reader(), body, writer))
+    return _live_answer(lambda: _part("desk").set_mode(config_reader(), body, writer, _live_elsewhere(home)))
 
 
 @router.post("/opening/rule")

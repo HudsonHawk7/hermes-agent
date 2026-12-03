@@ -99,7 +99,7 @@ function shotWith(rule) {
     read: 'a written read. not a pick.',
     paper: startingBook(),
     mode: 'paper',
-    modes: { paper: { available: true, reason: null }, live: { available: false, reason: "Live trading is only on the owner's desk." } },
+    modes: { paper: { available: true, reason: null }, live: { available: false, owner_desk: 'Front Office', here: 'owner-a', reason: LIVE_ELSEWHERE } },
     opening: {
       rule,
       log: [],
@@ -191,6 +191,9 @@ const SERVER_MS = Date.UTC(2026, 11, 3, 15, 30, 41)
 const FRESH_FEED = { running: true, kalshi: { ok: true, age_ms: 560 }, book: { ok: true, age_ms: 300 }, spot: { ok: true, age_ms: 200 } }
 
 // A /live answer; `extra` overrides any field.
+// What a desk that is not the owner's says about Live (desk.live_elsewhere), as /snapshot sends it.
+const LIVE_ELSEWHERE = "Live trading is on Front Office's desk. You are on owner-a's."
+
 function liveOf(extra = {}) {
   return {
     seq: 1,
@@ -2513,7 +2516,7 @@ test('I / F / J: the top bar has one Paper | Live choice named by its words, Liv
     const radios = [...group.querySelectorAll('[role="radio"]')]
     assert.deepEqual(radios.map(item => [item.textContent, item.getAttribute('aria-checked'), item.disabled]), [['Paper', 'true', false], ['Live', 'false', true]], 'the name is the word alone')
     const why = document.getElementById(radios[1].getAttribute('aria-describedby'))
-    assert.equal(why.textContent, "Live trading is only on the owner's desk.")
+    assert.equal(why.textContent, "Live trading is on Front Office's desk. You are on owner-a's.", '15: which desk Live is on, and which one this is')
     assert.equal(button('Connect account'), undefined, 'a desk with no Kalshi environment offers no account to connect')
     assert.equal(why.classList.contains('kd-sr'), false, 'the reason is on screen, not hidden')
     assert.equal(radios[0].getAttribute('aria-describedby'), null)
@@ -2549,7 +2552,7 @@ test('2 / I: the Opening limits switch is named "Paper rule" with its state in a
     assert.equal(text('.kd-live-missing', opening), 'Live trading is not installed in this build.')
     assert.equal(button('Arm live'), undefined)
     const real = document.querySelector('[data-widget="realticket"] .kd-w-body')
-    assert.equal(text('.kd-live-missing', real), "Live trading is only on the owner's desk.", 'the same words as the disabled Live in the top bar')
+    assert.equal(text('.kd-live-missing', real), LIVE_ELSEWHERE, 'the same words as the disabled Live in the top bar')
     assert.deepEqual([...real.querySelectorAll('button, input, select, a')].map(item => item.outerHTML), [], 'nothing on the Real ticket can be pressed')
     assert.doesNotMatch(document.body.textContent, /Off · |live_orders_enabled/)
   } finally {

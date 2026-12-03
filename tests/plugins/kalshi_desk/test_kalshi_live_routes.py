@@ -861,7 +861,7 @@ def test_post_mode_on_a_bot_desk_keeps_paper_refuses_live_in_words_and_writes_on
     live = client.post(PREFIX + "/mode", json={"mode": "live", "environment": "production", "order_cap_usd": None,
                                                "daily_cap_usd": None}, headers=session)
     assert (live.status_code, live.json()["detail"]) == (
-        403, "Live trading is only on the owner's desk. The desk stays on paper.")
+        403, f"Live trading is on the default profile's desk. You are on {bot.name}'s. The desk stays on paper.")
     bad = client.post(PREFIX + "/mode", json={"mode": "off"}, headers=session)
     assert (bad.status_code, bad.json()["detail"]) == (400, "mode must be paper or live")
     assert written == []

@@ -179,6 +179,12 @@ def _paper_pass(cfg, reader, opened, settled, moment, books=None, test_data=Fals
     return activity, " ".join(errors) or None
 
 
+def live_elsewhere(here, owner_desk):
+    """Live on a desk that is not the owner's: not available, and the reason names the desk it is on and this one."""
+    return {"available": False, "reason": f"Live trading is on {owner_desk}'s desk. You are on {here}'s.",
+            "owner_desk": owner_desk, "here": here}
+
+
 def modes(live=None):
     """Every mode with ``available`` and, when not, ``reason``. ``live`` is the owner's desk route's answer for Live
     (with the environment and caps a Live click must name); without it Live is not available here."""
@@ -203,15 +209,17 @@ def mode_view(cfg, live=None):
     return text, None
 
 
-def set_mode(cfg, body, writer):
+def set_mode(cfg, body, writer, live=None):
     """``POST /mode`` on a desk that is not the owner's: paper only (the owner's desk goes through
-    ``live_desk.set_mode``, where choosing Live arms and choosing Paper disarms)."""
+    ``live_desk.set_mode``, where choosing Live arms and choosing Paper disarms). ``live`` is this desk's Live
+    answer (``live_elsewhere``), whose reason a Live click is refused with."""
     wanted = body.get("mode") if isinstance(body, dict) else None
     if wanted not in MODES:
         raise KalshiError(400, "mode must be paper or live", field=setting_name(MODE))
     if wanted == "live":
-        raise KalshiError(403, f"{LIVE_OWNER_ONLY} The desk stays on paper.", field=setting_name(MODE))
-    current, _note = mode_view(cfg)
+        reason = modes(live)["live"]["reason"]
+        raise KalshiError(403, f"{reason} The desk stays on paper.", field=setting_name(MODE))
+    current, _note = mode_view(cfg, live)
     if wanted == current and (raw(cfg, MODE) is None or str(raw(cfg, MODE)).strip().lower() == wanted):
         return {"mode": wanted, "written": []}
     if writer is None:
