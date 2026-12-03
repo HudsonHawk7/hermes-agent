@@ -72,6 +72,9 @@ def _default_run(argv, **kwargs):
     return update_custody.run(argv, **kwargs)
 
 
+_SYNCHRONIZE = 0x00100000
+
+
 class RealJumpIO:
     def __init__(self, layout: Layout, *, run=None, popen=None, sleep=time.sleep, now=None,
                  config: dict | None = None, base_python: str | None = None):
@@ -520,6 +523,13 @@ class RealJumpIO:
                 return True
         return False
 
+    def tracking(self, path: Path) -> tuple[str, str] | None:
+        """The remote and branch the checkout at ``path`` tracks, or None when it tracks nothing."""
+        result = self._git(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+        text = (result.stdout or "").strip() if result.returncode == 0 else ""
+        remote, _, branch = text.partition("/")
+        return (remote, branch) if remote and branch else None
+
     def processes_inside(self, path: Path) -> list[str]:
         """Processes whose image, working folder or arguments sit inside ``path`` (not this one)."""
         base = os.path.normcase(str(path))
@@ -541,6 +551,29 @@ class RealJumpIO:
                 return False
             self.sleep(1.0)
 
+    def wait_for_pid_exit(self, pid: int, seconds: float) -> bool:
+        """Wait for exactly this process to exit; True when it has (or was already gone)."""
+        if os.name == "nt":
+            import _winapi
+
+            try:
+                handle = _winapi.OpenProcess(_SYNCHRONIZE, False, pid)
+            except OSError:
+                return True
+            try:
+                return _winapi.WaitForSingleObject(handle, int(max(seconds, 0) * 1000)) == _winapi.WAIT_OBJECT_0
+            finally:
+                _winapi.CloseHandle(handle)
+        deadline = time.monotonic() + max(seconds, 0)
+        while True:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            self.sleep(0.5)
+
     def relaunch_desktop(self, slot: str) -> StepResult:
         exe = self.layout.junction / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe"
         if not exe.is_file():
@@ -554,8 +587,11 @@ class RealJumpIO:
         if not ok:
             return StepResult(False, f"desktop relaunch skipped: {line} after {budget:.0f}s; restart it yourself")
         flags = (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
-        self.popen([str(exe)], cwd=str(exe.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, **({"creationflags": flags} if flags else {}))
+        try:
+            self.popen([str(exe)], cwd=str(exe.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, **({"creationflags": flags} if flags else {}))
+        except OSError as exc:
+            return StepResult(False, f"desktop relaunch failed: {exc}; the switch itself is done, start it yourself")
         return StepResult(True, f"Hermes Desktop launched from slot {slot}")
 
     # --- adopt -------------------------------------------------------------------------

@@ -169,6 +169,94 @@ def test_switch_runs_the_steps_in_order_and_records_everything(layout, io):
     assert not any(name in io.names() for name in ("relaunch_desktop", "clear_restart_pending"))
 
 
+def test_the_desktop_pid_is_waited_on_after_every_precheck_and_accepted_comes_between(layout, io):
+    prepared(layout, io)
+    io.accepted = lambda: io.calls.append(("ACCEPTED",))
+    outcome = jump.run_switch(io, layout, relaunch_desktop=True, desktop_pid=4242, desktop_wait=30,
+                              accepted=io.accepted)
+    assert outcome.exit_code == jump.EXIT_OK, outcome
+    assert core(io) == [
+        "lock", "pause", "running_cards", "run_check", "ACCEPTED", "wait_for_pid_exit", "stop_gateway", "repoint",
+        "swap_desktop_plugins", "start_gateway", "prove_gateway", "write_restart_pending", "resume",
+        "relaunch_desktop", "clear_restart_pending", "unlock",
+    ]
+    assert ("wait_for_pid_exit", 4242, 30) in io.calls
+
+
+@pytest.mark.parametrize(
+    "setup, message",
+    [
+        (lambda io, layout: None, "holds no prepared version"),
+        (lambda io, layout: setattr(io, "cards", [flu.RunningCard("default", "t_1", "card one")]), "pass --now"),
+        (lambda io, layout: io.fail.update({"run_check:version": flu.StepResult(False, "version FAILED")}), "smoke test"),
+    ],
+)
+def test_a_refusal_never_prints_accepted_and_never_waits_for_desktop(layout, io, setup, message):
+    if message != "holds no prepared version":
+        prepared(layout, io)
+    setup(io, layout)
+    lines = []
+    outcome = jump.run_switch(io, layout, relaunch_desktop=True, desktop_pid=4242, accepted=lambda: lines.append("ACCEPTED"))
+    assert outcome.exit_code == jump.EXIT_REFUSED and message in outcome.summary
+    assert lines == [] and "wait_for_pid_exit" not in io.names()
+
+
+def test_desktop_that_never_closes_releases_the_quiet_window_and_the_lock_and_changes_nothing(layout, io):
+    prepared(layout, io)
+    before = jump.load_state(layout)
+    io.desktop_exits = False
+    outcome = jump.run_switch(io, layout, relaunch_desktop=True, desktop_pid=4242, desktop_wait=12.5,
+                              accepted=lambda: None)
+    assert outcome.exit_code == jump.EXIT_REFUSED
+    assert outcome.summary == "jump switch refused: Desktop did not close within 12.5 s"
+    assert core(io)[-2:] == ["resume", "unlock"], "the quiet window and the lock are both released"
+    assert not {"stop_gateway", "repoint", "swap_desktop_plugins", "write_restart_pending",
+                "relaunch_desktop"} & set(io.names())
+    assert jump.load_state(layout) == before and jump.read_active_file(layout) == "A"
+    last = json.loads(layout.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["outcome"] == "desktop-wait-timeout"
+
+
+def test_the_desktop_flags_reach_the_helper_and_are_validated(layout, io, capsys):
+    seen = []
+    code = jump.main(parse("switch", "--apply", "--relaunch-desktop", "--desktop-pid", "77",
+                           "--desktop-wait-timeout", "9"), layout=layout, io=io,
+                     spawn=lambda a, e, d: seen.append(a) or 0)
+    assert code == 0 and seen[0][-4:] == ["--desktop-pid", "77", "--desktop-wait-timeout", "9.0"]
+    for argv, why in (
+        (("--desktop-pid", "77"), "together with --relaunch-desktop"),
+        (("--relaunch-desktop", "--desktop-pid", "77", "--detach"), "cannot run with --detach"),
+        (("--relaunch-desktop", "--desktop-pid", "0"), "positive process id"),
+        (("--relaunch-desktop", "--desktop-pid", "5", "--desktop-wait-timeout", "0"), "greater than zero"),
+    ):
+        assert jump.main(parse("back", "--apply", *argv), layout=layout, io=io, spawn=lambda *a: 0) == jump.EXIT_REFUSED
+        assert why in capsys.readouterr().err
+
+
+def test_a_helper_refusal_ends_with_a_refused_line_on_stderr(layout, io, capsys, monkeypatch):
+    monkeypatch.setattr(jump, "RealJumpIO", None, raising=False)
+    from hermes_cli import jump_io
+
+    monkeypatch.setattr(jump_io, "RealJumpIO", lambda layout_: io)
+    monkeypatch.setenv("HERMES_HOME", str(layout.home))
+    assert jump.helper_main(["switch", "--by", "t"]) == jump.EXIT_REFUSED
+    captured = capsys.readouterr()
+    assert captured.err.strip() == "REFUSED: slot B holds no prepared version"
+
+
+def test_the_helper_prints_accepted_once_before_it_waits_and_only_with_relaunch_desktop(layout, io, capsys, monkeypatch):
+    prepared(layout, io)
+    from hermes_cli import jump_io
+
+    monkeypatch.setattr(jump_io, "RealJumpIO", lambda layout_: io)
+    monkeypatch.setenv("HERMES_HOME", str(layout.home))
+    seen = []
+    original = io.wait_for_pid_exit
+    io.wait_for_pid_exit = lambda pid, seconds: seen.append(capsys.readouterr().out) or original(pid, seconds)
+    assert jump.helper_main(["switch", "--relaunch-desktop", "--desktop-pid", "9"]) == jump.EXIT_OK
+    assert seen[0].splitlines()[-1] == "ACCEPTED" and seen[0].count("ACCEPTED") == 1
+
+
 def test_switch_refuses_an_unprepared_slot_and_changes_nothing(layout, io):
     outcome = jump.run_switch(io, layout)
     assert outcome.exit_code == jump.EXIT_REFUSED and "holds no prepared version" in outcome.summary
@@ -419,6 +507,13 @@ def test_adopt_run_from_inside_the_live_folder_detaches(layout, io, monkeypatch)
     assert seen == [True]
 
 
+def test_adopt_run_from_a_launcher_inside_the_live_folder_detaches(layout, io, monkeypatch):
+    monkeypatch.setattr(jump, "_ancestor_images", lambda: [str(layout.junction / "bin" / "hermes.exe")])
+    seen = []
+    jump.main(parse("adopt", "--apply"), layout=layout, io=io, spawn=lambda a, e, d: seen.append(d) or 0)
+    assert seen == [True]
+
+
 # --- adopt ---------------------------------------------------------------------------------
 
 
@@ -457,6 +552,23 @@ def test_adopt_renames_junctions_seeds_repairs_verifies_then_writes_state(live):
 
 
 CHECKS = ["run_check", "run_check", "run_check"]
+
+
+def test_adopt_records_the_remote_and_branch_the_live_repo_tracks(live):
+    io = adopt_io(live)
+    io.tracked = ("nous", "main")
+    assert jump.run_adopt(io, live).exit_code == jump.EXIT_OK
+    state = jump.load_state(live)
+    assert (state["remote"], state["branch"]) == ("nous", "main")
+
+
+def test_adopt_names_the_default_remote_when_the_live_repo_tracks_nothing(live):
+    io = adopt_io(live)
+    io.tracked = None
+    outcome = jump.run_adopt(io, live)
+    state = jump.load_state(live)
+    assert (state["remote"], state["branch"]) == (jump.DEFAULT_REMOTE, jump.DEFAULT_BRANCH)
+    assert f"tracking: {jump.DEFAULT_REMOTE}/{jump.DEFAULT_BRANCH}" in " ".join(outcome.notes)
 
 
 @pytest.mark.parametrize(

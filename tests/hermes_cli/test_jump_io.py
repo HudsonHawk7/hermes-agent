@@ -287,7 +287,7 @@ def repo_world(tmp_path):
 
 
 def test_ensure_fetch_resolve_and_checkout_build_the_inactive_slot_from_real_git(repo_world):
-    layout, io, _origin, _seed = repo_world
+    layout, io, _origin, seed = repo_world
     head_a = git(layout.slot_path("A"), "rev-parse", "HEAD")
     (seed / "f.txt").write_text("two", encoding="utf-8")
     git(seed, "commit", "-am", "two")
@@ -305,6 +305,13 @@ def test_ensure_fetch_resolve_and_checkout_build_the_inactive_slot_from_real_git
     assert io.slot_head("A") == head_a, "the active slot never moved"
     with pytest.raises(jump.JumpRefused, match="cannot resolve"):
         io.resolve_sha("B", "0" * 40, "origin", "force/carry")
+
+
+def test_tracking_reads_the_upstream_remote_and_branch_of_a_real_checkout(repo_world):
+    layout, io, _origin, _seed = repo_world
+    assert io.tracking(layout.slot_path("A")) == ("origin", "force/carry")
+    git(layout.slot_path("A"), "branch", "--unset-upstream")
+    assert io.tracking(layout.slot_path("A")) is None
 
 
 def test_ensure_slot_refuses_a_folder_that_is_not_a_checkout(repo_world):
@@ -393,6 +400,20 @@ def test_relaunch_desktop_launches_once_desktop_has_exited(home, io):
     assert result.ok and launched == [[str(home.junction / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe")]]
 
 
+def test_a_desktop_that_cannot_be_launched_is_a_failed_step_not_a_crash(home, io):
+    jump.make_junction(home.junction, home.slot_path("A"))
+    exe = home.slot_path("A") / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("x", encoding="utf-8")
+
+    def refuse(argv, **kw):
+        raise OSError("not a valid Windows program")
+
+    io.popen = refuse
+    result = io.relaunch_desktop("A")
+    assert not result.ok and "desktop relaunch failed" in result.line and "switch itself is done" in result.line
+
+
 def test_the_lock_is_the_update_lock_on_the_slots_folder(home, io, monkeypatch):
     from hermes_cli import update_lock
 
@@ -417,3 +438,25 @@ def test_without_psutil_the_process_list_comes_from_windows(home):
     finally:
         child.kill()
         child.wait()
+
+
+# --- waiting for exactly one process -------------------------------------------------------
+
+
+def test_wait_for_pid_exit_returns_when_that_process_ends_and_times_out_while_it_lives(home, io):
+    import subprocess
+    import sys
+
+    quick = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])  # test stand-in: ok
+    try:
+        assert io.wait_for_pid_exit(quick.pid, 30) is True
+    finally:
+        quick.kill()
+        quick.wait()
+    slow = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # test stand-in: ok
+    try:
+        assert io.wait_for_pid_exit(slow.pid, 0.3) is False, "a live process times out instead of waiting forever"
+    finally:
+        slow.kill()
+        slow.wait()
+    assert io.wait_for_pid_exit(slow.pid, 5) is True, "a process that is already gone counts as closed"

@@ -45,6 +45,7 @@ HELPER_FILES = ("jump.py", "jump_io.py", "force_live_update.py", "update_lock.py
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
+DEFAULT_DESKTOP_WAIT = 600.0
 EXIT_ROLLED_BACK = 4
 EXIT_RESUME_FAILED = 5
 
@@ -414,17 +415,25 @@ def _check_switchable(io, layout: Layout, state: dict, kind: str) -> tuple[str, 
 
 
 def run_switch(io, layout: Layout, *, kind: str = "switch", now: bool = False,
-               relaunch_desktop: bool = False, by: str = "") -> JumpOutcome:
-    """Re-point ``hermes-agent`` to the other slot. ``kind`` is ``switch`` or ``back``. Runs in the helper."""
+               relaunch_desktop: bool = False, by: str = "", desktop_pid: int | None = None,
+               desktop_wait: float = DEFAULT_DESKTOP_WAIT, accepted=None) -> JumpOutcome:
+    """Re-point ``hermes-agent`` to the other slot. ``kind`` is ``switch`` or ``back``. Runs in the helper.
+
+    ``accepted`` is called once, after every precheck passed and before anything waits or changes: the caller
+    (Desktop) reads it as "go ahead and close". With ``desktop_pid`` the switch then waits for that process
+    to exit, for at most ``desktop_wait`` seconds.
+    """
     try:
         lock = io.lock()
         with lock:
-            return _switch_locked(io, layout, kind=kind, now=now, relaunch_desktop=relaunch_desktop, by=by)
+            return _switch_locked(io, layout, kind=kind, now=now, relaunch_desktop=relaunch_desktop, by=by,
+                                  desktop_pid=desktop_pid, desktop_wait=desktop_wait, accepted=accepted)
     except JumpRefused as exc:
         return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {exc}")
 
 
-def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: bool, by: str) -> JumpOutcome:
+def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: bool, by: str,
+                   desktop_pid: int | None, desktop_wait: float, accepted) -> JumpOutcome:
     state = load_state(layout)
     active, target = _check_switchable(io, layout, state, kind)
     from_sha = state["slots"][active]["sha"]
@@ -434,7 +443,9 @@ def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop
     if not paused.ok:
         return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {paused.line}", from_sha=from_sha, to_sha=to_sha)
     try:
-        outcome = _switch_paused(io, layout, state, active, target, kind=kind, now=now, by=by)
+        outcome = _switch_paused(io, layout, state, active, target, kind=kind, now=now, by=by,
+                                 desktop_pid=desktop_pid, desktop_wait=desktop_wait,
+                                 accepted=accepted if relaunch_desktop else None)
     except BaseException:
         with contextlib.suppress(Exception):
             io.resume()
@@ -458,7 +469,7 @@ def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop
 
 
 def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *, kind: str,
-                   now: bool, by: str) -> JumpOutcome:
+                   now: bool, by: str, desktop_pid: int | None, desktop_wait: float, accepted) -> JumpOutcome:
     from_sha = state["slots"][active]["sha"]
     to_sha = state["slots"][target]["sha"]
     cards = io.running_cards()
@@ -478,6 +489,17 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
             from_sha=from_sha, to_sha=to_sha,
         )
     notes.append(f"smoke slot {target}: {smoke.line}")
+
+    if accepted is not None:
+        accepted()
+    if desktop_pid is not None:
+        if not io.wait_for_pid_exit(desktop_pid, desktop_wait):
+            reason = f"Desktop did not close within {desktop_wait:g} s"
+            append_publish_log(layout, io, {"step": kind, "slot": target, "outcome": "desktop-wait-timeout",
+                                            "error": reason})
+            return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {reason}", notes,
+                               from_sha=from_sha, to_sha=to_sha)
+        notes.append(f"Desktop (pid {desktop_pid}) closed")
 
     old_pid = io.gateway_pid()
     stopped = repointed = swapped = False
@@ -735,7 +757,9 @@ def _adopt_locked(io, layout: Layout) -> JumpOutcome:
         failed = [n for n, c in checks.items() if not c["ok"]]
         if failed:
             raise RuntimeError("verification failed: " + ", ".join(failed))
-        state = new_state(ADOPT_SLOT, active_sha=sha, now=stamp(io))
+        remote, branch = io.tracking(slot_a) or (DEFAULT_REMOTE, DEFAULT_BRANCH)
+        notes.append(f"tracking: {remote}/{branch}")
+        state = new_state(ADOPT_SLOT, active_sha=sha, now=stamp(io), remote=remote, branch=branch)
         state["slots"][ADOPT_SLOT]["checks"] = checks
         state["slots"][ADOPT_SLOT]["adopted"] = True
         save_state(layout, state)
@@ -913,6 +937,11 @@ def main(args, *, layout: Layout | None = None, io=None, spawn=None) -> int:
             io, layout, to=to, skip_desktop=skip)
         _print_outcome(outcome)
         return outcome.exit_code
+    if action in ("switch", "back"):
+        problem = _desktop_wait_problem(args)
+        if problem:
+            print(f"REFUSED: {problem}", file=sys.stderr)
+            return EXIT_REFUSED
     if action in ("switch", "back", "adopt"):
         if not apply:
             plan = (plan_adopt(io, layout) if action == "adopt" else plan_switch(
@@ -923,6 +952,31 @@ def main(args, *, layout: Layout | None = None, io=None, spawn=None) -> int:
         return _run_via_helper(layout, action, args, spawn=spawn)
     print(f"jump: unknown command {action!r}")
     return EXIT_REFUSED
+
+
+def refusal_reason(summary: str) -> str:
+    """``jump switch refused: <reason>`` -> ``<reason>``."""
+    return summary.split(" refused: ", 1)[-1]
+
+
+def announce_accepted() -> None:
+    """The handshake line Desktop waits for: every precheck passed, it may close now."""
+    print("ACCEPTED", flush=True)
+
+
+def _desktop_wait_problem(args) -> str | None:
+    pid = getattr(args, "desktop_pid", None)
+    if pid is None:
+        return None
+    if not getattr(args, "relaunch_desktop", False):
+        return "--desktop-pid only applies together with --relaunch-desktop"
+    if getattr(args, "detach", False):
+        return "--desktop-pid needs the ACCEPTED handshake on stdout, so it cannot run with --detach"
+    if pid <= 0:
+        return f"--desktop-pid must be a positive process id, got {pid}"
+    if getattr(args, "desktop_wait_timeout", DEFAULT_DESKTOP_WAIT) <= 0:
+        return "--desktop-wait-timeout must be greater than zero"
+    return None
 
 
 def _print_outcome(outcome: JumpOutcome) -> None:
@@ -937,15 +991,34 @@ def _helper_cli_args(action: str, args) -> list[str]:
         out.append("--now")
     if getattr(args, "relaunch_desktop", False):
         out.append("--relaunch-desktop")
+    if getattr(args, "desktop_pid", None) is not None:
+        out += ["--desktop-pid", str(args.desktop_pid),
+                "--desktop-wait-timeout", str(getattr(args, "desktop_wait_timeout", DEFAULT_DESKTOP_WAIT))]
     if action == "adopt":
         out += ["--wait-seconds", str(getattr(args, "wait_seconds", 60))]
     return out
 
 
+def _ancestor_images() -> list[str]:
+    """Executables of the processes that started this one (a launcher exe in the live folder counts)."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    images = []
+    try:
+        for parent in psutil.Process().parents():
+            images.append(parent.exe())
+    except (psutil.Error, OSError):
+        pass
+    return images
+
+
 def _inside(layout: Layout) -> bool:
-    """True when this process runs from inside the live folder: it must not wait for itself."""
+    """True when this process or one that started it runs from inside the live folder: it must not wait for itself."""
     target = os.path.normcase(str(layout.junction))
-    return any(os.path.normcase(str(p)).startswith(target) for p in (sys.executable, os.getcwd(), sys.prefix))
+    own = (sys.executable, os.getcwd(), sys.prefix, *_ancestor_images())
+    return any(os.path.normcase(str(p)).startswith(target) for p in own)
 
 
 def _run_via_helper(layout: Layout, action: str, args, *, spawn=None) -> int:
@@ -965,13 +1038,33 @@ def _run_via_helper(layout: Layout, action: str, args, *, spawn=None) -> int:
                              creationflags=flags, cwd=str(layout.slots_root))
         print(f"jump {action} started in the background; progress: {layout.switch_log_path}")
         return EXIT_OK
-    done = subprocess.run(argv, env=env, creationflags=flags, cwd=str(layout.slots_root), check=False,
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if done.stdout:
-        print(done.stdout, end="")
-    if done.stderr:
-        print(done.stderr, end="", file=sys.stderr)
-    return done.returncode
+    return _relay(argv, env, flags, str(layout.slots_root))
+
+
+def _relay(argv: list[str], env: dict, flags: int, cwd: str) -> int:
+    """Run the helper and pass its stdout through line by line as it is written (Desktop waits for ACCEPTED
+    while the helper is still running). A reader that went away (Desktop closed) must not stop the switch."""
+    import threading
+
+    proc = subprocess.Popen(argv, env=env, creationflags=flags, cwd=cwd, stdin=subprocess.DEVNULL,  # helper: ok
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace")
+    errors: list[str] = []
+    drain = threading.Thread(target=lambda: errors.extend(proc.stderr), daemon=True)
+    drain.start()
+    reader_gone = False
+    for line in proc.stdout:
+        if reader_gone:
+            continue
+        try:
+            print(line, end="", flush=True)
+        except OSError:
+            reader_gone = True
+    code = proc.wait()
+    drain.join(timeout=5)
+    with contextlib.suppress(OSError):
+        print("".join(errors), end="", file=sys.stderr, flush=True)
+    return code
 
 
 def helper_main(argv: list[str]) -> int:
@@ -983,6 +1076,8 @@ def helper_main(argv: list[str]) -> int:
     parser.add_argument("--by", default="")
     parser.add_argument("--now", action="store_true")
     parser.add_argument("--relaunch-desktop", action="store_true")
+    parser.add_argument("--desktop-pid", type=int, default=None)
+    parser.add_argument("--desktop-wait-timeout", type=float, default=DEFAULT_DESKTOP_WAIT)
     parser.add_argument("--wait-seconds", type=float, default=60.0)
     args = parser.parse_args(argv)
     from hermes_cli.jump_io import RealJumpIO
@@ -993,7 +1088,9 @@ def helper_main(argv: list[str]) -> int:
         outcome = run_adopt(io, layout, wait_seconds=args.wait_seconds)
     else:
         outcome = run_switch(io, layout, kind=args.kind, now=args.now,
-                             relaunch_desktop=args.relaunch_desktop, by=args.by)
+                             relaunch_desktop=args.relaunch_desktop, by=args.by,
+                             desktop_pid=args.desktop_pid, desktop_wait=args.desktop_wait_timeout,
+                             accepted=announce_accepted)
     with contextlib.suppress(OSError):
         atomic_write_json(layout.last_switch_path, {
             "at": stamp(io), "kind": args.kind, "exit_code": outcome.exit_code, "summary": outcome.summary,
@@ -1001,5 +1098,7 @@ def helper_main(argv: list[str]) -> int:
             "from_sha": outcome.from_sha, "to_sha": outcome.to_sha,
         })
     _print_outcome(outcome)
+    if outcome.exit_code == EXIT_REFUSED:
+        print(f"REFUSED: {refusal_reason(outcome.summary)}", file=sys.stderr, flush=True)
     return outcome.exit_code
 

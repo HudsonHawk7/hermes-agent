@@ -379,3 +379,38 @@ def test_a_failing_check_blocks_the_switch(world):
     assert not state["ready"] and not state["checks"]["version"]["ok"]
     refused = world.jump("switch", "--apply")
     assert refused.returncode == 2 and "not prepared" in refused.stdout
+
+
+def test_desktop_handshake_streams_accepted_before_the_wait_then_switches_once_that_pid_exits(world):
+    """The real CLI: ACCEPTED reaches the reader while the helper is still waiting, and only that pid is waited on."""
+    adopt(world)
+    gateway = world.start_gateway()
+    world.commit("two")
+    assert world.jump("prepare", "--apply").returncode == 0
+    slot_a = world.layout.slot_path("A").resolve()
+    desktop = world.spawn([sys.executable, "-c", "import time; time.sleep(300)"])
+
+    stuck = world.jump("switch", "--apply", "--relaunch-desktop", "--desktop-pid", str(desktop.pid),
+                       "--desktop-wait-timeout", "3")
+    assert stuck.returncode == 2, stuck.stdout + stuck.stderr
+    assert stuck.stdout.splitlines()[0] == "ACCEPTED", "every precheck had passed, so Desktop was told to close"
+    assert stuck.stderr.strip().endswith("REFUSED: Desktop did not close within 3 s")
+    assert world.target() == slot_a and world.state()["active"] == "A" and world.health()["pid"] == gateway["pid"]
+    assert (world.home / "quiet-window.log").read_text(encoding="utf-8").split() == ["pause", "resume"]
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "hermes_cli.main", "jump", "switch", "--apply", "--relaunch-desktop",
+         "--desktop-pid", str(desktop.pid)],
+        cwd=str(REPO), env=world.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout.readline().strip() == "ACCEPTED"
+        assert proc.poll() is None and world.target() == slot_a, "still waiting for Desktop: nothing has moved"
+        desktop.kill()
+        out, err = proc.communicate(timeout=180)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 0, out + err
+    assert world.state()["active"] == "B" and world.target() == world.layout.slot_path("B").resolve()

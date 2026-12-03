@@ -35,6 +35,10 @@ def build_jump_parser(subparsers, *, cmd_jump, **_ignored):
         sub.add_argument("--now", action="store_true", help="Switch even while cards are running")
         sub.add_argument("--relaunch-desktop", action="store_true",
                          help="Wait for Desktop to exit, then launch the new slot's Hermes.exe")
+        sub.add_argument("--desktop-pid", type=int, default=None,
+                         help="Desktop's own process id: after ACCEPTED, wait for exactly that process to exit")
+        sub.add_argument("--desktop-wait-timeout", type=float, default=600.0,
+                         help="Seconds to wait for --desktop-pid before refusing (default 600)")
         sub.add_argument("--detach", action="store_true", help="Run in the background and return at once")
         common(sub)
 

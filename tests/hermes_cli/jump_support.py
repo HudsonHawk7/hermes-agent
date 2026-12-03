@@ -68,6 +68,8 @@ class FakeIO:
         self.gateway_up = True
         self.desktop_up = False
         self.inside: list[str] = []
+        self.desktop_exits = True
+        self.tracked: tuple[str, str] | None = ("origin", "force/carry")
         self.resolved = SHA_B
         self.check_results: dict[str, flu.StepResult] = {}
         self.swapped = False
@@ -204,10 +206,17 @@ class FakeIO:
     def desktop_running(self):
         return self.desktop_up
 
+    def wait_for_pid_exit(self, pid, seconds):
+        self.calls.append(("wait_for_pid_exit", pid, seconds))
+        return self.desktop_exits
+
     def relaunch_desktop(self, slot):
         return self._do("relaunch_desktop", slot, result=flu.StepResult(True, "Hermes Desktop launched"))
 
     # adopt ----------------------------------------------------------------------------
+    def tracking(self, path):
+        return self.tracked
+
     def processes_inside(self, path):
         return list(self.inside)
 
