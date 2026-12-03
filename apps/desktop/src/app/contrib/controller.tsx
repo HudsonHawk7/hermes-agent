@@ -5,6 +5,7 @@ import type { CSSProperties, ReactElement, PointerEvent as ReactPointerEvent } f
 import { SessionDraftTitle } from '@/app/chat/session-draft-title'
 import { SessionStatusDot } from '@/app/chat/session-status-dot'
 import { PALETTE_AREA, type PaletteContribution, paletteToggle } from '@/app/command-palette/contrib'
+import { watchPaneToggles } from '@/app/contrib/pane-palette-toggles'
 import { type StatusbarItem } from '@/app/shell/statusbar-controls'
 import { InlinePreviewDirective } from '@/components/assistant-ui/inline-preview-directive'
 import { IdleMount } from '@/components/idle-mount'
@@ -27,7 +28,6 @@ import {
   removeTreePane,
   resetLayoutTree,
   revealTreePane,
-  setStripTabHidden,
   targetZoneTabStripVisible,
   togglePaneVisible,
   toggleTargetZoneTabStrip
@@ -690,63 +690,7 @@ registry.register(
   })
 )
 
-// Hide-only chrome tabs (sessions / Bots) get a ⌘K toggle each — the palette
-// door onto the same show/hide the zone menu offers. Auto-registered from the
-// panes area so a plugin's hideOnly pane (Bots registers at plugin load, after
-// this module runs) gets its row for free; disposers keep it in step when a
-// plugin unloads. Registry writes during a subscriber callback are safe (the
-// registry snapshots per-area and re-notifies), and re-registering the same
-// palette id replaces the row instead of stacking duplicates.
-{
-  const stripTabToggles = new Map<string, () => void>()
-
-  const syncStripTabToggles = () => {
-    const hideOnlyPanes = registry
-      .getArea('panes')
-      .filter(c => (c.data as { hideOnly?: boolean } | undefined)?.hideOnly)
-
-    const wanted = new Set(hideOnlyPanes.map(c => c.id))
-
-    for (const [paneId, dispose] of stripTabToggles) {
-      if (!wanted.has(paneId)) {
-        dispose()
-        stripTabToggles.delete(paneId)
-      }
-    }
-
-    for (const pane of hideOnlyPanes) {
-      if (stripTabToggles.has(pane.id)) {
-        continue
-      }
-
-      const title = String(pane.title ?? pane.id)
-
-      stripTabToggles.set(
-        pane.id,
-        registry.register(
-          paletteToggle({
-            id: `strip-tab.${pane.id}`,
-            label: translateNow('zones.toggleStripTab', title),
-            icon: LayoutDashboard,
-            keywords: [title.toLowerCase(), 'tab', 'pane', 'sidebar', 'show', 'hide'],
-            // On-screen truth, same contract as the logs toggle above.
-            get: () => isPaneVisible(pane.id),
-            set: visible => {
-              if (visible) {
-                revealTreePane(pane.id)
-              } else {
-                setStripTabHidden(pane.id, true)
-              }
-            }
-          })
-        )
-      )
-    }
-  }
-
-  syncStripTabToggles()
-  registry.subscribeArea('panes', syncStripTabToggles)
-}
+watchPaneToggles()
 
 // YOLO (dangerous-command approval bypass) is a status-bar zap and a /yolo
 // command; ⌘K is the third door onto the SAME store function, so a user who
