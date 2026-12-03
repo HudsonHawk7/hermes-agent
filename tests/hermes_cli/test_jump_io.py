@@ -322,6 +322,26 @@ def test_pinned_node_and_pnpm_folders_lead_the_desktop_path(home, io):
     assert path[0].endswith("node-26.12.1-win32-x64") and path[1].endswith("pnpm-12.15.0-win32-x64")
 
 
+def test_a_modern_home_keeps_its_tools_under_tools_and_they_still_lead_the_desktop_path(home, io):
+    (home.home / "tools" / "node-26.12.1-win32-x64").mkdir(parents=True)
+    (home.home / "tools" / "pnpm-12.15.0-win32-x64").mkdir(parents=True)
+    io.install_desktop("B")
+    path = io.run.calls[0][1]["env"]["PATH"].split(";")
+    assert path[0].endswith("node-26.12.1-win32-x64") and path[1].endswith("pnpm-12.15.0-win32-x64")
+
+
+def test_the_desktop_pack_starts_the_packaged_pnpm_exe_that_is_really_on_disk(home, io):
+    pnpm = home.home / "tools" / "pnpm-12.15.0-win32-x64"
+    node = home.home / "tools" / "node-26.12.1-win32-x64"
+    pnpm.mkdir(parents=True)
+    node.mkdir(parents=True)
+    (pnpm / "pnpm.exe").write_bytes(b"MZ")
+    (node / "npm.cmd").write_text("@echo off\n", encoding="utf-8")
+    steps = io.commands("desktop", "B")
+    assert steps[0][0][0] == str(pnpm / "pnpm.exe")
+    assert steps[1][0][0] == str(node / "npm.cmd") and steps[2][0][0] == str(node / "npm.cmd")
+
+
 def test_install_key_matches_pms(home):
     from pm.environments import install_key as pm_key
 

@@ -133,15 +133,34 @@ class RealJumpIO:
         env["HERMES_HOME"] = str(self.layout.home)
         return env
 
+    def _tool_roots(self) -> tuple[Path, ...]:
+        """Where Hermes keeps its pinned tools: ``<home>\\tools`` on a modern install, ``<home>`` before it."""
+        return (self.layout.home, self.layout.home / "tools")
+
     def _tool_env(self) -> dict[str, str]:
         """PATH with the pinned node and pnpm Hermes keeps under its home, when present."""
         env = self._env()
         extra = []
-        for pattern in ("node", "node-*-win32-x64", "pnpm-*-win32-x64", "npm-*-win32-x64"):
-            extra += [str(p) for p in sorted(self.layout.home.glob(pattern)) if p.is_dir()]
+        for root in self._tool_roots():
+            for pattern in ("node", "node-*-win32-x64", "pnpm-*-win32-x64", "npm-*-win32-x64"):
+                extra += [str(p) for p in sorted(root.glob(pattern)) if p.is_dir()]
         if extra:
             env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
         return env
+
+    def _tool_exe(self, folder_pattern: str, *names: str) -> str | None:
+        """The real executable inside a pinned tool folder, newest first, or None when absent.
+
+        A packaged pnpm ships ``pnpm.exe`` (no ``.cmd``), so naming the bare command fails with
+        ``WinError 2``; the Desktop pack must start the file that is actually on disk.
+        """
+        for root in self._tool_roots():
+            for folder in sorted(root.glob(folder_pattern), reverse=True):
+                for name in names:
+                    exe = folder / name
+                    if exe.is_file():
+                        return str(exe)
+        return None
 
     def _subst(self, text: str, slot: str | None, sha: str | None) -> str:
         values = {
@@ -208,8 +227,11 @@ class RealJumpIO:
         if name == "complete_source":
             return [[launcher, "skills", "list"]]
         if name == "desktop":
-            npm = "npm.cmd" if os.name == "nt" else "npm"
-            pnpm = "pnpm.cmd" if os.name == "nt" else "pnpm"
+            npm = (self._tool_exe("node-*-win32-x64", "npm.cmd", "npm")
+                   or self._tool_exe("npm-*-win32-x64", "npm.cmd", "npm")
+                   or ("npm.cmd" if os.name == "nt" else "npm"))
+            pnpm = (self._tool_exe("pnpm-*-win32-x64", "pnpm.exe", "pnpm.cmd", "pnpm")
+                    or ("pnpm.cmd" if os.name == "nt" else "pnpm"))
             app = str(root / "apps" / "desktop")
             out = f"-c.directories.output={root / 'apps' / 'desktop' / 'release'}"
             return [
