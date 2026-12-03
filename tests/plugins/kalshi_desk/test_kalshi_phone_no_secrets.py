@@ -2,7 +2,9 @@
 
 The phone reaches the desk through the web dashboard, so its answers leave the machine. Here the config holds a
 planted PEM private key, a key id and the dashboard's sign-in values (and the env holds the same kinds), and every
-route the page calls is called the way the page calls it, including its refusals and failures. Every answer body is
+route the page calls is called the way the page calls it, including its refusals and failures, with the dashboard's
+session. The desk ignores the planted keys (only a key it made counts); the Account routes make one in an in-memory
+keychain, and the live connector reaches a fake Kalshi that fails the test on any write. Every answer body is
 scanned. ``plugin_api.py`` is loaded by path and served through FastAPI's TestClient; every Kalshi and Coinbase read
 goes to a fake transport, the feed is built from fakes, the settings writer only records. Nothing opens a socket.
 """
@@ -112,16 +114,37 @@ class Http:
         return json.dumps(body)
 
 
-class _Never:
-    def start(self):
-        pass
+GO_LIVE = {"mode": "live", "environment": "production", "order_cap_usd": None, "daily_cap_usd": None}
+KEY_ID = "a952bcbe-ec3b-4b5b-b8f9-11dae589608c"
+
+
+class LiveKalshi:
+    """The signed Kalshi API as the live connector reaches it (``live.urllib_transport``): it answers the reads the
+    Account widget and the live reads make, and fails the test on any write."""
+
+    READS = {
+        "/portfolio/balance": {"balance": 12345},
+        "/api_keys": {"api_keys": [{"api_key_id": KEY_ID, "scopes": ["read", "write"]}]},
+        "/portfolio/orders": {"orders": [], "cursor": ""},
+        "/portfolio/fills": {"fills": [], "cursor": ""},
+        "/portfolio/positions": {"market_positions": [], "event_positions": [], "cursor": ""},
+    }
+
+    def __init__(self):
+        self.writes = []
+
+    def __call__(self, method, url, headers, body, timeout):
+        path = urlsplit(url).path.removeprefix("/trade-api/v2")
+        if method != "GET":
+            self.writes.append((method, path))
+            raise AssertionError(f"a test sent {method} {path} to Kalshi")
+        if path not in self.READS:
+            raise AssertionError(f"unexpected Kalshi read {url}")
+        return 200, json.dumps(self.READS[path]).encode("utf-8")
 
 
 @pytest.fixture
-def desk(monkeypatch, tmp_path):
-    # loading plugin_api makes the Cup runner's thread; here it is made and never started
-    import agent.memory_provider
-    monkeypatch.setattr(agent.memory_provider, "spawn_context_thread", lambda target, name, daemon: _Never())
+def desk(monkeypatch, tmp_path, keychain):
     for name in [n for n in sys.modules if n.startswith("hermes_plugins_kalshi_desk_api")]:
         sys.modules.pop(name)
     spec = importlib.util.spec_from_file_location("kalshi_desk_plugin_api_under_test", API_FILE)
@@ -152,9 +175,31 @@ def desk(monkeypatch, tmp_path):
         },
     }
     monkeypatch.setattr(module, "config_reader", lambda: cfg)
+    # the live connector reads Hermes's config itself, never from its caller; it sees the same config
+    from hermes_cli import config as hermes_config
+    monkeypatch.setattr(hermes_config, "load_config_readonly", lambda: cfg)
     writes = []
-    monkeypatch.setattr(module, "settings_writers",
-                        lambda: (lambda name, value: writes.append((name, value)), lambda name: writes.append((name, None))))
+
+    def place(name):
+        *parents, leaf = name.split(".")
+        node = cfg
+        for part in parents:
+            node = node.setdefault(part, {})
+        return node, leaf
+
+    # as `hermes config set` does: the value text is read as YAML into the config the next read sees, so a Live
+    # click or an arm really changes what the desk reads
+    def write(name, value):
+        import hermes_yaml
+        writes.append((name, value))
+        node, leaf = place(name)
+        node[leaf] = hermes_yaml.safe_load(value) if isinstance(value, str) else value
+
+    def unset(name):
+        writes.append((name, None))
+        node, leaf = place(name)
+        node.pop(leaf, None)
+    monkeypatch.setattr(module, "settings_writers", lambda: (write, unset))
 
     module_self = sys.modules[__name__]
     for name, value in zip(("OPEN", "CLOSE", "WINDOW"), open_window(), strict=True):
@@ -178,9 +223,14 @@ def desk(monkeypatch, tmp_path):
     cup = cup_dir(tmp_path)
     monkeypatch.setattr(module, "cup_folder", lambda: cup)
     monkeypatch.setattr(module, "cup_default_root", lambda: tmp_path)
+    kalshi = LiveKalshi()
+    monkeypatch.setattr(module._part("live"), "urllib_transport", kalshi)
+    from hermes_cli import web_server
     app = FastAPI()
     app.include_router(module.router, prefix=PREFIX)
-    return TestClient(app), feed, http, writes, cup
+    # the dashboard's own session, as the signed-in phone page sends it
+    client = TestClient(app, headers={web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN})
+    return client, feed, http, writes, cup, kalshi, cfg
 
 
 def scan(answers):
@@ -196,8 +246,13 @@ def scan(answers):
     return leaks
 
 
+def desk_routes():
+    """Every path plugin_api.py routes, read from its decorators, so a route added later is in the coverage check."""
+    return set(re.findall(r'@router\.(?:get|post)\("([^"]+)"', API_FILE.read_text(encoding="utf-8")))
+
+
 def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_password(desk):
-    client, feed, http, writes, cup = desk
+    client, feed, http, writes, cup, kalshi, cfg = desk
     answers = []
 
     def call(method, path, expect, **kwargs):
@@ -207,9 +262,10 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
         return response.json()
 
     snapshot = call("GET", "/snapshot", 200)
-    assert snapshot["ticket"]["private_key"] == "set" and snapshot["ticket"]["api_key_id"] == "set", \
-        "the planted keys are seen as set, so the routes really had them"
-    assert call("GET", "/ticket", 200)["private_key"] == "set"
+    assert (snapshot["ticket"]["private_key"], snapshot["ticket"]["api_key_id"]) == ("not set", "not set"), \
+        "config.yaml and the env are not a key source: only a key the desk made counts"
+    assert snapshot["ticket"]["config_key_ignored"] is True, "the planted config keys were there and were ignored"
+    assert call("GET", "/ticket", 200)["private_key"] == "not shown here"
     feed.touch(WINDOW, [])
     feed.read_quotes_once()
     feed.read_book_once()
@@ -244,7 +300,7 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
     call("POST", "/paper/setup", 200, json={"cash_usd": "150", "max_contracts": 20})
     assert writes and all("key" not in name for name, _value in writes)
     call("POST", "/mode", 200, json={"mode": "paper"})
-    call("POST", "/mode", 409, json={"mode": "live"})
+    assert call("POST", "/mode", 409, json=GO_LIVE)["detail"] == "Connect your Kalshi account first. The desk stays on Paper."
     call("POST", "/opening/rule", 200, json={
         "enabled": False, "side": "yes", "max_price_cents": 40, "contracts": 1, "max_markets_per_day": 4,
         "daily_dollar_cap": 10, "place_within_seconds": 5,
@@ -261,6 +317,37 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
     assert call("POST", "/cup/resume", 200)["posted"]["command"] == "resume"
     assert sorted(path.name for path in cup.iterdir()) == ["control.jsonl", "control.lock"]
 
+    # the Account widget's routes and Live: the desk makes the key, Kalshi (the fake) answers reads only
+    assert call("GET", "/live/status", 200)["account"]["state"] == "none"
+    made = call("POST", "/live/key/generate", 200, json={"environment": "production", "replace": False})
+    assert set(made) == {"public_key_pem", "fingerprint", "key_type", "created_ts"}, "the public key and its print only"
+    assert made["public_key_pem"].startswith(f"{DASHES}BEGIN PUBLIC KEY{DASHES}")
+    call("POST", "/live/key", 410, json={"private_key": PLANTED_PEM})
+    call("GET", "/live/key", 200, params={"environment": "production"})
+    call("POST", "/live/key/id", 200, json={"environment": "production", "api_key_id": KEY_ID})
+    assert call("POST", "/live/key/test", 200, json={"environment": "production"})["ok"] is True
+    assert call("GET", "/live/status", 200)["account"]["state"] == "connected"
+    assert call("POST", "/mode", 200, json=GO_LIVE)["mode"] == "live"
+    assert call("GET", "/snapshot", 200)["mode"] == "live"
+    for path in ("/live/balance", "/live/orders", "/live/fills", "/live/positions"):
+        call("GET", path, 200)
+    ticket = {"ticker": WINDOW, "side": "yes", "price_cents": 56, "count": 1, "environment": "production"}
+    call("POST", "/live/ticket/prepare", 403, json=ticket)
+    # caps saved in Live arm the desk; a confirm is prepared and never sent, and Paper disarms below
+    armed = call("POST", "/live/arm", 200, json={"order_cap_usd": "5.00", "daily_cap_usd": "8.00",
+                                                 "environment": "production"})
+    assert (armed["armed"], armed["send_ready"], armed["order_cap_cents"]) == (True, True, 500), armed
+    assert call("POST", "/live/ticket/prepare", 200, json=ticket)["client_order_id"]
+    call("POST", "/live/orders/reconcile", 404, json={"client_order_id": "desk-0123456789abcdef",
+                                                      "environment": "production"})
+    call("POST", "/live/orders/cancel", 400, json={"order_id": "not an order id", "ticker": WINDOW,
+                                                   "environment": "production"})
+    call("POST", "/live/ticket/send", 400, json={"client_order_id": "not-one-the-desk-made", "terms_digest": "0"})
+    call("GET", "/settings", 200)
+    assert (call("POST", "/mode", 200, json={"mode": "paper"})["mode"], cfg["kalshi"]["mode"]) == ("paper", "paper")
+    call("POST", "/live/key/clear", 200, json={"environment": "production"})
+    assert kalshi.writes == [], "nothing was sent to Kalshi"
+
     # the refusals: a key in a body is turned away without echoing it
     for path in ("/paper", "/paper/close", "/paper/setup", "/mode", "/opening/rule", "/paper/cancel", "/paper/edit",
                  "/watchlist", "/cup/start"):
@@ -272,10 +359,11 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
     call("POST", "/watchlist", 400, json={"ticker": WINDOW, "pinned": "yes"})
     call("GET", "/markets/search", 400, params={"q": "b"})
 
-    assert len(answers) == 42, "every call above was answered and scanned"
+    assert len(answers) == 64, "every call above was answered and scanned"
     routes = {label.split(" ")[1] for label, _text in answers}
-    assert {"/portfolio", "/paper/cancel", "/paper/edit", "/watchlist", "/markets/search", "/cup", "/cup/now",
-            "/cup/rules", "/cup/window", "/cup/strategy", "/cup/start", "/cup/pause", "/cup/resume"} <= routes
+    cup_live_and_mode = {route for route in desk_routes() if route.startswith(("/cup", "/live")) or route == "/mode"}
+    assert len(cup_live_and_mode) == 25 and cup_live_and_mode <= routes, sorted(cup_live_and_mode - routes)
+    assert {"/portfolio", "/paper/cancel", "/paper/edit", "/watchlist", "/markets/search", "/settings"} <= routes
     assert all(not url.startswith("wss:") for url in http.urls)
     assert scan(answers) == []
 

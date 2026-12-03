@@ -1,5 +1,6 @@
 """Unserve must stop a no-arg interrupt ABI and never leave a half-retired profile."""
 import asyncio
+import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -63,6 +64,11 @@ async def test_unserve_stops_managed_worker_abi_running_agent(
     frames = []
     worker = ManagedWorker.__new__(ManagedWorker)
     worker.control = frames.append
+    # Upstream stops an adopted managed worker through its own Stop path, which reads the two
+    # latches a real worker always carries; ``__new__`` skips ``__init__``, so set them here.
+    worker.closed = threading.Event()
+    worker.stop = asyncio.Event()
+    worker.stop_cause = None
     live = LiveSession(SimpleNamespace(platform=None, user_id="human"), "route")
     live.event_stream.execution["execution_generation"] = 1
     authority.sessions["s"] = live

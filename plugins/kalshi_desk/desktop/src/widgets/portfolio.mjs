@@ -8,7 +8,7 @@ import { h } from '../jsx.mjs'
 import { activityLines, dollars, restReason, signed } from '../pane.mjs'
 import { centicentsText, clockLabel, priceText, secondsClock, untilCloseWords } from '../format.mjs'
 import { CloseButton, paperFacts } from '../paper-ui.mjs'
-import { gate, hasSnapshot, marketLabel, readingLine, red, tone } from '../ui.mjs'
+import { gate, hasSnapshot, marketLabel, paperNote, readingLine, red, tone } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
 import { knownMarket, namer, selectedTicker, staleBookReason } from '../store.mjs'
 import { eventWords, feeEvents, filterHistory, livePortfolio, ordersByMarket, sourceLabel } from '../portfolio-model.mjs'
@@ -414,4 +414,4 @@ function PortfolioWidget({ state, store }) {
   )
 }
 
-registerWidget({ id: 'portfolio', title: 'Portfolio', defaultOn: true, span: 9, minSpan: 4, dock: null, render: PortfolioWidget })
+registerWidget({ id: 'portfolio', title: 'Portfolio', defaultOn: true, span: 9, minSpan: 4, dock: null, note: paperNote(), render: PortfolioWidget })

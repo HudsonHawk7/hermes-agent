@@ -10,7 +10,7 @@ import { askFor, dollars, restReason, signed } from '../pane.mjs'
 import { averagePrice, bidCents, deciCents, feeEstimateCents, heldCost, heldCount, heldRows, isSettled, openPnl, priceText, quoteWord, unitsOf } from '../format.mjs'
 import { sellRoom } from '../portfolio-model.mjs'
 import { CloseButton, PaperInUse, paperFacts } from '../paper-ui.mjs'
-import { hasSnapshot, readingLine, red, tone } from '../ui.mjs'
+import { hasSnapshot, paperNote, readingLine, red, tone } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
 import { marketQuote, namer, selectedMarket, staleBookReason } from '../store.mjs'
 
@@ -261,6 +261,6 @@ registerWidget({
   defaultOn: true,
   span: 4,
   dock: 'right',
-  note: state => (state.shot && state.shot.owner ? `Book: ${state.shot.owner}` : null),
+  note: paperNote(state => (state.shot && state.shot.owner ? `Book: ${state.shot.owner}` : null)),
   render: PaperTicketWidget,
 })

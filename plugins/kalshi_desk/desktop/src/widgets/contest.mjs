@@ -7,6 +7,7 @@ import { h } from '../jsx.mjs'
 import { registerWidget } from '../registry.mjs'
 import { CONTEST_CSS } from '../contest-css.mjs'
 import { CUP_COLUMNS, CUP_TOP, cupAge, cupClock, cupCountdown, cupMoney, cupOf, cupPrice, cupSigned, finishedSummary, healthLines, leaderRows, livePlayers, openWindows, playerName, rowFacts, ruleGroups, windowWords } from '../cup.mjs'
+import { paperNote } from '../ui.mjs'
 
 const RUNNING = new Set(['running', 'paused'])
 const STATUS_WORDS = {
@@ -400,4 +401,4 @@ function ContestWidget({ store }) {
   )
 }
 
-registerWidget({ id: 'contest', title: 'Contest', defaultOn: true, span: 12, minSpan: 6, dock: null, render: ContestWidget })
+registerWidget({ id: 'contest', title: 'Contest', defaultOn: true, span: 12, minSpan: 6, dock: null, note: paperNote(), render: ContestWidget })

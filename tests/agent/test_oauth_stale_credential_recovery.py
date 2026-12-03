@@ -159,6 +159,11 @@ def test_refresh_retries_once_then_a_second_rejection_is_terminal(monkeypatch):
 
 
 def test_untracked_client_does_not_adopt_the_store_token(monkeypatch):
+    """The store singleton is for clients that loaded from it; an untracked client keeps its own key.
+
+    Upstream's xAI stale-token rule (#82052) still refreshes once on the bad-credentials 403, so
+    the refresh count is one here; what must not happen is adopting the store's token.
+    """
     monkeypatch.setattr("hermes_cli.auth.resolve_xai_oauth_runtime_credentials", _store(_NEWER))
     agent = _Agent(tracks=False)
 
@@ -166,8 +171,8 @@ def test_untracked_client_does_not_adopt_the_store_token(monkeypatch):
 
     assert ok is False
     assert agent.api_key == _STALE
-    assert agent.refresh_calls == 0
-    assert agent.adopted == []
+    assert agent.refresh_calls == 1
+    assert "oauth_auth_store_reread" not in agent.adopted
 
 
 def test_note_tracks_only_a_key_loaded_from_the_store(monkeypatch):

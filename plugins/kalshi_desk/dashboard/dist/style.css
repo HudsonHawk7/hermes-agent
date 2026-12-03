@@ -171,6 +171,17 @@
 .kd-phone .kd-rail-name{font-size:14px}
 .kd-phone .kd-rail-meta{font-size:14px}
 .kd-phone .kd-rail-move{font-size:14px}
+.kd-phone .kd-acct h4{font-size:14.5px}
+.kd-phone .kd-acct-confirm p{font-size:14px}
+.kd-phone .kd .kd-acct-btn,.kd-phone .kd-acct-env,.kd-phone .kd-acct-link{font-size:14px}
+.kd-phone .kd-acct-label{font-size:14px}
+.kd-phone .kd-acct-input{font-size:15px}
+.kd-phone .kd-acct-pem{font-size:14px}
+.kd-phone .kd-acct-fp{font-size:14px}
+.kd-phone .kd-acct-paste{font-size:14px}
+.kd-phone .kd-acct-ok{font-size:14px}
+.kd-phone .kd-acct-said{font-size:14px}
+.kd-phone .kd-acct-send{font-size:14px}
 .kd-phone .kd-cup{font-size:14px}
 .kd-phone .kd-cup h3{font-size:14px}
 .kd-phone .kd-cup .kd-cup-fine{font-size:14px}
@@ -212,7 +223,7 @@
 .kd-phone summary{padding:12px 0}
 .kd-phone .kd-link,.kd-phone .kd-open-market{display:inline-flex;align-items:center}
 .kd-phone .kd-open-market{flex-direction:column;align-items:flex-start;justify-content:center}
-.kd-phone .kd.fdesk input,.kd-phone .kd.fdesk select{font-size:16px}
+.kd-phone .kd.fdesk input,.kd-phone .kd.fdesk select,.kd-phone .kd.fdesk textarea{font-size:16px}
 .kd-phone .fdesk-table-wrap{overflow-x:auto;max-width:100%}
 .kd-phone .fdesk-table th:first-child,.kd-phone .fdesk-table td:first-child{position:sticky;left:0;z-index:1;background:var(--ui-bg-card)}
 .kd-phone svg text{font-size:14px}

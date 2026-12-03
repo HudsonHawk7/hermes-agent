@@ -7,7 +7,7 @@ import { useEffect, useId, useState } from 'react'
 import { h } from '../jsx.mjs'
 import { restReason } from '../pane.mjs'
 import { isSettled, priceText, quoteWord, unitsOf } from '../format.mjs'
-import { PinButton, hasSnapshot, readingLine, red } from '../ui.mjs'
+import { PinButton, hasSnapshot, paperNote, readingLine, red } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
 import { knownMarket, marketQuote, namer, watchlistTickers } from '../store.mjs'
 import { livePortfolio } from '../portfolio-model.mjs'
@@ -123,4 +123,4 @@ function WatchlistWidget({ state, store }) {
     h('p', { className: 'fdesk-fine kd-rail-fine' }, `${pins.length} of ${watch.max || 30} pinned. Pinned markets are quoted after your positions and the selected market; one without a fresh book shows Kalshi's listed quote and says so.`))
 }
 
-registerWidget({ id: 'watchlist', title: 'Positions and watchlist', defaultOn: true, span: 3, minSpan: 2, dock: null, render: WatchlistWidget })
+registerWidget({ id: 'watchlist', title: 'Positions and watchlist', defaultOn: true, span: 3, minSpan: 2, dock: null, note: paperNote(), render: WatchlistWidget })

@@ -10,6 +10,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { CANVAS_CSS } from '../src/canvas-css.mjs'
 import { CONTEST_CSS } from '../src/contest-css.mjs'
 import { PHONE_TEXT_PX, TOUCH_PX, styleRules } from '../src/dashboard-css.mjs'
 import { shortClock } from '../src/format.mjs'
@@ -231,6 +232,27 @@ function cupWorld() {
   }
 }
 
+// The owner's Kalshi account as /live/status answers it (live_desk.status): the desk makes the key, keeps only the
+// public half on screen, and a test reads the balance. `state` is none, key_made or connected.
+const PUBLIC_PEM = '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAdashboard0test0public0key0only000000000000=\n-----END PUBLIC KEY-----\n'
+const FINGERPRINT = 'SHA256:dashboardTestFingerprintOnly0000000000000000'
+const KEY_ID = 'a952bcbe-ec3b-4b5b-b8f9-11dae589608c'
+
+function liveStatus(state, extra = {}) {
+  const made = state !== 'none'
+  return {
+    mode: 'paper', environment: 'production', armed: false, send_ready: false, send_reason: 'The desk is in Paper mode. Paper sends nothing.',
+    order_cap_cents: null, daily_cap_cents: null,
+    account: {
+      environment: 'production', state, problem: null, public_key_pem: made ? PUBLIC_PEM : null, fingerprint: made ? FINGERPRINT : null,
+      key_type: made ? 'ed25519' : null, created_ts: made ? iso(OPEN_MS) : null, api_key_id_saved: state === 'connected', scopes: null,
+      can_trade: null, scopes_text: state === 'connected' ? 'Kalshi did not say what this key may do.' : null, tested_ts: null, test_ok: null,
+      test_message: null,
+    },
+    ...extra,
+  }
+}
+
 function world() {
   const shot = {
     snapshot_time: '2026-11-29T08:18:00+00:00',
@@ -311,7 +333,7 @@ function world() {
     series: [{ ticker: 'KXBTC15M', label: 'BTC 15 min' }, { ticker: 'KXETH15M', label: 'ETH 15 min' }],
     selected_series: 'KXBTC15M',
   }
-  return { shot, live, list, portfolio, search, history: { bars: [], rows: [] }, cup: cupWorld() }
+  return { shot, live, list, portfolio, search, history: { bars: [], rows: [] }, cup: cupWorld(), account: liveStatus('none') }
 }
 
 // The dashboard's fetchJSON for this plugin: every call is logged; each answer goes back as a fresh copy, the way a
@@ -339,7 +361,17 @@ function deskHost(answers = world()) {
     else if (method === 'GET' && path === '/cup/rules') answer = answers.cup.rules
     else if (method === 'GET' && path === '/cup/strategy') answer = answers.cup.strategy
     else if (method === 'GET' && path === '/cup/window') answer = answers.cup.window
-    else if (method === 'POST' && path === '/watchlist') {
+    else if (method === 'GET' && path === '/live/status') answer = answers.account
+    else if (method === 'POST' && path === '/live/key/generate') {
+      answers.account = liveStatus('key_made')
+      answer = { public_key_pem: PUBLIC_PEM, fingerprint: FINGERPRINT, key_type: 'ed25519', created_ts: iso(OPEN_MS) }
+    } else if (method === 'POST' && path === '/live/key/id') {
+      answer = { account: answers.account.account }
+    } else if (method === 'POST' && path === '/live/key/test') {
+      answers.account = liveStatus('connected')
+      answers.shot = { ...answers.shot, modes: { ...answers.shot.modes, live: { available: true, reason: null, environment: 'production', order_cap_usd: null, daily_cap_usd: null } } }
+      answer = { ok: true, message: 'Kalshi answered: balance $12.34.', account: answers.account.account }
+    } else if (method === 'POST' && path === '/watchlist') {
       const { ticker, pinned } = JSON.parse(init.body)
       const rest = answers.shot.watchlist.tickers.filter(item => item !== ticker)
       answer = { tickers: pinned ? [ticker, ...rest] : rest, written: ['kalshi.watchlist'] }
@@ -646,6 +678,26 @@ test('the 14 px floor restates every font-size rule the Contest added, raised to
   assert.deepEqual(missing, [])
   const sizes = styleRules(CONTEST_CSS).filter(rule => rule.decls['font-size'] !== undefined).flatMap(rule => rule.selectors)
   assert.deepEqual(sizes.sort(), CONTEST_FONT_RULES.map(([selector]) => selector).sort(), 'the list is every font-size rule contest-css.mjs has')
+})
+
+// The Account widget's font-size rules (canvas-css.mjs, `.kd-acct*`), the same way.
+const ACCOUNT_FONT_RULES = [
+  ['.kd-acct h4', 14.5], ['.kd-acct-confirm p', 14], ['.kd .kd-acct-btn', 14], ['.kd-acct-env', 14], ['.kd-acct-link', 14], ['.kd-acct-label', 14],
+  ['.kd-acct-input', 15], ['.kd-acct-pem', 14], ['.kd-acct-fp', 14], ['.kd-acct-paste', 14], ['.kd-acct-ok', 14], ['.kd-acct-said', 14],
+  ['.kd-acct-send', 14],
+]
+
+test('the 14 px floor restates every font-size rule the Account added, raised to 14 px where it was smaller', () => {
+  const rules = styleRules(readFileSync(DASHBOARD_STYLE, 'utf8'))
+  const missing = []
+  for (const [selector, size] of ACCOUNT_FONT_RULES) {
+    const found = rules.find(rule => rule.at === null && rule.selectors.includes(`.kd-phone ${selector}`) && rule.decls['font-size'] !== undefined)
+    if (!found) missing.push(`${selector}: not restated`)
+    else if (found.decls['font-size'] !== `${size}px`) missing.push(`${selector}: ${found.decls['font-size']}, wanted ${size}px`)
+  }
+  assert.deepEqual(missing, [])
+  const sizes = styleRules(CANVAS_CSS).filter(rule => rule.decls['font-size'] !== undefined).flatMap(rule => rule.selectors).filter(selector => selector.includes('kd-acct'))
+  assert.deepEqual(sizes.sort(), ACCOUNT_FONT_RULES.map(([selector]) => selector).sort(), 'the list is every font-size rule canvas-css.mjs has for the Account')
 })
 
 test('the manifest shows the tab at /kalshi and names files and an icon the dashboard has', () => {
@@ -977,6 +1029,104 @@ test('the Contest on the phone: its leaderboard, stake ladder and window tables 
   }
 })
 
+test('the Account on the phone: off until added, it reads /live/status once and never on a timer; the desk makes the key, the public-key and Key ID boxes are 16 px, every control is a 44 px target, and Copy selects the key where the browser has no clipboard', async t => {
+  resetWindow()
+  const host = deskHost()
+  const view = await openPage(host)
+  try {
+    assert.equal(canvasIds().includes('account'), false, 'the Account is off by default')
+    assert.equal(host.count('/live/status'), 0, 'and nothing reads the account while it is off')
+    await press(buttonText('+ Widget'))
+    await press(byLabel('Add Account'))
+    const frame = window.document.querySelector('.kd-canvas > [data-widget="account"]')
+    assert.ok(frame, 'the Account is on the canvas')
+    assert.equal(host.count('/live/status'), 1, 'one read when it opens')
+    let from = host.calls.length
+    await advance(60_000)
+    assert.equal(host.count('/live/status'), 1, 'no /live/status read in a visible minute')
+    assert.equal(host.calls.length - from, 106, 'the Account adds nothing to the visible minute')
+    await setTab('hidden')
+    from = host.calls.length
+    await advance(60_000)
+    assert.equal(host.calls.length - from, 0, 'nothing in a hidden minute')
+    await setTab('visible')
+    assert.equal(host.count('/live/status'), 1, 'coming back on screen does not read it either')
+    t.diagnostic('Account open: /live/status 1 read when it opens, 0 a visible minute, 0 a hidden minute, 1 after each of its own writes')
+
+    await press(buttonText('Create a key on this computer'))
+    const posted = host.calls.filter(call => call.method === 'POST')
+    assert.deepEqual(posted.map(call => [call.url.slice(PREFIX.length), JSON.parse(call.body)]), [['/live/key/generate', { environment: 'production', replace: false }]])
+    assert.equal(host.count('/live/status'), 2, 'one read after its own write')
+    const pem = frame.querySelector('textarea.kd-acct-pem')
+    const keyId = frame.querySelector('input.kd-acct-input')
+    assert.equal(pem.value, PUBLIC_PEM)
+    assert.equal(accessibleName(keyId), 'Key ID')
+    const restore = longhandFontInherit()
+    let sizes
+    try {
+      sizes = [pem, keyId].map(textPx)
+    } finally {
+      restore()
+    }
+    assert.deepEqual(sizes, [16, 16], 'a phone browser zooms the page into a field under 16 px')
+    assert.deepEqual(smallTargets([...all('button', frame), ...all('a', frame), keyId]), [])
+
+    assert.equal(globalThis.navigator.clipboard, undefined, 'this browser has no clipboard API')
+    await press(buttonText('Copy public key'))
+    assert.equal(window.document.activeElement, pem, 'the public key box has focus')
+    assert.deepEqual([pem.selectionStart, pem.selectionEnd], [0, PUBLIC_PEM.length], 'and the whole key is selected')
+    assert.equal(frame.querySelector('[data-step="2"] [role="status"]').textContent, 'This browser did not let the desk copy. The public key is selected: copy it with Ctrl+C, or press and hold, then Copy.')
+
+    await typeInto(keyId, KEY_ID)
+    await press(buttonText('Save and test'))
+    assert.deepEqual(host.calls.filter(call => call.method === 'POST').slice(1).map(call => [call.url.slice(PREFIX.length), JSON.parse(call.body)]), [
+      ['/live/key/id', { environment: 'production', api_key_id: KEY_ID }],
+      ['/live/key/test', { environment: 'production' }],
+    ])
+    assert.equal(frame.querySelector('.kd-acct').dataset.account, 'connected')
+    assert.equal(frame.querySelector('[data-test-result]').textContent, 'Kalshi answered: balance $12.34.')
+    assert.doesNotMatch(window.document.body.textContent, PEM_PRIVATE)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('on the phone in Live each paper-fed widget says Paper in its header, the ticket still adds a paper fill, and the paper numbers are the same as in Paper', async () => {
+  const seen = {}
+  for (const mode of ['paper', 'live']) {
+    resetWindow()
+    const answers = world()
+    answers.shot = { ...answers.shot, mode, modes: { ...answers.shot.modes, live: { available: true, reason: null, environment: 'production', order_cap_usd: null, daily_cap_usd: null } } }
+    answers.portfolio = { ...answers.portfolio, mode }
+    const view = await openPage(deskHost(answers))
+    try {
+      await press(buttonText('+ Widget'))
+      await press(byLabel('Add Opening limits'))
+      const note = id => {
+        const node = window.document.querySelector(`[data-widget="${id}"] .kd-w-head .kd-w-note`)
+        return node ? node.textContent : null
+      }
+      seen[mode] = {
+        notes: ['ticket', 'watchlist', 'portfolio', 'contest', 'opening', 'market'].map(note),
+        live: window.document.querySelector('[role="radiogroup"][aria-label="Trading mode"] [aria-checked="true"]').textContent,
+        cash: window.document.querySelector('.kd-cash').textContent,
+        portfolio: all('[data-widget="portfolio"] .fdesk-kpi').map(node => node.textContent),
+        label: window.document.querySelector('[data-widget="portfolio"] .kd-pf-label').textContent,
+        rail: all('[data-widget="watchlist"] .kd-rail-row').map(node => node.textContent),
+        add: buttonText('Add paper fill') ? 'Add paper fill' : null,
+      }
+    } finally {
+      await view.unmount()
+    }
+  }
+  assert.deepEqual(seen.paper.notes, ['Book: owner-a', null, null, null, null, null])
+  assert.deepEqual(seen.live.notes, ['Paper · Book: owner-a', 'Paper', 'Paper', 'Paper', 'Paper', null], 'the market is the same market in both modes')
+  assert.deepEqual([seen.paper.live, seen.live.live], ['Paper', 'Live'])
+  assert.equal(seen.paper.add, 'Add paper fill')
+  assert.equal(seen.paper.label, 'Paper portfolio')
+  for (const key of ['cash', 'portfolio', 'label', 'rail', 'add']) assert.deepEqual(seen.live[key], seen.paper[key], `${key} is the paper book's in Live too`)
+})
+
 // ---- saved layouts: the phone's and the wide one --------------------------------------------------------------------
 
 for (const [where, key, other, size] of [
@@ -1180,11 +1330,12 @@ test('no answer any route gave the page carries a private key or a password', ()
   assert.ok(ANSWERED.length >= 50, 'the scan reads the real answers')
   const routes = new Set(ANSWERED.map(item => item.url.slice(PREFIX.length).split('?')[0]))
   const known = [
-    '/cup', '/cup/now', '/cup/rules', '/cup/strategy', '/cup/window', '/live', '/market/history', '/markets/list', '/markets/search',
+    '/cup', '/cup/now', '/cup/rules', '/cup/strategy', '/cup/window', '/live', '/live/key/generate', '/live/key/id', '/live/key/test',
+    '/live/status', '/market/history', '/markets/list', '/markets/search',
     '/paper', '/paper/cancel', '/paper/close', '/paper/edit', '/portfolio', '/snapshot', '/watchlist',
   ]
   assert.deepEqual([...routes].sort(), known.filter(route => routes.has(route)))
-  for (const route of ['/portfolio', '/paper/cancel', '/paper/edit', '/watchlist', '/markets/search', '/cup', '/cup/now', '/cup/rules', '/cup/strategy', '/cup/window']) {
+  for (const route of ['/portfolio', '/paper/cancel', '/paper/edit', '/watchlist', '/markets/search', '/cup', '/cup/now', '/cup/rules', '/cup/strategy', '/cup/window', '/live/status', '/live/key/generate', '/live/key/id', '/live/key/test']) {
     assert.ok(routes.has(route), `${route} was answered and is scanned`)
   }
   for (const { url, text } of ANSWERED) {

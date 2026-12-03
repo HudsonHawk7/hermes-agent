@@ -29,8 +29,8 @@ import path from 'node:path'
 import { chromium, expect, test, type Browser, type BrowserContext, type CDPSession, type Page } from '@playwright/test'
 
 // The committed bundles under test; `git hash-object` of each, refreshed whenever build.mjs output changes.
-const DASHBOARD_BUNDLE_BLOB = 'eec8bb24f796d9e10430e48cc00af0e90313dd2d'
-const DASHBOARD_STYLE_BLOB = 'ed91e45a8918261d550f9f731cfd52053e06e201'
+const DASHBOARD_BUNDLE_BLOB = '82767ee6fedee5652a29b3b2ad38fcf07fe782e6'
+const DASHBOARD_STYLE_BLOB = '6cf7df92592dfc6b4b034895c83a2fdc086e63b0'
 
 const WT = process.env.KALSHI_PHONE_WT || path.resolve(__dirname, '..', '..', '..', '..')
 const PLUGIN = path.join(WT, 'plugins', 'kalshi_desk')

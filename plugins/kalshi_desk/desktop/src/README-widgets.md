@@ -16,6 +16,9 @@ store. build.mjs does not ship this file.
   a docked widget comes first, above the canvas. A saved layout cannot put a docked widget on the canvas.
 - `render`: a React component, called as `render({ state, store })`.
 - `note`: optional, a function of `state` that returns a short header line or `null` (the ticket's "Book: owner").
+  A widget fed by the paper book (the Portfolio, the rail, the ticket, Opening limits, the Contest) wraps its note in
+  `paperNote` (ui.mjs): in Live mode the header says "Paper" in words, since Live is the Kalshi account and these
+  numbers are not. Its own note follows ("Paper · Book: owner"); in Paper mode only its own note shows.
 
 A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 
@@ -31,10 +34,25 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 | `opening` | Opening limits | 12 | 4 | | |
 | `realticket` | Real ticket | 6 | 3 | | |
 | `contest` | Contest | 12 | 6 | on | |
+| `account` | Account | 6 | 3 | | |
 
-`realticket` has no controls: it says "Live trading is not installed in this build." (`LIVE_NOT_INSTALLED` in ui.mjs)
-and what a live ticket would need. Opening limits keeps the paper rule only (the "Paper rule" switch); its live box
-says the same sentence and has no button.
+`realticket` has no controls: it says the top bar's reason Live cannot be chosen (`shot.modes.live.reason`), else
+"Live trading is not installed in this build." (`LIVE_NOT_INSTALLED` in ui.mjs), and what a live ticket would need.
+Opening limits keeps the paper rule only (the "Paper rule" switch); its live box says `LIVE_NOT_INSTALLED` and has no
+button.
+
+`account` connects the owner's Kalshi account. It reads `/live/status` once on mount and after each of its own
+writes (`store.liveRead` / `store.liveWrite`), never on a timer. Not connected, it draws three numbered steps:
+1. "Create a key on this computer" (POST /live/key/generate; the desk makes an Ed25519 pair and answers only the
+   public key), with the Production | Demo choice (POST /settings `kalshi.live_environment`);
+2. the public key read-only, "Copy public key" (`navigator.clipboard`, else the key is selected and the widget says
+   how to copy it), Kalshi's paste steps, and "Open Kalshi's API keys page" (a plain `target=_blank rel=noopener`
+   link);
+3. the Key ID box and "Save and test" (POST /live/key/id, then POST /live/key/test: reads only).
+Connected, it shows the environment, fingerprint, the key's scopes in words, the last test, "Test again" and
+"Disconnect" (asks first; POST /live/key/clear). Caps are edited here only in Live mode (POST /live/arm). It never
+asks for, shows or accepts a private key, and uses nothing a phone browser lacks: controls are at least 44 px.
+The top bar's "Connect account" opens it; Reset layout in Live mode keeps it.
 
 `portfolio` replaced `paperbook`. `RENAMED_WIDGETS` in layout.mjs maps the old id in a saved layout (its place,
 `expanded`, `sizes` and `known`) to `portfolio`, and puts `watchlist` just before it when that layout never knew the rail.
@@ -105,7 +123,8 @@ mode: the handle is always there. A docked widget has no handle. The frame carri
 - `liveDropped`: true when the last answer was over `DROP_MS` (15 s) old and was thrown away (after an idle tab, a
   sleep, or reads that kept failing). The LIVE chip then says "Reconnecting" and no old number is drawn.
 - `shot.mode` / `shot.modes`: the desk's one mode (`paper`) and every mode with `available` and, when not, `reason`.
-  Live is never available in this build. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
+  On the owner's desk `modes.live` also names what a Live click sends back: `environment`, `order_cap_usd` and
+  `daily_cap_usd`; Live is available once that environment's key is connected. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
   sentences about a refused address or a change that needs a restart.
 - `markets`, `marketsError`: the last /markets/list (`null` while a list is loading).
 - `history`: `{ ticker, minutes, market, bars, error, rows, rowsError }` from /market/history, or `null`. `rows` are
@@ -147,13 +166,15 @@ from the watchlist", its refusal said beside it) and paper-ui.mjs (`PaperSetup`,
 
 `selectMarket(ticker, row?)` (a `row` from outside the list becomes `selection.outside`), `setSeries(series)`,
 `setEvent(event)`, `setRange(range)`, `setTicket(patch | fn)`, `setLayout(layout)`, `refreshNow()`,
-`loadPortfolio()`, `watch(widgetId, tickers)`, `setMode(mode)` (POST /mode; the backend refuses `live` with its
-reason), `pin(ticker, pinned)` (POST /watchlist), `searchKalshi(q)` (GET /markets/search), `sellFrom(position, row)`
-(opens the market and sets the ticket to sell what is held at the bid), and the paper writes `saveRule(form)`,
-`setupPaper(form)`, `addPaperFill(body)` (a buy or, with `action: 'sell'`, a sell), `closePaper(id)`,
-`closePosition(ids)`, `cancelPaper({id} | {ticker})`, `editPaper({id, contracts?, limit_cents?})`. A write POSTs
-through `ctx.rest`, then re-reads the snapshot and the portfolio. `later(fn, ms)` / `cancel(id)` are the store's
-timers (the search waits `SEARCH_WAIT_MS` 400 ms after the typing stops).
+`loadPortfolio()`, `watch(widgetId, tickers)`, `setMode(mode)` (POST /mode; Live sends back `modes.live`'s
+environment and caps, the arming click; Paper is the off; the backend refuses with its reason),
+`liveWrite(path, body)` / `liveRead(path)` (the Account widget's live routes), `pin(ticker, pinned)` (POST
+/watchlist), `searchKalshi(q)` (GET /markets/search), `sellFrom(position, row)` (opens the market and sets the
+ticket to sell what is held at the bid), and the paper writes `saveRule(form)`, `setupPaper(form)`,
+`addPaperFill(body)` (a buy or, with `action: 'sell'`, a sell), `closePaper(id)`, `closePosition(ids)`,
+`cancelPaper({id} | {ticker})`, `editPaper({id, contracts?, limit_cents?})`. A write POSTs through `ctx.rest`, then
+re-reads the snapshot and the portfolio. `later(fn, ms)` / `cancel(id)` are the store's timers (the search waits
+`SEARCH_WAIT_MS` 400 ms after the typing stops).
 While the desk is switching owners a write is refused before any POST ("Switching to X's desk; reading it
 now. Nothing was sent."). Paper only: no action sends an order. `watch` names the tickers a widget shows so /live
 quotes them with the selected one (60 at most); set it in an effect under an id made with `useId()` (the pane and the
@@ -222,6 +243,10 @@ runs as a classic script, and takes React and `fetchJSON` from `window.__HERMES_
   it on Desktop): it reads only while a Contest widget is open and the page is on screen, `/cup/now` every 2 s and
   `/cup` every 30 s. Its stylesheet is contest-css.mjs, so the phone floor raises its sizes too; on the phone its
   tables stay tables (the narrow-container card layout is for Desktop) and follow the table rule above.
+- The Account (off by default) reads `/live/status` once when it opens and after each of its own writes, on the phone
+  as on Desktop: nothing on a timer, nothing while hidden. Its rules live in canvas-css.mjs, so the floor raises them;
+  its Key ID box and its public-key box are 16 px like every field (`textarea` is in the 16 px field rule), and where
+  the browser has no `navigator.clipboard` Copy selects the key in its box.
 - A widget with its own stylesheet keeps it in a module of its own (as contest-css.mjs) and build.mjs adds that to
   the `phoneTextFloor` call, or its text is drawn under 14 px on the phone.
 

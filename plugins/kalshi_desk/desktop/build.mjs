@@ -17,7 +17,7 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const ORDER = [
   'desk-theme.mjs', 'pane.mjs', 'format.mjs', 'jsx.mjs', 'ui.mjs', 'paper-ui.mjs', 'registry.mjs', 'layout.mjs', 'store.mjs', 'portfolio-model.mjs', 'canvas-css.mjs', 'contest-css.mjs', 'cup.mjs',
   'widgets/market.mjs', 'widgets/orderbook.mjs', 'widgets/review.mjs', 'widgets/watchlist.mjs', 'widgets/ticket.mjs', 'widgets/portfolio.mjs',
-  'widgets/research.mjs', 'widgets/opening.mjs', 'widgets/realticket.mjs', 'widgets/contest.mjs',
+  'widgets/research.mjs', 'widgets/opening.mjs', 'widgets/realticket.mjs', 'widgets/contest.mjs', 'widgets/account.mjs',
   'topbar.mjs', 'canvas.mjs', 'plugin.mjs',
 ]
 const ALLOWED = ['@hermes/plugin-sdk', 'react', 'react/jsx-runtime']

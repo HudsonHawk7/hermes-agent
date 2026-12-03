@@ -26,6 +26,17 @@ export function hasSnapshot(shot) {
   return Boolean(shot && shot.snapshot_time)
 }
 
+// A widget fed by the paper book (or the Contest's paper money) says "Paper" in its header while the desk is in Live,
+// where the top bar's mode is the Kalshi account and these numbers are not. `more` is the widget's own note, if any.
+export const PAPER_WORD = 'Paper'
+export function paperNote(more = () => null) {
+  return state => {
+    const own = more(state)
+    if (!(state.shot && state.shot.mode === 'live')) return own
+    return own ? `${PAPER_WORD} · ${own}` : PAPER_WORD
+  }
+}
+
 export function red(text) {
   return h('p', { className: 'kalshi-null fdesk-null' }, text)
 }

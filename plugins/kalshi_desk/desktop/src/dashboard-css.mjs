@@ -3,8 +3,9 @@
 // 1. The desk is drawn on Desktop's --ui-* tokens, which the web dashboard does not define. `.kd-dash` defines them
 //    from the dashboard theme's own --midground-base / --background-base, so the desk follows the dashboard's theme.
 // 2. The phone layout (`.kd-phone`, set under PHONE_MAX_PX): the top bar in two rows (mode switch and the LIVE chip
-//    first), 44 px touch targets, wide tables scrolling in their own box with the first column pinned, 16 px inputs
-//    (a phone browser zooms the page into a smaller field), and, from phoneTextFloor, no text under 14 px. The
+//    first), 44 px touch targets, wide tables scrolling in their own box with the first column pinned, 16 px fields
+//    (inputs, selects and the Account's public-key box: a phone browser zooms the page into a smaller field), and,
+//    from phoneTextFloor, no text under 14 px. The
 //    Portfolio's summary is two tiles a row and its tabs scroll sideways; a grid of order tables gets a 0 minimum
 //    so a wide table scrolls in its box instead of widening the page. The Contest's tables, which turn into
 //    stacked cards in a narrow container, stay tables on the phone under the same rule as every other table.
@@ -41,7 +42,7 @@ export const DASHBOARD_CSS = `
 .kd-phone summary{padding:12px 0}
 .kd-phone .kd-link,.kd-phone .kd-open-market{display:inline-flex;align-items:center}
 .kd-phone .kd-open-market{flex-direction:column;align-items:flex-start;justify-content:center}
-.kd-phone .kd.fdesk input,.kd-phone .kd.fdesk select{font-size:16px}
+.kd-phone .kd.fdesk input,.kd-phone .kd.fdesk select,.kd-phone .kd.fdesk textarea{font-size:16px}
 .kd-phone .fdesk-table-wrap{overflow-x:auto;max-width:100%}
 .kd-phone .fdesk-table th:first-child,.kd-phone .fdesk-table td:first-child{position:sticky;left:0;z-index:1;background:var(--ui-bg-card)}
 .kd-phone svg text{font-size:${PHONE_TEXT_PX}px}

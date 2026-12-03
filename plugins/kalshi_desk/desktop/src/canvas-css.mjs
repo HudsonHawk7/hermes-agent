@@ -319,4 +319,25 @@ export const CANVAS_CSS = `
 @media (prefers-reduced-motion: reduce){
 .kd-live.fresh .dot,.kd-dot{animation:none}
 }
+.kd-acct{display:flex;flex-direction:column;gap:10px;min-width:0;overflow-wrap:anywhere}
+.kd-acct h4{margin:0 0 6px;font-size:14.5px;font-weight:650;color:var(--ui-text-primary)}
+.kd-acct-steps{margin:0;padding-left:1.4em;display:flex;flex-direction:column;gap:14px}
+.kd-acct-step{min-width:0}
+.kd-acct-row,.kd-acct-envs,.kd-acct-confirm{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.kd-acct-confirm p{flex-basis:100%;margin:0;font-size:14px}
+.kd .kd-acct-btn,.kd-acct-env,.kd-acct-link{min-height:44px;min-width:44px;box-sizing:border-box;font-size:14px}
+.kd-acct-env{border:1px solid var(--ui-stroke-secondary);background:transparent;border-radius:8px;padding:6px 14px;color:var(--ui-text-secondary)}
+.kd-acct-env[aria-checked=true]{background:color-mix(in srgb,var(--ui-cyan) 16%,transparent);color:var(--ui-text-primary);font-weight:650}
+.kd-acct-link{display:inline-flex;align-items:center;color:var(--kd-accent);text-decoration:underline}
+.kd-acct-label{font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-acct-input{min-height:44px;box-sizing:border-box;max-width:100%;flex:1 1 12rem;font-size:15px;padding:6px 10px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:transparent;color:var(--ui-text-primary)}
+.kd-acct-money{flex:0 1 7rem}
+.kd-acct-pem{display:block;width:100%;box-sizing:border-box;margin:4px 0 8px;font-size:13.5px;line-height:1.4;font-family:ui-monospace,Consolas,monospace;padding:8px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:transparent;color:var(--ui-text-primary);resize:vertical}
+.kd-acct-fp{font-family:ui-monospace,Consolas,monospace;font-size:13.5px;word-break:break-all}
+.kd-acct-paste{margin:8px 0 4px;font-size:14px;color:var(--ui-text-primary)}
+.kd-acct-ok{margin:0;color:var(--kd-up);font-size:14px}
+.kd-acct-said{margin:0;color:var(--kd-amber);font-size:14px}
+.kd-acct-send{margin:0;font-size:14px;color:var(--ui-text-secondary)}
+.kd-acct-danger{color:var(--kd-down)}
+.kd textarea:focus-visible,.kd a:focus-visible{outline:2px solid var(--ui-cyan);outline-offset:1px}
 `
