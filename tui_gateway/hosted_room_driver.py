@@ -22,7 +22,8 @@ from gateway import hosted_room_driver as state
 from tui_gateway.hosted_room_lease_keeper import LeaseKeeper
 from persistence.gateway.hosted_rooms import (
     TERMINAL_STATUSES, DriverLease, DriverStateError, HostedPlacement, HostedTaskIdentity, InvalidTaskTransitionError,
-    LeaseHeldError, RoomUnavailableError, StaleLeaseError, StaleTaskError, TaskAttempt, TerminalStatus)
+    LeaseHeldError, RoomIdleFingerprint, RoomUnavailableError, StaleLeaseError, StaleTaskError, TaskAttempt,
+    TerminalStatus)
 
 if TYPE_CHECKING:
     from persistence_assembly import Persistence
@@ -34,6 +35,10 @@ _STOP_ACK_STATUSES = {"cancelled", "interrupted"}
 
 ROOM_SESSION_SOURCE = "bot_room"
 MAX_TERMINAL_TEXT_BYTES = 64 * 1024
+# Plan outcomes that leave a room with nothing to do, so its pass may be recorded as clean and skipped later.
+_CLEAN_OUTCOMES = frozenset({"idle", "settled", "bounded"})
+# Shown task statuses that make a room busy: one of these in the fingerprint costs the room a full pass.
+_ACTIVE_SHOWN_STATUSES = frozenset({"queued", "running", "stopping", "indeterminate"})
 _TERMINAL_TRUNCATION_NOTICE = (
     "\n\n[Reply truncated. Ask the Bot to share the full result as a file.]")
 _STOP_PENDING = "stop retry remains pending: {exc}"
@@ -108,15 +113,33 @@ def _fences(task: Mapping[str, Any]) -> dict[str, int]:
             "expected_cancel_generation": int(task["cancel_generation"])}
 
 
+@dataclass(frozen=True, slots=True)
+class _CleanPass:
+    """What a room looked like when its last pass began and finished with nothing to do.
+
+    Held only in this process: it is a proof about a moment, and a restart, a lost lease or an exception
+    makes it worthless, so it is never persisted."""
+
+    fingerprint: RoomIdleFingerprint
+    roster: tuple[str, ...]
+    binding: HostedRoomBinding
+    epoch: int
+    full_pass_at: float
+    lease_generation: int
+
+
 class HostedRoomRuntime:
     """Run queued hosted-room tasks independently of Desktop connections."""
+
+    idle_full_pass_seconds: float
+    placement: HostedPlacement
 
     def __init__(
         self, *, store: Persistence, placement: HostedPlacement,
         rooms: Iterable[HostedRoomBinding] | Callable[[], Iterable[HostedRoomBinding]],
         turn_lock: Callable[[str], ContextManager[Any]], rpc: InternalSessionRPC | None = None,
         transport_resolver: MemberTransportResolver | None = None,
-        prepare_room: Callable[[HostedRoomBinding], None] | None = None,
+        prepare_room: Callable[[HostedRoomBinding], str | None] | None = None,
         publish_terminal: Callable[[HostedRoomBinding, Mapping[str, Any]], None] | None = None,
         pending_action: Callable[[str, str, Mapping[str, Any] | None], None] | None = None,
         task_progress: Callable[[str, str, int, Mapping[str, Any]], None] | None = None,
@@ -124,11 +147,13 @@ class HostedRoomRuntime:
         remote_member: Callable[[str, str], bool] | None = None,
         confirm_deferred_stop: Callable[[str, Mapping[str, Any]], bool] | None = None,
         maintain: Callable[[], Any] | None = None,
+        local_roster: Callable[[], Iterable[str]] | None = None,
         clock: Callable[[], float] = time.time,
         lease_ttl_seconds: float = 30.0, poll_interval_seconds: float = 5.0,
         active_poll_interval_seconds: float = 0.25, turn_timeout_seconds: float = 1830.0,
         indeterminate_defer_seconds: float = 60.0, max_concurrent_rooms: int = 4,
         unavailable_retry_min_seconds: float = 1.0, unavailable_retry_max_seconds: float = 30.0,
+        idle_full_pass_seconds: float = 60.0,
         idle_poll_backoff_max_seconds: float = 60.0,
         process_generation: str | None = None) -> None:
         positive = dict(
@@ -136,6 +161,7 @@ class HostedRoomRuntime:
             active_poll_interval_seconds=active_poll_interval_seconds,
             turn_timeout_seconds=turn_timeout_seconds,
             indeterminate_defer_seconds=indeterminate_defer_seconds,
+            idle_full_pass_seconds=idle_full_pass_seconds,
             idle_poll_backoff_max_seconds=idle_poll_backoff_max_seconds)
         for name, value in positive.items():
             if value <= 0:
@@ -155,9 +181,8 @@ class HostedRoomRuntime:
         self.pending_action, self.task_progress, self.clock = pending_action, task_progress, clock
         self.retire_task_progress = retire_task_progress
         self.remote_member, self.confirm_deferred_stop = remote_member, confirm_deferred_stop
-        # Once per worker cycle, outside any room (owed grant revokes); truthy = it still owes work, so
-        # an empty pass keeps the base interval instead of backing off.
-        self.maintain = maintain
+        self.maintain = maintain  # once per worker cycle, outside any room (owed grant revokes); truthy while it still owes work
+        self.local_roster = local_roster  # the profiles this worker serves; a change costs a room a full pass
         for name, value in positive.items():
             setattr(self, name, float(value))
         self.max_concurrent_rooms = max_concurrent_rooms
@@ -179,6 +204,9 @@ class HostedRoomRuntime:
         self._blocked_rooms: set[str] = set()
         self._status_lock, self._current_tasks = threading.Lock(), {}
         self._room_schedule_cursor, self._cycles = 0, 0
+        # An idle room is skipped only against a clean record and an epoch no wakeup moved: both live here,
+        # never in the store, so a restart or a second process can never inherit a claim of stillness.
+        self._dirty_epoch, self._clean = 0, {}
         self._idle_tick = False
 
     # ------------------------------------------------------------------ lifecycle
@@ -189,6 +217,8 @@ class HostedRoomRuntime:
                 return
             self._stop.clear()
             self._wake.set()
+            self._clean.clear()
+            self._dirty_epoch += 1
             self._thread = threading.Thread(
                 target=self._worker_loop, name="hosted-room-driver-supervisor", daemon=True)
             self._thread.start()
@@ -199,6 +229,7 @@ class HostedRoomRuntime:
         self._wake.set()
         with self._status_lock:
             thread = self._thread
+            self._clean.clear()
         if thread is None:
             return True
         deadline = time.monotonic() + max(0.0, timeout)
@@ -212,8 +243,9 @@ class HostedRoomRuntime:
     def wakeup(self) -> None:
         """Wake the worker after task admission or a room-state change."""
         with self._status_lock:
-            # Rooms still owning a worker slot are revisited once that thread exits, closing
-            # the terminal-publication/route-repair race without busy-looping idle rooms.
+            # A wakeup is the runtime's own word that something changed inside this process, so no room can
+            # claim it was still clean: the epoch moves and every clean record is void until it is re-earned.
+            self._dirty_epoch += 1
             self._rooms_needing_reschedule.update(self._room_threads)
         self._wake.set()
 
@@ -227,6 +259,7 @@ class HostedRoomRuntime:
                 "process_generation": self.process_generation,
                 "current_task": current_tasks[0] if current_tasks else None,
                 "current_tasks": current_tasks, "leased_rooms": tuple(sorted(self._leases)),
+                "clean_rooms": tuple(sorted(self._clean)),
                 "blocked_rooms": tuple(sorted(self._blocked_rooms)),
                 "last_error": self._last_error, "cycles": self._cycles}
 
@@ -401,7 +434,12 @@ class HostedRoomRuntime:
 
     def _set_blocked(self, room_id: str, blocked: bool) -> None:
         with self._status_lock:
-            (self._blocked_rooms.add if blocked else self._blocked_rooms.discard)(room_id)
+            if blocked:
+                # A blocked room owes work it could not finish, so any record of it being clean is void.
+                self._blocked_rooms.add(room_id)
+                self._clean.pop(room_id, None)
+            else:
+                self._blocked_rooms.discard(room_id)
 
     def _fenced(
         self, op: Callable[..., dict[str, Any]], binding: HostedRoomBinding | None,
@@ -681,12 +719,16 @@ class HostedRoomRuntime:
                 room_id: t for room_id, t in self._room_threads.items() if t.is_alive()}
             available = self.max_concurrent_rooms - len(self._room_threads)
             active_rooms = set(self._room_threads)
+            epoch = self._dirty_epoch
         if available <= 0:
             return
         bindings = tuple(self._rooms_provider())
         if not bindings:
             self._idle_tick = True
             return
+        # One batched read per cycle for however many rooms this worker holds: it is what an idle room costs
+        # and what earns a busy one its place in the schedule.
+        fingerprints, roster = self._idle_evidence()
         start = self._room_schedule_cursor % len(bindings)
         self._room_schedule_cursor = (start + 1) % len(bindings)
         for binding in bindings[start:] + bindings[:start]:
@@ -694,8 +736,13 @@ class HostedRoomRuntime:
                 return
             if binding.room_id in active_rooms:
                 continue
+            fingerprint = fingerprints.get(binding.room_id)
+            if self._may_skip(binding, fingerprint=fingerprint, roster=roster, epoch=epoch):
+                self._keep_idle_room_alive(binding)
+                continue
             room_thread = threading.Thread(
-                target=self._run_room_once, args=(binding,),
+                target=self._run_room_once, kwargs={
+                    "binding": binding, "epoch": epoch, "roster": roster, "fingerprint": fingerprint},
                 name=f"hosted-room-{binding.room_id[:24]}", daemon=True)
             with self._status_lock:
                 self._room_threads[binding.room_id] = room_thread
@@ -703,16 +750,104 @@ class HostedRoomRuntime:
             available -= 1
             room_thread.start()
 
-    def _run_room_once(self, binding: HostedRoomBinding) -> None:
+    def _idle_evidence(self) -> tuple[dict[str, RoomIdleFingerprint], tuple[str, ...]]:
+        """What one cycle needs to tell an idle room from a busy one: what the store holds for every live
+        room of the placement (one call, not one per room) and the roster this worker serves.
+
+        A failed read is never a reason to stop working or to trust an old answer: it is recorded, and the
+        room it would have covered takes its full pass."""
         try:
-            self._process_room(binding)
+            fingerprints = state.room_idle_fingerprint(self.store, placement=self.placement)
+        except Exception as exc:  # health: allow BLE001 -- recorded; every room then takes a full pass
+            self._record_error(f"idle fingerprint read failed: {exc}")
+            fingerprints = {}
+        try:
+            roster = () if self.local_roster is None else tuple(self.local_roster())
+        except Exception as exc:  # health: allow BLE001 -- recorded; a roster that will not read is a change
+            self._record_error(f"served roster read failed: {exc}")
+            roster = ()
+        return fingerprints, roster
+
+    def _may_skip(self, binding: HostedRoomBinding, *, fingerprint: RoomIdleFingerprint | None,
+                  roster: tuple[str, ...], epoch: int) -> bool:
+        """Whether this room provably has nothing to do, so the cycle may leave it unplanned.
+
+        Everything a pass would decide is either in ``fingerprint`` (the room's log cursor, revision, tasks in
+        the shown statuses and terminal counts) or in this runtime's own memory (the roster it serves, the
+        binding, its lease, a wakeup since the last pass, a room it deferred or blocked). A skip requires all
+        of them quiet and a full pass inside the age bound, so anything unknown costs a pass instead."""
+        if fingerprint is None:
+            return False
+        with self._status_lock:
+            clean = self._clean.get(binding.room_id)
+            if clean is None or clean.epoch != epoch:
+                return False
+            lease = self._leases.get(binding.room_id)
+            if binding.room_id in self._rooms_needing_reschedule:
+                return False
+        if (clean.fingerprint != fingerprint or clean.roster != roster
+                or clean.binding != binding):
+            return False
+        if self.clock() - clean.full_pass_at >= self.idle_full_pass_seconds:
+            return False
+        if lease is None or lease.lease_generation != clean.lease_generation:
+            return False
+        if self.clock() >= lease.expires_at:  # a lapsed lease is not a quiet room: renew or re-acquire it
+            return False
+        # Deferred, blocked and route-retrying rooms are all being waited on by this process for a reason.
+        if (binding.room_id in self._blocked_rooms or binding.room_id in self._ambiguous_rooms
+                or any(key[0] == binding.room_id for key in self._unavailable_route_retries)):
+            return False
+        return not any(status in _ACTIVE_SHOWN_STATUSES for _, status, _, _ in fingerprint.rows.tasks)
+
+    def _keep_idle_room_alive(self, binding: HostedRoomBinding) -> None:
+        """A skipped room still keeps its lease: a lease that lapses hands the room to another gateway, and
+        the room would then be claimed by whoever noticed first instead of the worker that owns it."""
+        with self._status_lock:
+            lease = self._leases.get(binding.room_id)
+        if lease is None:
+            return
+        try:
+            self._renew_lease_if_needed(lease)
+        except StaleLeaseError:
+            self._drop_lease(binding.room_id)
+
+    def _record_clean(self, binding: HostedRoomBinding, *, epoch: int | None, roster: tuple[str, ...],
+                      fingerprint: RoomIdleFingerprint | None, outcome: str | None) -> None:
+        """Remember this pass only if it actually settled the room: an early return, a stalled prepare, or
+        a plan that still wants a task all leave the room unrecorded, so the next cycle plans it again."""
+        if (epoch is None or fingerprint is None or outcome not in _CLEAN_OUTCOMES):
+            self._forget_clean(binding.room_id)
+            return
+        with self._status_lock:
+            lease = self._leases.get(binding.room_id)
+            if lease is None or (binding.room_id, lease.lease_generation) not in self._recovered_leases:
+                self._clean.pop(binding.room_id, None)
+                return
+            self._clean[binding.room_id] = _CleanPass(
+                fingerprint=fingerprint, roster=roster, binding=binding, epoch=epoch,
+                full_pass_at=self.clock(), lease_generation=lease.lease_generation)
+
+    def _forget_clean(self, room_id: str) -> None:
+        with self._status_lock:
+            self._clean.pop(room_id, None)
+
+    def _run_room_once(self, binding: HostedRoomBinding, *, epoch: int | None = None,
+                       roster: tuple[str, ...] = (),
+                       fingerprint: RoomIdleFingerprint | None = None) -> None:
+        try:
+            outcome = self._process_room(binding)
         except LeaseHeldError:
-            pass
+            self._forget_clean(binding.room_id)
         except Exception as exc:
+            self._forget_clean(binding.room_id)
             if isinstance(exc, (RoomUnavailableError, StaleLeaseError)):
                 self._drop_lease(binding.room_id)
                 self._set_blocked(binding.room_id, False)
             self._record_error(f"room {binding.room_id}: {exc}")
+        else:
+            self._record_clean(
+                binding, epoch=epoch, roster=roster, fingerprint=fingerprint, outcome=outcome)
         finally:
             with self._status_lock:
                 if self._room_threads.get(binding.room_id) is threading.current_thread():
@@ -722,22 +857,30 @@ class HostedRoomRuntime:
             if should_wake:
                 self.wakeup()
 
-    def _process_room(self, binding: HostedRoomBinding) -> None:
+    def _process_room(self, binding: HostedRoomBinding) -> str | None:
+        """One full pass over a room. Returns the plan's outcome when the pass reached the end of it,
+        and None when the room still owes work this pass could not finish (no plan came back, a deferred
+        or blocked room, a route waiting out its backoff, a task that is not terminal yet), because only a
+        finished, settled pass may be recorded as clean."""
         # A persisted Stop must recover before historical publication/checkpoint
         # work. Otherwise a slow preparation can indefinitely delay cancellation.
         if self._tasks(binding, "stopping"):
             lease = self._ensure_lease(binding)
             if self._retry_stopping_tasks(binding, lease):
                 self._set_blocked(binding.room_id, True)
-                return
+                return None
             self._set_blocked(binding.room_id, False)
+        outcome: str | None = None
         if self.prepare_room is not None:
-            self.prepare_room(binding)
+            # A prepare that returns nothing (no plan, a stalled room, a hook that only records its call) is
+            # not a reason to abandon the pass: the pass still owes the room its duties, and None is simply
+            # an outcome no cycle may record as clean.
+            outcome = self.prepare_room(binding)
         self._inspect_abandoned_attempts(binding)
         deferred_until = self._ambiguous_rooms.get(binding.room_id)
         if deferred_until is not None:
             if self._tasks(binding, "running") and self.clock() < deferred_until:
-                return
+                return None
             self._ambiguous_rooms.pop(binding.room_id, None)
         lease = self._ensure_lease(binding)
         if (lease.room_id, lease.lease_generation) not in self._recovered_leases:
@@ -745,15 +888,15 @@ class HostedRoomRuntime:
             self._recovered_leases.add((lease.room_id, lease.lease_generation))
         if self._retry_stopping_tasks(binding, lease):
             self._set_blocked(binding.room_id, True)
-            return
+            return None
         if self._reconcile_indeterminate(binding, lease):
-            return
+            return None
         for task in self._tasks(binding, "queued"):
             retry = self._unavailable_route_retries.get(
                 (task["identity"].room_id, _member_id(task)))
             if self._stop.is_set() or (
                     retry is not None and self.clock() < retry["next_attempt_at"]):
-                return
+                return None
             lease = self._renew_lease_if_needed(lease)
             attempt = state.start_task(
                 self.store, task["identity"], lease, placement=self.placement,
@@ -761,7 +904,8 @@ class HostedRoomRuntime:
             self._execute_attempt(binding, task, attempt)
             current = state.get_task(self.store, task["identity"], placement=self.placement)
             if current["status"] not in TERMINAL_STATUSES:
-                return
+                return None
+        return outcome
 
     def _defer_unavailable_route(self, task: Mapping[str, Any]) -> float:
         key = (task["identity"].room_id, _member_id(task))
@@ -821,6 +965,7 @@ class HostedRoomRuntime:
     def _drop_lease(self, room_id: str) -> None:
         with self._status_lock:
             self._leases.pop(room_id, None)
+            self._clean.pop(room_id, None)
 
     def _release_idle_leases(self) -> None:
         for room_id, lease in tuple(self._leases.items()):
