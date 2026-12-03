@@ -133,10 +133,10 @@ function pluginRestScope(
  *  openSecondary bounds the same *For/plain pair.
  *
  *  Exported for tests. */
-export async function activeConnection(): Promise<HermesConnection> {
+export async function activeConnection(profileOverride?: string): Promise<HermesConnection> {
   const getConnectionFor = window.hermesDesktop.getConnectionFor
   const connectionId = getApiRequestConnection()
-  const profile = getApiRequestProfile()
+  const profile = profileOverride ?? getApiRequestProfile()
 
   if (connectionId && getConnectionFor) {
     return withTimeout(
@@ -211,15 +211,22 @@ type PluginSocketTarget = null | string | { refused: 'permission' }
 
 /** The URL a plugin socket dials, or null to stay on polling. A local gateway
  *  (`authMode: 'native'`, no static token) gets a fresh one-use URL from main:
- *  its native grant rides a request header main attaches to that one dial. */
-async function pluginSocketUrl(connection: HermesConnection, pluginId: string, suffix: string): Promise<PluginSocketTarget> {
+ *  its native grant rides a request header main attaches to that one dial, and
+ *  the dial is minted for `profile` — the profile that serves the plugin, which
+ *  is not necessarily the chat's. */
+async function pluginSocketUrl(
+  connection: HermesConnection,
+  pluginId: string,
+  suffix: string,
+  profile: null | string
+): Promise<PluginSocketTarget> {
   if (connection.authMode === 'native') {
     const mint = window.hermesDesktop.getPluginWsUrl
 
     // An IPC round-trip with no deadline of its own, bounded like activeConnection().
     return mint
       ? withTimeout(
-          mint({ connectionId: getApiRequestConnection(), path: suffix, pluginId, profile: getApiRequestProfile() }),
+          mint({ connectionId: getApiRequestConnection(), path: suffix, pluginId, profile }),
           RECONNECT_ATTEMPT_TIMEOUT_MS,
           `Timed out preparing plugin socket "${pluginId}"`
         )
@@ -232,7 +239,18 @@ async function pluginSocketUrl(connection: HermesConnection, pluginId: string, s
   return `${base}/api/plugins/${pluginId}${suffix}${join}token=${encodeURIComponent(connection.token)}`
 }
 
-const requestScopeKey = () => `${getApiRequestConnection() ?? ''}\n${getApiRequestProfile() ?? ''}`
+/** The profile a plugin's socket dials, and the scope key it re-dials on. The
+ *  chat's profile when it serves the plugin, otherwise the profile that does
+ *  (see `servingProfileFor`); null when nothing serves it — there is no backend
+ *  to dial, and the pane already says so. */
+function pluginSocketServing(pluginId: string): null | string {
+  const chatProfile = pluginRestOwner?.profile?.trim() || getApiRequestProfile()
+
+  return servingProfileFor(pluginId, chatProfile)
+}
+
+const pluginRequestScopeKey = (pluginId: string) =>
+  `${getApiRequestConnection() ?? ''}\n${pluginSocketServing(pluginId) ?? ''}`
 
 /** The host-owned line a plugin pane shows about where its data comes from. Null
  *  when the chat's own profile serves the plugin (nothing to say). Words only:
@@ -254,7 +272,9 @@ export function pluginServedFromLabel(pluginId: string): null | string {
 
 /** The plugin WebSocket door — the live twin of `pluginRest`, scoped the same
  *  way: `path` is relative to `/api/plugins/<pluginId>` ('/events' → the
- *  plugin's own event stream). Token-mode backends auth via the same query
+ *  plugin's own event stream), and the dial follows the profile that serves the
+ *  plugin, not the chat's, when the chat's profile does not enable it. Nothing
+ *  serves it → no dial at all. Token-mode backends auth via the same query
  *  credential the app's own sockets use, a local gateway via the native grant
  *  its REST twin uses; OAuth remotes resolve null (callers keep their polling
  *  fallback — every consumer must have one anyway, since a socket can drop).
@@ -265,9 +285,9 @@ export function pluginServedFromLabel(pluginId: string): null | string {
  *  restarting, draining or being re-ensured. It stops after
  *  MAX_REFUSED_PLUGIN_DIALS refusals in a row that do not clear by themselves:
  *  main refusing the grant mint for a permission reason, or a server that
- *  accepts and closes at once. A connection or profile change drops a dial
- *  still resolving for the old scope, closes a socket bound to it, resets the
- *  count and dials for the new scope. */
+ *  accepts and closes at once. A connection or serving-profile change drops a
+ *  dial still resolving for the old scope, closes a socket bound to it, resets
+ *  the count and dials for the new scope. */
 export function pluginSocket(pluginId: string, path: string, onMessage: (data: unknown) => void): () => void {
   const suffix = pluginPathSuffix('pluginSocket', path)
 
@@ -275,7 +295,7 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
   let disposed = false
   let attempt = 0
   let refused = 0
-  let scope = requestScopeKey()
+  let scope = pluginRequestScopeKey(pluginId)
   // Bumped on every connection or profile change. A lookup, backoff timer or socket started under an
   // older generation belongs to another scope: its result is dropped and never counts as a refusal.
   let generation = 0
@@ -312,10 +332,18 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
       return
     }
 
+    // Nothing serves this plugin: there is no backend to dial. The pane shows
+    // the host-owned "no profile has it" line instead of a socket that 404s.
+    const serving = pluginSocketServing(pluginId)
+
+    if (serving === null) {
+      return
+    }
+
     let connection: HermesConnection
 
     try {
-      connection = await activeConnection()
+      connection = await activeConnection(serving)
     } catch {
       // The descriptor can't be resolved yet or the lookup timed out (gateway starting, draining,
       // or re-ensured after a stale ticket): a connection failure, like a dial that never opened.
@@ -332,7 +360,7 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     let url: PluginSocketTarget
 
     try {
-      url = await pluginSocketUrl(connection, pluginId, suffix)
+      url = await pluginSocketUrl(connection, pluginId, suffix, serving)
     } catch {
       // The local mint failed or timed out (owner away, re-ensuring): a connection failure.
       return retry(dial, false)
@@ -388,11 +416,12 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     }
   }
 
-  // Another connection or profile is another gateway or another consent. A socket bound to the
-  // old scope would show that profile's stream in this view: close it, and dial for the new scope
-  // with a fresh count.
-  const unlisten = $apiRequestScope.listen(() => {
-    const next = requestScopeKey()
+  // Another connection, or a different profile serving the plugin (the chat changed, or the
+  // reconcile answered): another gateway or another consent. A socket bound to the old scope
+  // would show that profile's stream in this view: close it, and dial for the new scope with a
+  // fresh count.
+  const rescope = () => {
+    const next = pluginRequestScopeKey(pluginId)
 
     if (next === scope || disposed) {
       return
@@ -406,13 +435,19 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     socket = null
     old?.close()
     void connect()
-  })
+  }
+
+  const unlisten = $apiRequestScope.listen(rescope)
+  // The serving map lands after the first inventory sweep: a pane mounted before it
+  // knew who serves the plugin must redial the profile that does.
+  const unlistenServing = subscribePluginServingMap(rescope)
 
   void connect()
 
   return () => {
     disposed = true
     unlisten()
+    unlistenServing()
     socket?.close()
   }
 }

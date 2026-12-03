@@ -280,15 +280,18 @@ test('a saved layout with the pane stacked behind the chat is repaired on load a
 
     await test.step('the palette lists it, and one toggle hides it and the next brings it back', async () => {
       const { page } = desktop
-      const row = page.locator('[cmdk-item][aria-selected="true"]', { hasText: 'Toggle Fixture desk tab' })
+      // Name the row, don't trust the highlight: the palette also lists the plugin's
+      // "Fixture dock pane" page row, and cmdk puts the highlight on whichever row it
+      // ranked first — Enter there opens the plugin page instead of toggling the tab.
+      const row = page.getByRole('option', { name: /Toggle Fixture desk tab/ })
 
       await page.keyboard.press('Control+K')
       await page.keyboard.type('Fixture desk')
       await expect(row).toBeVisible()
-      await page.keyboard.press('Enter')
+      await row.click()
       await expect.poll(async () => (await zoneFacts(page)).deskBox, { message: 'desk hidden by its toggle' }).toBeNull()
       await expect(row).toBeVisible()
-      await page.keyboard.press('Enter')
+      await row.click()
       await expectDeskDockedRight(page, 'after toggling it back')
       await desktop.shot('3-palette-toggle')
       await page.keyboard.press('Escape')
