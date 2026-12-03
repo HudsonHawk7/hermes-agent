@@ -264,29 +264,52 @@ def test_the_home_launcher_prefers_the_exe_over_a_stale_cmd(home, io):
     assert io.commands("gateway_stop")[0][0][0] == str(bin_dir / "hermes.exe")
 
 
-def test_slot_python_comes_from_the_pm_environment_when_the_checkout_has_no_venv(home, io, tmp_path):
-    """Modern homes keep the environment under ``installs/<key>``; the helper cannot import ``pm`` to find it."""
-    environment = tmp_path / "env"
-    (environment / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
-    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    python.write_text("", encoding="utf-8")
-    install = home.home / "installs" / install_key(home.slot_path("B"))
-    install.mkdir(parents=True)
-    (install / "facts.json").write_text(
-        json.dumps({"packages": {"venv": {"environment": str(environment)}}}), encoding="utf-8"
-    )
-    assert io.slot_python("B") == python
-    assert io.commands("check_gateway_import", "B")[0][0][0] == str(python)
+def make_slot_with_pm(home, slot, python_path):
+    """A slot whose own ``pm.environments.project_python`` answers ``python_path``."""
+    pm = home.slot_path(slot) / "pm"
+    pm.mkdir(parents=True, exist_ok=True)
+    (pm / "__init__.py").write_text("", encoding="utf-8")
+    source = ["from pathlib import Path", "", "", "def project_python(root):", f"    return Path({str(python_path)!r})", ""]
+    (pm / "environments.py").write_text("\n".join(source), encoding="utf-8")
 
 
-def test_slot_python_without_any_environment_names_the_legacy_path_so_the_check_fails_loudly(home, io):
-    """Never a different Python than the slot's own: no environment means the check must fail, not drift."""
+def test_slot_python_is_what_the_slots_own_pm_answers_even_from_a_helper_that_cannot_import_pm(home, tmp_path):
+    """D1: the helper copy has no ``pm``. The slot's own checkout does, so ask it, with the same call prepare
+    makes from the main process, on a bare interpreter."""
+    answer = tmp_path / "env" / "Scripts" / "python.exe"
+    make_slot_with_pm(home, "B", answer)
+    real = RealJumpIO(home, sleep=lambda s: None, config={}, base_python=sys.executable)
+    assert real.slot_python("B") == answer
+    assert real.commands("check_gateway_import", "B")[0][0][0] == str(answer)
+    assert real.commands("stage_plugins", "B")[0][0][0] == str(answer)
+
+
+def test_slot_python_asks_the_slot_not_the_running_checkout_and_needs_no_in_tree_venv(home, io):
+    io.run.calls.clear()
+    io.slot_python("B")
+    argv, kwargs = io.run.calls[0]
+    assert argv[:3] == ["C:/base/python.exe", "-I", "-c"] and argv[-1] == str(home.slot_path("B"))
+    assert "pm.environments" in argv[3] and "project_python" in argv[3]
+    assert kwargs["env"]["HERMES_HOME"] == str(home.home), "the install key is read under this home"
+
+
+def test_an_existing_in_tree_venv_does_not_hide_what_pm_says(home, tmp_path):
+    """The live folder still has a 3.11 venv; PM's answer for the slot is the environment the gateway uses."""
+    answer = tmp_path / "env" / "python.exe"
+    make_slot_with_pm(home, "B", answer)
     legacy = home.slot_path("B") / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    assert not legacy.exists()
-    assert io.slot_python("B") == legacy
-    io.run_check("B", "gateway_import")
-    assert io.run.calls[-1][0][0] == str(legacy)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("", encoding="utf-8")
+    assert RealJumpIO(home, sleep=lambda s: None, config={}, base_python=sys.executable).slot_python("B") == answer
 
+
+def test_slot_python_that_cannot_be_resolved_fails_loudly_with_the_real_error(home):
+    """No pm in the slot: the error names that, instead of drifting to some other Python."""
+    real = RealJumpIO(home, sleep=lambda s: None, config={}, base_python=sys.executable)
+    with pytest.raises(jump.JumpRefused, match=r"cannot resolve the interpreter of slot B.*pm"):
+        real.slot_python("B")
+    result = real.run_check("B", "gateway_import")
+    assert not result.ok and "cannot resolve the interpreter of slot B" in result.line
 
 def test_the_default_run_decodes_a_childs_utf8_output_instead_of_losing_it():
     from hermes_cli.jump_io import _default_run

@@ -53,6 +53,10 @@ STAGE_BOOT = (
     "reconcile_desktop_halves(Path(sys.argv[2]), Path(sys.argv[3]))"
 )
 IMPORT_SMOKE = "import gateway.run"
+RESOLVE_BOOT = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from pm.environments import project_python; print(project_python(sys.argv[1]))"
+)
 
 
 def install_key(project_root: Path) -> str:
@@ -190,34 +194,26 @@ class RealJumpIO:
         return Path(root) / ".hermes" / "bin" / name
 
     def slot_python(self, slot: str) -> Path:
-        """The interpreter that runs this slot's code.
+        """The interpreter that runs this slot's code: what the slot's own ``pm`` answers for the slot, the
+        same call prepare makes from the main process.
 
-        A modern home keeps its environment under ``installs/<install key>/`` and records it in that
-        folder's ``facts.json`` (which the env seed points at the environment the live folder already
-        had). The switch/adopt helper cannot import ``pm`` — it is a copy beside a stub package — so
-        the facts file is read directly. An old install with an in-tree ``venv`` still works, and when
-        nothing is found the legacy path is returned so the check fails loudly instead of running some
-        other Python.
+        The switch/adopt helper is a copy beside a stub package and cannot import ``pm``, so the slot's
+        checkout is asked on a bare interpreter instead. Nothing is guessed: an in-tree ``venv`` does not
+        win over PM's answer, and a slot that cannot answer is an error naming why.
         """
         root = self.layout.slot_path(slot)
-        sub = Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
-        legacy = root / "venv" / sub
-        if legacy.is_file():
-            return legacy
-        facts = self.layout.home / "installs" / install_key(root) / "facts.json"
-        with contextlib.suppress(OSError, ValueError):
-            packages = json.loads(facts.read_text(encoding="utf-8-sig")).get("packages") or {}
-            environment = (packages.get("venv") or {}).get("environment")
-            if environment:
-                candidate = Path(environment) / sub
-                if candidate.is_file():
-                    return candidate
         try:
-            from pm.environments import project_python
-
-            return Path(project_python(root))
-        except ImportError:
-            return legacy
+            proc = self.run([self.base_python, "-I", "-c", RESOLVE_BOOT, str(root)], cwd=str(root), env=self._env())
+        except OSError as exc:
+            raise JumpRefused(f"cannot resolve the interpreter of slot {slot}: cannot start {self.base_python}: {exc}") from exc
+        answer = ((proc.stdout or "").strip().splitlines() or [""])[-1].strip()
+        if proc.returncode != 0 or not answer:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            raise JumpRefused(
+                f"cannot resolve the interpreter of slot {slot} through its pm: "
+                f"{detail[-1][:300] if detail else f'exit {proc.returncode}'}"
+            )
+        return Path(answer)
 
     def _default_commands(self, name: str, slot: str | None) -> list:
         root = self.layout.slot_path(slot) if slot else self.layout.junction
@@ -273,7 +269,11 @@ class RealJumpIO:
     def _run_commands(self, name: str, slot: str | None = None, sha: str | None = None, *,
                       env: dict | None = None) -> StepResult:
         last = ""
-        for argv, cwd in self.commands(name, slot, sha):
+        try:
+            steps = self.commands(name, slot, sha)
+        except JumpRefused as exc:
+            return StepResult(False, f"{name}: {exc}")
+        for argv, cwd in steps:
             try:
                 proc = self.run(argv, cwd=cwd, env=env or self._env())
             except OSError as exc:
