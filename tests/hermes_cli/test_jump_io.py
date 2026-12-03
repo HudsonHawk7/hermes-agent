@@ -52,6 +52,13 @@ def io(home):
                       base_python="C:/base/python.exe")
 
 
+def make_home_launcher(home):
+    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("rem launcher", encoding="utf-8")
+    return launcher
+
+
 def target_name(layout) -> str:
     return Path(jump.Path(layout.junction).resolve()).name
 
@@ -169,6 +176,7 @@ def test_staging_seeds_next_from_the_live_folder_and_never_writes_the_live_one(h
 
 
 def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
+    make_home_launcher(home)
     deps = io.commands("python_deps", "B")
     assert deps == [(["C:/base/python.exe", "-I", "-c", DEPS_BOOT, str(home.slot_path("B"))], str(home.slot_path("B")))]
     launcher = str(home.slot_path("B") / ".hermes" / "bin" / "hermes.exe")
@@ -204,19 +212,13 @@ def test_the_config_file_is_read_from_the_slots_folder(home):
         RealJumpIO(home, run=Runner())
 
 
-def make_home_launcher(home):
-    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
-    launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_text("rem launcher", encoding="utf-8")
-    return launcher
-
-
 @pytest.mark.parametrize("name, tail", [
     ("pause", ["pause", "--reason", flu.PAUSE_REASON]),
     ("resume", ["resume"]),
     ("gateway_stop", ["gateway", "stop", "--yes"]),
 ])
 def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_every_slot(home, io, name, tail):
+    make_home_launcher(home)
     argv = io.commands(name)[0][0]
     launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
     assert argv[0] == str(launcher), "the launcher that reaches the code through the junction, not a slot's own"
@@ -237,8 +239,8 @@ def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slo
     low = text.lower()
     assert "localappdata" not in low and "venv" not in low and "hermes-agent" not in low
     assert "ScriptFullName" in text, "the home comes from where the script sits"
-    assert "bin" in text and "hermes.exe" in text and "hermes.cmd" in text and "gateway restart --yes --detach" in text
-    assert "hermes.exe" in text.split("If Not fso.FileExists")[0], "the exe is tried first; the cmd is the fallback"
+    assert "bin" in text and "hermes.exe" in text and "gateway restart --yes --detach" in text
+    assert "hermes.cmd" not in text and ".cmd" not in low.replace("cmd /c", ""), "never the cmd, not even as a fallback"
     assert str(home.home) not in text, "no home path baked in: the script is the same for any home"
 
 
@@ -253,16 +255,37 @@ def test_the_default_gateway_start_refuses_loudly_when_the_home_launcher_is_miss
     assert not result.ok and "bin" in result.line and "hermes" in result.line and "missing" in result.line
 
 
-def test_the_home_launcher_prefers_the_exe_over_a_stale_cmd(home, io):
-    """A fresh home publishes ``bin\\hermes.exe``; an old ``hermes.cmd`` can name a tool folder that is gone."""
+def test_the_home_launcher_is_the_exe_and_a_stale_cmd_is_never_used(home, io):
+    """D2: a fresh home publishes bin/hermes.exe; an old hermes.cmd can name a tool folder that is gone."""
     bin_dir = home.home / "bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "hermes.cmd").write_text("rem python-3.14.7 that no longer exists", encoding="utf-8")
-    assert io.home_launcher() == bin_dir / "hermes.cmd", "with no exe the cmd is still the only launcher there is"
-    (bin_dir / "hermes.exe").write_text("stub", encoding="utf-8")
-    assert io.home_launcher() == bin_dir / "hermes.exe"
-    assert io.commands("gateway_stop")[0][0][0] == str(bin_dir / "hermes.exe")
+    exe_name = "hermes.exe" if os.name == "nt" else "hermes"
+    assert io.home_launcher() == bin_dir / exe_name, "no exe: still the exe path, which the refusal names"
+    (bin_dir / exe_name).write_text("stub", encoding="utf-8")
+    assert io.home_launcher() == bin_dir / exe_name
+    assert io.commands("gateway_stop")[0][0][0] == str(bin_dir / exe_name)
 
+
+@pytest.mark.parametrize("step", ["pause", "resume", "gateway_stop", "gateway_start"])
+def test_a_missing_home_launcher_refuses_by_name_and_never_falls_back_to_the_cmd(home, step):
+    bin_dir = home.home / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "hermes.cmd").write_text("rem stale", encoding="utf-8")
+    launched = []
+    runner = Runner()
+    io = RealJumpIO(home, run=runner, popen=lambda argv, **kw: launched.append(argv), sleep=lambda s: None, config={},
+                    base_python="C:/base/python.exe")
+    if step == "gateway_start":
+        result = io.start_gateway()
+    elif step == "gateway_stop":
+        result = io._run_commands("gateway_stop")
+    else:
+        result = getattr(io, step)()
+    assert not result.ok, result.line
+    exe_name = "hermes.exe" if os.name == "nt" else "hermes"
+    assert exe_name in result.line and "missing" in result.line and "hermes.cmd" not in result.line
+    assert not runner.calls and not launched, "nothing was started"
 
 def make_slot_with_pm(home, slot, python_path):
     """A slot whose own ``pm.environments.project_python`` answers ``python_path``."""
@@ -326,6 +349,7 @@ def test_a_failing_command_names_the_step_and_the_tail_of_its_error(home, io):
 
 
 def test_pause_and_resume_report_in_the_words_the_protocol_uses(home, io):
+    make_home_launcher(home)
     assert io.pause() == flu.StepResult(True, "hermes paused")
     io.run.codes["hermes.exe pause"] = 1
     assert io.pause().line.startswith("hermes pause failed")
@@ -693,3 +717,23 @@ def test_free_space_is_read_from_the_slots_volume_and_the_floor_is_configurable(
     assert io.auto_min_free_gb() == 15
     configured = RealJumpIO(home, run=Runner(), sleep=lambda s: None, config={"budgets": {"auto_min_free_gb": 40}})
     assert configured.auto_min_free_gb() == 40.0
+
+
+# --- child output is read as UTF-8 and never raises -------------------------------------------
+
+UTF8_CHILD = "import sys; sys.stdout.buffer.write('café ok'.encode('utf-8') + bytes([0x90]) + b' end')"
+
+
+def test_the_default_runner_reads_utf8_and_replaces_what_it_cannot_decode():
+    """D3: the console code page (cp1252) cannot decode byte 0x90 and raised in the reader thread."""
+    from hermes_cli import jump_io
+
+    done = jump_io._default_run([sys.executable, "-c", UTF8_CHILD])
+    assert done.returncode == 0
+    assert "café ok" in done.stdout and done.stdout.endswith(" end"), done.stdout
+
+
+def test_the_relay_reads_helper_output_as_utf8_with_replacement(tmp_path, capsys):
+    code = "import sys; sys.stdout.buffer.write('café'.encode('utf-8') + bytes([0x90, 10]))"
+    assert jump._relay([sys.executable, "-c", code], dict(os.environ), 0, str(tmp_path)) == 0
+    assert "café" in capsys.readouterr().out

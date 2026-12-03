@@ -96,9 +96,12 @@ logDir = home & "\logs"
 If Not fso.FolderExists(logDir) Then fso.CreateFolder logDir
 logPath = logDir & "\gateway-restart.log"
 launcher = home & "\bin\hermes.exe"
-If Not fso.FileExists(launcher) Then launcher = home & "\bin\hermes.cmd"
 q = Chr(34)
 Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start requested": f.Close
+If Not fso.FileExists(launcher) Then
+    Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start refused: " & launcher & " is missing": f.Close
+    WScript.Quit 2
+End If
 rc = sh.Run("cmd /c " & q & q & launcher & q & " gateway restart --yes --detach >> " & q & logPath & q & " 2>&1" & q, 0, True)
 Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start exit " & rc: f.Close
 """
@@ -175,19 +178,23 @@ class RealJumpIO:
         return text.format(**values)
 
     def home_launcher(self) -> Path:
-        """The launcher that sits outside the slots and reaches the code through the junction.
+        """The launcher that sits outside the slots: ``<home>/bin/hermes.exe`` (``hermes`` on POSIX).
 
-        A fresh home publishes ``bin\\hermes.exe`` (what ``hermes`` resolves to); an older home may also
-        carry a ``hermes.cmd`` that names a tool folder which no longer exists, so the exe wins whenever
-        it is there. Nothing found: the exe path is returned so the caller names it plainly.
+        Its embedded bootstrap puts the ``hermes-agent`` folder (the junction, not a slot) on ``sys.path``
+        (``hermes_cli/_launchers.py``: ``sys.path.insert(0, root)`` at lines 66 and 504, with ``root`` the
+        checkout the home was installed from), so it runs whichever slot the junction points at. A
+        ``hermes.cmd`` beside it is an older home's leftover that can name a tool folder that no longer
+        exists, so it is never used, not even as a fallback.
         """
-        if os.name != "nt":
-            return self.layout.home / "bin" / "hermes"
-        exe = self.layout.home / "bin" / "hermes.exe"
-        if exe.is_file():
-            return exe
-        cmd = self.layout.home / "bin" / "hermes.cmd"
-        return cmd if cmd.is_file() else exe
+        return self.layout.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+
+    def require_home_launcher(self) -> Path:
+        launcher = self.home_launcher()
+        if not launcher.is_file():
+            raise JumpRefused(
+                f"the home launcher {launcher} is missing; run `hermes` once from a working install to publish it"
+            )
+        return launcher
 
     def launcher(self, root: Path) -> Path:
         name = "hermes.exe" if os.name == "nt" else "hermes"
@@ -245,11 +252,11 @@ class RealJumpIO:
         if name == "check_gateway_import":
             return [{"argv": [str(self.slot_python(slot)), "-c", IMPORT_SMOKE], "cwd": str(root)}]
         if name == "pause":
-            return [[str(self.home_launcher()), *flu.pause_argv()[1:]]]
+            return [[str(self.require_home_launcher()), *flu.pause_argv()[1:]]]
         if name == "resume":
-            return [[str(self.home_launcher()), *flu.resume_argv()[1:]]]
+            return [[str(self.require_home_launcher()), *flu.resume_argv()[1:]]]
         if name == "gateway_stop":
-            return [[str(self.home_launcher()), "gateway", "stop", "--yes"]]
+            return [[str(self.require_home_launcher()), "gateway", "stop", "--yes"]]
         raise KeyError(name)
 
     def commands(self, name: str, slot: str | None = None, sha: str | None = None) -> list[tuple[list[str], str]]:
@@ -562,8 +569,10 @@ class RealJumpIO:
         if override:
             argv, cwd = self.commands("gateway_start")[0]
         else:
-            if not self.home_launcher().is_file():
-                return StepResult(False, f"gateway start: the home launcher {self.home_launcher()} is missing")
+            try:
+                self.require_home_launcher()
+            except JumpRefused as exc:
+                return StepResult(False, f"gateway start: {exc}")
             vbs = self.layout.helper_root / "gateway-start.vbs"
             vbs.parent.mkdir(parents=True, exist_ok=True)
             if not vbs.is_file() or vbs.read_text(encoding="utf-8") != GATEWAY_START_VBS:
