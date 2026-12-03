@@ -314,6 +314,14 @@ def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool) -
     slot = other(active)
 
     notes: list[str] = []
+    if layout.restart_pending_path.is_file():
+        if io.desktop_running():
+            raise JumpRefused(
+                f"Desktop is still running from slot {slot}, the slot this would rebuild "
+                "(a switch finished without restarting it); restart Desktop, then prepare"
+            )
+        io.clear_restart_pending()
+        notes.append("cleared a stale restart marker (no Desktop is running)")
     prior = state["slots"][slot]
     record = _empty_slot()
     record["last_ran_sha"] = prior.get("last_ran_sha")

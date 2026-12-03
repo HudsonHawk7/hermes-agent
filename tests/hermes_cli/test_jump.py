@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -104,6 +105,25 @@ def test_a_failed_check_is_recorded_and_blocks_switch(layout, io):
     assert checks["plugins"] == {"ok": False, "detail": "plugin x refused"}
     assert checks["version"]["ok"] and checks["gateway_import"]["ok"]
     assert "(failed: plugins)" in jump.run_switch(io, layout).summary
+
+
+def test_prepare_refuses_while_desktop_still_runs_the_slot_it_would_rebuild(layout, io):
+    jump.atomic_write_json(layout.restart_pending_path, {"slot": "B", "sha": SHA_B, "kind": "switch"})
+    io.desktop_up = True
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED
+    assert "Desktop is still running" in outcome.summary and "restart" in outcome.summary
+    assert io.slots_touched() == set() and "ensure_slot" not in io.names()
+    assert layout.restart_pending_path.is_file(), "the marker stays while Desktop still runs the old slot"
+    assert jump.load_state(layout)["slots"]["B"].get("state") != "preparing", "refused before it touched anything"
+
+
+def test_prepare_clears_a_stale_restart_marker_when_no_desktop_runs(layout, io):
+    jump.atomic_write_json(layout.restart_pending_path, {"slot": "B", "sha": SHA_B, "kind": "switch"})
+    io.desktop_up = False
+    outcome = jump.run_prepare(io, layout)
+    assert outcome.exit_code == jump.EXIT_OK, outcome.summary
+    assert not layout.restart_pending_path.exists() and "stale" in " ".join(outcome.notes)
 
 
 def test_prepare_exception_is_recorded_not_raised(layout, io):
@@ -514,6 +534,30 @@ def test_switch_and_back_with_apply_run_from_the_helper_outside_the_slots(layout
     assert env["HERMES_HOME"] == str(layout.home) and "PYTHONPATH" not in env and detach is False
     jump.main(parse("back", "--apply", "--detach", "--relaunch-desktop"), layout=layout, io=io, spawn=spawn)
     assert seen[1][2] is True and "--relaunch-desktop" in seen[1][0]
+
+
+def test_the_relay_keeps_the_helper_running_when_its_reader_has_gone(tmp_path, monkeypatch):
+    """Desktop closes and its pipe breaks while the helper is still switching: the relay must not stop it."""
+    marker = tmp_path / "finished.txt"
+    code = "; ".join([
+        "import sys, time",
+        "print('ACCEPTED', flush=True)",
+        "time.sleep(0.5)",
+        "print('a later line', flush=True)",
+        f"open({str(marker)!r}, 'w').write('done')",
+        "sys.exit(3)",
+    ])
+    seen = []
+
+    def broken_pipe(*args, **kwargs):
+        seen.append(args)
+        raise BrokenPipeError("the reader closed its end")
+
+    monkeypatch.setattr(jump, "print", broken_pipe, raising=False)
+    assert jump._relay([sys.executable, "-c", code], dict(os.environ), 0, str(tmp_path)) == 3
+    assert marker.read_text(encoding="utf-8") == "done", "the helper ran to its end"
+    assert seen[0][0].strip() == "ACCEPTED" and not any("later" in str(a) for a in seen), (
+        "after the first failed write the relay stops writing and only drains")
 
 
 # --- the helper copy -----------------------------------------------------------------------

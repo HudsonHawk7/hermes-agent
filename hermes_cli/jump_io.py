@@ -73,6 +73,7 @@ def _default_run(argv, **kwargs):
 
 
 _SYNCHRONIZE = 0x00100000
+_ERROR_INVALID_PARAMETER = 87  # OpenProcess says this for a pid that no longer exists
 
 # Generated into slots\.jump\ and run through explorer.exe, which puts the gateway in the signed-in user's
 # session, hidden. The home is found from where the script sits (home\slots\.jump\), never from the
@@ -582,8 +583,10 @@ class RealJumpIO:
 
             try:
                 handle = _winapi.OpenProcess(_SYNCHRONIZE, False, pid)
-            except OSError:
-                return True
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == _ERROR_INVALID_PARAMETER:
+                    return True
+                raise JumpRefused(f"cannot watch process {pid}: {exc}") from exc
             try:
                 return _winapi.WaitForSingleObject(handle, int(max(seconds, 0) * 1000)) == _winapi.WAIT_OBJECT_0
             finally:

@@ -509,3 +509,21 @@ def test_wait_for_pid_exit_returns_when_that_process_ends_and_times_out_while_it
         slow.kill()
         slow.wait()
     assert io.wait_for_pid_exit(slow.pid, 5) is True, "a process that is already gone counts as closed"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="OpenProcess is Windows only")
+def test_only_an_invalid_pid_error_means_gone_an_access_denied_error_is_a_refusal(home, io, monkeypatch):
+    import _winapi
+
+    def denied(*args):
+        raise PermissionError(13, "Access is denied", None, 5)
+
+    monkeypatch.setattr(_winapi, "OpenProcess", denied)
+    with pytest.raises(jump.JumpRefused, match="cannot watch process 4242"):
+        io.wait_for_pid_exit(4242, 1)
+
+    def invalid(*args):
+        raise OSError(22, "The parameter is incorrect", None, 87)
+
+    monkeypatch.setattr(_winapi, "OpenProcess", invalid)
+    assert io.wait_for_pid_exit(4242, 1) is True

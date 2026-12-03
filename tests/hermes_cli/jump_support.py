@@ -204,6 +204,7 @@ class FakeIO:
 
     def clear_restart_pending(self):
         self._do("clear_restart_pending")
+        self.layout.restart_pending_path.unlink(missing_ok=True)
 
     def desktop_running(self):
         return self.desktop_up
