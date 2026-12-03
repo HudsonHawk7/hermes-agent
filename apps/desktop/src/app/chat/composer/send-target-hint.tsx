@@ -16,6 +16,7 @@ import {
   normalizeProfileKey
 } from '@/store/profile'
 import { $profileSwitchPending } from '@/store/profile-switch-state'
+import { $sendHold } from '@/store/send-hold'
 import { knownOwnerForSession } from '@/store/session-states'
 
 /** Activity comes from the switch; its assurance comes from Send's owner. */
@@ -53,8 +54,11 @@ export function SendTargetHint() {
   const target = useSwitchSendTarget()
   const colors = useStore($profileColors)
   const onboarding = useOnboardingChatActive()
+  const hold = useStore($sendHold)
 
-  if (!target || onboarding) {
+  // A hold means the send target is not decided yet — `SendHoldHint` says so
+  // in this same strip, and naming a target beside it would be a guess.
+  if (!target || onboarding || hold) {
     return null
   }
 
