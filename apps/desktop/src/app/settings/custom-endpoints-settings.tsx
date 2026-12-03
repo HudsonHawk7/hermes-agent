@@ -27,6 +27,7 @@ import type {
 } from '@/types/hermes'
 
 import { ComboboxInput } from './combobox-input'
+import { visibleEndpoints } from './endpoint-list'
 import { EmptyState, Pill, SectionHeading, SettingsContent, SettingsSkeleton } from './primitives'
 import { SettingsProfileScope } from './profile-scope'
 
@@ -340,16 +341,20 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
 
   const allModelOptions = Array.from(new Set([...discoveredModels, form.model].filter(Boolean)))
   const canSave = form.name.trim() && form.baseUrl.trim() && form.model.trim()
+  // One row per endpoint: an older gateway still sends the launcher's duplicate beside the named
+  // endpoint, and only the first current row may wear the "Active" pill.
+  const rows = visibleEndpoints(endpoints)
+  const activeId = rows.find(endpoint => endpoint.is_current)?.id
 
   return (
     <SettingsContent>
       <SettingsProfileScope className="mb-5" />
       <div className="space-y-6">
         <section>
-          <SectionHeading icon={Globe} meta={`${endpoints.length}`} page title={t.settings.customEndpoints.title} />
+          <SectionHeading icon={Globe} meta={`${rows.length}`} page title={t.settings.customEndpoints.title} />
           <div className="divide-y divide-border/40 rounded-md border border-border/50">
-            {endpoints.length ? (
-              endpoints.map(endpoint => (
+            {rows.length ? (
+              rows.map(endpoint => (
                 <div className="grid gap-3 p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center" key={endpoint.id}>
                   <button
                     className="min-w-0 text-left"
@@ -362,7 +367,7 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                   >
                     <div className="flex min-w-0 items-center gap-2">
                       <span className="truncate text-sm font-medium">{endpoint.name}</span>
-                      {endpoint.is_current && (
+                      {endpoint.id === activeId && (
                         <Pill tone="primary">
                           <Check className="size-3" />
                           {ce.active}
@@ -456,7 +461,7 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                 <ComboboxInput
                   onChange={model => setForm(current => ({ ...current, model }))}
                   options={allModelOptions}
-                  placeholder="gpt-5.4"
+                  placeholder="model-id"
                   value={form.model}
                 />
               </label>

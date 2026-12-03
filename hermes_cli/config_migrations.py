@@ -828,6 +828,45 @@ def _migrate_to_55(results: dict[str, Any], quiet: bool) -> None:
         _persist_migration(config)
 
 
+def _migrate_to_56(results: dict[str, Any], quiet: bool) -> None:
+    # 55 → 56: one provider per endpoint. `ollama launch hermes` re-adds `providers.ollama-launch`
+    # (and its desktop variant `ollama-launch-claude`) next to the endpoint the user already named,
+    # so the same server shows twice in Settings > Endpoints. Fold a provider whose URL and
+    # credentials match an existing one into that named provider; different URLs or credentials
+    # are different endpoints and stay.
+    config = read_raw_config()
+    from hermes_cli.endpoint_dedupe import (
+        fold_duplicate_providers, planned_folds, retarget_cron_job_pins,
+    )
+
+    providers = config.get("providers")
+    pairs = planned_folds(providers) if isinstance(providers, dict) else []
+    folded = fold_duplicate_providers(config)
+    if not folded:
+        return
+    # A cron job's own provider pin lives in the profile's `cron/jobs.json`, which this step must
+    # move too, or the job names the key that no longer exists and the next run stops with
+    # `AuthError: Unknown provider`. Local files are skipped in a config-only pass (a remote
+    # backend's read or write check must not touch a sibling profile's store).
+    job_lines: list[str] = []
+    if pairs and _local_files_allowed():
+        from hermes_constants import get_hermes_home
+
+        try:
+            job_lines = retarget_cron_job_pins(pairs, get_hermes_home())
+        except Exception as exc:  # a corrupt store must not block the config fold
+            warning = f"Cron job provider pins were not retargeted: {exc}"
+            results["warnings"].append(warning)
+            if not quiet:
+                print(f"  ⚠ {warning}")
+    added = "; ".join(folded + job_lines)
+    message = "  ✓ Folded duplicate endpoint provider(s):\n" + "\n".join(f"    - {line}" for line in folded)
+    if job_lines:
+        message += "\n  ✓ Retargeted cron job provider pin(s):\n" + "\n".join(
+            f"    - {line}" for line in job_lines)
+    _commit(config, results, quiet, added, message)
+
+
 def disable_suspicious_mcp_servers(results: dict[str, Any], quiet: bool) -> None:
     """Post-migration: disable exfiltration-shaped MCP stdio entries (hand-edited or from older
     installs). The stanza is preserved for auditability but marked disabled."""
@@ -1005,6 +1044,9 @@ MIGRATIONS: tuple[tuple[int, Callable[[dict[str, Any], bool], None]], ...] = (
     (54, _migrate_to_54),
     # 54 → 55: record a home's core-era use of the Labs platforms leaving core (see _migrate_to_55).
     (55, _migrate_to_55),
+    # 55 → 56: fold a launcher-written duplicate provider into the endpoint the user named
+    # (see _migrate_to_56).
+    (56, _migrate_to_56),
 )
 
 #: Steps triggered by a legacy key or identifier (a renamed or retired key, a removed plugin or

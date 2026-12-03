@@ -26,6 +26,7 @@ from hermes_cli.web_server_profiles import (
 )
 from fastapi import HTTPException, Request
 from hermes_cli.config import DEFAULT_CONFIG, OPTIONAL_ENV_VARS, read_raw_config, require_readable_config_before_write, custom_endpoint_key_env, coerce_provider_id, find_provider_entry, get_compatible_custom_providers, _ENV_REF_RE, _deep_merge
+from hermes_cli.endpoint_dedupe import endpoint_identity, is_launcher_key
 from hermes_cli.config_providers import (
     _CAMEL_ALIASES, ENDPOINT_ADDRESS_FIELDS, _canonical_api_mode, _custom_provider_entry_to_provider_config,
 )
@@ -501,13 +502,66 @@ def _model_names_provider(model_cfg: dict[str, Any], provider_key: str, entry: O
     return current.removeprefix("custom:") in names
 
 
+def _fold_duplicate_rows(
+    candidates: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """One row per distinct endpoint: fold rows whose entries share a URL and credentials.
+
+    ``ollama launch hermes`` adds ``providers.ollama-launch`` beside the user's
+    ``providers.ollama`` on the same server (and the same key, usually none), so listing both
+    would show one endpoint twice and mark two rows "Active". The named (non-launcher) row wins
+    and the donor's models merge into it, so nothing the donor offered leaves the picker. Entries
+    with a different URL or a different credential are different endpoints and stay apart.
+    """
+    groups: list[list[tuple[dict[str, Any], dict[str, Any]]]] = []
+    slot_by_identity: dict[tuple, int] = {}
+    for row, entry in candidates:
+        identity = endpoint_identity(entry)
+        if identity is None:
+            groups.append([(row, entry)])
+            continue
+        slot = slot_by_identity.get(identity)
+        if slot is None:
+            slot_by_identity[identity] = len(groups)
+            groups.append([(row, entry)])
+        else:
+            groups[slot].append((row, entry))
+            _log.debug("endpoint list: folded providers row %s into the row for %s (same endpoint %s)",
+                       row["id"], groups[slot][0][0]["id"], identity[0])
+    return [_merge_duplicate_rows(group) for group in groups]
+
+
+def _merge_duplicate_rows(group: list[tuple[dict[str, Any], dict[str, Any]]]) -> dict[str, Any]:
+    """The survivor row of one endpoint group, carrying every member's models and "Active" state."""
+    if len(group) == 1:
+        return group[0][0]
+    rows = [row for row, _entry in group]
+    survivor = next((row for row in rows if not is_launcher_key(row["id"])), None)
+    if survivor is None:
+        survivor = next((row for row in rows if row["is_current"]), rows[0])
+    models = list(survivor["models"])
+    for row in rows:
+        if row is survivor:
+            continue
+        for model in row["models"]:
+            if model not in models:
+                models.append(model)
+    survivor["models"] = models
+    survivor["is_current"] = any(row["is_current"] for row in rows)
+    if not survivor["model"]:
+        survivor["model"] = next((row["model"] for row in rows if row["model"]), "")
+        if survivor["model"] and survivor["model"] not in models:
+            models.insert(0, survivor["model"])
+    return survivor
+
+
 def _custom_endpoint_response(cfg: dict[str, Any]) -> dict[str, Any]:
     model_cfg = cfg.get("model", {}) if isinstance(cfg.get("model"), dict) else {}
     current_provider = str(model_cfg.get("provider", "") or "")
     current_model = str(model_cfg.get("default", model_cfg.get("name", "")) or "")
     current_base_url = str(model_cfg.get("base_url", "") or "")
 
-    endpoints: list[dict[str, Any]] = []
+    candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
     providers = cfg.get("providers")
     if isinstance(providers, dict):
         for provider_id, raw_entry in providers.items():
@@ -518,12 +572,20 @@ def _custom_endpoint_response(cfg: dict[str, Any]) -> dict[str, Any]:
                 continue
             endpoint_id = str(provider_id)
             models = _models_from_custom_endpoint_entry(raw_entry)
-            endpoints.append(_endpoint_row(
-                endpoint_id, str(raw_entry.get("name") or endpoint_id), base_url,
-                str(raw_entry.get("model") or raw_entry.get("default_model") or (models[0] if models else "")),
+            model = str(raw_entry.get("model") or raw_entry.get("default_model") or (models[0] if models else ""))
+            is_current = _model_names_provider(model_cfg, endpoint_id, raw_entry)
+            if not model and is_current and current_model:
+                # An entry may leave the model to the route (``model.default``); the Edit form reads
+                # this row, so it must name the model the endpoint actually serves instead of
+                # leaving a blank field behind an example placeholder that reads like a value.
+                model = current_model
+                models = [current_model, *models]
+            row = _endpoint_row(
+                endpoint_id, str(raw_entry.get("name") or endpoint_id), base_url, model,
                 models, raw_entry.get("context_length"), bool(raw_entry.get("discover_models", True)),
-                raw_entry, _model_names_provider(model_cfg, endpoint_id, raw_entry), "providers",
-            ))
+                raw_entry, is_current, "providers",
+            )
+            candidates.append((row, raw_entry))
 
     # Legacy ``custom_providers:`` list entries the migration left behind are
     # still routed at runtime (get_compatible_custom_providers), so they need a
@@ -532,22 +594,30 @@ def _custom_endpoint_response(cfg: dict[str, Any]) -> dict[str, Any]:
     # ``provider: custom`` main slot is "current" for the legacy row whose
     # base_url it points at.
     is_bare_custom = current_provider.lower() == "custom" and bool(current_base_url)
-    seen_ids = {e["id"] for e in endpoints}
+    seen_ids = {row["id"] for row, _entry in candidates}
+    seen_identities = {endpoint_identity(entry) for _row, entry in candidates}
     for entry in get_compatible_custom_providers(cfg):
         if entry.get("provider_key"):
             continue
         endpoint_id = _custom_endpoint_id(entry["name"])
-        if endpoint_id in seen_ids:
+        if endpoint_id in seen_ids or endpoint_identity(entry) in seen_identities:
             continue
         seen_ids.add(endpoint_id)
+        seen_identities.add(endpoint_identity(entry))
         models = _models_from_custom_endpoint_entry(entry)
+        model = str(entry.get("model") or (models[0] if models else ""))
         is_current = is_bare_custom and entry["base_url"].rstrip("/") == current_base_url.rstrip("/")
-        endpoints.append(_endpoint_row(
-            endpoint_id, entry["name"], entry["base_url"],
-            str(entry.get("model") or (models[0] if models else "")), models,
+        if not model and is_current and current_model:
+            model = current_model
+            models = [current_model, *models]
+        row = _endpoint_row(
+            endpoint_id, entry["name"], entry["base_url"], model, models,
             entry.get("context_length"), bool(entry.get("discover_models", True)),
             entry, is_current, "custom_providers",
-        ))
+        )
+        candidates.append((row, entry))
+
+    endpoints = _fold_duplicate_rows(candidates)
 
     if is_bare_custom and not any(e["id"] == "custom" or e["is_current"] for e in endpoints):
         endpoints.insert(0, _endpoint_row(
