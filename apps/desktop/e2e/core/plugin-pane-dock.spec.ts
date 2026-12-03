@@ -203,7 +203,29 @@ async function newSessionTab(page: Page) {
   await expect(page.getByRole('tab', { name: 'New session' })).not.toHaveCount(0)
 }
 
-test('a plugin pane declaring a right dock stays on the right across a new session and a group chat', async () => {
+/** A group chat made through the real Bots pane (Programmer + Reviewer), left on screen. */
+async function createGroupChat(page: Page) {
+  await page
+    .getByRole('button', { name: 'Bots', exact: true })
+    .or(page.getByRole('tab', { name: 'Bots', exact: true }))
+    .first()
+    .click()
+  await page.getByRole('button', { name: 'New bot or group chat' }).click()
+  await page.getByRole('menuitem', { name: 'New Group Chat' }).click()
+  const dialog = page.getByRole('dialog', { name: 'New Group Chat' })
+
+  for (const member of ['Programmer', 'Reviewer']) {
+    await dialog.getByText(member, { exact: true }).locator('xpath=ancestor::label').getByRole('checkbox').click()
+  }
+
+  await dialog.getByRole('textbox', { name: 'Group name' }).fill('Dock probe')
+  await dialog.getByRole('button', { name: 'Create group (2)' }).click()
+  await expect(page.getByRole('textbox', { name: 'Group message', exact: true }).filter({ visible: true })).toBeVisible()
+}
+
+// A fresh boot never strands the pane, so this test guards the happy path (it passes without the repair). The
+// saved-layout test below is the regression gate: it fails on load without the repair.
+test('a plugin pane declaring a right dock opens on the right and stays there across a new session and a group chat on a fresh boot', async () => {
   test.setTimeout(420_000)
   const desktop = await openDesktop(test.info())
 
@@ -222,24 +244,7 @@ test('a plugin pane declaring a right dock stays on the right across a new sessi
     })
 
     await test.step('a group chat does not bury it', async () => {
-      await page
-        .getByRole('button', { name: 'Bots', exact: true })
-        .or(page.getByRole('tab', { name: 'Bots', exact: true }))
-        .first()
-        .click()
-      await page.getByRole('button', { name: 'New bot or group chat' }).click()
-      await page.getByRole('menuitem', { name: 'New Group Chat' }).click()
-      const dialog = page.getByRole('dialog', { name: 'New Group Chat' })
-
-      for (const member of ['Programmer', 'Reviewer']) {
-        await dialog.getByText(member, { exact: true }).locator('xpath=ancestor::label').getByRole('checkbox').click()
-      }
-
-      await dialog.getByRole('textbox', { name: 'Group name' }).fill('Dock probe')
-      await dialog.getByRole('button', { name: 'Create group (2)' }).click()
-      await expect(
-        page.getByRole('textbox', { name: 'Group message', exact: true }).filter({ visible: true })
-      ).toBeVisible()
+      await createGroupChat(page)
       await expectDeskDockedRight(page, 'after a group chat')
       await desktop.shot('3-group-chat')
     })
@@ -283,7 +288,7 @@ test('a saved layout with the pane stacked behind the chat is repaired on load a
       const row = page.locator('[cmdk-item][aria-selected="true"]', { hasText: 'Toggle Fixture desk tab' })
 
       await page.keyboard.press('Control+K')
-      await page.keyboard.type('Fixture desk')
+      await page.keyboard.type('Toggle Fixture desk tab')
       await expect(row).toBeVisible()
       await page.keyboard.press('Enter')
       await expect.poll(async () => (await zoneFacts(page)).deskBox, { message: 'desk hidden by its toggle' }).toBeNull()
@@ -292,6 +297,12 @@ test('a saved layout with the pane stacked behind the chat is repaired on load a
       await expectDeskDockedRight(page, 'after toggling it back')
       await desktop.shot('3-palette-toggle')
       await page.keyboard.press('Escape')
+    })
+
+    await test.step('a group chat opened on the repaired layout does not bury it', async () => {
+      await createGroupChat(desktop.page)
+      await expectDeskDockedRight(desktop.page, 'after a group chat on the repaired layout')
+      await desktop.shot('4-group-chat')
     })
 
     expect(desktop.pageErrors).toEqual([])
