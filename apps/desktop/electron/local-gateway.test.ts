@@ -2,7 +2,7 @@ import path from 'node:path'
 
 import { expect, test, vi } from 'vitest'
 
-import { createLocalGatewayDials, ensureLocalGateway, nativeGrantRoute, routedGatewayEndpoint, runGatewayEnsure } from './local-gateway'
+import { createLocalGatewayDials, ensureLocalGateway, isGatewayRestartingFailure, nativeGrantRoute, parseGatewayEnsureOutput, routedGatewayEndpoint, runGatewayEnsure } from './local-gateway'
 import { shortSocketTmpDir } from './local-gateway.test-helpers'
 
 test('the ensure client inherits the caller-scrubbed parent env, not the raw Desktop env', async () => {
@@ -687,4 +687,121 @@ test('an update-paused ensure refusal points to the restart that completes its t
   await expect(ensureLocalGateway(async () => ({
     code: 6, stdout: JSON.stringify({ state: 'draining', reason_code: 'update_paused', endpoint: null })
   }))).rejects.toThrow('Gateway draining (update_paused). Use hermes gateway restart for recovery.')
+})
+
+// A Desktop that is open while the gateway bounces sees `hermes gateway ensure` killed on its own
+// deadline (exit 7, no verdict JSON). That is one transient restart, not nine plugin failures: every
+// queued request waits the same ensure out instead of each reporting the same error row.
+const RESTARTING_ENSURE = { code: 7, stdout: '', stderr: 'hermes gateway ensure timed out' }
+
+function readyEndpoint(instance = 'owner') {
+  return { profile_id: '/private/profile', instance_id: instance, authority_epoch: 1, runtime_protocol: 1, api_origin: 'http://127.0.0.1:1234', capabilities: ['session-authority-v1'], supervisor: 'none' }
+}
+
+function retryRecorder(delaysMs = [1000, 3000, 8000]) {
+  const slept: number[] = []
+  const waits: Array<{ attempt: number; delayMs: number }> = []
+
+  return {
+    slept,
+    waits,
+    options: {
+      delaysMs,
+      sleep: async (ms: number) => { slept.push(ms) },
+      onWaiting: (info: { attempt: number; delayMs: number }) => { waits.push({ attempt: info.attempt, delayMs: info.delayMs }) }
+    }
+  }
+}
+
+test('a gateway mid-bounce is waited out with backoff, not reported as a failure', async () => {
+  const endpoint = readyEndpoint()
+  const answers = [RESTARTING_ENSURE, RESTARTING_ENSURE, { code: 0, stdout: JSON.stringify({ state: 'ready', endpoint }) }]
+  const retry = retryRecorder()
+  const connection = await ensureLocalGateway(async () => answers.shift()!, undefined, undefined, retry.options)
+
+  expect(connection.baseUrl).toBe(endpoint.api_origin)
+  expect(answers).toEqual([])
+  expect(retry.slept).toEqual([1000, 3000])
+  expect(retry.waits).toEqual([{ attempt: 1, delayMs: 1000 }, { attempt: 2, delayMs: 3000 }])
+})
+
+test('a still-starting verdict (starting: deadline) is the same bounce and is waited out', async () => {
+  const endpoint = readyEndpoint()
+  const starting = { code: 5, stdout: JSON.stringify({ state: 'starting', reason_code: 'deadline' }) }
+  const answers = [starting, { code: 0, stdout: JSON.stringify({ state: 'ready', endpoint }) }]
+  const retry = retryRecorder()
+  const connection = await ensureLocalGateway(async () => answers.shift()!, undefined, undefined, retry.options)
+
+  expect(connection.gatewayEndpoint).toEqual(endpoint)
+  expect(retry.slept).toEqual([1000])
+})
+
+test('a broken install is never retried: the first verdict is final', async () => {
+  // A missing profile (exit 1), a legacy CLI without `ensure` (exit 2) and an incompatible gateway
+  // (protocol outcome) all need a person, not another 75 s ensure.
+  const cases = [
+    { code: 1, stdout: '', stderr: "Error: Profile 'gone' does not exist.\n" },
+    { code: 2, stdout: '', stderr: 'usage: hermes gateway [-h] ...\n' },
+    { code: 3, stdout: JSON.stringify({ state: 'incompatible', reason_code: 'runtime_protocol', endpoint: null }), stderr: '' }
+  ]
+
+  for (const answer of cases) {
+    let runs = 0
+    const retry = retryRecorder()
+    await expect(ensureLocalGateway(async () => { runs += 1
+
+ return answer }, undefined, undefined, retry.options)).rejects.toThrow()
+    expect(runs).toBe(1)
+    expect(retry.slept).toEqual([])
+  }
+})
+
+test('the retry budget is bounded and the last failure surfaces unchanged', async () => {
+  let runs = 0
+  const retry = retryRecorder([10, 20])
+
+  await expect(ensureLocalGateway(async () => { runs += 1
+
+ return RESTARTING_ENSURE }, undefined, undefined, retry.options)).rejects.toThrow(/produced no result \(exit 7\): hermes gateway ensure timed out/)
+  expect(runs).toBe(3)
+  expect(retry.slept).toEqual([10, 20])
+})
+
+test('a gateway that never answers is not waited on past the budget', async () => {
+  // Every attempt of a dead gateway costs the full 75 s client deadline; the wait must stop while the
+  // person in front of the window still remembers asking, and report the last verdict.
+  let runs = 0
+  let clock = 0
+  const retry = retryRecorder([1_000, 3_000, 8_000, 15_000])
+  const options = {
+    ...retry.options,
+    budgetMs: 60_000,
+    now: () => clock,
+    sleep: async (ms: number) => { clock += ms + 75_000 }
+  }
+
+  await expect(ensureLocalGateway(async () => { runs += 1
+
+ clock += 75_000
+
+ return RESTARTING_ENSURE }, undefined, undefined, options)).rejects.toThrow(/exit 7/)
+  expect(runs).toBe(1)
+  expect(retry.waits).toEqual([])
+})
+
+test('only a verdict classifies as transitory: a bare message never does', () => {
+  const bare = new Error('hermes gateway ensure produced no result (exit 7): hermes gateway ensure timed out')
+  expect(isGatewayRestartingFailure(bare)).toBe(false)
+
+  const parsed = (() => {
+    try {
+      parseGatewayEnsureOutput(RESTARTING_ENSURE)
+    } catch (error) {
+      return error
+    }
+  })()
+
+  expect(isGatewayRestartingFailure(parsed)).toBe(true)
+  expect(isGatewayRestartingFailure(new Error('Timed out connecting to Hermes backend after 5000ms'))).toBe(false)
+  expect(isGatewayRestartingFailure(undefined)).toBe(false)
 })

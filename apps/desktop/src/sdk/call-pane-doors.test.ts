@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getPluginRestOwner } from '@/api/plugins'
 import {
+  onComposerVoiceCallTargetRequest,
   onComposerVoiceStartRequest,
   onComposerVoiceStopRequest,
   onComposerVoiceSubmitLineRequest,
@@ -18,6 +19,8 @@ import {
   requireVoiceSubmitLineText,
   resetSpokenRepliesCallArmForTests
 } from '@/app/chat/composer/hooks/voice-call-door'
+import type { VoiceSubmitLineReply } from '@/app/chat/composer/hooks/voice-call-door'
+import { resetVoiceCallScopeForTests } from '@/app/chat/composer/hooks/voice-call-scope'
 import { publishVoiceConversation, resetVoiceConversations } from '@/store/voice-conversation'
 import {
   clearVoiceEnvelope,
@@ -57,6 +60,7 @@ beforeEach(() => {
   resetVoiceConversations()
   resetPrivacyFrames()
   resetSpokenRepliesCallArmForTests()
+  resetVoiceCallScopeForTests()
   void setAutoSpeakReplies(false)
   setCallPaneProfile(null)
   request.mockReset()
@@ -77,12 +81,48 @@ afterEach(() => {
   resetVoiceConversations()
   resetPrivacyFrames()
   resetSpokenRepliesCallArmForTests()
+  resetVoiceCallScopeForTests()
   void setAutoSpeakReplies(false)
   setCallPaneProfile(null)
 })
 
-function listenStart(target: 'main' | (string & {}), handler: () => { active: boolean; alreadyOn?: boolean }) {
+// A composer's transcript atom, as the call target sees it.
+const emptyTranscript = () =>
+  ({
+    get: () => [],
+    listen: () => () => undefined,
+    set: () => undefined,
+    subscribe: () => () => undefined
+  }) as never
+
+// The composer hands its spoken path over when the call starts; the door keeps
+// it after the surface unmounts (#/call).
+function handOverCallTarget(
+  target: 'main' | (string & {}),
+  submitLine: (text: string) => Promise<VoiceSubmitLineReply>
+) {
+  unsubs.push(
+    onComposerVoiceCallTargetRequest(target, () => ({
+      $messages: emptyTranscript(),
+      connectionId: 'conn-1',
+      profile: 'solara',
+      submitLine,
+      target: 'main'
+    }))
+  )
+}
+
+function listenStart(
+  target: 'main' | (string & {}),
+  handler: () => { active: boolean; alreadyOn?: boolean },
+  submitLine: (text: string) => Promise<VoiceSubmitLineReply> = async text => ({
+    submitted: true,
+    text,
+    spokenTurn: true
+  })
+) {
   unsubs.push(onComposerVoiceStartRequest(target, handler as () => { active: boolean; alreadyOn: boolean }))
+  handOverCallTarget(target, submitLine)
 }
 
 function listenStop(target: 'main' | (string & {}), handler: () => { active: false }) {
@@ -249,7 +289,7 @@ describe('voice.start / voice.stop — arm spoken replies for the call', () => {
   })
 })
 
-describe('voice.submitLine — scripted line is a spoken turn (t_6edacb30)', () => {
+describe('voice.submitLine — scripted line is a spoken turn (t_6edacb30, t_8815af75)', () => {
   // Negative case first: blank text fails loud and does not mark a turn.
   it('empty or blank text fails loud and does not mark a turn submitted', async () => {
     const submits = vi.fn()
@@ -276,33 +316,130 @@ describe('voice.submitLine — scripted line is a spoken turn (t_6edacb30)', () 
     expect(requireVoiceSubmitLineText('  hello  ')).toBe('hello')
   })
 
-  it('a failed composer reply does not look like a spoken turn', async () => {
+  it('no call started fails loud with "start the call first" (t_8815af75)', async () => {
     setCallPaneProfile('solara')
-    unsubs.push(
-      onComposerVoiceSubmitLineRequest('main', () => {
-        throw new Error('composer refused the line')
-      })
+    // No call: no composer handed a submit target over.
+
+    await expect(voice.submitLine('hi there')).rejects.toThrow(/start the call first/)
+  })
+
+  it('after stop the line refuses again: the target was released (t_8815af75)', async () => {
+    const submits = vi.fn()
+
+    setCallPaneProfile('solara')
+    listenStart(
+      'main',
+      () => applyVoiceStart(false, () => undefined),
+      async text => {
+        submits(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      }
     )
+    listenStop('main', () => applyVoiceStop(true, () => undefined))
+
+    await voice.start()
+    await voice.stop()
+
+    await expect(voice.submitLine('hi there')).rejects.toThrow(/start the call first/)
+    expect(submits).not.toHaveBeenCalled()
+  })
+
+  it('the call target outlives the composer: the line lands with no composer mounted (t_8815af75)', async () => {
+    const seen: string[] = []
+
+    setCallPaneProfile('solara')
+    // The composer answers start and hands its spoken path over; then the pane
+    // routes to #/call and that composer unmounts (its bus listener goes away).
+    listenStart(
+      'main',
+      () => applyVoiceStart(false, () => undefined),
+      async text => {
+        seen.push(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      }
+    )
+    await voice.start()
+
+    await expect(voice.submitLine('  hello from the call  ')).resolves.toEqual({
+      submitted: true,
+      text: 'hello from the call',
+      spokenTurn: true
+    })
+    expect(seen).toEqual(['hello from the call'])
+  })
+
+  it('the same tick: start, route change while it settles, then the line (t_8815af75)', async () => {
+    const seen: string[] = []
+
+    setCallPaneProfile('solara')
+    listenStart(
+      'main',
+      () => applyVoiceStart(false, () => undefined),
+      async text => {
+        seen.push(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      }
+    )
+
+    // The plugin does not wait for the route to settle: it starts the call and
+    // the pane swaps to #/call in the same tick, then speaks its first line.
+    const started = voice.start()
+    const line = voice.submitLine('first line')
+
+    await started
+    await expect(line).resolves.toMatchObject({ spokenTurn: true })
+    expect(seen).toEqual(['first line'])
+  })
+
+  it('a failed call reply is not reported as a spoken turn', async () => {
+    setCallPaneProfile('solara')
+    listenStart(
+      'main',
+      () => applyVoiceStart(false, () => undefined),
+      async () => {
+        throw new Error('composer refused the line')
+      }
+    )
+
+    await voice.start()
 
     await expect(voice.submitLine('hi there')).rejects.toThrow(/composer refused/)
   })
 
-  it('no composer answering fails loud (not a silent spoken turn)', async () => {
-    setCallPaneProfile('solara')
-    // No submit-line listener mounted.
-
-    await expect(voice.submitLine('hi there')).rejects.toThrow(/no composer answered/)
-  })
-
-  it('a pane in a different profile tab cannot submit a line to this chat', async () => {
+  // A call whose composer never answered: start already failed, so a line is
+  // refused rather than falling back to a prompt submit.
+  it('a start with no composer handing a target fails loud, and no line pretends to be spoken', async () => {
     const submits = vi.fn()
 
+    setCallPaneProfile('solara')
+    unsubs.push(onComposerVoiceStartRequest('main', () => applyVoiceStart(false, () => undefined)))
     unsubs.push(
       onComposerVoiceSubmitLineRequest('main', text => {
         submits(text)
 
         return { submitted: true, text, spokenTurn: true }
       })
+    )
+
+    await expect(voice.start()).rejects.toThrow(/call target/)
+    await expect(voice.submitLine('hi there')).rejects.toThrow(/start the call first/)
+    expect(submits).not.toHaveBeenCalled()
+  })
+
+  it('a pane in a different profile tab cannot submit a line to this chat', async () => {
+    const submits = vi.fn()
+
+    listenStart(
+      'main',
+      () => applyVoiceStart(false, () => undefined),
+      async text => {
+        submits(text)
+
+        return { submitted: true, text, spokenTurn: true }
+      }
     )
     setCallPaneProfile('darkeyes')
 
@@ -313,37 +450,18 @@ describe('voice.submitLine — scripted line is a spoken turn (t_6edacb30)', () 
   it('a pane with no profile cannot submit a line', async () => {
     const submits = vi.fn()
 
-    unsubs.push(
-      onComposerVoiceSubmitLineRequest('main', text => {
+    listenStart(
+      'main',
+      () => applyVoiceStart(false, () => undefined),
+      async text => {
         submits(text)
 
         return { submitted: true, text, spokenTurn: true }
-      })
+      }
     )
 
     await expect(voice.submitLine('hi there')).rejects.toThrow(/pane profile is unknown/)
     expect(submits).not.toHaveBeenCalled()
-  })
-
-  // Happy path after negatives.
-  it('a real line takes the spoken path (submitted + spokenTurn)', async () => {
-    const seen: string[] = []
-
-    setCallPaneProfile('solara')
-    unsubs.push(
-      onComposerVoiceSubmitLineRequest('main', text => {
-        seen.push(text)
-
-        return { submitted: true, text, spokenTurn: true }
-      })
-    )
-
-    await expect(voice.submitLine('  hello from the call  ')).resolves.toEqual({
-      submitted: true,
-      text: 'hello from the call',
-      spokenTurn: true
-    })
-    expect(seen).toEqual(['hello from the call'])
   })
 
   it('does not invent a TTS provider, voice name, or private speak request', () => {

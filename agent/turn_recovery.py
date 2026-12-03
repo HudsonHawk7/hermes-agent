@@ -1167,11 +1167,19 @@ def nonretryable_client_error_result(
     # Billing walls get the same structured recovery descriptor as the max-retries path
     # so every surface renders one consistent signal.
     if classified.reason == FailoverReason.billing:
-        return _billing_failure_result(
+        result = _billing_failure_result(
             classified=classified, summary=_nonretryable_summary, messages=messages,
             api_call_count=api_call_count, provider=provider, base_url=base_url, model=model,
             usage_window=_usage_window_refusal(agent, classified, api_messages),
         )
+        # A capped key's own "Resets in 12m" is what makes the block loud: the card must name the
+        # moment the key works again. This return sits above the shared limit stamp, so without
+        # this line the quota wall's parsed time was dropped and the card said "top up" with no
+        # date (measured 2026-12-02). A usage-window refusal named its reset from the credit
+        # gauges already; keep that one.
+        if not result.get("failure_resets_at"):
+            _stamp_limit_reset(result, agent, api_error, classified)
+        return result
     if _welcome_hint:
         # A free-tier refusal is fully explained by its own sentence; the raw provider summary
         # (status codes, JSON) is for the log, not for a first-time user's chat.
