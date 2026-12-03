@@ -56,6 +56,9 @@ export const CANVAS_CSS = `
 .kd-setting{font-size:13px;color:var(--ui-text-secondary);font-family:var(--font-mono,ui-monospace,Consolas,monospace)}
 .kd-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px}
 .kd-bar-label{font-size:13.5px;font-weight:650;color:var(--ui-text-secondary)}
+.kd-said{font-size:13px;color:var(--ui-text-primary,inherit);animation:kd-said-in .6s ease-out}
+@keyframes kd-said-in{from{opacity:.35}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.kd-said{animation:none}}
 .kd-ghost{border:1px solid var(--ui-stroke-secondary);background:transparent;border-radius:8px;padding:5px 11px;font-size:13.5px;color:var(--ui-text-primary)}
 .kd-ghost:hover{background:var(--ui-control-hover-background)}
 .kd-ghost[aria-pressed=true],.kd-ghost[aria-expanded=true]{background:var(--ui-bg-card);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ui-cyan) 55%,transparent);font-weight:600}

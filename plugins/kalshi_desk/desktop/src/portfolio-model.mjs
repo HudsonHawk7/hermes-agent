@@ -3,7 +3,7 @@
 // store's state; the same for a paper portfolio and a Kalshi account.
 import { askFor } from './pane.mjs'
 import { bidCents } from './format.mjs'
-import { knownMarket, marketQuote } from './store.mjs'
+import { knownMarket, marketQuote, quoteAgeMs } from './store.mjs'
 
 export const SOURCE_LABELS = { paper: 'Paper portfolio', live: 'Kalshi account' }
 
@@ -26,11 +26,16 @@ function sourceOf(quote) {
   return quote.quote_source === 'book' ? 'book' : 'list'
 }
 
-// A position re-marked to the live bid of its side when /live holds one; else as the portfolio sent it.
-function markPosition(state, position) {
+// A position re-marked to the live bid of its side when /live holds one; else as the portfolio sent it. A stale
+// row (the stale rule: older than three reads) keeps its price and carries its age, as the Market card shows it.
+function markPosition(state, position, now) {
   const quote = liveQuote(state, position.ticker)
   const bid = quote ? bidCents(quote, position.side) : null
-  if (bid == null) return { ...position, live: false, stale: false }
+  if (bid == null) {
+    const stale = position.stale === true
+    return { ...position, live: false, stale, age_ms: stale && position.age_ms != null ? Number(position.age_ms) : null }
+  }
+  const stale = quote.stale === true
   const cost = Number(position.cost_cents || 0)
   const value = bid * Number(position.contracts || 0)
   const unrealized = value - cost
@@ -44,7 +49,8 @@ function markPosition(state, position) {
     unrealized_pct: pct(unrealized, cost),
     change_cents: start == null ? null : bid - Number(start),
     live: true,
-    stale: quote.stale === true,
+    stale,
+    age_ms: stale ? quoteAgeMs(state, quote, now ?? state.liveAt ?? 0) : null,
   }
 }
 
@@ -81,11 +87,11 @@ function liveSummary(base, positions) {
   }
 }
 
-// The portfolio the widgets draw, or null before the first read.
-export function livePortfolio(state) {
+// The portfolio the widgets draw, or null before the first read. `now` (the store's clock) ages a stale mark.
+export function livePortfolio(state, now = null) {
   const portfolio = state.portfolio
   if (!portfolio || typeof portfolio !== 'object' || !portfolio.summary) return null
-  const positions = (Array.isArray(portfolio.positions) ? portfolio.positions : []).map(item => markPosition(state, item))
+  const positions = (Array.isArray(portfolio.positions) ? portfolio.positions : []).map(item => markPosition(state, item, now))
   return {
     ...portfolio,
     summary: liveSummary(portfolio.summary, positions),

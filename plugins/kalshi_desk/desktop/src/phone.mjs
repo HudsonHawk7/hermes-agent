@@ -9,6 +9,7 @@ import { DESK_CSS } from './desk-theme.mjs'
 import { CANVAS_CSS } from './canvas-css.mjs'
 import { addWidget, arrange, closeWidget, defaultLayout, nudgeWidget, readLayout, writeLayout } from './layout.mjs'
 import { widgetList } from './registry.mjs'
+import { SaidAloud, SaidInBar, sameLayout, useSaying } from './said.mjs'
 import { TopBar } from './topbar.mjs'
 
 export const PHONE_MAX_PX = 700
@@ -69,7 +70,7 @@ export function PhoneDesk({ state, store, storage = null }) {
   const uid = useId()
   const [menu, setMenu] = useState(false)
   const [focus, setFocus] = useState({ id: null, n: 0, dir: 0 })
-  const [said, setSaid] = useState('')
+  const [said, setSaid] = useSaying(store)
   const [tip, setTip] = useState(null)
   const addButton = useRef(null)
   const menuId = `kd-phone-menu${uid}`
@@ -77,7 +78,7 @@ export function PhoneDesk({ state, store, storage = null }) {
     setLayout(next)
     setLayoutKept(writeLayout(kept.current, next))
   }
-  const place = (next, id) => `${widgets.find(item => item.id === id).title} moved to position ${next.order.indexOf(id) + 1} of ${next.order.length}`
+  const place = (next, id, before = null) => `${widgets.find(item => item.id === id).title} ${before && sameLayout(next, before) ? 'is already at' : 'moved to'} position ${next.order.indexOf(id) + 1} of ${next.order.length}`
   const focusAdd = () => {
     if (addButton.current) addButton.current.focus()
   }
@@ -96,11 +97,14 @@ export function PhoneDesk({ state, store, storage = null }) {
         type: 'button',
         className: 'kd-ghost',
         onClick: () => {
-          save(defaultLayout(widgets))
+          const next = defaultLayout(widgets)
+          const already = sameLayout(next, layout)
+          if (!already) save(next)
           setMenu(false)
-          setSaid('Layout reset to the default')
+          setSaid(already ? 'Layout is already the default' : 'Layout reset to the default')
         },
       }, 'Reset layout'),
+      h(SaidInBar, { said }),
       layoutKept ? null : h('span', { className: 'fdesk-fine kd-nokeep' }, 'This browser keeps no storage for the page, so the layout resets when it reloads.')),
     menu
       ? h('div', { id: menuId, className: 'kd-menu', role: 'group', 'aria-label': 'Closed widgets', onKeyDown: event => { if (event.key === 'Escape') { setMenu(false); focusAdd() } } },
@@ -125,7 +129,7 @@ export function PhoneDesk({ state, store, storage = null }) {
         h('p', { role: 'status' }, tip),
         h('button', { type: 'button', className: 'kd-ghost', onClick: () => setTip(null) }, 'Hide'))
       : null,
-    h('p', { className: 'kd-sr', role: 'status', 'aria-live': 'polite' }, said),
+    h(SaidAloud, { said }),
     state.shot.read_error ? h('p', { className: 'kalshi-null fdesk-null kalshi-read-error kd-read-error' }, `The desk could not be read: ${state.shot.read_error}`) : null,
     h('div', { className: 'kd-stage kd-phone-stage' },
       ...dock.map(widget => h(PhoneFrame, { key: `dock-${widget.id}`, widget, state, store, uid, docked: true })),
@@ -143,7 +147,7 @@ export function PhoneDesk({ state, store, storage = null }) {
             const next = nudgeWidget(layout, widget.id, delta)
             save(next)
             setFocus(current => ({ id: widget.id, n: current.n + 1, dir: delta }))
-            setSaid(place(next, widget.id))
+            setSaid(place(next, widget.id, layout))
           },
           onClose: () => {
             save(closeWidget(layout, widget.id))

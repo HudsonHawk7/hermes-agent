@@ -410,9 +410,12 @@ def _check_max(cfg, contracts):
     try:
         limit = int(str(cap))
     except (TypeError, ValueError) as exc:
-        raise KalshiError(400, f"{setting_name(PAPER_MAX)} is set but not a number", field=setting_name(PAPER_MAX)) from exc
+        raise KalshiError(400, "The max contracts a paper fill is saved as something that is not a number; set it "
+                               "again under Change.", field=setting_name(PAPER_MAX)) from exc
     if int(contracts) > limit:
-        raise KalshiError(409, f"{setting_name(PAPER_MAX)} is {limit}. This limit is not resized.", field=setting_name(PAPER_MAX))
+        raise KalshiError(409, f"At most {limit} contract{'' if limit == 1 else 's'} a paper fill, the max set under "
+                               f"Change; this order is for {contracts}, so nothing was booked.",
+                          field=setting_name(PAPER_MAX))
 
 
 def _check(ticker, side, action, limit_cents, contracts):

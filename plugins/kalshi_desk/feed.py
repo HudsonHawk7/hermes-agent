@@ -14,7 +14,8 @@ Each loop reads through its own kept-open HTTPS connection (``public.KeepAliveGe
 starts a read while its last one is still out, and says how long its last read took (``last_read_ms``).
 
 The order book is the price: Kalshi's listed quote trails it by seconds in a fast market, so a market whose book
-the feed holds fresh is priced from the book (``quote_source: "book"``) and keeps the listed quote under ``listed``.
+the feed holds is priced from the book (``quote_source: "book"``), past its stale limit too (marked ``stale`` with the
+book's age), and keeps the listed quote under ``listed``.
 
 A 429 or a failed read slows that loop to 2, then 5, then 10 s and says so; each 30 s of clean reads steps it
 back one step (10, 5, 2, 1 s). A quote or book older than ``STALE_MS`` (3 s, whatever the loop's backoff) is
@@ -69,6 +70,7 @@ STREAM_RECV_SECONDS = 1.0
 STREAM_SILENCE_SECONDS = 10.0
 STREAM_RETRY_STEPS = (1, 2, 5, 10, 30, 60)
 LANES = ("spot", "quotes", "book")
+SOURCES = {"spot": "Coinbase", "quotes": "Kalshi", "book": "Kalshi"}
 
 
 def _websocket_connect(url):
@@ -536,10 +538,12 @@ class Feed:
             return lane.every
 
     def _good(self, name):
+        """A clean read. What went wrong is over, so its cause goes at once; the slower interval it left steps back
+        one step per CLEAN_SECONDS of clean reads, and the lane says when it is back to every second."""
         with self._lock:
             lane = self._lanes[name]
             now = self._clock()
-            lane.ok, lane.last_good = True, now
+            lane.ok, lane.last_good, lane.cause = True, now, None
             lane.recovered()
             if lane.step:
                 if lane.clean_since is None:
@@ -547,10 +551,17 @@ class Feed:
                 if now - lane.clean_since >= CLEAN_SECONDS:
                     lane.step -= 1
                     lane.clean_since = now if lane.step else None
-                    if not lane.step:
-                        lane.cause = None
             lane.note = self._lane_note(name, lane)
             return lane.every
+
+    def _recovering(self, name, lane, now):
+        """A lane reading cleanly again at a slower interval: {every_ms, back_to_ms, in_ms}, how often it reads
+        now and how long until it is back to every EVERY_STEPS[0] s; None while it fails or reads every second."""
+        if not lane.step or lane.cause is not None or not lane.ok or lane.clean_since is None:
+            return None
+        left = max(0.0, CLEAN_SECONDS - (now - lane.clean_since)) + CLEAN_SECONDS * (lane.step - 1)
+        return {"every_ms": lane.every * 1000, "back_to_ms": EVERY_STEPS[0] * 1000, "in_ms": round(left * 1000),
+                "source": SOURCES[name]}
 
     def _lane_note(self, name, lane):
         parts = []
@@ -572,6 +583,13 @@ class Feed:
                 return None
             return dict(book, yes_bids=[list(level) for level in book["yes_bids"]],
                         no_bids=[list(level) for level in book["no_bids"]])
+
+    def shown_book(self, ticker):
+        """The book for ``ticker`` as /live shows it: up to ``DROP_MS`` old, marked ``stale`` with its age past
+        ``STALE_MS``, else None. What the Portfolio marks to, so it and the market's row agree. Memory only."""
+        with self._lock:
+            book = self._books.get(ticker)
+            return None if book is None else self._book_copy(book, self._ms())[0]
 
     def book_for_fill(self, ticker, client):
         """The book a paper fill is priced from: the feed's own when it is at most ``FILL_BOOK_MAX_AGE`` s old, else
@@ -604,8 +622,8 @@ class Feed:
         """What ``/live`` returns. Copies from memory under the lock; never reads the network, a file or config.
 
         ``boot`` changes whenever the process (and so ``seq``) starts again. Every market row is priced from its
-        book when the feed holds a fresh one, else from Kalshi's listed quote, and says which. ``book`` is the
-        selected market's, ``books`` every asked-for one the feed holds."""
+        book while the feed holds one (stale or not, up to ``DROP_MS``), else from Kalshi's listed quote, and says
+        which. ``book`` is the selected market's, ``books`` every asked-for one the feed holds."""
         with self._lock:
             now = self._clock()
             now_ms = round(now * 1000)
@@ -614,11 +632,6 @@ class Feed:
                 points = list(self._tail)
             else:
                 points = [point for point in self._tail if point[0] > since_seq]
-            fresh_books = {}
-            for name, book in self._books.items():
-                _shown, _age, stale = self._aged(book, now_ms)
-                if not stale:
-                    fresh_books[name] = book
             markets, old_quotes, gone_quotes = {}, [], []
             for name in ([ticker] if ticker else []) + list(tickers or ()):
                 shown, age, stale = self._aged(self._markets.get(name), now_ms)
@@ -626,10 +639,15 @@ class Feed:
                     if age is not None:
                         gone_quotes.append(name)
                     continue
-                if name in fresh_books:
+                book, book_age, book_stale = self._aged(self._books.get(name), now_ms)
+                if book is not None:
+                    # a book past its stale limit is still the price, dimmed with its age: the card, the ladder,
+                    # the ticket and the marks all read this one row, never the listed quote in its place
                     shown.pop("stale", None)
                     shown.pop("age_ms", None)
-                    markets[name] = quote_from_book(shown, fresh_books[name])
+                    markets[name] = quote_from_book(shown, book)
+                    if book_stale:
+                        markets[name].update(stale=True, age_ms=book_age)
                 else:
                     markets[name] = listed_quote(shown)
                     if stale:
@@ -647,7 +665,9 @@ class Feed:
                                      stale=_stale_note("quotes are", "the ones", old_quotes, len(gone_quotes),
                                                        DROP_MS),
                                      stale_ms=max(old_quotes, default=None))
-            kalshi["list_lag"] = list_lag(markets.get(ticker)) if ticker else list_lag(None)
+            # the gap is "the list trails this book"; against a book that is itself stale it would say the opposite
+            selected_row = markets.get(ticker) if ticker else None
+            kalshi["list_lag"] = list_lag(None if selected_row is None or selected_row.get("stale") else selected_row)
             return {
                 "boot": self.boot,
                 "server_ms": now_ms,
@@ -676,7 +696,10 @@ class Feed:
         if name != "spot":
             view["every_ms"] = lane.every * 1000
         cause = "; ".join(text for text in (lane.halt, lane.note) if text) or None
-        notes = [text for text in (lane.halt, lane.note, stale, extra) if text]
+        recovering = None if lane.halt else self._recovering(name, lane, now)
+        back = (f"{recovering['source']} is answering again; reads are back to every "
+                f"{recovering['back_to_ms'] // 1000} s in {math.ceil(recovering['in_ms'] / 1000)} s" if recovering else None)
+        notes = [text for text in (lane.halt, lane.note, back, stale, extra) if text]
         view.update({
             "age_ms": None if lane.last_good is None else round((now - lane.last_good) * 1000),
             "ok": lane.ok and lane.halt is None and stale is None,
@@ -684,6 +707,7 @@ class Feed:
             "cause": cause,
             "stale_ms": stale_ms,
             "last_read_ms": lane.last_read_ms,
+            "recovering": recovering,
         })
         return view
 

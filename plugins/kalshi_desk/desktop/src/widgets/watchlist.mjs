@@ -6,10 +6,10 @@
 import { useEffect, useId, useState } from 'react'
 import { h } from '../jsx.mjs'
 import { restReason } from '../pane.mjs'
-import { isSettled, priceText, quoteWord, unitsOf } from '../format.mjs'
+import { isSettled, oldWords, priceText, quoteWord, unitsOf } from '../format.mjs'
 import { PinButton, hasSnapshot, paperNote, readingLine, red } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
-import { knownMarket, marketQuote, namer, watchlistTickers } from '../store.mjs'
+import { knownMarket, marketQuote, namer, quoteAgeMs, watchlistTickers } from '../store.mjs'
 import { livePortfolio } from '../portfolio-model.mjs'
 
 // "▲ +3¢ today": the arrow, the sign and the words together, so the move never rests on colour alone.
@@ -36,18 +36,19 @@ function RemoveButton({ ticker, words, onPin }) {
     state.error ? h('span', { className: 'kalshi-null fdesk-null kd-pin-error', role: 'alert' }, state.error) : null)
 }
 
-function RailRow({ ticker, words, meta, move, onOpen, extra = null }) {
+function RailRow({ ticker, words, meta, move, onOpen, extra = null, old = null }) {
   return h('li', { className: 'kd-rail-row', 'data-ticker': ticker },
     h('button', { type: 'button', className: 'kd-rail-open', onClick: onOpen },
       h('span', { className: 'kd-rail-name' }, words),
-      h('span', { className: 'kd-rail-meta kd-num' }, meta),
+      h('span', { className: `kd-rail-meta kd-num${old ? ' kd-stale-v' : ''}` }, meta),
+      old ? h('span', { className: 'kd-old kd-rail-old' }, old) : null,
       move ? h('span', { className: `kd-rail-move kd-num ${move.cls}` }, move.text) : null),
     extra)
 }
 
 function WatchlistWidget({ state, store }) {
   const uid = useId()
-  const portfolio = livePortfolio(state)
+  const portfolio = livePortfolio(state, store.now())
   const positions = portfolio ? portfolio.positions : []
   const watchKey = [...new Set(positions.map(item => item.ticker))].join(',')
   useEffect(() => {
@@ -77,6 +78,7 @@ function WatchlistWidget({ state, store }) {
           ticker: position.ticker,
           words: nameOf(position.ticker, position.title),
           meta: `${SIDE} · ${position.contracts} held · ${mark}`,
+          old: position.stale ? oldWords(position.age_ms) : null,
           move: moveWords(position.change_cents == null ? null : position.change_cents * 100, 'today'),
           onOpen: () => open(position.ticker),
         })
@@ -108,6 +110,7 @@ function WatchlistWidget({ state, store }) {
           ticker,
           words,
           meta: `Yes bid ${live ? quoteWord(quote, 'yes', 'bid') : '—'} · ${source}`,
+          old: live && quote.stale === true ? oldWords(quoteAgeMs(state, quote, store.now())) : null,
           move: live ? moveWords(bid == null || before == null ? null : bid - before, 'vs a day ago') : null,
           onOpen: () => open(ticker),
           extra: h(PinButton, { ticker, words, pinned: true, onPin: store.pin }),

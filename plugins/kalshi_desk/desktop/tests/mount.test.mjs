@@ -901,7 +901,7 @@ test('B: Add paper fill posts one exact buy limit, says it is busy while it runs
     const post = { gate: null, refuse: false }
     view = await mountWithRest(loaded.plugin, deskRest(shot, {
       '/paper': () => {
-        if (post.refuse) throw new Error('409: {"detail":"kalshi.paper_max_contracts is 1; this fill asks for 2."}')
+        if (post.refuse) throw new Error(`Error invoking remote method 'hermes:api': Error: 409: ${JSON.stringify({ detail: 'At most 1 contract a paper fill, the max set under Change; this order is for 2, so nothing was booked.' })}`)
         return post.gate ? post.gate.promise : { placement: { id: 'paper-1' } }
       },
     }))
@@ -926,7 +926,7 @@ test('B: Add paper fill posts one exact buy limit, says it is busy while it runs
     assert.equal(document.querySelector('.kd-add').textContent, 'Add paper fill')
     post.refuse = true
     await press(button('Add paper fill'))
-    assert.deepEqual([...document.querySelectorAll('.kd-ticket .kd-write-error')].map(item => item.textContent), ['kalshi.paper_max_contracts is 1; this fill asks for 2.'])
+    assert.deepEqual([...document.querySelectorAll('.kd-ticket .kd-write-error')].map(item => item.textContent), ['At most 1 contract a paper fill, the max set under Change; this order is for 2, so nothing was booked.'], 'the refusal as Electron carries it: the backend sentence alone')
     assert.equal(document.querySelector('.kd-write-done'), null)
     post.refuse = false
     post.gate = { promise: Promise.resolve({ placement: { id: 'paper-2', status: 'filled', fills: [{ price_cents: 76, contracts: 2 }] } }) }
@@ -1990,6 +1990,49 @@ test('H: a stale quote is shown dimmed with its age, a stale book turns buy and 
   }
 })
 
+test('6 and 13: with the book stale the card, the ladder, the Portfolio and the rail show the last book price, dimmed, with its age; 2: an empty side is said in words', async () => {
+  const loaded = await loadBundle()
+  const desk = marketDesk({ placements: [HELD_M1_FOR_CLOSE] })
+  desk.world.portfolio = portfolioOf({ positions: [positionOf(M1, { rows: ['paper-8'] })] })
+  const fresh = liveOf()
+  const staleBook = { ticker: M1, ts_ms: SERVER_MS - 4000, stale: true, age_ms: 4000, yes_bids: [[52, '0.5200', 10]], no_bids: [[47, '0.4700', 12]] }
+  const bookRow = {
+    yes_bid_dollars: '0.5200', yes_ask_dollars: '0.5300', no_bid_dollars: '0.4700', no_ask_dollars: '0.4800', quote_source: 'book',
+    quote_ts_ms: SERVER_MS - 4000, stale: true, age_ms: 4000,
+    listed: { yes_bid_dollars: '0.5100', yes_ask_dollars: '0.5200', no_bid_dollars: '0.4800', no_ask_dollars: '0.4900', ts_ms: SERVER_MS - 200 },
+  }
+  desk.world.live = { ...fresh, markets: { ...fresh.markets, [M1]: bookRow }, book: staleBook, books: { [M1]: staleBook } }
+  let view
+  try {
+    view = await mountWithRest(loaded.plugin, desk.answer)
+    await within(() => view.handle.loadMarkets())
+    const yes = document.querySelector('.kd-qbtn.yes')
+    assert.equal(text('.v', yes), '53¢', 'the last ask of the book, never the listed 52¢')
+    assert.equal(yes.querySelector('.v').classList.contains('kd-stale-v'), true)
+    assert.equal(text('.kd-old', yes), ' · 4 s old')
+    assert.match(text('.kd-srcline'), /^From the order book, 4\.\d s old$/)
+    assert.equal(document.querySelector('.kd-ladder').classList.contains('kd-stale-v'), true)
+    const mark = document.querySelector('[data-widget="portfolio"] tbody tr td.kd-stale-v')
+    assert.equal(mark && mark.textContent, '52¢ book bid · 4 s old', 'the Portfolio marks to the same row, with its age')
+    const rail = document.querySelector(`.kd-rail-list[aria-label="Positions"] .kd-rail-row[data-ticker="${M1}"]`)
+    assert.equal(text('.kd-rail-meta', rail), 'YES · 2 held · 52¢ bid')
+    assert.equal(rail.querySelector('.kd-rail-meta').classList.contains('kd-stale-v'), true)
+    assert.equal(text('.kd-rail-old', rail), '4 s old')
+
+    const emptyAsk = { ...bookRow, yes_ask_dollars: null, no_bid_dollars: null, stale: false, age_ms: null, quote_ts_ms: SERVER_MS - 300 }
+    const oneSided = { ticker: M1, ts_ms: SERVER_MS - 300, yes_bids: [[52, '0.5200', 10]], no_bids: [] }
+    desk.world.live = { ...fresh, seq: 2, markets: { ...fresh.markets, [M1]: emptyAsk }, book: oneSided, books: { [M1]: oneSided } }
+    await within(() => view.handle.liveTick())
+    assert.equal(text('.kd-qbtn.yes .v'), 'no ask', 'an empty side of the book is said in words, not a dash')
+    assert.equal(text('.kd-qbtn.yes .s'), 'bid 52¢ · no ask')
+    assert.equal(text('.kd-qbtn.no .s'), 'no bid · ask 48¢')
+    assert.doesNotMatch(text('.kalshi-quote-card'), /—/)
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
 test('3: a Portfolio row opens its market on the desk, by its named button or a click anywhere on the row', async () => {
   const loaded = await loadBundle()
   const resting = { id: 'paper-9', ticker: M2, side: 'no', action: 'buy', limit_cents: 30, contracts: 2, filled: 0, reserved_cents: 60, status: 'open', fills: [], opened_at: iso(OPEN_MS) }
@@ -2049,7 +2092,7 @@ test('P24: market rows pick the market, ranges read its one-minute bars with the
     assert.deepEqual(rows(), [[M1, 'false'], [M2, 'true']])
     assert.equal(text('.kd-mtitle'), m2Words())
     assert.match(text('.kd-mtick'), new RegExp(`^${M2} · `))
-    assert.equal(text('.kd-qbtn.yes .s'), 'bid — · ask 40¢', 'P12: a missing bid is a dash, never "bid no bid"')
+    assert.equal(text('.kd-qbtn.yes .s'), 'no bid · ask 40¢', 'P12 and 2: a missing bid is said in words, never a dash and never "bid no bid"')
     assert.doesNotMatch(document.body.textContent, /ask no ask|bid no bid/)
     await press(button('15m'))
     assert.ok(view.calls.some(call => call.path === `/market/history?ticker=${M2}&minutes=15`), 'the bars of the picked market, for the range picked')
@@ -2181,6 +2224,8 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     await fire(market, new window.Event('drop', { bubbles: true, cancelable: true }))
     assert.deepEqual(widgetTitles(), ['Research', 'Market', 'Market review', 'Positions and watchlist', 'Portfolio', 'Contest'])
     assert.equal(said(), 'Research moved to position 1 of 6')
+    await fire(document.querySelector(GRIP('Research')), new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+    assert.equal(said(), 'Research is already at position 1 of 6', '4: a move past the edge says so instead of claiming a move')
     await fire(document.querySelector(GRIP('Research')), new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
     assert.deepEqual(widgetTitles(), ['Market', 'Research', 'Market review', 'Positions and watchlist', 'Portfolio', 'Contest'])
     assert.equal(said(), 'Research moved to position 2 of 6')
@@ -2205,6 +2250,18 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     assert.equal(said(), 'Layout reset to the default')
     assert.deepEqual(widgetTitles(), DEFAULT_TITLES)
     assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: DEFAULT_ORDER, expanded: null, known: ALL_KNOWN })
+    // 4: a press on a layout that is already the default still answers, aloud and in the bar, every time
+    assert.equal(text('.kd-bar .kd-said'), 'Layout reset to the default')
+    const spoken = document.querySelector('.kd-sr > span')
+    await press(button('Reset layout'))
+    assert.equal(said(), 'Layout is already the default')
+    assert.equal(text('.kd-bar .kd-said'), 'Layout is already the default')
+    const again = document.querySelector('.kd-sr > span')
+    assert.notEqual(again, spoken, 'a new node in the live region, so it is announced')
+    await press(button('Reset layout'))
+    assert.equal(said(), 'Layout is already the default')
+    assert.notEqual(document.querySelector('.kd-sr > span'), again, 'the same words twice are announced twice')
+    assert.equal(document.querySelector('.kd-bar .kd-said').getAttribute('aria-hidden'), 'true', 'the bar copy is not read twice')
   } finally {
     if (view) await view.unmount()
     window.localStorage.clear()
@@ -2510,7 +2567,7 @@ test('K: a widget resizes by dragging its corner or by the arrow keys on it, cla
     await fire(handle(), new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
     assert.equal(said(), 'Market is now 5 wide, 3 tall')
     for (let step = 0; step < 6; step += 1) await fire(handle(), new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
-    assert.equal(said(), 'Market is now 3 wide, 3 tall', 'Market declares a 3-column minimum')
+    assert.equal(said(), 'Market is now 3 wide, 3 tall; that is as far as it goes', 'Market declares a 3-column minimum, and a press past it says so')
     assert.equal(document.activeElement, handle(), 'the handle keeps focus for the next key')
     await view.unmount()
     view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
@@ -2538,7 +2595,7 @@ test('the Contest widget resizes with its handle and stops at its 6-column minim
     assert.equal(frame().dataset.size, '12xauto')
     handle().focus()
     for (let step = 0; step < 8; step += 1) await fire(handle(), new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
-    assert.equal(text('.kd-sr'), 'Contest is now 6 wide, as tall as its content')
+    assert.equal(text('.kd-sr'), 'Contest is now 6 wide, as tall as its content; that is as far as it goes')
     assert.equal(frame().dataset.size, '6xauto')
     assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)).sizes, { contest: { w: 6, h: null } })
   } finally {

@@ -4,7 +4,7 @@
 // open ones. Markets are named in plain words, the ticker in small type under the name.
 import { useEffect, useId, useRef, useState } from 'react'
 import { h } from '../jsx.mjs'
-import { clockLabel, closesLabel, isSettled, lineGeometry, quotePrice, quoteWord, rowBadge, sourceWords, strikeLines, strikeWindow, usdText, volumeText } from '../format.mjs'
+import { clockLabel, closesLabel, isSettled, lineGeometry, oldWords, quoteLine, quoteSaid, quoteWord, rowBadge, sourceWords, strikeLines, strikeWindow, usdText, volumeText } from '../format.mjs'
 import { PinButton, red } from '../ui.mjs'
 import { restReason } from '../pane.mjs'
 import { registerWidget } from '../registry.mjs'
@@ -157,24 +157,23 @@ function MarketChart({ state, store, market }) {
 }
 
 // "4 s old" for a quote /live sent as stale, in amber beside the dimmed number; null for a fresh one.
-function oldWords(state, store, row) {
+function staleWords(state, store, row) {
   if (!row || row.stale !== true) return null
-  const age = quoteAgeMs(state, row, store.now())
-  return age == null ? 'old' : `${Math.round(age / 1000)} s old`
+  return oldWords(quoteAgeMs(state, row, store.now()))
 }
 
 function QuoteBox({ state, store, market, side }) {
   const settled = isSettled(market)
-  const ask = quoteWord(market, side, 'ask')
+  const ask = quoteSaid(market, side, 'ask')
   const SIDE = side === 'yes' ? 'Yes' : 'No'
-  const old = settled ? null : oldWords(state, store, market)
+  const old = settled ? null : staleWords(state, store, market)
   return h('button', { type: 'button', className: `kd-qbtn ${side}`, 'aria-pressed': state.ticket.side === side ? 'true' : 'false', onClick: () => store.setTicket({ side, auto: true }) },
     h('span', { className: 'l' }, SIDE),
     h('span', { className: `v kd-num ${old ? 'kd-stale-v ' : ''}${flashClass(state, `${market.ticker}:${side}_ask_dollars`)}` }, settled ? (market.result === side ? '$1' : '0¢') : ask),
     h('span', { className: 's kd-num' },
       settled
         ? `settled ${market.result}`
-        : market.missing ? 'the live feed has no quote for this market' : `bid ${quotePrice(market, side, 'bid')} · ask ${quotePrice(market, side, 'ask')}`,
+        : market.missing ? 'the live feed has no quote for this market' : quoteLine(market, side),
       old ? h('span', { className: 'kd-old' }, ` · ${old}`) : null))
 }
 
@@ -217,7 +216,7 @@ function StrikeRow({ state, store, row, on, name }) {
   const quote = marketQuote(state, row)
   const timeZone = state.shot && state.shot.timezone
   const words = name(quote)
-  const old = oldWords(state, store, quote)
+  const old = staleWords(state, store, quote)
   const dim = old ? 'kd-stale-v ' : ''
   const said = old ? `, ${old}` : ''
   return h('div', { className: 'kd-strike-wrap' }, h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },

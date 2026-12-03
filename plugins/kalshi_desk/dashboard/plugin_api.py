@@ -251,7 +251,7 @@ def portfolio():
         cfg, live_mode = _settled_config()
         feed = shared_feed()
         mode, _note = _part("desk").mode_view(cfg, live_mode)
-        return _part("portfolio").build(cfg, books=lambda ticker: feed.fresh_book(ticker, max_age=3.0), mode=mode)
+        return _part("portfolio").build(cfg, books=feed.shown_book, mode=mode)
     except Exception as exc:
         raise HTTPException(status_code=getattr(exc, "status", 502), detail=str(exc)) from None
 

@@ -70,6 +70,20 @@ test('a /live bid re-marks each position, its value, unrealized and change today
     [['paper-9', 57, 'list'], ['paper-10', 66, 'book'], ['paper-11', 43, 'list']], 'a buy is priced at its ask, a sell at its bid')
 })
 
+test('6 and 13: a stale /live row marks the position at its price with its age, and a stale mark the portfolio sent keeps its age', () => {
+  const state = live({ [M1]: { yes_bid_dollars: '0.5200', quote_source: 'book', stale: true, quote_ts_ms: 6000 } })
+  state.live.server_ms = 10000
+  state.liveAt = 50000
+  const [one] = livePortfolio(state, 51000).positions
+  assert.deepEqual([one.mark_cents, one.mark_source, one.stale, one.age_ms], [52, 'book', true, 5000], 'the row is 4 s old, plus 1 s since /live answered')
+  const sent = portfolio()
+  sent.positions[1] = { ...sent.positions[1], mark_source: 'book', stale: true, age_ms: 4000 }
+  const [, two] = livePortfolio({ live: null, portfolio: sent }).positions
+  assert.deepEqual([two.mark_cents, two.live, two.stale, two.age_ms], [40, false, true, 4000])
+  const [fresh] = livePortfolio({ live: null, portfolio: portfolio() }).positions
+  assert.deepEqual([fresh.stale, fresh.age_ms], [false, null])
+})
+
 test('an account that sends no day-start value moves its sent change by what the marks moved', () => {
   const state = live({ [M1]: { yes_bid_dollars: '0.6100' } })
   state.portfolio.summary = { ...state.portfolio.summary, day_start_value_cents: null }

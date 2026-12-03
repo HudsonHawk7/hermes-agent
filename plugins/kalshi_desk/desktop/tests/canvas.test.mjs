@@ -863,6 +863,26 @@ test('one banner line, the worst lane wins; a lane that fails without an age say
   assert.equal(chip(liveAnswer({ feed: { running: true } })).banner, 'No Kalshi quote has arrived yet.')
 })
 
+// 3: the e2e run measured 57 s of "Kalshi did not answer" on clean reads, while the lane stepped back from 5 s.
+test('3: once reads succeed the banner says Kalshi is answering again and when reads are back to every second, never a blame', () => {
+  const recovering = {
+    running: true,
+    kalshi: { ok: true, age_ms: 400, every_ms: 1000 },
+    book: { ok: false, age_ms: 4200, every_ms: 5000, stale_ms: 4200, cause: null, note: 'Kalshi is answering again; reads are back to every 1 s in 54 s; the book is 4 s old; showing the one last read', recovering: { every_ms: 5000, back_to_ms: 1000, in_ms: 54000, source: 'Kalshi' } },
+    spot: { ok: true, age_ms: 200 },
+  }
+  const status = chip(liveAnswer({ feed: recovering }))
+  assert.equal(status.banner, 'Kalshi is answering again; reads are back to every 1 s in 54 s.')
+  assert.doesNotMatch(status.banner, /did not answer|answered slowly|turning reads away/)
+  assert.equal(status.word, 'Delayed', 'the prices are still 4 s old, and the chip says so')
+  const later = chip(liveAnswer({ feed: recovering }), { liveAt: 1000, now: 3200 })
+  assert.equal(later.banner, 'Kalshi is answering again; reads are back to every 1 s in 52 s.', 'the count follows the answer\'s age')
+  const stillFailing = { ...recovering, book: { ...recovering.book, cause: 'Kalshi answered 429; slowed to every 5 s', recovering: null } }
+  assert.equal(chip(liveAnswer({ feed: stillFailing })).banner, 'Prices are 4 s behind: Kalshi is turning reads away (429). Showing the last ones.', 'while it still fails, the cause is said')
+  const atTwo = { ...recovering, book: { ok: true, age_ms: 1900, every_ms: 2000, stale_ms: null, cause: null, recovering: { every_ms: 2000, back_to_ms: 1000, in_ms: 20000, source: 'Kalshi' } } }
+  assert.equal(chip(liveAnswer({ feed: atTwo })).banner, null, 'prices in time while it steps down: nothing to say')
+})
+
 test('a lane with no read yet says "starting", never a dash or an age', () => {
   const status = chip(liveAnswer({ feed: { running: true, kalshi: { ok: true, age_ms: null }, book: { ok: true, age_ms: null }, spot: { ok: true, age_ms: null } } }))
   assert.deepEqual(laneTexts(status), [['book starting', false], ['list starting', false], ['spot starting', false]])

@@ -7,7 +7,7 @@
 import { useId, useState } from 'react'
 import { h } from '../jsx.mjs'
 import { askFor, dollars, restReason, signed } from '../pane.mjs'
-import { averagePrice, bidCents, deciCents, feeEstimateCents, heldCost, heldCount, heldRows, isSettled, openPnl, priceText, quoteWord, unitsOf } from '../format.mjs'
+import { averagePrice, bidCents, deciCents, feeEstimateCents, heldCost, heldCount, heldRows, isSettled, openPnl, priceText, quoteSaid, unitsOf } from '../format.mjs'
 import { sellRoom } from '../portfolio-model.mjs'
 import { CloseButton, PaperInUse, paperFacts } from '../paper-ui.mjs'
 import { hasSnapshot, paperNote, readingLine, red, tone } from '../ui.mjs'
@@ -204,7 +204,7 @@ function TicketForm({ state, store, market, facts, words }) {
         className: `kd-tk-side ${name}`,
         'aria-pressed': side === name ? 'true' : 'false',
         onClick: () => store.setTicket({ side: name, auto: true }),
-      }, h('span', { className: 'l' }, `${verb} ${name.toUpperCase()}`), h('span', { className: 'v kd-num' }, quoteWord(market, name, quoteKind))))),
+      }, h('span', { className: 'l' }, `${verb} ${name.toUpperCase()}`), h('span', { className: 'v kd-num' }, quoteSaid(market, name, quoteKind))))),
     h('div', { className: 'kd-tk-fields' },
       h('label', null, 'Contracts',
         h('input', { type: 'number', min: 1, step: 1, inputMode: 'numeric', value: ticket.count, onChange: event => store.setTicket({ count: event.target.value }) })),

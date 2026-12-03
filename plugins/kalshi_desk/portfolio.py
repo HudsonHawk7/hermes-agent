@@ -2,8 +2,10 @@
 
 ``GET /portfolio`` answers ``build(cfg)``: today from the paper ledger and the feed's books; a live adapter returns
 the same keys from Kalshi's account (README-widgets.md, "The portfolio shape"). Every price is the order book's when
-the feed holds a fresh book for that market, else the mark the last desk read wrote, and says which
-(``mark_source`` / ``current_source``: ``book`` or ``list``; None when there is no price at all).
+the feed holds a book for that market, else the mark the last desk read wrote, and says which
+(``mark_source`` / ``current_source``: ``book`` or ``list``; None when there is no price at all). A book the feed
+marks stale (older than three reads, held up to 15 s) still prices a position, as it prices the market's /live row,
+and the position says so with the book's age (``stale``, ``age_ms``).
 """
 from __future__ import annotations
 
@@ -11,9 +13,6 @@ from datetime import datetime, timezone
 
 from . import fees, paper
 from .markets import book_top
-
-BOOK_MAX_AGE = 3.0
-
 
 def _ms(moment):
     return round(moment.timestamp() * 1000)
@@ -30,7 +29,7 @@ def _pct(part, whole):
 
 
 def _book_price(books, ticker, side, kind):
-    """The fresh book's whole-cent price (a bid rounded down, an ask up), or None."""
+    """The feed's book's whole-cent price (a bid rounded down, an ask up), or None."""
     book = books(ticker) if books else None
     top = book_top(book, side, kind) if book else None
     return top[1] if top and 1 <= top[1] <= 99 else None
@@ -63,6 +62,8 @@ def _positions(rows, books, day, titles):
         rows_here = group.pop("rows")
         mark = _book_price(books, group["ticker"], group["side"], "bid")
         source = "book" if mark is not None else None
+        book = books(group["ticker"]) if mark is not None else None
+        stale = bool(book and book.get("stale") is True)
         if mark is None:
             last = next((row for row in reversed(rows_here) if row.get("mark_cents") is not None), None)
             if last is not None:
@@ -81,6 +82,8 @@ def _positions(rows, books, day, titles):
                         unrealized_pct=_pct(unrealized, cost),
                         day_start_mark_cents=start,
                         change_cents=None if mark is None or start is None else mark - int(start),
+                        stale=stale,
+                        age_ms=book.get("age_ms") if stale else None,
                         rows=[row["id"] for row in rows_here]))
     out.sort(key=lambda item: item["opened_at"], reverse=True)
     return out

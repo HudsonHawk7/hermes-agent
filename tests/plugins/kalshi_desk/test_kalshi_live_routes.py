@@ -154,7 +154,7 @@ def test_live_answers_from_memory_with_no_network_call_and_no_config_read(api, m
     assert threads.made == ["kalshi-feed-spot", "kalshi-feed-quotes", "kalshi-feed-book"]
     body = response.json()
     assert (body["server_ms"], body["seq"], body["owner"], body["boot"]) == (T0_MS + 500, 3, "default", feed.boot)
-    quiet = {"age_ms": 500, "ok": True, "note": None, "cause": None, "stale_ms": None, "last_read_ms": 0}
+    quiet = {"age_ms": 500, "ok": True, "note": None, "cause": None, "stale_ms": None, "last_read_ms": 0, "recovering": None}
     assert body["feed"] == {
         "running": True,
         "kalshi": {"mode": "poll", "every_ms": 1000, **quiet, "list_lag": {"yes_ask_gap_c": 0, "no_ask_gap_c": 0}},
@@ -726,8 +726,8 @@ def test_a_paper_buy_with_every_setting_null_fills_at_the_feeds_fresh_book_ask_o
     assert request_reads.urls == [], "the feed's book was 2 s old: no read of its own"
     assert ledger.is_file(), "the ledger is made on the first fill"
     too_many = buy(client, contracts=51)
-    assert (too_many.status_code, too_many.json()["detail"]) == (409, "kalshi.paper_max_contracts is 50. This limit is "
-                                                                      "not resized.")
+    assert (too_many.status_code, too_many.json()["detail"]) == (
+        409, "At most 50 contracts a paper fill, the max set under Change; this order is for 51, so nothing was booked.")
 
 
 def test_a_paper_buy_reads_the_book_itself_once_when_the_feeds_is_older_than_2_s(api, monkeypatch):

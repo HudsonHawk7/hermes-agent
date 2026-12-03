@@ -70,7 +70,7 @@ Cents are integers; times are ISO strings unless named `_ms`.
              unrealized_cents, unrealized_pct, realized_cents, fees_paid_cents, starting_cash_cents, before_fees },
   positions: [{ key: "<ticker>:<side>", ticker, side, title, contracts, cost_cents, average_cents,
                 mark_cents, mark_source: "book"|"list"|null, value_cents, unrealized_cents, unrealized_pct,
-                day_start_mark_cents, change_cents, opened_at, test_data, rows: [paper row ids] }],
+                day_start_mark_cents, change_cents, stale, age_ms, opened_at, test_data, rows: [paper row ids] }],
   orders:    [{ id, ticker, title, action: "buy"|"sell", side, filled, contracts, limit_cents,
                 current_cents, current_kind: "ask"|"bid", current_source, cash_held_cents, fees_cents,
                 placed_at, expires: { kind: "market_close"|"time"|"gtc", at }, note, edits, test_data }],
@@ -83,9 +83,11 @@ Cents are integers; times are ISO strings unless named `_ms`.
 - `value_cents` = cash + positions at their bid + cash held for resting buys. "Change today" is the value against
   `day_start_value_cents`, the equity the ledger held before the day's first write (`change_today_since`); the widget
   says "since you started today at <time>". With no day start, the change is `null` and said so.
-- `positions` are grouped by market and side. A position's mark is the fresh order book's bid, else the last read's
-  listed bid, and says which; `null` when nothing bids (it counts as $0.00 and `notes` says so).
-- Between reads, `livePortfolio(state)` (portfolio-model.mjs) re-marks positions and reprices orders from /live, so
+- `positions` are grouped by market and side. A position's mark is the feed's order book bid, else the last read's
+  listed bid, and says which; `null` when nothing bids (it counts as $0.00 and `notes` says so). A book past the
+  stale rule (3 s; held up to 15 s) still marks it, as it prices the market's /live row, with `stale: true` and its
+  `age_ms`; the Portfolio and the rail show that price dimmed with "N s old", as the Market card does.
+- Between reads, `livePortfolio(state, now)` (portfolio-model.mjs) re-marks positions and reprices orders from /live, so
   the numbers move every second; the summary is re-added from the day-start value.
 - `source: "live"` draws "Kalshi account" instead of "Paper portfolio", read only: no Sell, Close, edit or cancel,
   and no paper lines.
@@ -110,9 +112,15 @@ multi-outcome event is its own row), priced from Kalshi's listed quote. search.p
 Every canvas widget has a corner handle, a button named "Resize <Title>". Drag it, or focus it and use the arrow
 keys: left/right one column narrower/wider, up/down one row shorter/taller (a row is `ROW_PX` 120 px plus an 8 px gap;
 1 to 10 rows). Width is clamped to the widget's `minSpan`..`maxSpan`; a widget never resized is as tall as its
-content. Each change is said in the live region ("Market is now 2 wide, 1 tall") and saved in `layout.sizes`
+content. Each change is said in the live region ("Market is now 2 wide, 1 tall"; a press past a limit adds "that is
+as far as it goes") and saved in `layout.sizes`
 (`{ id: { w, h } }`, only for widgets that left their default). Reset layout clears every size. There is no edit
 mode: the handle is always there. A docked widget has no handle. The frame carries `data-size` ("6x3", or "6xauto").
+
+Every press of Move, Resize, Close, + Widget, Expand and Reset layout is acknowledged by said.mjs, the same words
+twice included: a new node in the polite live region (`.kd-sr`) and the same words in the bar (`.kd-said`) for
+`SAID_MS` 5 s. Reset on a layout that is already the default says "Layout is already the default"; a move at an edge
+says "<Title> is already at position N of M".
 
 ## Read: `state` (a plain object, replaced on every change)
 
@@ -147,7 +155,7 @@ Selectors in store.mjs: `selectedTicker`, `selectedMarket` (the row with its /li
 is off because that market's book is old; `null` when it is fresh), `booksAsked(state, ticker)` (the books /live is
 asked for: held markets newest first, then the selected market, `MAX_BOOKS` 8 at most; the feed adds pins after
 them), `heldPositions(state)`, `watchlistTickers(state)` and `readingTestData(state)`.
-portfolio-model.mjs: `livePortfolio(state)` (the portfolio with /live laid over it, or `null`), `sourceLabel`,
+portfolio-model.mjs: `livePortfolio(state, now)` (the portfolio with /live laid over it, or `null`), `sourceLabel`,
 `ordersByMarket`, `sellRoom(portfolio, ticker, side)` (`{ held, covered, free }`), `eventWords`, `filterHistory`,
 `feeEvents`.
 Flash keys: `spot`, `<ticker>:<field>` for the `*_dollars` quote fields, `book:<yes_bids|no_bids>:<dollars>`.

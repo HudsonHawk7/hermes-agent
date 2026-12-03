@@ -177,15 +177,35 @@ export function deciCents(text) {
 // says its age); only a row /live was asked for and has nothing at all for is "no fresh quote".
 export const NO_FRESH_QUOTE = 'no fresh quote'
 
+// A row /live priced (`quote_source` book or list) with nothing on a side is an empty side of the book: "no ask",
+// never a dash. A dash is left only for a row nothing has priced yet, a table filler.
 export function quoteWord(row, side, kind) {
   if (!row) return '—'
   if (row.missing) return NO_FRESH_QUOTE
   const units = unitsOf(row[`${side}_${kind}_dollars`])
   if (units != null) return units <= 0 || units >= 10000 ? `no ${kind}` : priceText(units)
   const cents = row[`${side}_${kind}_cents`]
-  if (cents == null) return '—'
+  if (cents == null) return row.quote_source ? `no ${kind}` : '—'
   const value = Number(cents)
   return value <= 0 || value >= 100 ? `no ${kind}` : `${value}¢`
+}
+
+// The Market card and the ticket never show a bare dash: what quoteWord leaves as one is said in words.
+export const NOT_QUOTED = 'not quoted yet'
+
+export function quoteSaid(row, side, kind) {
+  const word = quoteWord(row, side, kind)
+  return word === '—' ? NOT_QUOTED : word
+}
+
+// One side's bid and ask for the card's line, each in words when it has no price: "bid 62¢ · ask 63¢",
+// "no bid · ask 63¢", "no bid · no ask".
+export function quoteLine(row, side) {
+  if (quoteSaid(row, side, 'bid') === NOT_QUOTED && quoteSaid(row, side, 'ask') === NOT_QUOTED) return NOT_QUOTED
+  return ['bid', 'ask'].map(kind => {
+    const word = quoteSaid(row, side, kind)
+    return /\d¢$/.test(word) ? `${kind} ${word}` : word
+  }).join(' · ')
 }
 
 // The same quote for a line that names it itself ("bid 62¢ · ask 63¢"): a price, or a dash when there is none.
@@ -432,6 +452,11 @@ export function clockSeconds(ms, timeZone) {
   } catch {
     return `${when.toISOString().slice(11, 19)} UTC`
   }
+}
+
+// A stale price's age as the desk says it beside the dimmed number: "4 s old", or "old" when the age is not known.
+export function oldWords(ms) {
+  return ms == null ? 'old' : `${Math.round(Math.max(0, Number(ms)) / 1000)} s old`
 }
 
 export function ageSeconds(ms) {

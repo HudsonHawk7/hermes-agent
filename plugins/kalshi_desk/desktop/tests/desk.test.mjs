@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { REFRESH_MS, shouldPoll, snapshotIntervalMs, startPolling } from '../src/pane.mjs'
+import { REFRESH_MS, restReason, shouldPoll, snapshotIntervalMs, startPolling } from '../src/pane.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -141,4 +141,55 @@ test('P1 / P7: the snapshot timer is 5 s until a read succeeds or after one fail
   assert.equal(snapshotIntervalMs({ snapshot_time: 't', poll_seconds: null, poll_default_seconds: 15 }), 15000)
   assert.equal(snapshotIntervalMs({ snapshot_time: 't', poll_seconds: 2, poll_default_seconds: 15 }), 5000, 'never faster than 5 s')
   assert.equal(snapshotIntervalMs({ snapshot_time: 't', poll_seconds: null, poll_default_seconds: null }), null)
+})
+
+// 1: every refusal reaches the screen as the backend's sentence alone, whichever host carried it.
+const SENTENCE = 'No YES sell offers in the book right now; nothing filled.'
+
+test('1: an Electron IPC refusal is the backend sentence, not the invoke wrapper (the shape the e2e run saw)', () => {
+  const ipc = new Error(`Error invoking remote method 'hermes:api': Error: 409: ${JSON.stringify({ detail: SENTENCE })}`)
+  assert.equal(restReason(ipc), SENTENCE)
+  assert.equal(restReason(new Error(`409: ${JSON.stringify({ detail: SENTENCE })}`)), SENTENCE, 'ctx.rest without IPC')
+  assert.equal(restReason(`Error: 409: ${JSON.stringify({ detail: SENTENCE })}`), SENTENCE, 'a bare string rejection')
+  const colons = 'Prices: 4 s behind; Kalshi said: wait.'
+  assert.equal(restReason(new Error(`Error invoking remote method 'hermes:api': Error: 502: ${JSON.stringify({ detail: colons })}`)), colons, 'colons inside the sentence stay')
+})
+
+test('1: a detail that is a list says each msg; a non-JSON body is said as its text; an empty or HTML body says the status in words', () => {
+  const list = { detail: [{ loc: ['body', 'contracts'], msg: 'Input should be a valid integer', type: 'int_parsing' }, { loc: ['body', 'side'], msg: 'Field required' }] }
+  assert.equal(restReason(new Error(`Error invoking remote method 'hermes:api': Error: 422: ${JSON.stringify(list)}`)), 'Input should be a valid integer; Field required')
+  assert.equal(restReason(new Error("Error invoking remote method 'hermes:api': Error: 502: Bad Gateway")), 'Bad Gateway')
+  assert.equal(restReason(new Error("Error invoking remote method 'hermes:api': Error: 500: ")), 'The desk answered 500 without saying why.')
+  assert.equal(restReason(new Error('502: <html><body>proxy</body></html>')), 'The desk answered 502 without saying why.')
+  assert.equal(restReason(new Error('409: {"detail":')), 'The desk answered 409 without saying why.', 'a body cut short')
+  assert.equal(restReason(new Error('the live read took over 4 s; asking again')), 'the live read took over 4 s; asking again', 'the desk\'s own sentences pass through')
+  assert.equal(restReason(new Error("Error invoking remote method 'hermes:api': Error: Gateway ticket control socket missing")), 'Gateway ticket control socket missing')
+})
+
+test('1: the web dashboard door: fetchJSON rejects with the detail as its message (ApiError), and that sentence is what is said', async () => {
+  class ApiError extends Error {
+    constructor(message, status, body) {
+      super(message)
+      this.name = 'ApiError'
+      this.status = status
+      this.body = body
+    }
+  }
+  // web/src/lib/api-error.ts apiErrorFromResponse: the message is extractDetail(body) or the status in words
+  assert.equal(restReason(new ApiError(SENTENCE, 409, JSON.stringify({ detail: SENTENCE }))), SENTENCE)
+  assert.equal(restReason(new ApiError('Input should be a valid integer', 422, '{"detail":[{"msg":"Input should be a valid integer"}]}')), 'Input should be a valid integer')
+  assert.equal(restReason(new ApiError('Kalshi said: wait 2 s.', 409, '{"detail":"Kalshi said: wait 2 s."}')), 'Kalshi said: wait 2 s.')
+})
+
+test('1: every widget and the store read a failed call through restReason, never the error itself', () => {
+  const SRC = join(HERE, '..', 'src')
+  const files = ['store.mjs', 'cup.mjs', 'topbar.mjs', 'ui.mjs', 'paper-ui.mjs', 'phone.mjs', ...readdirSync(join(SRC, 'widgets')).map(name => `widgets/${name}`)]
+  for (const name of files) {
+    const source = readFileSync(join(SRC, name), 'utf8')
+    for (const found of source.matchAll(/catch \((\w+)\) \{([\s\S]*?)\n\s*\}/g)) {
+      const [, variable, block] = found
+      const raw = new RegExp(`\$\{${variable}\}|${variable}\.message|String\(${variable}\)|: ${variable}[ ,})]`)
+      assert.doesNotMatch(block, raw, `${name}: a caught ${variable} is drawn raw`)
+    }
+  }
 })

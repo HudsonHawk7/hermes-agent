@@ -785,6 +785,12 @@ test('Close and + Widget work by tap and persist; Reset layout restores the defa
     assert.equal(phoneLayout().order.length, before.length)
     await press(buttonText('Reset layout'))
     assert.deepEqual(canvasTitles(), before)
+    assert.equal(window.document.querySelector('.kd-sr').textContent, 'Layout reset to the default')
+    const spoken = window.document.querySelector('.kd-sr > span')
+    await press(buttonText('Reset layout'))
+    assert.equal(window.document.querySelector('.kd-sr').textContent, 'Layout is already the default', '4: a press on the default still answers')
+    assert.notEqual(window.document.querySelector('.kd-sr > span'), spoken, 'as a new node, so it is announced')
+    assert.equal(window.document.querySelector('.kd-bar .kd-said').textContent, 'Layout is already the default')
   } finally {
     await view.unmount()
   }

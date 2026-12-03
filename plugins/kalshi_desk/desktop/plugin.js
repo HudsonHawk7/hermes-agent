@@ -1,5 +1,5 @@
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { useEffect, useState, useId, useRef } from 'react'
+import { useEffect, useState, useRef, useId } from 'react'
 import { PANES_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, host } from '@hermes/plugin-sdk'
 
 // ---- desk-theme.mjs ----
@@ -270,19 +270,63 @@ function askFor(market, side) {
   return ask >= 1 && ask <= 99 ? ask : null
 }
 
-// ctx.rest rejects with "<status>: <json body>"; the body's detail is the sentence the desk wrote for the GM.
-function restReason(error) {
-  const message = error && error.message ? String(error.message) : String(error)
-  const colon = message.indexOf(':')
-  if (colon > 0) {
-    try {
-      const parsed = JSON.parse(message.slice(colon + 1).trim())
-      if (parsed && typeof parsed.detail === 'string') return parsed.detail
-    } catch {
-      // not a JSON body: the message itself is the reason
-    }
+// The one reading of a failed backend call, for every widget and both hosts. Desktop's ctx.rest rejects with
+// "<status>: <body>", and Electron's IPC puts "Error invoking remote method 'hermes:api': Error: " in front of it;
+// the web dashboard's fetchJSON rejects with the body's detail already as its message. What reaches the screen is
+// the sentence the backend wrote (a FastAPI detail string, or the msgs of a detail list), never the wrapping.
+const IPC_PREFIX = /^Error invoking remote method '[^']*':\s*/
+const ERROR_PREFIX = /^(?:[A-Z]\w*)?Error:\s*/
+const STATUS_BODY = /^(\d{3}):\s*([\s\S]*)$/
+
+function stripWrapping(message) {
+  let text = message.trim()
+  for (let round = 0; round < 4; round += 1) {
+    const next = text.replace(IPC_PREFIX, '').replace(ERROR_PREFIX, '').trim()
+    if (next === text) break
+    text = next
   }
-  return message
+  return text
+}
+
+function detailWords(detail) {
+  if (typeof detail === 'string') return detail.trim() || null
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map(item => (typeof item === 'string' ? item : item && typeof item === 'object' && typeof item.msg === 'string' ? item.msg : null))
+      .filter(text => text && text.trim())
+    return parts.length ? parts.join('; ') : null
+  }
+  if (detail && typeof detail === 'object' && typeof detail.message === 'string') return detail.message.trim() || null
+  return null
+}
+
+function bodyWords(body) {
+  const text = body.trim()
+  if (!text) return null
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const key of ['detail', 'message', 'error']) {
+          const words = detailWords(parsed[key])
+          if (words) return words
+        }
+      }
+    } catch {
+      // a body cut short is not JSON; it is said below as text
+    }
+    return null
+  }
+  if (text.startsWith('<')) return null
+  return text
+}
+
+function restReason(error) {
+  const raw = error && typeof error === 'object' && 'message' in error ? String(error.message ?? '') : String(error ?? '')
+  const text = stripWrapping(raw)
+  const found = STATUS_BODY.exec(text)
+  if (!found) return text || 'The desk did not answer, and said nothing about why.'
+  return bodyWords(found[2]) || `The desk answered ${found[1]} without saying why.`
 }
 
 // ---- format.mjs ----
@@ -465,15 +509,35 @@ function deciCents(text) {
 // says its age); only a row /live was asked for and has nothing at all for is "no fresh quote".
 const NO_FRESH_QUOTE = 'no fresh quote'
 
+// A row /live priced (`quote_source` book or list) with nothing on a side is an empty side of the book: "no ask",
+// never a dash. A dash is left only for a row nothing has priced yet, a table filler.
 function quoteWord(row, side, kind) {
   if (!row) return '—'
   if (row.missing) return NO_FRESH_QUOTE
   const units = unitsOf(row[`${side}_${kind}_dollars`])
   if (units != null) return units <= 0 || units >= 10000 ? `no ${kind}` : priceText(units)
   const cents = row[`${side}_${kind}_cents`]
-  if (cents == null) return '—'
+  if (cents == null) return row.quote_source ? `no ${kind}` : '—'
   const value = Number(cents)
   return value <= 0 || value >= 100 ? `no ${kind}` : `${value}¢`
+}
+
+// The Market card and the ticket never show a bare dash: what quoteWord leaves as one is said in words.
+const NOT_QUOTED = 'not quoted yet'
+
+function quoteSaid(row, side, kind) {
+  const word = quoteWord(row, side, kind)
+  return word === '—' ? NOT_QUOTED : word
+}
+
+// One side's bid and ask for the card's line, each in words when it has no price: "bid 62¢ · ask 63¢",
+// "no bid · ask 63¢", "no bid · no ask".
+function quoteLine(row, side) {
+  if (quoteSaid(row, side, 'bid') === NOT_QUOTED && quoteSaid(row, side, 'ask') === NOT_QUOTED) return NOT_QUOTED
+  return ['bid', 'ask'].map(kind => {
+    const word = quoteSaid(row, side, kind)
+    return /\d¢$/.test(word) ? `${kind} ${word}` : word
+  }).join(' · ')
 }
 
 // The same quote for a line that names it itself ("bid 62¢ · ask 63¢"): a price, or a dash when there is none.
@@ -720,6 +784,11 @@ function clockSeconds(ms, timeZone) {
   } catch {
     return `${when.toISOString().slice(11, 19)} UTC`
   }
+}
+
+// A stale price's age as the desk says it beside the dimmed number: "4 s old", or "old" when the age is not known.
+function oldWords(ms) {
+  return ms == null ? 'old' : `${Math.round(Math.max(0, Number(ms)) / 1000)} s old`
 }
 
 function ageSeconds(ms) {
@@ -1373,6 +1442,43 @@ function arrange(widgets, layout) {
   }
 }
 
+// ---- said.mjs ----
+// What the canvas says after a press: once in a polite live region and once in the bar for SAID_MS. Every press is
+// acknowledged, the same words twice included: each one is a new node (a screen reader announces an added node, and
+// React would skip a state set to the same text), and the bar shows it again.
+
+const SAID_MS = 5000
+
+function useSaying(store) {
+  const [said, setSaid] = useState({ text: '', n: 0, shown: false })
+  const timer = useRef(null)
+  useEffect(() => () => {
+    if (timer.current != null) store.cancel(timer.current)
+  }, [store])
+  const say = text => {
+    if (timer.current != null) store.cancel(timer.current)
+    setSaid(current => ({ text, n: current.n + 1, shown: true }))
+    timer.current = store.later(() => {
+      timer.current = null
+      setSaid(current => ({ ...current, shown: false }))
+    }, SAID_MS)
+  }
+  return [said, say]
+}
+
+function sameLayout(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+// The copy in the bar; the live region already speaks it, so this one is hidden from screen readers.
+function SaidInBar({ said }) {
+  return said.shown ? h('span', { key: `said-${said.n}`, className: 'kd-said', 'aria-hidden': 'true' }, said.text) : null
+}
+
+function SaidAloud({ said }) {
+  return h('p', { className: 'kd-sr', role: 'status', 'aria-live': 'polite' }, said.n ? h('span', { key: `said-${said.n}` }, said.text) : null)
+}
+
 // ---- store.mjs ----
 // The pane's one store, shared by the right-dock pane and the full page. React-free: widgets read `state` and call
 // the actions; the store owns every read of the backend (through the `rest` and `load` doors it is given) and the
@@ -1580,6 +1686,15 @@ function sentence(text) {
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 }
 
+// A lane reading cleanly again at a slower interval (/live's `recovering`): what is true now, not what went wrong.
+// Its prices are old only because it reads less often for a while, so the banner says when that ends.
+function recoveringWords(part, late) {
+  const back = part && part.recovering
+  if (!back || part.cause) return null
+  const seconds = Math.max(0, Math.ceil((Number(back.in_ms) - late) / 1000))
+  return `${back.source || 'Kalshi'} is answering again; reads are back to every ${Number(back.back_to_ms) / 1000} s in ${seconds} s.`
+}
+
 // True when the last /live answer is older than DROP_MS: nothing in it may be shown as current any more.
 function liveExpired(state, now) {
   return state.live != null && state.liveAt != null && now - state.liveAt > DROP_MS
@@ -1629,7 +1744,8 @@ function liveStatus(state, now, timeZone) {
     const failing = lanes.filter(lane => lane.part.ok === false).sort((a, b) => (b.age ?? Infinity) - (a.age ?? Infinity))[0]
     const streamDown = lanes.find(lane => lane.name === 'spot' && STREAM_DOWN.test(String(lane.part.cause || '')))
     if (behind) {
-      banner = `Prices are ${Math.round(behind.ms / 1000)} s behind: ${causeWords(behind.lane.part, behind.lane.source)}. Showing the last ones.`
+      banner = recoveringWords(behind.lane.part, late)
+        || `Prices are ${Math.round(behind.ms / 1000)} s behind: ${causeWords(behind.lane.part, behind.lane.source)}. Showing the last ones.`
     } else if (failing) {
       banner = `${sentence(causeWords(failing.part, failing.source))}.`
     } else if (lanes[1].age == null) {
@@ -2197,11 +2313,16 @@ function sourceOf(quote) {
   return quote.quote_source === 'book' ? 'book' : 'list'
 }
 
-// A position re-marked to the live bid of its side when /live holds one; else as the portfolio sent it.
-function markPosition(state, position) {
+// A position re-marked to the live bid of its side when /live holds one; else as the portfolio sent it. A stale
+// row (the stale rule: older than three reads) keeps its price and carries its age, as the Market card shows it.
+function markPosition(state, position, now) {
   const quote = liveQuote(state, position.ticker)
   const bid = quote ? bidCents(quote, position.side) : null
-  if (bid == null) return { ...position, live: false, stale: false }
+  if (bid == null) {
+    const stale = position.stale === true
+    return { ...position, live: false, stale, age_ms: stale && position.age_ms != null ? Number(position.age_ms) : null }
+  }
+  const stale = quote.stale === true
   const cost = Number(position.cost_cents || 0)
   const value = bid * Number(position.contracts || 0)
   const unrealized = value - cost
@@ -2215,7 +2336,8 @@ function markPosition(state, position) {
     unrealized_pct: pct(unrealized, cost),
     change_cents: start == null ? null : bid - Number(start),
     live: true,
-    stale: quote.stale === true,
+    stale,
+    age_ms: stale ? quoteAgeMs(state, quote, now ?? state.liveAt ?? 0) : null,
   }
 }
 
@@ -2252,11 +2374,11 @@ function liveSummary(base, positions) {
   }
 }
 
-// The portfolio the widgets draw, or null before the first read.
-function livePortfolio(state) {
+// The portfolio the widgets draw, or null before the first read. `now` (the store's clock) ages a stale mark.
+function livePortfolio(state, now = null) {
   const portfolio = state.portfolio
   if (!portfolio || typeof portfolio !== 'object' || !portfolio.summary) return null
-  const positions = (Array.isArray(portfolio.positions) ? portfolio.positions : []).map(item => markPosition(state, item))
+  const positions = (Array.isArray(portfolio.positions) ? portfolio.positions : []).map(item => markPosition(state, item, now))
   return {
     ...portfolio,
     summary: liveSummary(portfolio.summary, positions),
@@ -2380,6 +2502,9 @@ const CANVAS_CSS = `
 .kd-setting{font-size:13px;color:var(--ui-text-secondary);font-family:var(--font-mono,ui-monospace,Consolas,monospace)}
 .kd-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px}
 .kd-bar-label{font-size:13.5px;font-weight:650;color:var(--ui-text-secondary)}
+.kd-said{font-size:13px;color:var(--ui-text-primary,inherit);animation:kd-said-in .6s ease-out}
+@keyframes kd-said-in{from{opacity:.35}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.kd-said{animation:none}}
 .kd-ghost{border:1px solid var(--ui-stroke-secondary);background:transparent;border-radius:8px;padding:5px 11px;font-size:13.5px;color:var(--ui-text-primary)}
 .kd-ghost:hover{background:var(--ui-control-hover-background)}
 .kd-ghost[aria-pressed=true],.kd-ghost[aria-expanded=true]{background:var(--ui-bg-card);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ui-cyan) 55%,transparent);font-weight:600}
@@ -3359,24 +3484,23 @@ function MarketChart({ state, store, market }) {
 }
 
 // "4 s old" for a quote /live sent as stale, in amber beside the dimmed number; null for a fresh one.
-function oldWords(state, store, row) {
+function staleWords(state, store, row) {
   if (!row || row.stale !== true) return null
-  const age = quoteAgeMs(state, row, store.now())
-  return age == null ? 'old' : `${Math.round(age / 1000)} s old`
+  return oldWords(quoteAgeMs(state, row, store.now()))
 }
 
 function QuoteBox({ state, store, market, side }) {
   const settled = isSettled(market)
-  const ask = quoteWord(market, side, 'ask')
+  const ask = quoteSaid(market, side, 'ask')
   const SIDE = side === 'yes' ? 'Yes' : 'No'
-  const old = settled ? null : oldWords(state, store, market)
+  const old = settled ? null : staleWords(state, store, market)
   return h('button', { type: 'button', className: `kd-qbtn ${side}`, 'aria-pressed': state.ticket.side === side ? 'true' : 'false', onClick: () => store.setTicket({ side, auto: true }) },
     h('span', { className: 'l' }, SIDE),
     h('span', { className: `v kd-num ${old ? 'kd-stale-v ' : ''}${flashClass(state, `${market.ticker}:${side}_ask_dollars`)}` }, settled ? (market.result === side ? '$1' : '0¢') : ask),
     h('span', { className: 's kd-num' },
       settled
         ? `settled ${market.result}`
-        : market.missing ? 'the live feed has no quote for this market' : `bid ${quotePrice(market, side, 'bid')} · ask ${quotePrice(market, side, 'ask')}`,
+        : market.missing ? 'the live feed has no quote for this market' : quoteLine(market, side),
       old ? h('span', { className: 'kd-old' }, ` · ${old}`) : null))
 }
 
@@ -3419,7 +3543,7 @@ function StrikeRow({ state, store, row, on, name }) {
   const quote = marketQuote(state, row)
   const timeZone = state.shot && state.shot.timezone
   const words = name(quote)
-  const old = oldWords(state, store, quote)
+  const old = staleWords(state, store, quote)
   const dim = old ? 'kd-stale-v ' : ''
   const said = old ? `, ${old}` : ''
   return h('div', { className: 'kd-strike-wrap' }, h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
@@ -3806,18 +3930,19 @@ function RemoveButton({ ticker, words, onPin }) {
     state.error ? h('span', { className: 'kalshi-null fdesk-null kd-pin-error', role: 'alert' }, state.error) : null)
 }
 
-function RailRow({ ticker, words, meta, move, onOpen, extra = null }) {
+function RailRow({ ticker, words, meta, move, onOpen, extra = null, old = null }) {
   return h('li', { className: 'kd-rail-row', 'data-ticker': ticker },
     h('button', { type: 'button', className: 'kd-rail-open', onClick: onOpen },
       h('span', { className: 'kd-rail-name' }, words),
-      h('span', { className: 'kd-rail-meta kd-num' }, meta),
+      h('span', { className: `kd-rail-meta kd-num${old ? ' kd-stale-v' : ''}` }, meta),
+      old ? h('span', { className: 'kd-old kd-rail-old' }, old) : null,
       move ? h('span', { className: `kd-rail-move kd-num ${move.cls}` }, move.text) : null),
     extra)
 }
 
 function WatchlistWidget({ state, store }) {
   const uid = useId()
-  const portfolio = livePortfolio(state)
+  const portfolio = livePortfolio(state, store.now())
   const positions = portfolio ? portfolio.positions : []
   const watchKey = [...new Set(positions.map(item => item.ticker))].join(',')
   useEffect(() => {
@@ -3847,6 +3972,7 @@ function WatchlistWidget({ state, store }) {
           ticker: position.ticker,
           words: nameOf(position.ticker, position.title),
           meta: `${SIDE} · ${position.contracts} held · ${mark}`,
+          old: position.stale ? oldWords(position.age_ms) : null,
           move: moveWords(position.change_cents == null ? null : position.change_cents * 100, 'today'),
           onOpen: () => open(position.ticker),
         })
@@ -3878,6 +4004,7 @@ function WatchlistWidget({ state, store }) {
           ticker,
           words,
           meta: `Yes bid ${live ? quoteWord(quote, 'yes', 'bid') : '—'} · ${source}`,
+          old: live && quote.stale === true ? oldWords(quoteAgeMs(state, quote, store.now())) : null,
           move: live ? moveWords(bid == null || before == null ? null : bid - before, 'vs a day ago') : null,
           onOpen: () => open(ticker),
           extra: h(PinButton, { ticker, words, pinned: true, onPin: store.pin }),
@@ -4093,7 +4220,7 @@ function TicketForm({ state, store, market, facts, words }) {
         className: `kd-tk-side ${name}`,
         'aria-pressed': side === name ? 'true' : 'false',
         onClick: () => store.setTicket({ side: name, auto: true }),
-      }, h('span', { className: 'l' }, `${verb} ${name.toUpperCase()}`), h('span', { className: 'v kd-num' }, quoteWord(market, name, quoteKind))))),
+      }, h('span', { className: 'l' }, `${verb} ${name.toUpperCase()}`), h('span', { className: 'v kd-num' }, quoteSaid(market, name, quoteKind))))),
     h('div', { className: 'kd-tk-fields' },
       h('label', null, 'Contracts',
         h('input', { type: 'number', min: 1, step: 1, inputMode: 'numeric', value: ticket.count, onChange: event => store.setTicket({ count: event.target.value }) })),
@@ -4231,7 +4358,8 @@ function PfTable({ heads, rows, label }) {
 function markWords(position) {
   if (position.mark_cents == null) return '—'
   const where = position.mark_source === 'book' ? 'book' : 'listed'
-  return `${position.mark_cents}¢ ${where} bid${position.live ? '' : ' at the last read'}`
+  const old = position.stale ? ` · ${oldWords(position.age_ms)}` : ''
+  return `${position.mark_cents}¢ ${where} bid${position.live ? '' : ' at the last read'}${old}`
 }
 
 function changeWords(cents) {
@@ -4457,7 +4585,7 @@ function PortfolioWidget({ state, store }) {
   const [filter, setFilter] = useState('')
   const [said, setSaid] = useState('')
   const uid = useId()
-  const portfolio = livePortfolio(state)
+  const portfolio = livePortfolio(state, store.now())
   const watchKey = portfolio ? [...new Set([...portfolio.positions, ...portfolio.orders].map(item => item.ticker))].join(',') : ''
   useEffect(() => {
     store.watch(`portfolio${uid}`, watchKey ? watchKey.split(',') : [])
@@ -5552,7 +5680,6 @@ function TopBar({ state, store, onOpenPage = null }) {
 // both on the one store, so every id is made unique per mount.
 
 const KEY_MOVES = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }
-
 // The corner handle: drag it to a new size, or press the arrow keys on it (left/right one column, up/down one row).
 // A drag shows the size it would take as it goes and saves it once, on release.
 function ResizeHandle({ widget, size, frame, onSize, onPreview }) {
@@ -5686,11 +5813,11 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
   const [menu, setMenu] = useState(false)
   const [dragId, setDragId] = useState(null)
   const [focus, setFocus] = useState({ id: null, n: 0 })
-  const [said, setSaid] = useState('')
+  const [said, setSaid] = useSaying(store)
   const addButton = useRef(null)
   const menuId = `kd-widget-menu${uid}`
   const save = next => store.setLayout(next)
-  const place = (next, id) => `${widgets.find(item => item.id === id).title} moved to position ${next.order.indexOf(id) + 1} of ${next.order.length}`
+  const place = (next, id, before = null) => `${widgets.find(item => item.id === id).title} ${before && sameLayout(next, before) ? 'is already at' : 'moved to'} position ${next.order.indexOf(id) + 1} of ${next.order.length}`
   const focusAdd = () => {
     if (addButton.current) addButton.current.focus()
   }
@@ -5707,11 +5834,14 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
         onClick: () => {
           // in Live mode the Account widget is part of the desk: it holds the caps and says why Send is off
           const base = defaultLayout(widgets)
-          save(state.shot && state.shot.mode === 'live' && widgets.some(widget => widget.id === 'account') ? addWidget(base, 'account') : base)
+          const next = state.shot && state.shot.mode === 'live' && widgets.some(widget => widget.id === 'account') ? addWidget(base, 'account') : base
+          const already = sameLayout(next, layout)
+          if (!already) save(next)
           setMenu(false)
-          setSaid('Layout reset to the default')
+          setSaid(already ? 'Layout is already the default' : 'Layout reset to the default')
         },
       }, 'Reset layout'),
+      h(SaidInBar, { said }),
       state.layoutKept ? null : h('span', { className: 'fdesk-fine kd-nokeep' }, 'This Hermes gives the pane no storage, so the layout resets when the pane reloads.')),
     menu
       ? h('div', { id: menuId, className: 'kd-menu', role: 'group', 'aria-label': 'Closed widgets', onKeyDown: event => { if (event.key === 'Escape') { setMenu(false); focusAdd() } } },
@@ -5731,7 +5861,7 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
           }, `+ ${widget.title}`))
           : [h('p', { key: 'none', className: 'fdesk-fine' }, 'Every widget is on the canvas.')]))
       : null,
-    h('p', { className: 'kd-sr', role: 'status', 'aria-live': 'polite' }, said),
+    h(SaidAloud, { said }),
     // a snapshot that could not be read is said above every widget; the last good snapshot, if any, stays underneath
     state.shot.read_error ? h('p', { className: 'kalshi-null fdesk-null kalshi-read-error kd-read-error' }, `The desk could not be read: ${state.shot.read_error}`) : null,
     h('div', { className: `kd-stage${dock.length ? ' with-dock' : ''}` },
@@ -5757,7 +5887,7 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
             const next = nudgeWidget(layout, widget.id, delta)
             save(next)
             setFocus(current => ({ id: widget.id, n: current.n + 1 }))
-            setSaid(place(next, widget.id))
+            setSaid(place(next, widget.id, layout))
           },
           onClose: () => {
             save(closeWidget(layout, widget.id))
@@ -5769,9 +5899,11 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
             setSaid(layout.expanded === widget.id ? `${widget.title} back to its size` : `${widget.title} expanded`)
           },
           onSize: change => {
-            const next = change(store.state.layout)
+            const before = store.state.layout
+            const next = change(before)
             save(next)
-            setSaid(sizeWords(widget.title, sizeOf(next, widget)))
+            const words = sizeWords(widget.title, sizeOf(next, widget))
+            setSaid(sameLayout(next, before) ? `${words}; that is as far as it goes` : words)
           },
         })),
         canvas.length ? null : h('p', { className: 'fdesk-fine kd-empty' }, 'Every widget is closed. + Widget brings one back.')),

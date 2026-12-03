@@ -207,6 +207,15 @@ function sentence(text) {
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 }
 
+// A lane reading cleanly again at a slower interval (/live's `recovering`): what is true now, not what went wrong.
+// Its prices are old only because it reads less often for a while, so the banner says when that ends.
+function recoveringWords(part, late) {
+  const back = part && part.recovering
+  if (!back || part.cause) return null
+  const seconds = Math.max(0, Math.ceil((Number(back.in_ms) - late) / 1000))
+  return `${back.source || 'Kalshi'} is answering again; reads are back to every ${Number(back.back_to_ms) / 1000} s in ${seconds} s.`
+}
+
 // True when the last /live answer is older than DROP_MS: nothing in it may be shown as current any more.
 export function liveExpired(state, now) {
   return state.live != null && state.liveAt != null && now - state.liveAt > DROP_MS
@@ -256,7 +265,8 @@ export function liveStatus(state, now, timeZone) {
     const failing = lanes.filter(lane => lane.part.ok === false).sort((a, b) => (b.age ?? Infinity) - (a.age ?? Infinity))[0]
     const streamDown = lanes.find(lane => lane.name === 'spot' && STREAM_DOWN.test(String(lane.part.cause || '')))
     if (behind) {
-      banner = `Prices are ${Math.round(behind.ms / 1000)} s behind: ${causeWords(behind.lane.part, behind.lane.source)}. Showing the last ones.`
+      banner = recoveringWords(behind.lane.part, late)
+        || `Prices are ${Math.round(behind.ms / 1000)} s behind: ${causeWords(behind.lane.part, behind.lane.source)}. Showing the last ones.`
     } else if (failing) {
       banner = `${sentence(causeWords(failing.part, failing.source))}.`
     } else if (lanes[1].age == null) {

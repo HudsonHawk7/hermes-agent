@@ -6,7 +6,7 @@
 import { useEffect, useId, useState } from 'react'
 import { h } from '../jsx.mjs'
 import { activityLines, dollars, restReason, signed } from '../pane.mjs'
-import { centicentsText, clockLabel, priceText, secondsClock, untilCloseWords } from '../format.mjs'
+import { centicentsText, clockLabel, oldWords, priceText, secondsClock, untilCloseWords } from '../format.mjs'
 import { CloseButton, paperFacts } from '../paper-ui.mjs'
 import { gate, hasSnapshot, marketLabel, paperNote, readingLine, red, tone } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
@@ -83,7 +83,8 @@ function PfTable({ heads, rows, label }) {
 function markWords(position) {
   if (position.mark_cents == null) return '—'
   const where = position.mark_source === 'book' ? 'book' : 'listed'
-  return `${position.mark_cents}¢ ${where} bid${position.live ? '' : ' at the last read'}`
+  const old = position.stale ? ` · ${oldWords(position.age_ms)}` : ''
+  return `${position.mark_cents}¢ ${where} bid${position.live ? '' : ' at the last read'}${old}`
 }
 
 function changeWords(cents) {
@@ -309,7 +310,7 @@ function PortfolioWidget({ state, store }) {
   const [filter, setFilter] = useState('')
   const [said, setSaid] = useState('')
   const uid = useId()
-  const portfolio = livePortfolio(state)
+  const portfolio = livePortfolio(state, store.now())
   const watchKey = portfolio ? [...new Set([...portfolio.positions, ...portfolio.orders].map(item => item.ticker))].join(',') : ''
   useEffect(() => {
     store.watch(`portfolio${uid}`, watchKey ? watchKey.split(',') : [])

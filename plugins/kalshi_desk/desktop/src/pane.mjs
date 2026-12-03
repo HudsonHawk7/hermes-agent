@@ -120,17 +120,61 @@ export function askFor(market, side) {
   return ask >= 1 && ask <= 99 ? ask : null
 }
 
-// ctx.rest rejects with "<status>: <json body>"; the body's detail is the sentence the desk wrote for the GM.
-export function restReason(error) {
-  const message = error && error.message ? String(error.message) : String(error)
-  const colon = message.indexOf(':')
-  if (colon > 0) {
-    try {
-      const parsed = JSON.parse(message.slice(colon + 1).trim())
-      if (parsed && typeof parsed.detail === 'string') return parsed.detail
-    } catch {
-      // not a JSON body: the message itself is the reason
-    }
+// The one reading of a failed backend call, for every widget and both hosts. Desktop's ctx.rest rejects with
+// "<status>: <body>", and Electron's IPC puts "Error invoking remote method 'hermes:api': Error: " in front of it;
+// the web dashboard's fetchJSON rejects with the body's detail already as its message. What reaches the screen is
+// the sentence the backend wrote (a FastAPI detail string, or the msgs of a detail list), never the wrapping.
+const IPC_PREFIX = /^Error invoking remote method '[^']*':\s*/
+const ERROR_PREFIX = /^(?:[A-Z]\w*)?Error:\s*/
+const STATUS_BODY = /^(\d{3}):\s*([\s\S]*)$/
+
+function stripWrapping(message) {
+  let text = message.trim()
+  for (let round = 0; round < 4; round += 1) {
+    const next = text.replace(IPC_PREFIX, '').replace(ERROR_PREFIX, '').trim()
+    if (next === text) break
+    text = next
   }
-  return message
+  return text
+}
+
+function detailWords(detail) {
+  if (typeof detail === 'string') return detail.trim() || null
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map(item => (typeof item === 'string' ? item : item && typeof item === 'object' && typeof item.msg === 'string' ? item.msg : null))
+      .filter(text => text && text.trim())
+    return parts.length ? parts.join('; ') : null
+  }
+  if (detail && typeof detail === 'object' && typeof detail.message === 'string') return detail.message.trim() || null
+  return null
+}
+
+function bodyWords(body) {
+  const text = body.trim()
+  if (!text) return null
+  if (text.startsWith('{') || text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const key of ['detail', 'message', 'error']) {
+          const words = detailWords(parsed[key])
+          if (words) return words
+        }
+      }
+    } catch {
+      // a body cut short is not JSON; it is said below as text
+    }
+    return null
+  }
+  if (text.startsWith('<')) return null
+  return text
+}
+
+export function restReason(error) {
+  const raw = error && typeof error === 'object' && 'message' in error ? String(error.message ?? '') : String(error ?? '')
+  const text = stripWrapping(raw)
+  const found = STATUS_BODY.exec(text)
+  if (!found) return text || 'The desk did not answer, and said nothing about why.'
+  return bodyWords(found[2]) || `The desk answered ${found[1]} without saying why.`
 }

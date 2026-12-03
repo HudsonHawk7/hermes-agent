@@ -203,7 +203,7 @@ NO_LAG = {"yes_ask_gap_c": None, "no_ask_gap_c": None}
 def lane(**values):
     """A whole poll lane view as ``/live`` gives it, with these values changed."""
     view = {"mode": "poll", "every_ms": 1000, "age_ms": None, "ok": True, "note": None, "cause": None,
-            "stale_ms": None, "last_read_ms": None}
+            "stale_ms": None, "last_read_ms": None, "recovering": None}
     view.update(values)
     return view
 
@@ -750,7 +750,7 @@ def test_when_the_selected_market_and_priority_books_fill_a_read_the_lane_says_o
     assert rig.feed.live(HOURLY, [])["feed"]["book"]["note"] == f"{cap + 2} books; only the first {cap} are read"
 
 
-def test_a_book_older_than_three_reads_is_shown_stale_with_its_age_and_prices_nothing_then_goes_after_15_s():
+def test_a_book_older_than_three_reads_is_shown_stale_with_its_age_and_still_prices_its_row_then_goes_after_15_s():
     rig = Rig(kalshi_answer)
     rig.feed.touch(HOURLY, [])
     rig.feed.read_quotes_once()
@@ -765,7 +765,13 @@ def test_a_book_older_than_three_reads_is_shown_stale_with_its_age_and_prices_no
     shot = rig.feed.live(HOURLY, [])
     assert (shot["book"]["stale"], shot["book"]["age_ms"], shot["book"]["yes_bids"]) == (
         True, 4000, [[52, "0.5200", 140.0]]), "a stale book is shown with its age, not blanked"
-    assert shot["markets"][HOURLY]["quote_source"] == "list", "a stale book never prices the row"
+    row = shot["markets"][HOURLY]
+    # item 6 (e2e runs 14, 15): the card showed the listed quote while the book widget showed the last book ask
+    assert (row["quote_source"], row["stale"], row["age_ms"], row["quote_ts_ms"]) == ("book", True, 4000, T0_MS), (
+        "a stale book still prices its row, marked stale with the book's age")
+    assert (row["yes_bid_dollars"], row["yes_bid_cents"]) == ("0.5200", 52), "the last book, the same row the ladder draws"
+    assert row["listed"]["ts_ms"] == T0_MS + 4000, "the listed quote stays only under listed"
+    assert shot["feed"]["kalshi"]["list_lag"] == NO_LAG, "no gap is measured against a stale book"
     assert shot["feed"]["book"] == lane(age_ms=4000, ok=False, note="the book is 4 s old; showing the one last read",
                                         stale_ms=4000, last_read_ms=0)
 
@@ -775,6 +781,39 @@ def test_a_book_older_than_three_reads_is_shown_stale_with_its_age_and_prices_no
     assert shot["feed"]["book"]["note"] == "1 market over 15 s old left out"
     rig.feed.read_book_once()
     assert rig.feed.live(HOURLY, [])["book"]["ts_ms"] == T0_MS + 16000
+
+
+def test_item_6_while_the_book_is_stale_the_row_keeps_the_last_book_price_never_a_fresher_listed_one():
+    """e2e runs 14 and 15: once the book aged past 3 s the row switched to the listed 52 cents while the Order book
+    still drew its last ask of 53. Card, ladder, ticket and marks read one row, so it keeps the book's price."""
+    def answer(url):
+        path, _query = split(url)
+        if path == BOOKS:
+            return books_answer(url, lambda _name: {"yes_dollars": [["0.4600", "10.00"]], "no_dollars": [["0.4700", "12.00"]]})
+        if path == "/markets":
+            return {"markets": [market_row(HOURLY, "0.4500", "0.5200", "0.4800", "0.5500")]}
+        return kalshi_answer(url)
+
+    rig = Rig(answer)
+    rig.feed.touch(HOURLY, [])
+    rig.feed.read_quotes_once()
+    rig.feed.read_book_once()
+    rig.clock.advance(4)
+    rig.feed.touch(HOURLY, [])
+    rig.feed.read_quotes_once()
+    shot = rig.feed.live(HOURLY, [])
+    row, book = shot["markets"][HOURLY], shot["book"]
+    assert (book["stale"], row["stale"], row["age_ms"]) == (True, True, 4000)
+    assert (row["yes_ask_dollars"], row["yes_ask_cents"], row["yes_bid_cents"]) == ("0.5300", 53, 46), (
+        "the stale book's ask (1 - 0.47), the one the ladder shows, not the listed 52")
+    assert (row["no_ask_cents"], row["no_bid_cents"]) == (54, 47)
+    assert row["listed"]["yes_ask_dollars"] == "0.5200", "the listed quote is kept apart, under listed"
+    assert row["quote_source"] == "book"
+
+    rig.clock.advance(12)
+    gone = rig.feed.live(HOURLY, [])
+    assert gone["book"] is None and gone["markets"][HOURLY]["quote_source"] == "list", (
+        "past 15 s the book is dropped and the row says it is the listed quote")
 
 
 # ---- backoff ----------------------------------------------------------------------------------------------------
@@ -803,14 +842,46 @@ def test_429s_slow_the_quotes_to_2_5_10_s_and_each_30_s_of_clean_reads_steps_bac
             break
         rig.clock.advance(delay)
     slowed = "Kalshi answered 429; slowed to every {} s"
+    back = "Kalshi is answering again; reads are back to every 1 s in {} s"
+    # item 3: the first clean read ends the blame; while the interval steps down the lane says when it is back
     assert changes == [
         (0, 2, 2000, False, slowed.format(2)),
         (2, 5, 5000, False, slowed.format(5)),
         (7, 10, 10000, False, slowed.format(10)),
-        (57, 5, 5000, True, slowed.format(5)),
-        (87, 2, 2000, True, slowed.format(2)),
+        (57, 5, 5000, True, back.format(60)),
+        (87, 2, 2000, True, back.format(30)),
         (117, 1, 1000, True, None),
     ]
+
+
+def test_item_3_the_first_clean_read_clears_the_cause_and_the_lane_counts_down_to_every_second():
+    """e2e (10 runs on the slow phase, 2 on the 429 phase): the banner blamed Kalshi for 57 s of clean reads
+    because the cause stayed until the lane was back to every second."""
+    script = iter([429, 429])
+
+    def answer(url):
+        if next(script, "ok") == 429:
+            return too_many(url)
+        return {"markets": [market_row(HOURLY, "0.5200", "0.5400", "0.4600", "0.4800")]}
+
+    rig = Rig(answer)
+    rig.feed.touch(HOURLY, [])
+    assert rig.feed.read_quotes_once() == 2
+    rig.clock.advance(2)
+    assert rig.feed.read_quotes_once() == 5
+    failing = rig.feed.live(HOURLY, [])["feed"]["kalshi"]
+    assert (failing["ok"], failing["cause"], failing["recovering"]) == (
+        False, "Kalshi answered 429; slowed to every 5 s", None)
+    rig.clock.advance(5)
+    rig.feed.touch(HOURLY, [])
+    assert rig.feed.read_quotes_once() == 5, "one clean read does not jump the interval"
+    clean = rig.feed.live(HOURLY, [])["feed"]["kalshi"]
+    assert (clean["ok"], clean["cause"]) == (True, None), "no cause survives a clean read"
+    assert clean["recovering"] == {"every_ms": 5000, "back_to_ms": 1000, "in_ms": 60000, "source": "Kalshi"}
+    assert clean["note"] == "Kalshi is answering again; reads are back to every 1 s in 60 s"
+    rig.clock.advance(4)
+    later = rig.feed.live(HOURLY, [])["feed"]["kalshi"]
+    assert later["recovering"]["in_ms"] == 56000 and "answered 429" not in str(later)
 
 
 def test_a_failed_or_garbled_read_is_a_sentence_and_the_loop_slows_instead_of_raising():
@@ -1206,3 +1277,79 @@ def test_shared_reads_the_saved_addresses_once_when_the_feed_is_made(monkeypatch
     assert first.endpoints == {"public_base": "http://localhost:9000/trade-api/v2", "spot_rest": SPOT_URL,
                                "spot_stream": STREAM_URL, "test_data": True}
     monkeypatch.setattr(feed_mod, "_SHARED", None)
+
+
+# ---- item 13: a contest window turn ------------------------------------------------------------------------------
+
+def test_item_13_at_a_window_turn_the_portfolio_shows_the_held_books_age_and_a_fill_or_close_refuses_an_old_book(tmp_path):
+    """At a window turn the contest's legs for this window and the next (10 books) lead every read and the held and
+    pinned books share what is left, each read about every 2 s. The Portfolio marks to the row /live sends, with its
+    age once the stale rule says so; a paper fill or close never prices from a book older than the fill rule."""
+    from datetime import UTC, datetime
+
+    from plugins.kalshi_desk import paper, portfolio
+
+    legs = [f"KXBTC15M-26DEC03{9 + n // 5:02d}{n % 5:02d}-30" for n in range(10)]
+    held = [f"KXBTCD-26DEC0310-T5{n:02d}99.99" for n in range(7)]
+    rig = Rig(kalshi_answer)
+    rig.feed.touch(HOURLY, [*held], books=held)
+    rig.feed.touch(tickers=tuple(legs), priority_books=tuple(legs))
+    rig.feed.read_quotes_once()
+    rounds = []
+    for _ in range(2):
+        before = len(rig.http.urls)
+        rig.feed.read_book_once()
+        rounds.append(book_reads(rig.http.urls[before:]))
+        rig.clock.advance(1)
+    assert all(read[:11] == [HOURLY, *legs] for read in rounds), "the selected market and the legs lead every read"
+    assert rig.feed.live(HOURLY, [])["feed"]["book"]["note"] == "18 books, each read every 2 s"
+    mine = next(name for name in held if name in rounds[0] and name not in rounds[1])
+
+    cfg = {"kalshi": {"paper_cash_usd": 100, "ledger_path": str(tmp_path / "kalshi" / "paper-ledger.json"),
+                      "fee_rate": 0.07}}
+    at = datetime(2026, 12, 3, 14, 30, tzinfo=UTC)
+    bought = paper.propose(cfg, mine, "yes", "buy", 60, 2, now=at,
+                           book_reader=lambda ticker: {"ticker": ticker, "ts_ms": 0, "yes_bids": [],
+                                                       "no_bids": [[46, "0.4600", 75.0]]})
+    assert bought["status"] == "filled"
+
+    class KalshiSlow:
+        """The status read answers; the order book read does not (Kalshi slow at the turn)."""
+        def __init__(self):
+            self.books = 0
+
+        def get_json(self, path, query=None, timeout=None):
+            if path.endswith("/orderbook"):
+                self.books += 1
+                raise KalshiError(504, "public read failed: timed out")
+            return {"market": market_row(mine, "0.5200", "0.5400", "0.4600", "0.4800")}
+
+    def shown():
+        shot = rig.feed.live(HOURLY, [mine], books=[mine])
+        marks = portfolio.build(cfg, now=at, books=rig.feed.shown_book)
+        [position] = marks["positions"]
+        return shot["markets"][mine], position
+
+    # 2.5 s after its read (its next read is late at the turn): under the 3 s stale rule, so shown plain
+    rig.clock.advance(0.5)
+    row, position = shown()
+    assert ("stale" in row, row["quote_source"], row["yes_bid_cents"]) == (False, "book", 52)
+    assert (position["mark_cents"], position["mark_source"], position["stale"], position["age_ms"]) == (52, "book", False, None)
+    slow = KalshiSlow()
+    with pytest.raises(KalshiError) as refused:
+        paper.propose(cfg, mine, "yes", "buy", 60, 1, now=at, book_reader=lambda ticker: rig.feed.book_for_fill(ticker, slow))
+    assert slow.books == 1, "a 2.5 s old book is past the 2 s fill rule, so the fill reads the book again"
+    assert str(refused.value) == f"The order book for {mine} could not be read (public read failed: timed out); nothing filled."
+
+    # the turn takes the next reads; 4 s after its read the row and the Portfolio both say it is old
+    rig.clock.advance(1.5)
+    row, position = shown()
+    assert (row["stale"], row["age_ms"], row["yes_bid_cents"]) == (True, 4000, 52)
+    assert (position["mark_cents"], position["mark_source"], position["stale"], position["age_ms"]) == (52, "book", True, 4000), (
+        "the Portfolio marks to the same row /live sends and says how old it is")
+    with pytest.raises(KalshiError) as refused:
+        paper.close(cfg, bought["id"], slow, now=at, book_reader=lambda ticker: rig.feed.book_for_fill(ticker, slow))
+    assert slow.books == 2
+    assert "could not be read" in str(refused.value) and "nothing filled" in str(refused.value)
+    assert [item["id"] for item in paper.book(cfg)["placements"] if item["status"] == "filled"] == [bought["id"]], (
+        "nothing filled or closed on the old book")
