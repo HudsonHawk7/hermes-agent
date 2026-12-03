@@ -32,16 +32,23 @@ import { getPluginRestOwner } from '@/api/plugins'
 import {
   activeComposerTarget,
   type ComposerTarget,
+  requestComposerVoiceCallTarget,
   requestComposerVoiceMute,
   requestComposerVoiceStart,
-  requestComposerVoiceStop,
-  requestComposerVoiceSubmitLine
+  requestComposerVoiceStop
 } from '@/app/chat/composer/focus'
 import {
   armSpokenRepliesForCall,
   requireVoiceSubmitLineText,
   restoreSpokenRepliesAfterCall
 } from '@/app/chat/composer/hooks/voice-call-door'
+import {
+  closeVoiceCallScope,
+  currentVoiceCallScope,
+  openVoiceCallScope,
+  pendingVoiceCallStart,
+  trackVoiceCallStart
+} from '@/app/chat/composer/hooks/voice-call-scope'
 import { $sessionTiles, requestForOwnedSession } from '@/store/session-states'
 import {
   subscribeVoiceConversation,
@@ -50,17 +57,17 @@ import {
   voiceConversationForTarget,
   type VoiceConversationSnapshot
 } from '@/store/voice-conversation'
-import {
-  subscribePlaybackEnvelope,
-  type VoicePlaybackEnvelope,
-  voicePlaybackEnvelope
-} from '@/store/voice-playback'
+import { subscribePlaybackEnvelope, type VoicePlaybackEnvelope, voicePlaybackEnvelope } from '@/store/voice-playback'
 import { $autoSpeakReplies, setAutoSpeakReplies } from '@/store/voice-prefs'
 
 import { resolveComposerAddress } from './composer'
 import { assertPaneMayDrive, paneMayDrive } from './pane-profile'
 
-export type { VoiceConversationChange, VoiceConversationSnapshot, VoiceConversationStatus } from '@/store/voice-conversation'
+export type {
+  VoiceConversationChange,
+  VoiceConversationSnapshot,
+  VoiceConversationStatus
+} from '@/store/voice-conversation'
 export type { VoicePlaybackEnvelope } from '@/store/voice-playback'
 
 export interface VoiceNoteResult {
@@ -93,6 +100,45 @@ const runtimeIdForNote = (id: string): string => {
   const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === id)
 
   return tile?.runtimeId || id
+}
+
+/**
+ * Open a call on the focused chat's composer. The composer that answers `start`
+ * also hands over its submit target, and the call keeps it: `#/call` mounts no
+ * composer, so a line sent after the route change has nobody else to claim it
+ * (t_8815af75). That target is released by `stop`.
+ */
+const openVoiceCall = async () => {
+  const owner = getPluginRestOwner()
+
+  assertPaneMayDrive(owner?.profile ?? null, 'voice.start')
+
+  const { target } = resolveComposerAddress(null)
+
+  if (target === null) {
+    throw new Error('voice.start needs a focused chat')
+  }
+
+  const reply = await requestComposerVoiceStart(target as ComposerTarget | 'active')
+
+  if (!reply) {
+    throw new Error('voice.start: no composer answered')
+  }
+
+  const claimed = requestComposerVoiceCallTarget(target as ComposerTarget | 'active')
+
+  if (!claimed) {
+    throw new Error('voice.start: no composer answered with a call target')
+  }
+
+  openVoiceCallScope(claimed)
+
+  await armSpokenRepliesForCall(
+    () => $autoSpeakReplies.get(),
+    enabled => setAutoSpeakReplies(enabled)
+  )
+
+  return reply
 }
 
 /** Build the door with the caller's ambient gateway request (the `host`
@@ -179,7 +225,9 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
 
     const { ids, target } = resolveComposerAddress(null)
 
-    return voiceConversationFor(ids) ?? voiceConversationForTarget(target === 'active' ? activeComposerTarget() : target)
+    return (
+      voiceConversationFor(ids) ?? voiceConversationForTarget(target === 'active' ? activeComposerTarget() : target)
+    )
   },
 
   /** Start the focused chat's voice conversation. Same recorder as the mic
@@ -189,28 +237,11 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
    *  voice name. `host.prompt.submit` is not spoken through this door — only
    *  voice-submitted turns (mic STT or `submitLine`; see voice-call-door). */
   start: async () => {
-    const owner = getPluginRestOwner()
+    const opening = openVoiceCall()
 
-    assertPaneMayDrive(owner?.profile ?? null, 'voice.start')
+    trackVoiceCallStart(opening)
 
-    const { target } = resolveComposerAddress(null)
-
-    if (target === null) {
-      throw new Error('voice.start needs a focused chat')
-    }
-
-    const reply = await requestComposerVoiceStart(target as ComposerTarget | 'active')
-
-    if (!reply) {
-      throw new Error('voice.start: no composer answered')
-    }
-
-    await armSpokenRepliesForCall(
-      () => $autoSpeakReplies.get(),
-      enabled => setAutoSpeakReplies(enabled)
-    )
-
-    return reply
+    return opening
   },
 
   /**
@@ -230,16 +261,29 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
 
     assertPaneMayDrive(owner?.profile ?? null, 'voice.submitLine')
 
-    const { target } = resolveComposerAddress(null)
+    // The call's own submit target, claimed once at start. It survives a route
+    // change that unmounts every composer (#/call). With no call open there is
+    // nothing to claim, so this fails loud rather than falling back to a prompt
+    // submit or a stale surface. A line sent in the same tick as start waits for
+    // that call to open first.
+    if (!currentVoiceCallScope()) {
+      const opening = pendingVoiceCallStart()
 
-    if (target === null) {
-      throw new Error('voice.submitLine needs a focused chat')
+      if (opening) {
+        await opening.catch(() => undefined)
+      }
     }
 
-    const reply = await requestComposerVoiceSubmitLine(target as ComposerTarget | 'active', line)
+    const call = currentVoiceCallScope()
+
+    if (!call) {
+      throw new Error('voice.submitLine: start the call first')
+    }
+
+    const reply = await call.submitLine(line)
 
     if (!reply) {
-      throw new Error('voice.submitLine: no composer answered')
+      throw new Error('voice.submitLine: the call did not answer')
     }
 
     return reply
@@ -268,6 +312,9 @@ export const createVoiceHost = (ambientRequest: AmbientRequest) => ({
 
       return reply
     } finally {
+      // The call's submit target is released at stop: a later line refuses with
+      // "start the call first" (t_8815af75).
+      closeVoiceCallScope()
       await restoreSpokenRepliesAfterCall(enabled => setAutoSpeakReplies(enabled))
     }
   },
