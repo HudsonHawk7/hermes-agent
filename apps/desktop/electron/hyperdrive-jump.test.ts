@@ -6,8 +6,8 @@ import {
   createJumpDoor,
   type JumpChild,
   type JumpDeps,
-  type JumpSpawnOptions,
   jumpPaths,
+  type JumpSpawnOptions,
   normalizeJumpRequest,
   parseJumpStatus
 } from './hyperdrive-jump'

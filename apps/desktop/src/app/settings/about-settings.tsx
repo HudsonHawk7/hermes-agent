@@ -9,6 +9,7 @@ import { $cloudOwnsUpdates } from '@/store/cloud-updates'
 import { $connection } from '@/store/session'
 import { $desktopVersion, checkBackendUpdates, refreshDesktopVersion } from '@/store/updates'
 
+import { HyperdriveJumpPanel } from './hyperdrive-jump-panel'
 import { SectionHeading, SettingsContent } from './primitives'
 import { SETTING_IDS, settingElementId } from './settings-manifest'
 import { UninstallSection } from './uninstall-section'
@@ -69,6 +70,11 @@ function AppUpdatesSettings({ includeUninstall }: AppUpdatesSettingsProps): Reac
               {showBackend && <UpdateStatusCard showReleaseNotes={false} target="backend" version={version} />}
             </div>
           </>
+        )}
+        {!remote && !cloudOwned.client && (
+          <div className="mt-6">
+            <HyperdriveJumpPanel />
+          </div>
         )}
         {version && <VersionDetails version={version} />}
         {includeUninstall && <UninstallSection />}

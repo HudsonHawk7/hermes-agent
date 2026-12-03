@@ -1,0 +1,30 @@
+import type { HyperdriveJumpCopy } from './types_hyperdrive_jump'
+
+export const enHyperdriveJump: HyperdriveJumpCopy = {
+  title: 'Hermes updates',
+  notOnJump: 'This install is not on Hyperdrive Jump yet',
+  loading: 'Reading update status…',
+  unreadable: 'Could not read the update status.',
+  running: 'Running version',
+  spareCopy: 'Spare copy',
+  spareEmpty: 'Empty',
+  spareBuilding: 'Building…',
+  spareChecksFailed: 'Built, but its checks did not pass',
+  spareReady: 'Ready to switch to',
+  sparePrevious: 'Your previous version, kept as it was',
+  upToDate: 'You are on the latest version.',
+  behind: count => (count === 1 ? '1 newer change is available.' : `${count} newer changes are available.`),
+  restartPending: 'A switch finished. Reopen Desktop to run the new version.',
+  getReady: 'Get update ready',
+  switchNow: 'Switch now',
+  goBack: 'Go back',
+  confirmSwitchTitle: 'Switch now?',
+  confirmSwitch: subject => `Desktop will close and reopen on ${subject}. Running cards finish first.`,
+  confirmSwitchAction: 'Close and switch',
+  confirmBackTitle: 'Go back to the previous version?',
+  confirmBack: subject => `Desktop will close and reopen on ${subject}. Running cards finish first.`,
+  confirmBackAction: 'Close and go back',
+  closing: 'Switching. Desktop is closing and will reopen on the new version.',
+  refused: reason => `Not started: ${reason}`,
+  failed: 'The update step failed'
+}

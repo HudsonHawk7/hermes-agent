@@ -189,7 +189,9 @@ export function normalizeJumpRequest(payload: unknown): JumpRequest | null {
 
   switch (raw.action) {
     case 'status':
+
     case 'switch':
+
     case 'back':
       return { action: raw.action }
 
@@ -274,6 +276,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       windowsHide: true,
       ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
     })
+
     const refused = refusal(result.stderr)
 
     if (refused) {
