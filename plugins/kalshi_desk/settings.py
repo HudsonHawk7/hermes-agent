@@ -107,12 +107,28 @@ def live_orders_on(cfg):
 
 
 def live_cap_cents(cfg, key):
-    """A live dollar cap in integer cents, or None when NULL. There is no default cap; a cap at or below zero
-    or one that is not a number is refused by name, never read as "no limit"."""
-    cents = _dollars_setting_cents(cfg, key)
-    if cents is not None and cents <= 0:
+    """A live dollar cap in integer cents, or None when NULL. There is no default cap. A cap is never rounded:
+    one that is not whole cents, not a number, or not above $0 is refused by name, never read as "no limit"."""
+    from decimal import Decimal, InvalidOperation
+    value = raw(cfg, key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{setting_name(key)} is set but not a number")
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        cents = Decimal(text) * 100
+    except InvalidOperation:
+        raise ValueError(f"{setting_name(key)} is set but not a number") from None
+    if not cents.is_finite():
+        raise ValueError(f"{setting_name(key)} is set but not a number")
+    if cents != cents.to_integral_value():
+        raise ValueError(f"{setting_name(key)} must be whole cents (at most two decimals); {text} is not")
+    if cents <= 0:
         raise ValueError(f"{setting_name(key)} must be more than $0")
-    return cents
+    return int(cents)
 
 
 def _dollars_setting_cents(cfg, key):
