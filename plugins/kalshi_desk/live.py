@@ -12,7 +12,9 @@ Contract: https://docs.kalshi.com/openapi.yaml (Trade API v3.39.0) and its order
 Send is refused, inside this module, unless ALL hold at the moment of sending: this is the owner's default home,
 ``kalshi.live_orders_enabled`` is on, a key is stored, ``kalshi.live_order_cap_usd`` and
 ``kalshi.live_daily_cap_usd`` are both set (there are no default caps), the order fits both, and its client order
-id has never been journaled. Cancel needs only the owner's home and the key.
+id has never been journaled. A cap counts contract cost plus the worst-case taker fee (Kalshi's standard schedule,
+multiplier 1, rounded up) of orders sent from this desk; a series with a non-standard fee multiplier, and orders
+placed anywhere else, are not counted. Cancel needs only the owner's home and the key.
 
 Only the owner's desk routes construct a ``Connector``; no agent tool imports this module (a test holds that).
 """
@@ -27,7 +29,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from . import settings, signing
+from . import fees, settings, signing
 from .errors import KalshiError
 from .journal import Journal
 from .keystore import SUBDIR, KeyStore
@@ -56,6 +58,8 @@ _CANCEL_PATH = re.compile(r"^/portfolio/events/orders/[A-Za-z0-9-]{1,64}$")
 _REJECTED_STATUSES = frozenset({400, 401, 403, 404, 409, 410, 429})
 _UNKNOWN_CODES = frozenset({"order_already_exists"})  # the id is in use: an order with it exists somewhere
 _NOT_RESENT = "It is not re-sent. Reconcile looks it up by its client order id."
+_COUNTED = ("Caps count contract cost plus the worst-case taker fee of orders sent from this desk; orders placed "
+            "outside this desk (kalshi.com, other apps) are not counted.")
 
 
 def _said(status, code):
@@ -180,7 +184,11 @@ class Connector:
             raise KalshiError(400, "side is yes or no", field="side")
         price = _whole(price_cents, 1, 99, "price_cents")
         count = _whole(count, 1, 1_000_000, "count")
-        cost = price * count
+        contract = price * count
+        # worst case: the order matches at once and pays the taker fee at the schedule's standard rate (M = 1),
+        # rounded up the way the plugin's fee module does for paper fills
+        fee = fees.fee_cents(count, price, fees.SCHEDULE_TAKER_RATE)
+        cost = contract + fee
         body = {
             "ticker": ticker,
             "client_order_id": cid,
@@ -191,9 +199,9 @@ class Connector:
             "self_trade_prevention_type": "taker_at_cross",
         }
         row = {"kind": "create", "client_order_id": cid, "ticker": ticker, "side": side, "price_cents": price,
-               "count": count, "cost_cents": cost}
+               "count": count, "contract_cents": contract, "fee_cents": fee, "cost_cents": cost}
         with self._journal.locked():
-            credentials = self._send_gate(cost, cid)
+            credentials = self._send_gate(row)
             request = self._prepare("POST", "/portfolio/events/orders", body=body, credentials=credentials)
             self._journal.append({**row, "state": "sending", "day": self._today(), "at": self._now().isoformat()})
             try:
@@ -202,7 +210,10 @@ class Connector:
                 return self._record(row, "unknown", message=f"No answer from Kalshi ({exc}). {_NOT_RESENT}")
             return self._create_outcome(row, status, payload)
 
-    def _send_gate(self, cost, cid):
+    def _send_gate(self, row):
+        cost, cid = row["cost_cents"], row["client_order_id"]
+        counted = (f"${_price_text(row['contract_cents'])} contract cost + ${_price_text(row['fee_cents'])} "
+                   f"worst-case taker fee = ${_price_text(cost)}")
         cfg = self._config_reader()
         if not settings.live_orders_on(cfg):
             raise KalshiError(403, f"{settings.setting_name(settings.LIVE_ORDERS)} is off. Nothing was sent.",
@@ -220,16 +231,17 @@ class Connector:
             raise KalshiError(403, "no Kalshi key is saved on this desk. Nothing was sent.", field="api_key_id")
         if cost > caps[settings.LIVE_ORDER_CAP]:
             name = settings.setting_name(settings.LIVE_ORDER_CAP)
-            raise KalshiError(403, f"this order costs ${_price_text(cost)}, over {name} "
-                                   f"${_price_text(caps[settings.LIVE_ORDER_CAP])}. Nothing was sent.", field=name)
+            raise KalshiError(403, f"this order counts {counted}, over {name} "
+                                   f"${_price_text(caps[settings.LIVE_ORDER_CAP])}. {_COUNTED} Nothing was sent.",
+                              field=name)
         if self._journal.used(cid):
             raise KalshiError(409, "this client order id was already sent once; the desk never sends it again. "
                                    "Nothing was sent.", field="client_order_id")
         spent = self._journal.spent_cents(self._today())
         if spent + cost > caps[settings.LIVE_DAILY_CAP]:
             name = settings.setting_name(settings.LIVE_DAILY_CAP)
-            raise KalshiError(403, f"today's live orders come to ${_price_text(spent)}; this one (${_price_text(cost)}) "
-                                   f"would pass {name} ${_price_text(caps[settings.LIVE_DAILY_CAP])}. Nothing was sent.",
+            raise KalshiError(403, f"today's live orders count ${_price_text(spent)}; this one ({counted}) would pass "
+                                   f"{name} ${_price_text(caps[settings.LIVE_DAILY_CAP])}. {_COUNTED} Nothing was sent.",
                               field=name)
         return self._store.credentials()
 

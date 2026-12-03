@@ -187,7 +187,8 @@ def test_a_yes_buy_sends_the_documented_v2_body_once(desk):
     conn, transport = desk(created())
     result = _order(conn)
     assert result["state"] == "accepted" and result["order_id"] == "ord-1"
-    assert result["cost_cents"] == 168
+    # 3 x 56c = $1.68; taker fee 0.07 x 3 x 0.56 x 0.44 = $0.051744, rounded up = $0.06
+    assert (result["contract_cents"], result["fee_cents"], result["cost_cents"]) == (168, 6, 174)
     (call,) = transport.calls
     assert call["method"] == "POST"
     assert call["url"] == "https://external-api.kalshi.com/trade-api/v2/portfolio/events/orders"
@@ -204,7 +205,8 @@ def test_a_no_buy_is_an_ask_at_one_minus_the_no_price(desk):
     result = _order(conn, side="no", price=40, count=3)
     body = json.loads(transport.calls[0]["body"])
     assert body["side"] == "ask" and body["price"] == "0.60"
-    assert result["cost_cents"] == 120
+    # 3 x 40c = $1.20; fee 0.07 x 3 x 0.40 x 0.60 = $0.0504, rounded up = $0.06
+    assert (result["contract_cents"], result["fee_cents"], result["cost_cents"]) == (120, 6, 126)
 
 
 @pytest.mark.parametrize("cfg,why", [
@@ -253,29 +255,44 @@ def test_an_order_over_the_per_order_cap_is_not_sent(desk):
     assert transport.calls == []
 
 
+def test_the_per_order_cap_counts_the_worst_case_taker_fee(desk):
+    conn, transport = desk()
+    # 9 x 55c = $4.95 fits a $5 cap on contract cost alone; the fee (0.07 x 9 x 0.55 x 0.45 = $0.155925,
+    # rounded up = $0.16) takes it to $5.11
+    with pytest.raises(KalshiError) as exc:
+        _order(conn, price=55, count=9)
+    text = str(exc.value)
+    assert "$4.95" in text and "$0.16" in text and "$5.11" in text
+    assert "taker fee" in text and "outside this desk" in text
+    assert transport.calls == []
+
+
 def test_the_daily_cap_counts_accepted_and_unknown_orders_but_not_rejected_ones(desk):
+    # each order: 6 x 50c = $3.00 + fee (0.07 x 6 x 0.25 = $0.105, rounded up $0.11) = $3.11
     conn, transport = desk(
-        created("o1", "a"),                                                        # $3.00 accepted
-        (400, {"error": {"code": "insufficient_balance", "message": "x"}}),        # $3.00 rejected
-        TimeoutError("timed out"),                                                 # $3.00 unknown
+        created("o1", "a"),                                                        # $3.11 accepted
+        (400, {"error": {"code": "insufficient_balance", "message": "x"}}),        # $3.11 rejected
+        TimeoutError("timed out"),                                                 # $3.11 unknown
     )
     assert _order(conn, cid="a", price=50, count=6)["state"] == "accepted"
     assert _order(conn, cid="b", price=50, count=6)["state"] == "rejected"
     assert _order(conn, cid="c", price=50, count=6)["state"] == "unknown"
-    assert conn.spent_today_cents() == 600
+    assert conn.spent_today_cents() == 622
     with pytest.raises(KalshiError) as exc:
-        _order(conn, cid="d", price=50, count=6)  # $6 + $3 > $8
-    assert "live_daily_cap_usd" in str(exc.value)
+        _order(conn, cid="d", price=50, count=6)  # $6.22 + $3.11 > $8
+    text = str(exc.value)
+    assert "live_daily_cap_usd" in text and "$6.22" in text and "$3.11" in text
+    assert "taker fee" in text and "outside this desk" in text
     assert len(transport.posts()) == 3
 
 
 def test_the_day_is_the_desks_central_time_day(desk):
     conn, transport = desk(created("o1", "a"), created("o2", "b"))
     desk.state["now"] = datetime(2026, 12, 3, 5, 30, tzinfo=timezone.utc)   # 11:30 PM CT on 12/2
-    _order(conn, cid="a", price=50, count=10)                               # $5 on 12/2
+    _order(conn, cid="a", price=50, count=9)                                # $4.50 + $0.16 fee on 12/2
     desk.state["now"] = datetime(2026, 12, 3, 6, 30, tzinfo=timezone.utc)   # 12:30 AM CT on 12/3
     assert conn.spent_today_cents() == 0
-    _order(conn, cid="b", price=50, count=10)
+    _order(conn, cid="b", price=50, count=9)
     assert len(transport.posts()) == 2
 
 
