@@ -171,6 +171,111 @@ def test_the_seal_file_holds_no_secret(owner, keychain):
     assert seal.SERVICE != keystore.SERVICE
 
 
+# ---------------------------------------------------------------- replay and re-arm (JocastaNu round 2)
+
+SEAL_PATH = ("kalshi_desk", "live", "seal.json")
+
+
+def _seal_secrets(keychain):
+    return {account: value for (service, account), value in keychain.entries.items() if service == seal.SERVICE}
+
+
+def _set(key, text):
+    from hermes_cli.config import set_config_value
+    settings.write_setting(set_config_value, settings.setting_name(key), text)
+
+
+def test_scenario_a_config_off_read_by_the_connector_then_config_on_stays_off(owner, keychain):
+    """Armed at $5/$8; `hermes config set` turns it off; a send reads that; `hermes config set` turns it on."""
+    seal.seal_from_desk(owner.root, True, 500, 800)
+    _set(settings.LIVE_ORDERS, "false")
+    conn, transport = owner()
+    assert "live_orders_enabled is off" in _refused_off(conn, transport)
+    assert not owner.root.joinpath(*SEAL_PATH).exists() and _seal_secrets(keychain) == {}
+    _set(settings.LIVE_ORDERS, "true")
+    conn, transport = owner()
+    assert "Live orders are OFF" in _refused_off(conn, transport)
+
+
+def test_scenario_a_config_off_read_by_the_desk_snapshot_then_config_on_stays_off(owner, keychain, monkeypatch):
+    """The same, when the read that sees OFF is the owner's desk pane polling its snapshot."""
+    from tests.plugins.kalshi_desk.test_kalshi_key_route import API_FILE, PREFIX
+    import importlib.util
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    spec = importlib.util.spec_from_file_location("kalshi_desk_plugin_api_seal_test", API_FILE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    class FakePublic:
+        def get_json(self, path, query=None):
+            return {"markets": []}
+
+        def spot(self):
+            return {"source": "test", "amount": "1"}
+    monkeypatch.setattr(module._part("desk"), "PublicClient", FakePublic)
+    app = FastAPI()
+    app.include_router(module.router, prefix=PREFIX)
+    seal.seal_from_desk(owner.root, True, 500, 800)
+    _set(settings.LIVE_ORDERS, "false")
+    assert TestClient(app).get(PREFIX + "/snapshot").status_code == 200
+    assert not owner.root.joinpath(*SEAL_PATH).exists() and _seal_secrets(keychain) == {}
+    _set(settings.LIVE_ORDERS, "true")
+    conn, transport = owner()
+    assert "Live orders are OFF" in _refused_off(conn, transport)
+
+
+def test_a_lower_cap_read_by_the_connector_revokes_so_raising_it_back_stays_off(owner, keychain):
+    seal.seal_from_desk(owner.root, True, 500, 800)
+    _set(settings.LIVE_ORDER_CAP, "3")
+    conn, transport = owner()
+    assert "do not match" in _refused_off(conn, transport)
+    _set(settings.LIVE_ORDER_CAP, "5")
+    conn, transport = owner()
+    assert "Live orders are OFF" in _refused_off(conn, transport)
+    assert _seal_secrets(keychain) == {}
+
+
+@pytest.mark.parametrize("later", [(False, None, None), (True, 300, 600), (True, 500, 800)],
+                         ids=["desk-disarm", "desk-lowers-caps", "desk-reseals-same-caps"])
+def test_scenario_b_an_old_seal_copy_never_verifies_after_any_later_seal(owner, keychain, later):
+    """A file tool copies seal.json while armed at $5/$8; the desk seals again; the copy is put back and config is
+    set to the copy's values. Every seal rotates the secret, so the copy's MAC no longer checks out."""
+    path = owner.root.joinpath(*SEAL_PATH)
+    seal.seal_from_desk(owner.root, True, 500, 800)
+    copy = path.read_bytes()
+    seal.seal_from_desk(owner.root, *later)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(copy)
+    write_config(owner.root, LIVE_ON)
+    conn, transport = owner()
+    assert "Live orders are OFF" in _refused_off(conn, transport)
+
+
+def test_every_seal_rotates_the_secret_and_desk_off_deletes_it(owner, keychain):
+    seal.seal_from_desk(owner.root, True, 500, 800)
+    first = _seal_secrets(keychain)
+    seal.seal_from_desk(owner.root, True, 500, 800)
+    second = _seal_secrets(keychain)
+    assert len(first) == len(second) == 1 and first != second
+    seal.seal_from_desk(owner.root, False, None, None)
+    assert _seal_secrets(keychain) == {}
+    assert not owner.root.joinpath(*SEAL_PATH).exists()
+
+
+def test_desk_off_that_cannot_remove_the_secret_says_so(owner, monkeypatch):
+    from agent import vault_keychain
+    seal.seal_from_desk(owner.root, True, 500, 800)
+
+    def unavailable():
+        raise vault_keychain.KeychainUnavailable("not reachable (test)")
+    monkeypatch.setattr(vault_keychain, "os_keyring", unavailable)
+    with pytest.raises(KalshiError) as exc:
+        seal.seal_from_desk(owner.root, False, None, None)
+    assert exc.value.status == 503 and "keychain" in str(exc.value)
+    assert not owner.root.joinpath(*SEAL_PATH).exists()
+
+
 def test_no_keychain_means_the_desk_cannot_seal(owner, no_keychain):
     with pytest.raises(KalshiError) as exc:
         seal.seal_from_desk(owner.root, True, 500, 800)

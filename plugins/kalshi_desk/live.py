@@ -244,6 +244,7 @@ class Connector:
         counted = (f"${_price_text(row['contract_cents'])} contract cost + ${_price_text(row['fee_cents'])} "
                    f"worst-case taker fee = ${_price_text(cost)}")
         cfg = self._config()
+        revoked = seal.settle(self._home, cfg)  # config that no longer matches an armed seal revokes it, here
         if not settings.live_orders_on(cfg):
             raise KalshiError(403, f"{settings.setting_name(settings.LIVE_ORDERS)} is off. Nothing was sent.",
                               field=settings.setting_name(settings.LIVE_ORDERS))
@@ -256,6 +257,8 @@ class Connector:
                 raise KalshiError(400, f"{exc}. Nothing was sent.", field=name) from None
             if caps[key] is None:
                 raise KalshiError(403, f"{name} is not set. There is no default cap; nothing was sent.", field=name)
+        if revoked:
+            raise KalshiError(403, revoked, field="seal")
         seal.verify(self._home, caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP])
         presence = self._store.presence()["private_key"]
         if presence == keystore.NOT_SET:

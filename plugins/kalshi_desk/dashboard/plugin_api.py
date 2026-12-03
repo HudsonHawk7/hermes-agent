@@ -6,6 +6,7 @@ write-only: it answers "set" / "not set" and nothing else.
 import importlib
 import importlib.util
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from starlette.concurrency import run_in_threadpool
 PLUGIN_DIR = Path(__file__).resolve().parents[1]
 PACKAGE = "hermes_plugins_kalshi_desk_api"
 router = APIRouter()
+logger = logging.getLogger(__name__)
 REFUSED_BODY_KEYS = frozenset({
     "api_key_id", "private_key", "kalshi.api_key_id", "kalshi.private_key",
     "KALSHI_API_KEY_ID", "KALSHI_PRIVATE_KEY",
@@ -134,12 +136,29 @@ def live_key_clear():
     return _key_answer(lambda: _key_store().clear())
 
 
+def _settle_seal(cfg):
+    """On the owner's desk, every snapshot read revokes a live seal that config no longer matches (switched off,
+    cap changed), so a config-only OFF followed by a config-only ON stays OFF. A bot's desk has no seal to settle.
+    A revoke that cannot finish is logged, not shown: the pane is another slice, and the next send refuses in words."""
+    home = profile_home()
+    errors = _part("errors")
+    try:
+        _part("owner").require_owner_home(home)
+    except errors.KalshiError:
+        return
+    try:
+        _part("seal").settle(home, cfg)
+    except Exception as exc:
+        logger.warning("kalshi desk: the live seal could not be revoked on snapshot: %s", exc)
+
+
 @router.get("/snapshot")
 def snapshot():
     try:
         writer, _unsetter = settings_writers()
-        return _part("desk").snapshot(config_reader(), writable=writer is not None,
-                                      key_presence=_owner_key_presence())
+        cfg = config_reader()
+        _settle_seal(cfg)
+        return _part("desk").snapshot(cfg, writable=writer is not None, key_presence=_owner_key_presence())
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
 
