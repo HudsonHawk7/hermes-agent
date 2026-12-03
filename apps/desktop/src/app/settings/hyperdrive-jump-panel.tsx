@@ -198,6 +198,10 @@ function ReadyPanel({
   const newest = newestHistoryEntry(status)
   const runningName = view.active.subject ?? view.active.sha ?? newest?.to ?? ''
 
+  // A failed prepare, or a switch the gateway's own guard refused, leaves last_failure with no new history entry;
+  // a rolled_back / rollback_failed outcome already carries it in its own text.
+  const unfinished = !newest || newest.outcome === 'ok' ? status.last_failure : null
+
   const outcome = newest
     ? newest.outcome === 'ok'
       ? { loud: false, text: c.outcomeOk(runningName) }
@@ -239,6 +243,11 @@ function ReadyPanel({
           role={outcome.loud ? 'alert' : undefined}
         >
           {outcome.text}
+        </p>
+      )}
+      {unfinished && (
+        <p className="text-sm text-destructive" data-testid="jump-last-failure" role="alert">
+          {c.lastFailure(unfinished)}
         </p>
       )}
       {status.restart_pending && <p className="text-sm text-muted-foreground">{c.restartPending}</p>}

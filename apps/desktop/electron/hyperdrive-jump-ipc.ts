@@ -41,7 +41,6 @@ export function realJumpDeps(hermesHome: string, host: { activeChatCount: () => 
           resolve((error as NodeJS.ErrnoException).code === 'ESRCH')
         }
       }),
-    comSpec: process.env.ComSpec,
     fileExists: file => fs.existsSync(file),
     hermesHome,
     isWindows: process.platform === 'win32',
@@ -67,8 +66,7 @@ export function realJumpDeps(hermesHome: string, host: { activeChatCount: () => 
             cwd: options.cwd,
             encoding: 'utf8',
             timeout: options.timeoutMs,
-            windowsHide: options.windowsHide,
-            windowsVerbatimArguments: options.windowsVerbatimArguments
+            windowsHide: options.windowsHide
           },
           (error, stdout, stderr) => {
             const code = error ? (typeof error.code === 'number' ? error.code : null) : 0

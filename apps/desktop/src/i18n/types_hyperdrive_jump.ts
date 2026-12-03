@@ -32,6 +32,8 @@ export interface HyperdriveJumpCopy {
   /** The newest history entry finished ok; `subject` names the version now running. */
   outcomeOk: (subject: string) => string
   outcomeRolledBack: (subject: string) => string
+  /** `last_failure` with no new history entry: a failed prepare, or a switch the gateway refused to stop for. */
+  lastFailure: (failure: string) => string
   /** The rollback itself failed: loud, with a manual way back. */
   outcomeRollbackFailed: string
   /** Replaces the old in-place Update button on a slotted install. */

@@ -1,11 +1,12 @@
 /**
  * Hyperdrive Jump panel (card J2): Settings > About shows the Hermes updates panel, and Get update ready
- * drives the REAL main-process door (IPC -> staged helper copy under slots\.jump -> spawn).
+ * drives the REAL main-process door (IPC -> `bin\hermes.exe` spawned directly, hidden, not detached).
  *
  * Real Electron + real `hermes serve`; only the LLM and the `hermes jump` CLI are faked. J1's CLI is not
- * built here, so `bin\hermes.cmd` in the sandbox home is a fixture that answers `jump status --json` from a
- * file and, on `jump prepare`, records its argv and walks the status file busy -> ready. This proves the
- * Desktop half (panel, door, detached hidden spawn from outside the slots), not the CLI.
+ * built here, so `bin\hermes.exe` in the sandbox home is a copy of node.exe: the door runs it with the home as
+ * cwd, so `hermes.exe jump status --json` runs the script `<home>\jump`, which answers from a file and, on
+ * `jump prepare`, records its argv and walks the status file busy -> ready. This proves the Desktop half (panel,
+ * door, direct hidden spawn from outside the slots), not the CLI.
  */
 
 import * as fs from 'node:fs'
@@ -38,31 +39,41 @@ const status = (over: Record<string, unknown>) => ({
   ...over
 })
 
-const FAKE_LAUNCHER = [
-  '@echo off',
-  String.raw`set "FAKE=%~dp0..\fake-jump"`,
-  String.raw`if "%1 %2"=="jump status" (echo %* >> "%FAKE%\status-argv.txt" & type "%FAKE%\status.json" & exit /b 0)`,
-  'if "%1 %2"=="jump prepare" (',
-  String.raw`  echo %* > "%FAKE%\prepare-argv.txt"`,
-  String.raw`  copy /y "%FAKE%\status-busy.json" "%FAKE%\status.json" >nul`,
-  '  ping -n 7 127.0.0.1 >nul',
-  String.raw`  copy /y "%FAKE%\status-ready.json" "%FAKE%\status.json" >nul`,
-  '  exit /b 0',
-  ')',
-  String.raw`if "%1 %2"=="jump switch" (`,
-  String.raw`  echo %* > "%FAKE%\switch-argv.txt"`,
-  String.raw`  if exist "%FAKE%\accept.flag" (echo ACCEPTED& exit /b 0)`,
-  '  echo REFUSED: cards are running 1>&2',
-  '  exit /b 2',
-  ')',
-  'exit /b 1',
-  ''
-].join('\r\n')
+const FAKE_JUMP = String.raw`const fs = require('node:fs')
+const path = require('node:path')
+const FAKE = path.join(__dirname, 'fake-jump')
+const [, , sub, ...rest] = process.argv
+const argv = ['jump', sub, ...rest].join(' ')
+const read = name => fs.readFileSync(path.join(FAKE, name), 'utf8')
+const copy = (from, to) => fs.writeFileSync(path.join(FAKE, to), read(from))
+if (sub === 'status') {
+  fs.appendFileSync(path.join(FAKE, 'status-argv.txt'), argv + '\n')
+  process.stdout.write(read('status.json'))
+  process.exit(0)
+} else if (sub === 'prepare') {
+  fs.writeFileSync(path.join(FAKE, 'prepare-argv.txt'), argv)
+  copy('status-busy.json', 'status.json')
+  setTimeout(() => {
+    copy('status-ready.json', 'status.json')
+    process.exit(0)
+  }, 6000)
+} else if (sub === 'switch') {
+  fs.writeFileSync(path.join(FAKE, 'switch-argv.txt'), argv)
+  if (fs.existsSync(path.join(FAKE, 'accept.flag'))) {
+    console.log('ACCEPTED')
+    process.exit(0)
+  }
+  console.error('REFUSED: cards are running')
+  process.exit(2)
+} else {
+  process.exit(1)
+}
+`
 
 test('Hermes updates panel: Get update ready, progress, then a refused and an accepted switch', async () => {
   // A cold sandbox gateway can take most of 180 s to attach; the test needs that plus the prepare walk.
   test.setTimeout(360_000)
-  test.skip(process.platform !== 'win32', 'the staged helper is a Windows .cmd launcher')
+  test.skip(process.platform !== 'win32', 'the launcher under test is a Windows exe')
 
   const provider = await startScriptedProvider()
   const sandbox = createCoreSandbox('jump-panel')
@@ -73,7 +84,16 @@ test('Hermes updates panel: Get update ready, progress, then a refused and an ac
   fs.mkdirSync(path.join(sandbox.hermesHome, 'bin'), { recursive: true })
   fs.mkdirSync(path.join(sandbox.hermesHome, 'slots'), { recursive: true })
   fs.writeFileSync(path.join(sandbox.hermesHome, 'slots', 'state.json'), '{}')
-  fs.writeFileSync(path.join(sandbox.hermesHome, 'bin', 'hermes.cmd'), FAKE_LAUNCHER)
+  fs.writeFileSync(path.join(sandbox.hermesHome, 'jump'), FAKE_JUMP)
+
+  const exe = path.join(sandbox.hermesHome, 'bin', 'hermes.exe')
+
+  try {
+    fs.linkSync(process.execPath, exe)
+  } catch {
+    fs.copyFileSync(process.execPath, exe)
+  }
+
   fs.writeFileSync(path.join(fake, 'status.json'), JSON.stringify(status({})))
   fs.writeFileSync(path.join(fake, 'status-busy.json'), JSON.stringify(status({ busy: true, step: 'Building Desktop' })))
 
@@ -126,7 +146,7 @@ test('Hermes updates panel: Get update ready, progress, then a refused and an ac
     expect(statusArgv[0]).toBe('jump status --json --fetch')
     expect(statusArgv.slice(1).every(l => l === 'jump status --json')).toBe(true)
 
-    // The door ran the published launcher in place (no staged copy) with the contract argv.
+    // The door ran bin\hermes.exe in place (no staged copy) with the contract argv.
     expect(fs.existsSync(path.join(sandbox.hermesHome, 'slots', '.jump', 'hermes-jump.cmd')), 'no helper copy').toBe(false)
     expect(fs.readFileSync(path.join(fake, 'prepare-argv.txt'), 'utf8').trim()).toBe('jump prepare --apply')
 

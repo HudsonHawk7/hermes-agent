@@ -27,6 +27,7 @@ export const enHyperdriveJump: HyperdriveJumpCopy = {
   starting: 'Starting…',
   closing: 'Switching. Desktop is closing and will reopen on the new version.',
   closeStalled: 'Desktop did not close in time. Close it yourself to finish the switch, or try again.',
+  lastFailure: failure => `Last attempt did not finish: ${failure}`,
   outcomeOk: subject => `Switched to ${subject}`,
   outcomeRolledBack: subject => `Switch failed, back on ${subject}`,
   outcomeRollbackFailed:

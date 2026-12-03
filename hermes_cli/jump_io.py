@@ -53,6 +53,10 @@ STAGE_BOOT = (
     "reconcile_desktop_halves(Path(sys.argv[2]), Path(sys.argv[3]))"
 )
 IMPORT_SMOKE = "import gateway.run"
+RESOLVE_BOOT = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from pm.environments import project_python; print(project_python(sys.argv[1]))"
+)
 
 
 def install_key(project_root: Path) -> str:
@@ -92,12 +96,28 @@ logDir = home & "\logs"
 If Not fso.FolderExists(logDir) Then fso.CreateFolder logDir
 logPath = logDir & "\gateway-restart.log"
 launcher = home & "\bin\hermes.exe"
-If Not fso.FileExists(launcher) Then launcher = home & "\bin\hermes.cmd"
 q = Chr(34)
 Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start requested": f.Close
+If Not fso.FileExists(launcher) Then
+    Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start refused: " & launcher & " is missing": f.Close
+    WScript.Quit 2
+End If
 rc = sh.Run("cmd /c " & q & q & launcher & q & " gateway restart --yes --detach >> " & q & logPath & q & " 2>&1" & q, 0, True)
 Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start exit " & rc: f.Close
 """
+
+
+#: ``gateway/status.py`` ``_RUNTIME_STATUS_STALE_TTL_S``: past it the record's liveness claim is suspect.
+LIVE_STATE_TTL_SECONDS = 120
+
+
+def _describe_unit(unit: dict) -> str:
+    """The fields ``update_cmd_drain_report.describe_active_work_unit`` names (the helper cannot import it)."""
+    kind = str(unit.get("kind") or "work")
+    name = {"cron": unit.get("job_id"), "delegation": unit.get("delegation_id")}.get(kind, unit.get("session"))
+    elapsed = unit.get("elapsed_s")
+    label = {"chat": "chat turn", "cron": "cron job", "delegation": "background delegation"}.get(kind, f"{kind} run")
+    return f"{label} {name or '?'}" + (f", running {int(elapsed)}s" if isinstance(elapsed, (int, float)) else "")
 
 
 class RealJumpIO:
@@ -171,53 +191,49 @@ class RealJumpIO:
         return text.format(**values)
 
     def home_launcher(self) -> Path:
-        """The launcher that sits outside the slots and reaches the code through the junction.
+        """The launcher that sits outside the slots: ``<home>/bin/hermes.exe`` (``hermes`` on POSIX).
 
-        A fresh home publishes ``bin\\hermes.exe`` (what ``hermes`` resolves to); an older home may also
-        carry a ``hermes.cmd`` that names a tool folder which no longer exists, so the exe wins whenever
-        it is there. Nothing found: the exe path is returned so the caller names it plainly.
+        Its embedded bootstrap puts the ``hermes-agent`` folder (the junction, not a slot) on ``sys.path``
+        (``hermes_cli/_launchers.py``: ``sys.path.insert(0, root)`` at lines 66 and 504, with ``root`` the
+        checkout the home was installed from), so it runs whichever slot the junction points at. A
+        ``hermes.cmd`` beside it is an older home's leftover that can name a tool folder that no longer
+        exists, so it is never used, not even as a fallback.
         """
-        if os.name != "nt":
-            return self.layout.home / "bin" / "hermes"
-        exe = self.layout.home / "bin" / "hermes.exe"
-        if exe.is_file():
-            return exe
-        cmd = self.layout.home / "bin" / "hermes.cmd"
-        return cmd if cmd.is_file() else exe
+        return self.layout.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+
+    def require_home_launcher(self) -> Path:
+        launcher = self.home_launcher()
+        if not launcher.is_file():
+            raise JumpRefused(
+                f"the home launcher {launcher} is missing; run `hermes` once from a working install to publish it"
+            )
+        return launcher
 
     def launcher(self, root: Path) -> Path:
         name = "hermes.exe" if os.name == "nt" else "hermes"
         return Path(root) / ".hermes" / "bin" / name
 
     def slot_python(self, slot: str) -> Path:
-        """The interpreter that runs this slot's code.
+        """The interpreter that runs this slot's code: what the slot's own ``pm`` answers for the slot, the
+        same call prepare makes from the main process.
 
-        A modern home keeps its environment under ``installs/<install key>/`` and records it in that
-        folder's ``facts.json`` (which the env seed points at the environment the live folder already
-        had). The switch/adopt helper cannot import ``pm`` — it is a copy beside a stub package — so
-        the facts file is read directly. An old install with an in-tree ``venv`` still works, and when
-        nothing is found the legacy path is returned so the check fails loudly instead of running some
-        other Python.
+        The switch/adopt helper is a copy beside a stub package and cannot import ``pm``, so the slot's
+        checkout is asked on a bare interpreter instead. Nothing is guessed: an in-tree ``venv`` does not
+        win over PM's answer, and a slot that cannot answer is an error naming why.
         """
         root = self.layout.slot_path(slot)
-        sub = Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
-        legacy = root / "venv" / sub
-        if legacy.is_file():
-            return legacy
-        facts = self.layout.home / "installs" / install_key(root) / "facts.json"
-        with contextlib.suppress(OSError, ValueError):
-            packages = json.loads(facts.read_text(encoding="utf-8-sig")).get("packages") or {}
-            environment = (packages.get("venv") or {}).get("environment")
-            if environment:
-                candidate = Path(environment) / sub
-                if candidate.is_file():
-                    return candidate
         try:
-            from pm.environments import project_python
-
-            return Path(project_python(root))
-        except ImportError:
-            return legacy
+            proc = self.run([self.base_python, "-I", "-c", RESOLVE_BOOT, str(root)], cwd=str(root), env=self._env())
+        except OSError as exc:
+            raise JumpRefused(f"cannot resolve the interpreter of slot {slot}: cannot start {self.base_python}: {exc}") from exc
+        answer = ((proc.stdout or "").strip().splitlines() or [""])[-1].strip()
+        if proc.returncode != 0 or not answer:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            raise JumpRefused(
+                f"cannot resolve the interpreter of slot {slot} through its pm: "
+                f"{detail[-1][:300] if detail else f'exit {proc.returncode}'}"
+            )
+        return Path(answer)
 
     def _default_commands(self, name: str, slot: str | None) -> list:
         root = self.layout.slot_path(slot) if slot else self.layout.junction
@@ -249,16 +265,23 @@ class RealJumpIO:
         if name == "check_gateway_import":
             return [{"argv": [str(self.slot_python(slot)), "-c", IMPORT_SMOKE], "cwd": str(root)}]
         if name == "pause":
-            return [[str(self.home_launcher()), *flu.pause_argv()[1:]]]
+            return [[str(self.require_home_launcher()), *flu.pause_argv()[1:]]]
         if name == "resume":
-            return [[str(self.home_launcher()), *flu.resume_argv()[1:]]]
+            return [[str(self.require_home_launcher()), *flu.resume_argv()[1:]]]
         if name == "gateway_stop":
-            return [[str(self.home_launcher()), "gateway", "stop", "--yes"]]
+            # No --yes: the gateway's own guard refuses (no terminal to ask on) while a turn, cron job or
+            # delegation is live, so a switch never cuts a session it did not see in its precheck.
+            return [[str(self.require_home_launcher()), "gateway", "stop"]]
+        if name == "gateway_stop_now":
+            return [[str(self.require_home_launcher()), "gateway", "stop", "--yes"]]
         raise KeyError(name)
 
     def commands(self, name: str, slot: str | None = None, sha: str | None = None) -> list[tuple[list[str], str]]:
         """``[(argv, cwd)]`` for a named step: the config's override, else the real default."""
-        raw = (self.config.get("commands") or {}).get(name)
+        overrides = self.config.get("commands") or {}
+        raw = overrides.get(name)
+        if raw is None and name == "gateway_stop_now":
+            raw = overrides.get("gateway_stop")
         if raw is None:
             raw = self._default_commands(name, slot)
         out = []
@@ -273,7 +296,11 @@ class RealJumpIO:
     def _run_commands(self, name: str, slot: str | None = None, sha: str | None = None, *,
                       env: dict | None = None) -> StepResult:
         last = ""
-        for argv, cwd in self.commands(name, slot, sha):
+        try:
+            steps = self.commands(name, slot, sha)
+        except JumpRefused as exc:
+            return StepResult(False, f"{name}: {exc}")
+        for argv, cwd in steps:
             try:
                 proc = self.run(argv, cwd=cwd, env=env or self._env())
             except OSError as exc:
@@ -376,9 +403,27 @@ class RealJumpIO:
                           cwd=str(self.layout.slots_root), env=self._env())
         if cloned.returncode != 0:
             raise JumpRefused(f"git clone of the active slot failed: {(cloned.stderr or '').strip()[-300:]}")
-        url = self._git(active, "remote", "get-url", "origin")
-        if url.returncode == 0 and url.stdout.strip():
-            self._git(path, "remote", "set-url", "origin", url.stdout.strip())
+        self._copy_remotes(active, path)
+
+    def _copy_remotes(self, source: Path, target: Path) -> None:
+        """Give the new slot the active slot's remotes, not the clone's ``origin = <active folder>``.
+
+        The tracking remote is often not ``origin`` (the live install tracks ``hyperdrive`` while ``origin`` is
+        the public fork), and the live checkout is a blob:none partial clone: without its ``promisor`` /
+        ``partialclonefilter`` / ``extensions.partialclone`` settings a blob the clone lacks fails the checkout
+        instead of being fetched lazily."""
+        listing = self._git(source, "config", "--local", "--get-regexp", r"^(remote\..*|extensions\.partialclone)$")
+        if listing.returncode not in (0, 1):
+            raise JumpRefused(f"cannot read the remotes of {source}: {(listing.stderr or '').strip()[-300:]}")
+        entries = [line.split(" ", 1) for line in (listing.stdout or "").splitlines() if " " in line]
+        self._git(target, "config", "--local", "--remove-section", "remote.origin")
+        for key, value in entries:
+            mode = "--replace-all" if key == "extensions.partialclone" else "--add"
+            if key == "extensions.partialclone":
+                self._git(target, "config", "--local", "core.repositoryformatversion", "1")
+            added = self._git(target, "config", "--local", mode, key, value)
+            if added.returncode != 0:
+                raise JumpRefused(f"cannot copy {key} into slot {target.name}: {(added.stderr or '').strip()[-300:]}")
 
     def fetch(self, slot: str, remote: str, branch: str, timeout: float | None = None) -> None:
         argv = ["git", *GIT_NO_DETACH, "-C", str(self.layout.slot_path(slot)), "fetch", "--quiet", remote, branch]
@@ -543,11 +588,42 @@ class RealJumpIO:
     def gateway_running(self) -> bool:
         return self._pid_alive(self.gateway_pid())
 
-    def stop_gateway(self) -> StepResult:
+    def live_sessions(self) -> list[str]:
+        """The live work of the running gateway (turns, cron jobs, delegations), one line each, from
+        ``<home>/gateway_state.json``: the record ``hermes gateway stop`` reads when its control socket does
+        not answer. Empty when no gateway runs, the record is older than 120 s, or it names another pid."""
+        try:
+            record = json.loads((self.layout.home / "gateway_state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(record, dict):
+            return []
+        pid = self.gateway_pid()
+        if pid is None or record.get("pid") != pid or not self._pid_alive(pid):
+            return []
+        try:
+            stamped = datetime.fromisoformat(str(record.get("updated_at")))
+            if stamped.tzinfo is None:
+                stamped = stamped.replace(tzinfo=UTC)
+        except ValueError:
+            return []
+        if (datetime.now(UTC) - stamped).total_seconds() > LIVE_STATE_TTL_SECONDS:
+            return []
+        units = [u for u in (record.get("active_work") or []) if isinstance(u, dict)]
+        lines = [_describe_unit(u) for u in units]
+        try:
+            agents = max(0, int(record.get("active_agents") or 0))
+        except (TypeError, ValueError):
+            agents = 0
+        if agents > len(units):
+            lines.append(f"{agents - len(units)} active agent run(s) the gateway does not name")
+        return lines
+
+    def stop_gateway(self, interrupt: bool = False) -> StepResult:
         pid = self.gateway_pid()
         if not self._pid_alive(pid):
             return StepResult(True, "gateway was not running")
-        stopped = self._run_commands("gateway_stop")
+        stopped = self._run_commands("gateway_stop_now" if interrupt else "gateway_stop")
         if not stopped.ok:
             return StepResult(False, f"gateway stop failed: {stopped.line}")
 
@@ -562,8 +638,10 @@ class RealJumpIO:
         if override:
             argv, cwd = self.commands("gateway_start")[0]
         else:
-            if not self.home_launcher().is_file():
-                return StepResult(False, f"gateway start: the home launcher {self.home_launcher()} is missing")
+            try:
+                self.require_home_launcher()
+            except JumpRefused as exc:
+                return StepResult(False, f"gateway start: {exc}")
             vbs = self.layout.helper_root / "gateway-start.vbs"
             vbs.parent.mkdir(parents=True, exist_ok=True)
             if not vbs.is_file() or vbs.read_text(encoding="utf-8") != GATEWAY_START_VBS:

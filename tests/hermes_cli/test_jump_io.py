@@ -52,6 +52,13 @@ def io(home):
                       base_python="C:/base/python.exe")
 
 
+def make_home_launcher(home):
+    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("rem launcher", encoding="utf-8")
+    return launcher
+
+
 def target_name(layout) -> str:
     return Path(jump.Path(layout.junction).resolve()).name
 
@@ -169,6 +176,7 @@ def test_staging_seeds_next_from_the_live_folder_and_never_writes_the_live_one(h
 
 
 def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
+    make_home_launcher(home)
     deps = io.commands("python_deps", "B")
     assert deps == [(["C:/base/python.exe", "-I", "-c", DEPS_BOOT, str(home.slot_path("B"))], str(home.slot_path("B")))]
     launcher = str(home.slot_path("B") / ".hermes" / "bin" / "hermes.exe")
@@ -204,24 +212,69 @@ def test_the_config_file_is_read_from_the_slots_folder(home):
         RealJumpIO(home, run=Runner())
 
 
-def make_home_launcher(home):
-    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
-    launcher.parent.mkdir(parents=True, exist_ok=True)
-    launcher.write_text("rem launcher", encoding="utf-8")
-    return launcher
-
-
 @pytest.mark.parametrize("name, tail", [
     ("pause", ["pause", "--reason", flu.PAUSE_REASON]),
     ("resume", ["resume"]),
-    ("gateway_stop", ["gateway", "stop", "--yes"]),
+    ("gateway_stop", ["gateway", "stop"]),
+    ("gateway_stop_now", ["gateway", "stop", "--yes"]),
 ])
 def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_every_slot(home, io, name, tail):
+    make_home_launcher(home)
     argv = io.commands(name)[0][0]
     launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
     assert argv[0] == str(launcher), "the launcher that reaches the code through the junction, not a slot's own"
     assert argv[-len(tail):] == tail
     assert not any(slot_path in Path(argv[0]).parents for slot_path in (home.slot_path("A"), home.slot_path("B"), home.junction))
+
+
+def test_the_default_stop_lets_the_gateway_guard_refuse_and_only_the_now_variant_interrupts(home, io):
+    make_home_launcher(home)
+    assert "--yes" not in io.commands("gateway_stop")[0][0]
+    assert io.commands("gateway_stop_now")[0][0][-1] == "--yes"
+    override = RealJumpIO(home, run=Runner(), config={"commands": {"gateway_stop": [["stand-in", "stop"]]}})
+    assert override.commands("gateway_stop_now") == override.commands("gateway_stop"), "one override serves both"
+
+
+def _write_live_state(home, *, pid, updated_at, work, agents):
+    (home.home / "gateway.lock").write_text(json.dumps({"pid": os.getpid(), "kind": "hermes-gateway"}), encoding="utf-8")
+    (home.home / "gateway_state.json").write_text(json.dumps({
+        "pid": pid, "kind": "hermes-gateway", "gateway_state": "running", "updated_at": updated_at,
+        "active_agents": agents, "active_work": work}), encoding="utf-8")
+
+
+def test_live_sessions_names_the_gateway_work_from_its_fresh_state_record(home, io):
+    from datetime import datetime, UTC
+
+    fresh = datetime.now(UTC).isoformat()
+    work = [
+        {"kind": "chat", "session": "agent:architect:local:dm:x", "elapsed_s": 4186.4, "model": "m"},
+        {"kind": "cron", "job_id": "1d40753a57e0", "elapsed_s": 1188},
+        {"kind": "delegation", "delegation_id": "d1"},
+    ]
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=work, agents=4)
+    assert io.live_sessions() == [
+        "chat turn agent:architect:local:dm:x, running 4186s",
+        "cron job 1d40753a57e0, running 1188s",
+        "background delegation d1",
+        "1 active agent run(s) the gateway does not name",
+    ]
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=None, agents=1)
+    assert io.live_sessions() == ["1 active agent run(s) the gateway does not name"], "the live install's shape tonight"
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=[], agents=0)
+    assert io.live_sessions() == []
+
+
+def test_live_sessions_ignores_a_stale_or_foreign_record(home, io):
+    from datetime import datetime, timedelta, UTC
+
+    unit = [{"kind": "chat", "session": "s"}]
+    stale = (datetime.now(UTC) - timedelta(seconds=121)).isoformat()
+    _write_live_state(home, pid=os.getpid(), updated_at=stale, work=unit, agents=1)
+    assert io.live_sessions() == [], "older than the gateway's own 120 s freshness rule"
+    _write_live_state(home, pid=os.getpid() + 7919, updated_at=datetime.now(UTC).isoformat(), work=unit, agents=1)
+    assert io.live_sessions() == [], "a record written by another pid than the gateway.lock one"
+    (home.home / "gateway_state.json").write_text("{torn", encoding="utf-8")
+    assert io.live_sessions() == []
 
 
 def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slot_or_localappdata(home):
@@ -237,8 +290,8 @@ def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slo
     low = text.lower()
     assert "localappdata" not in low and "venv" not in low and "hermes-agent" not in low
     assert "ScriptFullName" in text, "the home comes from where the script sits"
-    assert "bin" in text and "hermes.exe" in text and "hermes.cmd" in text and "gateway restart --yes --detach" in text
-    assert "hermes.exe" in text.split("If Not fso.FileExists")[0], "the exe is tried first; the cmd is the fallback"
+    assert "bin" in text and "hermes.exe" in text and "gateway restart --yes --detach" in text
+    assert "hermes.cmd" not in text and ".cmd" not in low.replace("cmd /c", ""), "never the cmd, not even as a fallback"
     assert str(home.home) not in text, "no home path baked in: the script is the same for any home"
 
 
@@ -253,40 +306,84 @@ def test_the_default_gateway_start_refuses_loudly_when_the_home_launcher_is_miss
     assert not result.ok and "bin" in result.line and "hermes" in result.line and "missing" in result.line
 
 
-def test_the_home_launcher_prefers_the_exe_over_a_stale_cmd(home, io):
-    """A fresh home publishes ``bin\\hermes.exe``; an old ``hermes.cmd`` can name a tool folder that is gone."""
+def test_the_home_launcher_is_the_exe_and_a_stale_cmd_is_never_used(home, io):
+    """D2: a fresh home publishes bin/hermes.exe; an old hermes.cmd can name a tool folder that is gone."""
     bin_dir = home.home / "bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "hermes.cmd").write_text("rem python-3.14.7 that no longer exists", encoding="utf-8")
-    assert io.home_launcher() == bin_dir / "hermes.cmd", "with no exe the cmd is still the only launcher there is"
-    (bin_dir / "hermes.exe").write_text("stub", encoding="utf-8")
-    assert io.home_launcher() == bin_dir / "hermes.exe"
-    assert io.commands("gateway_stop")[0][0][0] == str(bin_dir / "hermes.exe")
+    exe_name = "hermes.exe" if os.name == "nt" else "hermes"
+    assert io.home_launcher() == bin_dir / exe_name, "no exe: still the exe path, which the refusal names"
+    (bin_dir / exe_name).write_text("stub", encoding="utf-8")
+    assert io.home_launcher() == bin_dir / exe_name
+    assert io.commands("gateway_stop")[0][0][0] == str(bin_dir / exe_name)
 
 
-def test_slot_python_comes_from_the_pm_environment_when_the_checkout_has_no_venv(home, io, tmp_path):
-    """Modern homes keep the environment under ``installs/<key>``; the helper cannot import ``pm`` to find it."""
-    environment = tmp_path / "env"
-    (environment / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
-    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    python.write_text("", encoding="utf-8")
-    install = home.home / "installs" / install_key(home.slot_path("B"))
-    install.mkdir(parents=True)
-    (install / "facts.json").write_text(
-        json.dumps({"packages": {"venv": {"environment": str(environment)}}}), encoding="utf-8"
-    )
-    assert io.slot_python("B") == python
-    assert io.commands("check_gateway_import", "B")[0][0][0] == str(python)
+@pytest.mark.parametrize("step", ["pause", "resume", "gateway_stop", "gateway_start"])
+def test_a_missing_home_launcher_refuses_by_name_and_never_falls_back_to_the_cmd(home, step):
+    bin_dir = home.home / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "hermes.cmd").write_text("rem stale", encoding="utf-8")
+    launched = []
+    runner = Runner()
+    io = RealJumpIO(home, run=runner, popen=lambda argv, **kw: launched.append(argv), sleep=lambda s: None, config={},
+                    base_python="C:/base/python.exe")
+    if step == "gateway_start":
+        result = io.start_gateway()
+    elif step == "gateway_stop":
+        result = io._run_commands("gateway_stop")
+    else:
+        result = getattr(io, step)()
+    assert not result.ok, result.line
+    exe_name = "hermes.exe" if os.name == "nt" else "hermes"
+    assert exe_name in result.line and "missing" in result.line and "hermes.cmd" not in result.line
+    assert not runner.calls and not launched, "nothing was started"
+
+def make_slot_with_pm(home, slot, python_path):
+    """A slot whose own ``pm.environments.project_python`` answers ``python_path``."""
+    pm = home.slot_path(slot) / "pm"
+    pm.mkdir(parents=True, exist_ok=True)
+    (pm / "__init__.py").write_text("", encoding="utf-8")
+    source = ["from pathlib import Path", "", "", "def project_python(root):", f"    return Path({str(python_path)!r})", ""]
+    (pm / "environments.py").write_text("\n".join(source), encoding="utf-8")
 
 
-def test_slot_python_without_any_environment_names_the_legacy_path_so_the_check_fails_loudly(home, io):
-    """Never a different Python than the slot's own: no environment means the check must fail, not drift."""
+def test_slot_python_is_what_the_slots_own_pm_answers_even_from_a_helper_that_cannot_import_pm(home, tmp_path):
+    """D1: the helper copy has no ``pm``. The slot's own checkout does, so ask it, with the same call prepare
+    makes from the main process, on a bare interpreter."""
+    answer = tmp_path / "env" / "Scripts" / "python.exe"
+    make_slot_with_pm(home, "B", answer)
+    real = RealJumpIO(home, sleep=lambda s: None, config={}, base_python=sys.executable)
+    assert real.slot_python("B") == answer
+    assert real.commands("check_gateway_import", "B")[0][0][0] == str(answer)
+    assert real.commands("stage_plugins", "B")[0][0][0] == str(answer)
+
+
+def test_slot_python_asks_the_slot_not_the_running_checkout_and_needs_no_in_tree_venv(home, io):
+    io.run.calls.clear()
+    io.slot_python("B")
+    argv, kwargs = io.run.calls[0]
+    assert argv[:3] == ["C:/base/python.exe", "-I", "-c"] and argv[-1] == str(home.slot_path("B"))
+    assert "pm.environments" in argv[3] and "project_python" in argv[3]
+    assert kwargs["env"]["HERMES_HOME"] == str(home.home), "the install key is read under this home"
+
+
+def test_an_existing_in_tree_venv_does_not_hide_what_pm_says(home, tmp_path):
+    """The live folder still has a 3.11 venv; PM's answer for the slot is the environment the gateway uses."""
+    answer = tmp_path / "env" / "python.exe"
+    make_slot_with_pm(home, "B", answer)
     legacy = home.slot_path("B") / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    assert not legacy.exists()
-    assert io.slot_python("B") == legacy
-    io.run_check("B", "gateway_import")
-    assert io.run.calls[-1][0][0] == str(legacy)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text("", encoding="utf-8")
+    assert RealJumpIO(home, sleep=lambda s: None, config={}, base_python=sys.executable).slot_python("B") == answer
 
+
+def test_slot_python_that_cannot_be_resolved_fails_loudly_with_the_real_error(home):
+    """No pm in the slot: the error names that, instead of drifting to some other Python."""
+    real = RealJumpIO(home, sleep=lambda s: None, config={}, base_python=sys.executable)
+    with pytest.raises(jump.JumpRefused, match=r"cannot resolve the interpreter of slot B.*pm"):
+        real.slot_python("B")
+    result = real.run_check("B", "gateway_import")
+    assert not result.ok and "cannot resolve the interpreter of slot B" in result.line
 
 def test_the_default_run_decodes_a_childs_utf8_output_instead_of_losing_it():
     from hermes_cli.jump_io import _default_run
@@ -303,6 +400,7 @@ def test_a_failing_command_names_the_step_and_the_tail_of_its_error(home, io):
 
 
 def test_pause_and_resume_report_in_the_words_the_protocol_uses(home, io):
+    make_home_launcher(home)
     assert io.pause() == flu.StepResult(True, "hermes paused")
     io.run.codes["hermes.exe pause"] = 1
     assert io.pause().line.startswith("hermes pause failed")
@@ -417,6 +515,57 @@ def test_ensure_fetch_resolve_and_checkout_build_the_inactive_slot_from_real_git
     assert io.slot_head("A") == head_a, "the active slot never moved"
     with pytest.raises(jump.JumpRefused, match="cannot resolve"):
         io.resolve_sha("B", "0" * 40, "origin", "force/carry")
+
+
+def test_a_new_slot_fetches_a_tracking_remote_that_is_not_origin_and_stays_a_partial_clone(tmp_path):
+    """The live install is a blob:none partial clone of the public fork (``origin``) that tracks a second
+    remote (``hyperdrive``). The new slot must fetch and build from the tracking remote, and keep the
+    partial-clone settings so a blob it lacks is still fetched lazily instead of failing the checkout."""
+    layout = jump.Layout(tmp_path / "home")
+    layout.slots_root.mkdir(parents=True)
+    public, private, seed = tmp_path / "public.git", tmp_path / "private.git", tmp_path / "seed"
+    git(tmp_path, "init", "--bare", "-b", "force/carry", str(public))
+    git(public, "config", "uploadpack.allowFilter", "true")
+    git(tmp_path, "clone", str(public), str(seed))
+    (seed / "f.txt").write_text("zero", encoding="utf-8")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-m", "zero")
+    old = git(seed, "rev-parse", "HEAD")
+    (seed / "f.txt").write_text("one", encoding="utf-8")
+    git(seed, "commit", "-am", "one")
+    git(seed, "push", "origin", "HEAD:force/carry")
+    git(tmp_path, "clone", "--bare", str(public), str(private))
+    (seed / "f.txt").write_text("private", encoding="utf-8")
+    git(seed, "commit", "-am", "private only")
+    git(seed, "push", str(private), "HEAD:force/carry")
+    tip = git(seed, "rev-parse", "HEAD")
+    live = layout.slot_path("A")
+    git(tmp_path, "clone", "--filter=blob:none", "-b", "force/carry", public.as_uri(), str(live))
+    git(live, "remote", "add", "hyperdrive", str(private))
+    git(live, "fetch", "--quiet", "hyperdrive")
+    git(live, "branch", "--set-upstream-to=hyperdrive/force/carry")
+    jump.make_junction(layout.junction, live)
+    io = RealJumpIO(layout, sleep=lambda s: None, config={})
+    try:
+        assert io.tracking(live) == ("hyperdrive", "force/carry")
+        io.ensure_slot("B")
+        b = layout.slot_path("B")
+        assert git(b, "remote", "get-url", "hyperdrive") == git(live, "remote", "get-url", "hyperdrive")
+        assert git(b, "remote", "get-url", "origin") == git(live, "remote", "get-url", "origin")
+        assert git(b, "config", "--get", "remote.origin.promisor") == "true"
+        assert git(b, "config", "--get", "remote.origin.partialclonefilter") == "blob:none"
+        old_blob = git(b, "rev-parse", f"{old}:f.txt")
+        missing = subprocess.run(["git", "-C", str(live), "cat-file", "--batch-check=%(objectname)", "--batch-all-objects"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        assert old_blob not in missing, "the old blob must be absent locally, so the read below can only be lazy"
+        assert git(b, "show", f"{old}:f.txt") == "zero", "a blob the slot lacks is fetched lazily from the promisor"
+        io.fetch("B", "hyperdrive", "force/carry")
+        assert io.resolve_sha("B", None, "hyperdrive", "force/carry") == tip
+        io.checkout("B", tip)
+        assert (b / "f.txt").read_text(encoding="utf-8") == "private"
+        assert io.slot_head("A") == git(live, "rev-parse", "HEAD") != tip, "the active slot never moved"
+    finally:
+        drop_links_then_rmtree(tmp_path)
 
 
 def test_tracking_reads_the_upstream_remote_and_branch_of_a_real_checkout(repo_world):
@@ -670,3 +819,23 @@ def test_free_space_is_read_from_the_slots_volume_and_the_floor_is_configurable(
     assert io.auto_min_free_gb() == 15
     configured = RealJumpIO(home, run=Runner(), sleep=lambda s: None, config={"budgets": {"auto_min_free_gb": 40}})
     assert configured.auto_min_free_gb() == 40.0
+
+
+# --- child output is read as UTF-8 and never raises -------------------------------------------
+
+UTF8_CHILD = "import sys; sys.stdout.buffer.write('café ok'.encode('utf-8') + bytes([0x90]) + b' end')"
+
+
+def test_the_default_runner_reads_utf8_and_replaces_what_it_cannot_decode():
+    """D3: the console code page (cp1252) cannot decode byte 0x90 and raised in the reader thread."""
+    from hermes_cli import jump_io
+
+    done = jump_io._default_run([sys.executable, "-c", UTF8_CHILD])
+    assert done.returncode == 0
+    assert "café ok" in done.stdout and done.stdout.endswith(" end"), done.stdout
+
+
+def test_the_relay_reads_helper_output_as_utf8_with_replacement(tmp_path, capsys):
+    code = "import sys; sys.stdout.buffer.write('café'.encode('utf-8') + bytes([0x90, 10]))"
+    assert jump._relay([sys.executable, "-c", code], dict(os.environ), 0, str(tmp_path)) == 0
+    assert "café" in capsys.readouterr().out

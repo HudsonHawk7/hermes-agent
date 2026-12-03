@@ -418,6 +418,50 @@ describe('HyperdriveJumpPanel', () => {
       expect(outcome.textContent).toContain(c.outcomeRollbackFailed)
     })
 
+    const REFUSED_STOP =
+      'the gateway would not stop, nothing was changed: Refusing to stop the gateway: 1 live session(s) would be interrupted.'
+
+    it('shows a last_failure loudly when the newest outcome is ok (a refused stop or a failed prepare)', async () => {
+      install(vi.fn<Jump>().mockResolvedValue(ok(withHistory([entry({ outcome: 'ok' })], { last_failure: REFUSED_STOP }))))
+      render(<HyperdriveJumpPanel />)
+
+      const line = await screen.findByTestId('jump-last-failure')
+
+      expect(line.textContent).toBe(c.lastFailure(REFUSED_STOP))
+      expect(line.textContent).toBe(`Last attempt did not finish: ${REFUSED_STOP}`)
+      expect(line.getAttribute('role')).toBe('alert')
+      // The earlier switch outcome is still shown beside it.
+      expect(screen.getByTestId('jump-outcome').textContent).toBe(c.outcomeOk('running subject'))
+    })
+
+    it('shows a last_failure loudly when there is no history at all (a failed prepare)', async () => {
+      install(vi.fn<Jump>().mockResolvedValue(ok(withHistory([], { last_failure: 'prepare failed: checks did not pass' }))))
+      render(<HyperdriveJumpPanel />)
+
+      expect((await screen.findByTestId('jump-last-failure')).textContent).toBe(
+        'Last attempt did not finish: prepare failed: checks did not pass'
+      )
+    })
+
+    it('shows no last-attempt line when last_failure is null', async () => {
+      install(vi.fn<Jump>().mockResolvedValue(ok(withHistory([entry({ outcome: 'ok' })], { last_failure: null }))))
+      render(<HyperdriveJumpPanel />)
+      await screen.findByTestId('jump-outcome')
+
+      expect(screen.queryByTestId('jump-last-failure')).toBeNull()
+      expect(screen.queryByText(/Last attempt did not finish/)).toBeNull()
+    })
+
+    it('does not repeat last_failure beside a rolled_back or rollback_failed outcome (it is already in that text)', async () => {
+      install(
+        vi.fn<Jump>().mockResolvedValue(ok(withHistory([entry({ outcome: 'rolled_back' })], { last_failure: REFUSED_STOP })))
+      )
+      render(<HyperdriveJumpPanel />)
+      await screen.findByTestId('jump-outcome')
+
+      expect(screen.queryByTestId('jump-last-failure')).toBeNull()
+    })
+
     it('shows nothing when there is no history', async () => {
       install(vi.fn<Jump>().mockResolvedValue(ok(status())))
       render(<HyperdriveJumpPanel />)
