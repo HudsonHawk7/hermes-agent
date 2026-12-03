@@ -159,6 +159,54 @@ class TestFold:
         assert len(fold_duplicate_providers(config)) == 1
         assert list(config["providers"]) == ["ollama"]
 
+    def test_fold_keeps_a_list_shaped_survivor_catalogue(self):
+        # `providers.<key>.models` may be a plain list of ids or [{id: ...}] rows, and the boot
+        # migration reads the raw file, so a list reaches the fold. The survivor's own models must
+        # not be dropped when the donor spells its catalogue as a mapping.
+        from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+
+        config = _duplicate_pair_model_config()
+        config["providers"]["ollama"]["models"] = ["architect:v8-5-9b", "solara:curated-20261101"]
+
+        fold_duplicate_providers(config)
+
+        models = config["providers"]["ollama"]["models"]
+        assert set(models) == {
+            "architect:v8-5-9b", "solara:curated-20261101", "solara:candidate-20261127"}
+
+    def test_fold_merges_a_list_shaped_donor_catalogue(self):
+        from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+
+        config = _duplicate_pair_model_config()
+        config["providers"]["ollama-launch"]["models"] = [
+            "solara:candidate-20261127", {"id": "qwen3:8b", "context_length": 8192}]
+
+        fold_duplicate_providers(config)
+
+        models = config["providers"]["ollama"]["models"]
+        assert set(models) == {"architect:v8-5-9b", "solara:candidate-20261127", "qwen3:8b"}
+        assert models["qwen3:8b"]["context_length"] == 8192
+
+    def test_fold_retargets_delegation_routes(self):
+        # Subagents route through top-level `delegation.*`; a fold that leaves those naming the
+        # deleted key hands every child an unknown provider.
+        from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+
+        config = _duplicate_pair_model_config()
+        config["delegation"] = {
+            "provider": "ollama-launch",
+            "fallback_providers": [{"provider": "ollama-launch", "model": "solara:candidate-20261127"}],
+            "backends": {"model_map": {"options": [
+                {"name": "fast", "provider": "ollama-launch", "model": "qwen3:8b"}]}},
+        }
+
+        fold_duplicate_providers(config)
+
+        delegation = config["delegation"]
+        assert delegation["provider"] == "ollama"
+        assert delegation["fallback_providers"][0]["provider"] == "ollama"
+        assert delegation["backends"]["model_map"]["options"][0]["provider"] == "ollama"
+
 
 class TestDoctor:
     """`hermes doctor` names the duplicate and `--fix` folds it, on the raw config file."""
@@ -245,3 +293,27 @@ class TestMigration:
         assert MIGRATIONS[-1][0] == max(version for version, _fn in MIGRATIONS)
         _current, latest = check_config_version()
         assert MIGRATIONS[-1][0] <= latest
+
+    def test_migration_keeps_a_list_shaped_catalogue_on_disk(self, _isolate_hermes_home):
+        # The migration reads config.yaml raw, so a hand-written (or older) `models:` list reaches
+        # the fold as-is. Writing back only the donor's mapping would silently drop the user's list.
+        from hermes_cli.config import get_config_path, read_user_config_raw
+        from hermes_cli.config_migrations import MIGRATIONS
+
+        get_config_path().write_text(
+            "model:\n  provider: ollama\n  default: architect:v8-5-9b\n"
+            "providers:\n"
+            "  ollama:\n    name: Ollama (ILUM local)\n    base_url: http://127.0.0.1:11434/v1\n"
+            "    models:\n      - architect:v8-5-9b\n      - solara:curated-20261101\n"
+            "  ollama-launch:\n    name: Ollama\n    base_url: http://127.0.0.1:11434/v1\n"
+            "    models:\n      qwen3:8b: {}\n",
+            encoding="utf-8",
+        )
+
+        steps = dict(MIGRATIONS)
+        steps[56]({"config_added": [], "warnings": []}, True)
+
+        providers = read_user_config_raw()["providers"]
+        assert list(providers) == ["ollama"]
+        assert set(providers["ollama"]["models"]) == {
+            "architect:v8-5-9b", "solara:curated-20261101", "qwen3:8b"}

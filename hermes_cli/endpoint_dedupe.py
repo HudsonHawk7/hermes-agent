@@ -117,7 +117,12 @@ def _route_names(provider_key: str, entry: Mapping[str, Any]) -> set[str]:
 
 def _retarget_route_provider(cfg: dict[str, Any], donor_key: str, donor_entry: Mapping[str, Any],
                              survivor_key: str) -> None:
-    """Point the main route (and the fallback/auxiliary/moa routes) at the surviving key."""
+    """Point every route that names the donor at the surviving key.
+
+    The main route, the fallback/auxiliary/moa routes and the subagent routes (top-level
+    ``delegation.*``) all pin a provider by key, so a fold that skips any of them leaves it naming
+    a provider that no longer exists.
+    """
     donor_names = _route_names(donor_key, donor_entry)
     survivor_names = _route_names(survivor_key, {})
 
@@ -162,16 +167,43 @@ def _retarget_route_provider(cfg: dict[str, Any], donor_key: str, donor_entry: M
             if isinstance(aggregator, dict) and "provider" in aggregator:
                 aggregator["provider"] = rewrite(aggregator["provider"])
 
+    delegation = cfg.get("delegation")
+    if isinstance(delegation, dict):
+        if "provider" in delegation:
+            delegation["provider"] = rewrite(delegation["provider"])
+        for route in (delegation.get("fallback_providers") or []):
+            if isinstance(route, dict) and "provider" in route:
+                route["provider"] = rewrite(route["provider"])
+        backends = delegation.get("backends")
+        model_map = backends.get("model_map") if isinstance(backends, dict) else None
+        options = model_map.get("options") if isinstance(model_map, dict) else None
+        for option in (options or []):
+            if isinstance(option, dict) and "provider" in option:
+                option["provider"] = rewrite(option["provider"])
+
+
+def _normalized_models(models: Any) -> tuple[dict[str, Any], bool]:
+    """A provider's ``models`` as ``(id -> row)`` plus whether the catalogue was discovered.
+
+    ``providers.<key>.models`` is written either as that mapping or as a plain list of ids /
+    ``[{id: ...}]`` rows, and the boot migration reads the file exactly as written, so both shapes
+    reach the fold. ``config_providers._normalize_provider_models`` is the one reader of both.
+    """
+    from hermes_cli.config_providers import _normalize_provider_models
+
+    return _normalize_provider_models(models)
+
 
 def _merge_provider(target: dict[str, Any], donor: Mapping[str, Any]) -> None:
     """Fold the donor's catalogue and any field the survivor does not set into the survivor."""
-    donor_models = donor.get("models")
-    if isinstance(donor_models, Mapping) and donor_models:
-        target_models = target.get("models")
+    donor_models, donor_discovered = _normalized_models(donor.get("models"))
+    if donor_models:
+        target_models, target_discovered = _normalized_models(target.get("models"))
         merged: dict[str, Any] = dict(donor_models)
-        if isinstance(target_models, Mapping):
-            merged.update(target_models)
+        merged.update(target_models)
         target["models"] = merged
+        if (donor_discovered or target_discovered) and target.get("models_discovered") is not True:
+            target["models_discovered"] = True
     for key in ("model", "default_model", "api_mode", "transport", "context_length", "discover_models"):
         if target.get(key) in (None, "") and donor.get(key) not in (None, ""):
             target[key] = donor[key]
