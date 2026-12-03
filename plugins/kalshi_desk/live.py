@@ -24,7 +24,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import UTC, datetime
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
@@ -32,6 +34,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
 from . import fees, keystore, seal, settings, signing
+from .confirms import Confirms
 from .errors import KalshiError
 from .journal import Journal
 from .keystore import SUBDIR, KeyStore
@@ -44,6 +47,7 @@ ENVIRONMENTS = {
 CT = ZoneInfo("America/Chicago")
 TIMEOUT_SECONDS = 10
 MAX_PAGES = 20
+CONFIRM_SECONDS = 120  # a confirm the person has not clicked within two minutes is prepared again, at today's price
 
 _CLIENT_ORDER_ID = re.compile(r"^[A-Za-z0-9_\-:+=/]{1,64}$")  # Kalshi's documented client_order_id alphabet
 _TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -57,6 +61,8 @@ _UNKNOWN_CODES = frozenset({"order_already_exists"})  # the id is in use: an ord
 _NOT_RESENT = "It is not re-sent. Reconcile looks it up by its client order id."
 _COUNTED = ("Caps count contract cost plus the worst-case taker fee of orders sent from this desk; orders placed "
             "outside this desk (kalshi.com, other apps) are not counted.")
+_FEE_BASIS = ("Worst case: the whole order matches at once and pays Kalshi's taker fee, round up(0.07 x C x P x "
+              "(1 - P)), standard schedule (multiplier 1). A part that rests pays less.")
 
 
 def _said(status, code):
@@ -126,6 +132,11 @@ def _price_text(cents):
     return f"{cents // 100}.{cents % 100:02d}"
 
 
+def _contracts_text(amount):
+    """A Kalshi fixed-point count as people say it: 5, not 5.00; 2.5 stays 2.5."""
+    return format(amount.normalize(), "f") if amount != amount.to_integral_value() else str(int(amount))
+
+
 def _same_dir(left, right):
     return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
 
@@ -141,8 +152,10 @@ class Connector:
         self._home = require_owner_home(get_hermes_home())
         self._store = KeyStore(self._home)
         self._journal = Journal(self._home / SUBDIR)
+        self._confirms = Confirms(self._home / SUBDIR)
         self._transport = transport or urllib_transport
         self._now = now or (lambda: datetime.now(UTC))
+        self._environment = environment
         self._base = ENVIRONMENTS[environment]
         self._timeout = timeout
 
@@ -186,13 +199,65 @@ class Connector:
 
     # ------------------------------------------------------------------ send
 
+    def prepare_order(self, ticker, side, price_cents, count):
+        """Open a confirm: every check a send makes (switch, seal, caps, key, today's dollars), a client order id
+        minted here, the stored terms, and what the confirm dialog must say. Sends nothing."""
+        cid = f"desk-{uuid.uuid4().hex}"
+        row, _body = self._order_parts(cid, ticker, side, price_cents, count)
+        with self._journal.locked():
+            limits = self._gate_checks(row)
+        netting, warnings = self._netting(row["ticker"], row["side"], row["count"])
+        moment = self._now()
+        expires = moment + timedelta(seconds=CONFIRM_SECONDS)
+        terms = {"ticker": row["ticker"], "side": row["side"], "price_cents": row["price_cents"],
+                 "count": row["count"], "environment": self._environment, "prepared_at": moment.isoformat(),
+                 "expires_at": expires.isoformat()}
+        with self._journal.locked():
+            self._confirms.add(cid, terms, moment)
+        remaining = limits["daily_cap"] - limits["spent"]
+        return {
+            "client_order_id": cid, **terms, "action": "buy",
+            "contract_cents": row["contract_cents"], "fee_cents": row["fee_cents"], "total_cents": row["cost_cents"],
+            "order_cap_cents": limits["order_cap"], "daily_cap_cents": limits["daily_cap"],
+            "spent_today_cents": limits["spent"], "remaining_today_cents": remaining,
+            "remaining_after_cents": remaining - row["cost_cents"],
+            "netting": netting, "warnings": warnings, "counted": _COUNTED, "fee_basis": _FEE_BASIS,
+        }
+
+    def send_prepared(self, client_order_id):
+        """Send the confirm the desk prepared under this id, with its stored terms, at most once."""
+        cid = client_order_id if isinstance(client_order_id, str) else ""
+        if not _CLIENT_ORDER_ID.fullmatch(cid):
+            raise KalshiError(400, "that is not a client order id this desk minted", field="client_order_id")
+        with self._journal.locked():
+            record = self._confirms.get(cid)
+            if record is None:
+                raise KalshiError(404, "the desk has no open confirm with that id (it never prepared it, or the "
+                                       "record is gone). Nothing was sent.", field="client_order_id")
+            if record.get("environment") != self._environment:
+                raise KalshiError(409, f"that confirm was prepared for Kalshi {record.get('environment')}, but this "
+                                       f"desk now trades {self._environment}. Nothing was sent.", field="environment")
+            expires = datetime.fromisoformat(str(record["expires_at"]))
+            if self._now() > expires:
+                raise KalshiError(410, f"that confirm expired at {expires.isoformat()} ({CONFIRM_SECONDS} s after it "
+                                       "opened); prepare the ticket again. Nothing was sent.", field="client_order_id")
+            row, body = self._order_parts(cid, record["ticker"], record["side"], record["price_cents"],
+                                          record["count"])
+            return self._send_locked(row, body)
+
     def create_order(self, client_order_id, ticker, side, price_cents, count):
         """A limit BUY of YES or NO at ``price_cents`` (that side's price) for ``count`` whole contracts.
 
-        ``client_order_id`` comes from the caller, one per confirm; the same id is never sent twice, whatever the
-        first attempt returned."""
+        The same client order id is never sent twice, whatever the first attempt returned. The desk's own ticket
+        goes through ``prepare_order`` / ``send_prepared``, which mint the id; this takes one from its caller."""
+        row, body = self._order_parts(client_order_id, ticker, side, price_cents, count)
+        with self._journal.locked():
+            return self._send_locked(row, body)
+
+    def _order_parts(self, client_order_id, ticker, side, price_cents, count):
+        """The checked journal row and the V2 body for one buy."""
         cid = client_order_id if isinstance(client_order_id, str) else ""
-        if not _CLIENT_ORDER_ID.match(cid):
+        if not _CLIENT_ORDER_ID.fullmatch(cid):
             raise KalshiError(400, "the client order id must be 1-64 letters, digits or _ - : + = /",
                               field="client_order_id")
         ticker = self._ticker(ticker)
@@ -216,8 +281,47 @@ class Connector:
         }
         row = {"kind": "create", "client_order_id": cid, "ticker": ticker, "side": side, "price_cents": price,
                "count": count, "contract_cents": contract, "fee_cents": fee, "cost_cents": cost}
-        with self._journal.locked():
-            return self._send_locked(row, body)
+        return row, body
+
+    def _netting(self, ticker, side, count):
+        """Whether this buy nets against the other side already held on this market, from Kalshi's own position
+        (``position_fp``: positive YES, negative NO; ``netting_enabled`` per event). Read, never assumed."""
+        word = side.upper()
+        try:
+            body = self._read("/portfolio/positions", {"ticker": ticker, "count_filter": "position"})
+            position = next((item for item in body.get("market_positions") or []
+                             if isinstance(item, dict) and item.get("ticker") == ticker), None)
+            held = Decimal(str(position.get("position_fp") or "0")) if position else Decimal(0)
+            if not held.is_finite():
+                raise ValueError("position_fp is not a number")
+        except (KalshiError, ValueError, ArithmeticError) as exc:
+            note = (f"The desk could not read your position on {ticker} ({exc}), so it cannot say whether this {word} "
+                    f"buy nets against contracts you hold there.")
+            return {"read": False, "held_side": None, "held_count": None, "netting_enabled": None,
+                    "nets_against_held": None}, [note]
+        held_side = "yes" if held > 0 else ("no" if held < 0 else None)
+        enabled = position.get("netting_enabled") if position else None
+        enabled = enabled if isinstance(enabled, bool) else None
+        opposite = held_side is not None and held_side != side
+        netting = {"read": True, "held_side": held_side,
+                   "held_count": str(position.get("position_fp")).lstrip("-") if held_side else None,
+                   "netting_enabled": enabled, "nets_against_held": opposite and enabled is True}
+        if not opposite:
+            return netting, []
+        if not netting["nets_against_held"]:
+            netting["nets_against_held"] = None if enabled is None else False
+        amount, other = _contracts_text(abs(held)), held_side.upper()
+        if enabled is True:
+            closes = _contracts_text(min(abs(held), Decimal(count)))
+            note = (f"This {word} buy nets against the {amount} {other} contracts you hold on this market: up to "
+                    f"{closes} of them are closed instead of a new {word} position being added.")
+        elif enabled is False:
+            note = (f"You hold {amount} {other} on this market and netting is off for this event, so this {word} buy "
+                    f"is held beside them, not netted against them.")
+        else:
+            note = (f"You hold {amount} {other} on this market; Kalshi did not say whether netting applies, so this "
+                    f"{word} buy may net against them.")
+        return netting, [note]
 
     def _send_locked(self, row, body):
         """The one send. The caller holds the journal lock; every check runs again here, at the moment of sending."""
@@ -244,6 +348,17 @@ class Connector:
                                    f"sending. {_NOT_RESENT}", field="journal") from None
 
     def _send_gate(self, row):
+        """Every check, then the key and the one clearance ``_prepare`` accepts for this POST."""
+        self._gate_checks(row)
+        try:
+            credentials = self._store.credentials()
+        except KalshiError as exc:
+            raise KalshiError(exc.status, f"{exc}. Nothing was sent.", field=exc.field) from None
+        return _Cleared("POST", _CREATE_PATH, credentials)
+
+    def _gate_checks(self, row):
+        """Everything a send must pass at this moment; the caller holds the journal lock. Returns the caps and
+        today's counted dollars, so a confirm can show them."""
         cost, cid = row["cost_cents"], row["client_order_id"]
         counted = (f"${_price_text(row['contract_cents'])} contract cost + ${_price_text(row['fee_cents'])} "
                    f"worst-case taker fee = ${_price_text(cost)}")
@@ -282,13 +397,9 @@ class Connector:
         if spent + cost > caps[settings.LIVE_DAILY_CAP]:
             name = settings.setting_name(settings.LIVE_DAILY_CAP)
             raise KalshiError(403, f"today's live orders count ${_price_text(spent)}; this one ({counted}) would pass "
-                                   f"{name} ${_price_text(caps[settings.LIVE_DAILY_CAP])}. {_COUNTED} Nothing was sent.",
-                              field=name)
-        try:
-            credentials = self._store.credentials()
-        except KalshiError as exc:
-            raise KalshiError(exc.status, f"{exc}. Nothing was sent.", field=exc.field) from None
-        return _Cleared("POST", _CREATE_PATH, credentials)
+                                   f"{name} ${_price_text(caps[settings.LIVE_DAILY_CAP])}. {_COUNTED} "
+                                   "Nothing was sent.", field=name)
+        return {"order_cap": caps[settings.LIVE_ORDER_CAP], "daily_cap": caps[settings.LIVE_DAILY_CAP], "spent": spent}
 
     def _create_outcome(self, row, status, payload):
         code, details = _error_fields(payload)
@@ -315,7 +426,7 @@ class Connector:
     def cancel_order(self, order_id, ticker):
         """Cancel one resting order. Allowed with the live switch off. Sent once; never retried."""
         oid = order_id if isinstance(order_id, str) else ""
-        if not _ORDER_ID.match(oid):
+        if not _ORDER_ID.fullmatch(oid):
             raise KalshiError(400, "that is not a Kalshi order id", field="order_id")
         ticker = self._ticker(ticker)
         path = f"/portfolio/events/orders/{oid}"
@@ -330,7 +441,8 @@ class Connector:
                                                            f"{_NOT_RESENT}")
             except Exception as again:
                 raise KalshiError(500, f"UNKNOWN: the cancel left for Kalshi, but its result could not be written to "
-                                       f"the journal ({type(again).__name__}). {_NOT_RESENT}", field="journal") from None
+                                       f"the journal ({type(again).__name__}). {_NOT_RESENT}",
+                                  field="journal") from None
 
     def _cancel_outcome(self, row, request):
         try:
@@ -395,7 +507,7 @@ class Connector:
     @staticmethod
     def _ticker(ticker):
         text = ticker if isinstance(ticker, str) else ""
-        if not _TICKER.match(text):
+        if not _TICKER.fullmatch(text):
             raise KalshiError(400, "that is not a Kalshi market ticker", field="ticker")
         return text
 
@@ -424,7 +536,7 @@ class Connector:
         """Sign one request. A read needs only an allow-listed path. A write (create or cancel) also needs the
         ``_Cleared`` its guarded path made for this exact method and path; nothing else can mint one."""
         is_create = method == "POST" and path == _CREATE_PATH
-        is_cancel = method == "DELETE" and isinstance(path, str) and bool(_CANCEL_PATH.match(path))
+        is_cancel = method == "DELETE" and isinstance(path, str) and bool(_CANCEL_PATH.fullmatch(path))
         if not ((method == "GET" and path in _READS) or is_create or is_cancel):
             raise KalshiError(400, f"the desk does not sign {method} {path}", field="path")
         if method != "GET" and not (type(cleared) is _Cleared and cleared.method == method and cleared.path == path):

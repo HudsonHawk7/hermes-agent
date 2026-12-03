@@ -58,7 +58,7 @@ def _presence(present):
 
 def _check_key_id(api_key_id):
     text = api_key_id.strip() if isinstance(api_key_id, str) else ""
-    if not _KEY_ID.match(text):
+    if not _KEY_ID.fullmatch(text):
         raise KalshiError(400, "the API key id is not a Kalshi key id (letters, digits, - and _ only)",
                           field="api_key_id")
     return text
