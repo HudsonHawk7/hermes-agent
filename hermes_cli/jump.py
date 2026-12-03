@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -132,12 +133,16 @@ def other(slot: str) -> str:
 
 
 def is_link(path: Path) -> bool:
-    """A symlink or a Windows junction."""
+    """A symlink or a Windows junction (``os.path.isjunction`` only exists from Python 3.12)."""
     path = Path(path)
     if os.path.islink(path):
         return True
-    isjunction = getattr(os.path, "isjunction", None)
-    return bool(isjunction and isjunction(path))
+    if os.name != "nt":
+        return False
+    try:
+        return path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except (OSError, AttributeError):
+        return False
 
 
 def make_junction(link: Path, target: Path) -> None:
