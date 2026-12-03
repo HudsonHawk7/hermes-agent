@@ -7,7 +7,7 @@ import { confirm } from '@/store/confirm'
 
 import type { JumpResult, JumpStatus } from '../../../electron/hyperdrive-jump-types'
 
-import { deriveJumpPanel } from './hyperdrive-jump-state'
+import { deriveJumpPanel, newestHistoryEntry } from './hyperdrive-jump-state'
 import { SectionHeading } from './primitives'
 
 const POLL_MS = 2000
@@ -32,7 +32,7 @@ export function HyperdriveJumpPanel(): ReactElement {
   const [closing, setClosing] = useState(false)
   const [starting, setStarting] = useState(false)
 
-  const refresh = useCallback(async (): Promise<void> => {
+  const refresh = useCallback(async (fetch = false): Promise<void> => {
     const jump = window.hermesDesktop?.jump
 
     if (!jump) {
@@ -41,7 +41,7 @@ export function HyperdriveJumpPanel(): ReactElement {
       return
     }
 
-    const result = await jump({ action: 'status' }).catch(
+    const result = await jump(fetch ? { action: 'status', fetch: true } : { action: 'status' }).catch(
       (error: unknown): JumpResult => ({ kind: 'error', message: error instanceof Error ? error.message : String(error) })
     )
 
@@ -56,8 +56,9 @@ export function HyperdriveJumpPanel(): ReactElement {
     }
   }, [])
 
+  // Opening the panel is the one moment worth a network fetch for "N changes behind"; polls stay local.
   useEffect(() => {
-    void refresh()
+    void refresh(true)
   }, [refresh])
 
   const busy = load.kind === 'ready' && (load.status.busy || load.prepare.running)
@@ -172,6 +173,17 @@ function ReadyPanel({
   }[view.spareState]
 
   const spareName = view.spare.subject ?? view.spare.sha ?? ''
+  const newest = newestHistoryEntry(status)
+  const runningName = view.active.subject ?? view.active.sha ?? newest?.to ?? ''
+
+  const outcome = newest
+    ? newest.outcome === 'ok'
+      ? { loud: false, text: c.outcomeOk(runningName) }
+      : newest.outcome === 'rolled_back'
+        ? { loud: true, text: [c.outcomeRolledBack(runningName), status.last_failure].filter(Boolean).join(': ') }
+        : { loud: true, text: [c.outcomeRollbackFailed, status.last_failure].filter(Boolean).join(' ') }
+    : null
+
   const idle = !busyAction
 
   return (
@@ -196,6 +208,15 @@ function ReadyPanel({
       {!status.busy && upstream && (
         <p className="text-sm text-muted-foreground">
           {upstream.behind_count > 0 ? `${c.behind(upstream.behind_count)} ${upstream.subject}` : c.upToDate}
+        </p>
+      )}
+      {outcome && (
+        <p
+          className={outcome.loud ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'}
+          data-testid="jump-outcome"
+          role={outcome.loud ? 'alert' : undefined}
+        >
+          {outcome.text}
         </p>
       )}
       {status.restart_pending && <p className="text-sm text-muted-foreground">{c.restartPending}</p>}

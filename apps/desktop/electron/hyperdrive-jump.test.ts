@@ -18,11 +18,29 @@ const paths = jumpPaths(HOME, true)
 const STATUS = {
   active: 'A',
   busy: false,
-  history: [{ at: '2026-12-02T10:00:00Z', by: 'desktop', from: 'aaa1111', to: 'bbb2222' }],
+  history: [
+    {
+      at: '2026-12-02T10:00:00Z',
+      by: 'desktop',
+      from: 'aaa1111',
+      kind: 'switch',
+      outcome: 'ok',
+      to: 'bbb2222'
+    }
+  ],
+  last_failure: null,
   restart_pending: false,
+  schema: 1,
   slots: {
-    A: { checks_ok: true, prepared: true, prepared_at: '2026-12-01T10:00:00Z', sha: 'aaa1111', subject: 'old subject' },
-    B: { checks_ok: false, prepared: false, prepared_at: null, sha: null, subject: null }
+    A: {
+      checks_ok: true,
+      last_ran_sha: 'aaa1111',
+      prepared: true,
+      prepared_at: '2026-12-01T10:00:00Z',
+      sha: 'aaa1111',
+      subject: 'old subject'
+    },
+    B: { checks_ok: false, last_ran_sha: null, prepared: false, prepared_at: null, sha: null, subject: null }
   },
   step: null,
   upstream: { behind_count: 3, sha: 'ccc3333', subject: 'new subject' }
@@ -138,8 +156,49 @@ describe('parseJumpStatus', () => {
     expect(parsed?.upstream).toBeNull()
   })
 
-  it.each(['', 'not json', '[]', '{"active":"C","slots":{}}', '{"active":"A","slots":{"A":{}}}'])('rejects %j', raw => {
+  it('reads the history kind and outcome, and a null last_failure or a text one', () => {
+    const parsed = parseJumpStatus(
+      JSON.stringify({
+        ...STATUS,
+        history: [{ ...STATUS.history[0], kind: 'back', outcome: 'rolled_back' }],
+        last_failure: 'checks failed on the new copy'
+      })
+    )
+
+    expect(parsed?.history[0]).toMatchObject({ kind: 'back', outcome: 'rolled_back' })
+    expect(parsed?.last_failure).toBe('checks failed on the new copy')
+  })
+
+  it('keeps last_ran_sha, and reads a slot that does not exist as nulls', () => {
+    const parsed = parseJumpStatus(JSON.stringify(STATUS))
+
+    expect(parsed?.slots.A.last_ran_sha).toBe('aaa1111')
+    expect(parsed?.slots.B).toEqual(STATUS.slots.B)
+  })
+
+  it.each([
+    '',
+    'not json',
+    '[]',
+    '{"active":"C","slots":{}}',
+    '{"active":"A","slots":{"A":{}}}',
+    JSON.stringify({ ...STATUS, schema: 2 }),
+    JSON.stringify({ ...STATUS, schema: undefined }),
+    // J1's older flat shape (active_sha / other_state, no slots map) is not the contract.
+    JSON.stringify({ active: 'A', active_sha: 'aaa1111', history: [], other: 'B', other_state: {}, restart_pending: false })
+  ])('rejects %j', raw => {
     expect(parseJumpStatus(raw)).toBeNull()
+  })
+
+  it('drops a history entry whose kind or outcome is not in the contract', () => {
+    const parsed = parseJumpStatus(
+      JSON.stringify({
+        ...STATUS,
+        history: [STATUS.history[0], { ...STATUS.history[0], outcome: 'exploded' }, { ...STATUS.history[0], kind: 'x' }]
+      })
+    )
+
+    expect(parsed?.history).toHaveLength(1)
   })
 })
 
@@ -150,6 +209,12 @@ describe('normalizeJumpRequest', () => {
     expect(normalizeJumpRequest({ action: 'back' })).toEqual({ action: 'back' })
     expect(normalizeJumpRequest({ action: 'prepare' })).toEqual({ action: 'prepare' })
     expect(normalizeJumpRequest({ action: 'prepare', to: 'ccc3333' })).toEqual({ action: 'prepare', to: 'ccc3333' })
+    expect(normalizeJumpRequest({ action: 'status', fetch: true })).toEqual({ action: 'status', fetch: true })
+  })
+
+  it('treats any fetch other than true as a plain status read', () => {
+    expect(normalizeJumpRequest({ action: 'status', fetch: 'yes' })).toEqual({ action: 'status' })
+    expect(normalizeJumpRequest({ action: 'status', fetch: false })).toEqual({ action: 'status' })
   })
 
   it.each([
@@ -183,12 +248,24 @@ describe('the jump door', () => {
     const h = harness()
     const result = await createJumpDoor(h.deps)({ action: 'status' })
 
-    expect(result).toEqual({ kind: 'status', prepare: { failure: null, running: false }, status: STATUS })
+    expect(result).toEqual({ kind: 'status', last: null, prepare: { failure: null, running: false }, status: STATUS })
     expect(h.copies).toEqual([[paths.launcherSource, paths.helper]])
     expect(h.runs).toHaveLength(1)
     expect(h.runs[0].command).toBe('cmd.exe')
     expect(h.runs[0].args).toEqual(['/d', '/s', '/c', cmdLine('jump status --json')])
     expect(h.runs[0].options).toMatchObject({ cwd: paths.jumpDir, windowsHide: true, windowsVerbatimArguments: true })
+  })
+
+  it('asks the CLI to refresh upstream only when the request says fetch', async () => {
+    const h = harness()
+    const door = createJumpDoor(h.deps)
+
+    await door({ action: 'status', fetch: true })
+    await door({ action: 'status' })
+
+    expect(h.runs[0].args[3]).toBe(cmdLine('jump status --json --fetch'))
+    expect(h.runs[1].args[3]).toBe(cmdLine('jump status --json'))
+    expect(Number(h.runs[0].options.timeoutMs)).toBeGreaterThan(Number(h.runs[1].options.timeoutMs))
   })
 
   it('shows a REFUSED line verbatim and an unreadable status as an error', async () => {

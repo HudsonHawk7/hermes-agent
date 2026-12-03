@@ -26,6 +26,12 @@ export const enHyperdriveJump: HyperdriveJumpCopy = {
   confirmBackAction: 'Close and go back',
   starting: 'Starting…',
   closing: 'Switching. Desktop is closing and will reopen on the new version.',
+  closeStalled: 'Desktop did not close in time. Close it yourself to finish the switch, or try again.',
+  outcomeOk: subject => `Switched to ${subject}`,
+  outcomeRolledBack: subject => `Switch failed, back on ${subject}`,
+  outcomeRollbackFailed:
+    'The switch failed and Hermes could not go back to the old version. Hermes may not start. To recover: close Desktop, open a terminal, run "hermes jump status" to see which copy last ran (the A or B slot), and point the hermes-agent folder link back at it.',
+  updatesViaJump: 'Updates go through Hermes updates below.',
   refused: reason => `Not started: ${reason}`,
   failed: 'The update step failed'
 }

@@ -16,8 +16,9 @@ import { expect, test } from '@playwright/test'
 import { composer, coreAppEnv, createCoreSandbox, launchCoreApp, writeProviderHome } from './harness'
 import { startScriptedProvider } from './provider'
 
-const slot = (sha: null | string, subject: null | string, prepared: boolean) => ({
+const slot = (sha: null | string, subject: null | string, prepared: boolean, ran = false) => ({
   checks_ok: prepared,
+  last_ran_sha: ran ? sha : null,
   prepared,
   prepared_at: prepared ? '2026-12-02T09:00:00Z' : null,
   sha,
@@ -28,8 +29,10 @@ const status = (over: Record<string, unknown>) => ({
   active: 'A',
   busy: false,
   history: [],
+  last_failure: null,
   restart_pending: false,
-  slots: { A: slot('aaa1111222233', 'running subject', true), B: slot(null, null, false) },
+  schema: 1,
+  slots: { A: slot('aaa1111222233', 'running subject', true, true), B: slot(null, null, false) },
   step: null,
   upstream: { behind_count: 2, sha: 'ccc3333444455', subject: 'newer subject' },
   ...over
@@ -38,7 +41,7 @@ const status = (over: Record<string, unknown>) => ({
 const FAKE_LAUNCHER = [
   '@echo off',
   String.raw`set "FAKE=%~dp0..\..\fake-jump"`,
-  String.raw`if "%1 %2"=="jump status" (type "%FAKE%\status.json" & exit /b 0)`,
+  String.raw`if "%1 %2"=="jump status" (echo %* >> "%FAKE%\status-argv.txt" & type "%FAKE%\status.json" & exit /b 0)`,
   'if "%1 %2"=="jump prepare" (',
   String.raw`  echo %* > "%FAKE%\prepare-argv.txt"`,
   String.raw`  copy /y "%FAKE%\status-busy.json" "%FAKE%\status.json" >nul`,
@@ -77,7 +80,9 @@ test('Hermes updates panel: Get update ready, progress, then a refused and an ac
   fs.writeFileSync(
     path.join(fake, 'status-ready.json'),
     JSON.stringify(
-      status({ slots: { A: slot('aaa1111222233', 'running subject', true), B: slot('ccc3333444455', 'newer subject', true) } })
+      status({
+        slots: { A: slot('aaa1111222233', 'running subject', true, true), B: slot('ccc3333444455', 'newer subject', true) }
+      })
     )
   )
 
@@ -107,6 +112,16 @@ test('Hermes updates panel: Get update ready, progress, then a refused and an ac
     await expect(panel.getByTestId('jump-step')).toContainText('Building Desktop')
     await expect(panel.getByRole('button', { name: 'Get update ready' })).toBeDisabled()
     await expect(panel.getByRole('button', { name: 'Switch now' })).toBeDisabled()
+
+    // The first status read (panel open) asked for a fetch; the polls after it did not.
+    const statusArgv = fs
+      .readFileSync(path.join(fake, 'status-argv.txt'), 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map(l => l.trim())
+
+    expect(statusArgv[0]).toBe('jump status --json --fetch')
+    expect(statusArgv.slice(1).every(l => l === 'jump status --json')).toBe(true)
 
     // The door spawned the staged helper copy with the contract argv.
     const helper = path.join(sandbox.hermesHome, 'slots', '.jump', 'hermes-jump.cmd')

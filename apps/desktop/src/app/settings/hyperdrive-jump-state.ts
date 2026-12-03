@@ -17,16 +17,16 @@ export interface JumpPanelView {
 const sameSha = (a: null | string, b: null | string): boolean =>
   Boolean(a && b) && (a!.startsWith(b!) || b!.startsWith(a!))
 
-/** The most recent switch. History order is not part of the contract, so order by time. */
-function lastSwitch(status: JumpStatus): JumpStatus['history'][number] | undefined {
-  return [...status.history].sort((a, b) => a.at.localeCompare(b.at)).at(-1)
+/** The newest history entry. History order is not part of the contract, so order by time. */
+export function newestHistoryEntry(status: JumpStatus): JumpStatus['history'][number] | undefined {
+  return [...status.history].sort((x, y) => x.at.localeCompare(y.at)).at(-1)
 }
 
 export function deriveJumpPanel(status: JumpStatus): JumpPanelView {
   const active = status.slots[status.active]
   const spare = status.slots[status.active === 'A' ? 'B' : 'A']
-  const last = lastSwitch(status)
-  const spareIsPrevious = Boolean(last && sameSha(last.to, active.sha) && sameSha(last.from, spare.sha))
+  // The spare still holds exactly the version it last ran: that is Go back, read from the slot, not from history.
+  const spareIsPrevious = Boolean(spare.sha) && spare.last_ran_sha === spare.sha
   const checked = spare.prepared && spare.checks_ok && Boolean(spare.sha) && !sameSha(spare.sha, active.sha)
 
   const spareState: SpareState = status.busy
@@ -44,7 +44,7 @@ export function deriveJumpPanel(status: JumpStatus): JumpPanelView {
 
   return {
     active,
-    canGoBack: !status.busy && spareIsPrevious && Boolean(spare.sha),
+    canGoBack: !status.busy && spareIsPrevious,
     canPrepare: !status.busy && !upstreamBuilt && (upstream === null || upstream.behind_count > 0),
     canSwitch: !status.busy && !spareIsPrevious && checked,
     spare,

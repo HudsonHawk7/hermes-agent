@@ -4,7 +4,15 @@
 
 import path from 'node:path'
 
-import type { JumpRequest, JumpResult, JumpSlot, JumpSlotName, JumpStatus } from './hyperdrive-jump-types'
+import type {
+  JumpHistoryKind,
+  JumpHistoryOutcome,
+  JumpRequest,
+  JumpResult,
+  JumpSlot,
+  JumpSlotName,
+  JumpStatus
+} from './hyperdrive-jump-types'
 
 const SLOT_NAMES: readonly JumpSlotName[] = ['A', 'B']
 // A hex sha only: the value is placed on a cmd.exe command line.
@@ -14,6 +22,8 @@ const CMD_UNSAFE_PATH = /["%&|<>^\r\n]/
 const REFUSED_PATTERN = /^REFUSED:\s*(.+?)\s*$/m
 const REFUSED_EXIT_CODE = 2
 const STATUS_TIMEOUT_MS = 15_000
+// --fetch asks git for upstream first, which can take a while on a slow link.
+const STATUS_FETCH_TIMEOUT_MS = 60_000
 const ACCEPTED_PATTERN = /^ACCEPTED\s*$/m
 const HANDSHAKE_POLL_MS = 250
 // The CLI answers ACCEPTED or REFUSED once its prechecks finish (quiet window, board check); a helper that
@@ -118,7 +128,7 @@ export function parseJumpStatus(stdout: string): JumpStatus | null {
   const value = raw as Record<string, unknown>
   const slotsRaw = value.slots as Record<string, unknown> | undefined
 
-  if (!SLOT_NAMES.includes(value.active as JumpSlotName) || !slotsRaw || typeof slotsRaw !== 'object') {
+  if (value.schema !== 1 || !SLOT_NAMES.includes(value.active as JumpSlotName) || !slotsRaw || typeof slotsRaw !== 'object') {
     return null
   }
 
@@ -138,9 +148,11 @@ export function parseJumpStatus(stdout: string): JumpStatus | null {
     active: value.active as JumpSlotName,
     busy: value.busy === true,
     history: Array.isArray(value.history) ? value.history.flatMap(normalizeHistory) : [],
+    last_failure: text(value.last_failure),
     restart_pending: value.restart_pending === true,
+    schema: 1,
     slots,
-    step: typeof value.step === 'string' && value.step ? value.step : null,
+    step: text(value.step),
     upstream: normalizeUpstream(value.upstream)
   }
 }
@@ -150,6 +162,7 @@ const text = (v: unknown): null | string => (typeof v === 'string' && v ? v : nu
 function normalizeSlot(slot: Record<string, unknown>): JumpSlot {
   return {
     checks_ok: slot.checks_ok === true,
+    last_ran_sha: text(slot.last_ran_sha),
     prepared: slot.prepared === true,
     prepared_at: text(slot.prepared_at),
     sha: text(slot.sha),
@@ -157,6 +170,10 @@ function normalizeSlot(slot: Record<string, unknown>): JumpSlot {
   }
 }
 
+const HISTORY_KINDS: readonly JumpHistoryKind[] = ['adopt', 'back', 'switch']
+const HISTORY_OUTCOMES: readonly JumpHistoryOutcome[] = ['ok', 'rollback_failed', 'rolled_back']
+
+// An entry outside the contract is dropped rather than guessed at.
 function normalizeHistory(entry: unknown): JumpStatus['history'] {
   if (!entry || typeof entry !== 'object') {
     return []
@@ -164,7 +181,20 @@ function normalizeHistory(entry: unknown): JumpStatus['history'] {
 
   const e = entry as Record<string, unknown>
 
-  return [{ at: text(e.at) ?? '', by: text(e.by) ?? '', from: text(e.from) ?? '', to: text(e.to) ?? '' }]
+  if (!HISTORY_KINDS.includes(e.kind as JumpHistoryKind) || !HISTORY_OUTCOMES.includes(e.outcome as JumpHistoryOutcome)) {
+    return []
+  }
+
+  return [
+    {
+      at: text(e.at) ?? '',
+      by: text(e.by) ?? '',
+      from: text(e.from) ?? '',
+      kind: e.kind as JumpHistoryKind,
+      outcome: e.outcome as JumpHistoryOutcome,
+      to: text(e.to) ?? ''
+    }
+  ]
 }
 
 function normalizeUpstream(upstream: unknown): JumpStatus['upstream'] {
@@ -192,10 +222,11 @@ export function normalizeJumpRequest(payload: unknown): JumpRequest | null {
     return null
   }
 
-  const raw = payload as { action?: unknown; to?: unknown }
+  const raw = payload as { action?: unknown; fetch?: unknown; to?: unknown }
 
   switch (raw.action) {
     case 'status':
+      return raw.fetch === true ? { action: 'status', fetch: true } : { action: 'status' }
 
     case 'switch':
 
@@ -261,7 +292,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
     return null
   }
 
-  async function status(): Promise<JumpResult> {
+  async function status(fetch: boolean): Promise<JumpResult> {
     if (!deps.fileExists(paths.stateFile)) {
       return { kind: 'no-slots' }
     }
@@ -272,7 +303,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       return { kind: 'error', message: failure }
     }
 
-    const run = invocation(['jump', 'status', '--json'])
+    const run = invocation(['jump', 'status', '--json', ...(fetch ? ['--fetch'] : [])])
 
     if (!run) {
       return { kind: 'error', message: 'The update helper path contains characters Windows cannot run safely.' }
@@ -280,7 +311,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
 
     const result = await deps.runCapture(run.command, run.args, {
       cwd: paths.jumpDir,
-      timeoutMs: STATUS_TIMEOUT_MS,
+      timeoutMs: fetch ? STATUS_FETCH_TIMEOUT_MS : STATUS_TIMEOUT_MS,
       windowsHide: true,
       ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
     })
@@ -300,7 +331,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       }
     }
 
-    return { kind: 'status', prepare, status: parsed }
+    return { kind: 'status', last: null, prepare, status: parsed }
   }
 
   interface Launched {
@@ -473,7 +504,7 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
   return async request => {
     switch (request.action) {
       case 'status':
-        return status()
+        return status(request.fetch === true)
 
       case 'prepare':
         return startPrepare(['jump', 'prepare', ...(request.to ? ['--to', request.to] : []), '--apply'])

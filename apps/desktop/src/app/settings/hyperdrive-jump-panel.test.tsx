@@ -11,8 +11,9 @@ import { deriveJumpPanel } from './hyperdrive-jump-state'
 
 const c = en.settings.about.jump
 
-const slot = (sha: null | string, subject: null | string, prepared = true, checks_ok = true) => ({
+const slot = (sha: null | string, subject: null | string, prepared = true, checks_ok = true, last_ran_sha: null | string = null) => ({
   checks_ok,
+  last_ran_sha,
   prepared,
   prepared_at: prepared ? '2026-12-02T09:00:00Z' : null,
   sha,
@@ -24,24 +25,48 @@ function status(over: Partial<JumpStatus> = {}): JumpStatus {
     active: 'A',
     busy: false,
     history: [],
+    last_failure: null,
     restart_pending: false,
-    slots: { A: slot('aaa1111222', 'running subject'), B: slot(null, null, false, false) },
+    schema: 1,
+    slots: { A: slot('aaa1111222', 'running subject', true, true, 'aaa1111222'), B: slot(null, null, false, false) },
     step: null,
     upstream: { behind_count: 2, sha: 'ccc3333444', subject: 'newer subject' },
     ...over
   }
 }
 
-const ready = status({ slots: { A: slot('aaa1111222', 'running subject'), B: slot('ccc3333444', 'newer subject') } })
+const ready = status({
+  slots: { A: slot('aaa1111222', 'running subject', true, true, 'aaa1111222'), B: slot('ccc3333444', 'newer subject') }
+})
+
+const entry = (over: Partial<JumpStatus['history'][number]> = {}): JumpStatus['history'][number] => ({
+  at: '2026-12-02T10:00:00Z',
+  by: 'desktop',
+  from: 'bbb2222333',
+  kind: 'switch',
+  outcome: 'ok',
+  to: 'aaa1111222',
+  ...over
+})
 
 const wentBack = status({
   active: 'A',
-  history: [{ at: '2026-12-02T10:00:00Z', by: 'desktop', from: 'bbb2222333', to: 'aaa1111222' }],
-  slots: { A: slot('aaa1111222', 'running subject'), B: slot('bbb2222333', 'previous subject') },
+  history: [entry()],
+  slots: {
+    A: slot('aaa1111222', 'running subject', true, true, 'aaa1111222'),
+    B: slot('bbb2222333', 'previous subject', true, true, 'bbb2222333')
+  },
   upstream: { behind_count: 0, sha: 'aaa1111222', subject: 'running subject' }
 })
 
 const IDLE = { failure: null, running: false }
+
+const ok = (s: JumpStatus, last: Extract<JumpResult, { kind: 'status' }>['last'] = null): JumpResult => ({
+  kind: 'status',
+  last,
+  prepare: IDLE,
+  status: s
+})
 
 type Jump = (request: JumpRequest) => Promise<JumpResult>
 
@@ -81,9 +106,21 @@ describe('deriveJumpPanel', () => {
     expect(back.spareState).toBe('previous')
     expect(deriveJumpPanel(ready).canGoBack).toBe(false)
 
-    const reprepared = { ...wentBack, slots: { ...wentBack.slots, B: slot('ddd4444555', 'rebuilt') } }
+    const reprepared = {
+      ...wentBack,
+      slots: { ...wentBack.slots, B: slot('ddd4444555', 'rebuilt', true, true, 'bbb2222333') }
+    }
 
     expect(deriveJumpPanel(reprepared).canGoBack).toBe(false)
+  })
+
+  it('decides Go back from the spare slot last_ran_sha, never from history', () => {
+    const noHistory = { ...wentBack, history: [] }
+    const wrongHistory = { ...ready, history: [entry({ from: 'ccc3333444', to: 'aaa1111222' })] }
+
+    expect(deriveJumpPanel(noHistory).canGoBack).toBe(true)
+    expect(deriveJumpPanel(wrongHistory).canGoBack).toBe(false)
+    expect(deriveJumpPanel({ ...wentBack, busy: true }).canGoBack).toBe(false)
   })
 })
 
@@ -118,7 +155,7 @@ describe('HyperdriveJumpPanel', () => {
   })
 
   it('shows the running version, an empty spare, and only Get update ready enabled', async () => {
-    install(vi.fn<Jump>().mockResolvedValue({ kind: 'status', prepare: IDLE, status: status() }))
+    install(vi.fn<Jump>().mockResolvedValue(ok(status())))
     render(<HyperdriveJumpPanel />)
 
     expect((await screen.findByTestId('jump-running')).textContent).toContain('running subject')
@@ -130,7 +167,7 @@ describe('HyperdriveJumpPanel', () => {
 
   it('shows a ready spare and enables only Switch now, behind a confirm naming the subject', async () => {
     const jump = vi.fn<Jump>().mockImplementation(async request =>
-      request.action === 'status' ? { kind: 'status', prepare: IDLE, status: ready } : { kind: 'switching' }
+      request.action === 'status' ? ok(ready) : { kind: 'switching' }
     )
 
     install(jump)
@@ -157,7 +194,7 @@ describe('HyperdriveJumpPanel', () => {
   })
 
   it('a declined confirm sends nothing', async () => {
-    const jump = vi.fn<Jump>().mockResolvedValue({ kind: 'status', prepare: IDLE, status: ready })
+    const jump = vi.fn<Jump>().mockResolvedValue(ok(ready))
 
     install(jump)
     render(<HyperdriveJumpPanel />)
@@ -175,7 +212,7 @@ describe('HyperdriveJumpPanel', () => {
 
   it('enables only Go back after a switch, and sends back after the confirm', async () => {
     const jump = vi.fn<Jump>().mockImplementation(async request =>
-      request.action === 'status' ? { kind: 'status', prepare: IDLE, status: wentBack } : { kind: 'switching' }
+      request.action === 'status' ? ok(wentBack) : { kind: 'switching' }
     )
 
     install(jump)
@@ -209,7 +246,7 @@ describe('HyperdriveJumpPanel', () => {
         return { kind: 'started' }
       }
 
-      return { kind: 'status', prepare: IDLE, status: phases[Math.min(reads++, phases.length - 1)] }
+      return ok(phases[Math.min(reads++, phases.length - 1)])
     })
 
     install(jump)
@@ -244,7 +281,7 @@ describe('HyperdriveJumpPanel', () => {
   it('shows a refusal reason verbatim', async () => {
     const jump = vi.fn<Jump>().mockImplementation(async request =>
       request.action === 'status'
-        ? { kind: 'status', prepare: IDLE, status: status() }
+        ? ok(status())
         : { kind: 'refused', reason: 'another update is running' }
     )
 
@@ -267,11 +304,14 @@ describe('HyperdriveJumpPanel', () => {
 
     let reads = 0
 
-    const jump = vi.fn<Jump>().mockImplementation(async () => ({
-      kind: 'status',
-      prepare: phases[Math.min(reads++, phases.length - 1)],
-      status: status()
-    }))
+    const jump = vi.fn<Jump>().mockImplementation(
+      async (): Promise<JumpResult> => ({
+        kind: 'status',
+        last: null,
+        prepare: phases[Math.min(reads++, phases.length - 1)],
+        status: status()
+      })
+    )
 
     install(jump)
     render(<HyperdriveJumpPanel />)
@@ -289,7 +329,7 @@ describe('HyperdriveJumpPanel', () => {
 
     const jump = vi.fn<Jump>().mockImplementation(request =>
       request.action === 'status'
-        ? Promise.resolve({ kind: 'status', prepare: IDLE, status: ready })
+        ? Promise.resolve(ok(ready))
         : new Promise<JumpResult>(resolve => {
             release = resolve
           })
@@ -308,6 +348,83 @@ describe('HyperdriveJumpPanel', () => {
 
     release({ kind: 'refused', reason: 'cards are running' })
     expect((await screen.findByRole('alert')).textContent).toBe(c.refused('cards are running'))
+  })
+
+  it('asks the CLI to refresh upstream once on open, and the polls after it do not', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    const phases = [status({ busy: true, step: 'Building Desktop' }), status({ busy: true }), ready]
+    let reads = 0
+
+    const jump = vi.fn<Jump>().mockImplementation(async () => ok(phases[Math.min(reads++, phases.length - 1)]))
+
+    install(jump)
+    render(<HyperdriveJumpPanel />)
+    await screen.findByTestId('jump-running')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+
+    const statusCalls = jump.mock.calls.map(([r]) => r).filter(r => r.action === 'status')
+
+    expect(statusCalls.length).toBeGreaterThanOrEqual(2)
+    expect(statusCalls[0]).toEqual({ action: 'status', fetch: true })
+    expect(statusCalls.slice(1).every(r => !('fetch' in r))).toBe(true)
+  })
+
+  describe('the newest history entry outcome', () => {
+    const withHistory = (history: JumpStatus['history'], over: Partial<JumpStatus> = {}) =>
+      status({ history, ...over })
+
+    it('says Switched to <subject> after an ok switch, picking the newest entry by time', async () => {
+      const older = entry({ at: '2026-12-01T10:00:00Z', outcome: 'rolled_back' })
+      const newest = entry({ at: '2026-12-02T10:00:00Z', outcome: 'ok' })
+
+      install(vi.fn<Jump>().mockResolvedValue(ok(withHistory([newest, older]))))
+      render(<HyperdriveJumpPanel />)
+
+      expect((await screen.findByTestId('jump-outcome')).textContent).toBe(c.outcomeOk('running subject'))
+    })
+
+    it('says Switch failed, back on <subject> after a rolled_back switch, with the failure text', async () => {
+      install(
+        vi
+          .fn<Jump>()
+          .mockResolvedValue(
+            ok(withHistory([entry({ outcome: 'rolled_back' })], { last_failure: 'the new gateway did not start' }))
+          )
+      )
+      render(<HyperdriveJumpPanel />)
+
+      const outcome = await screen.findByTestId('jump-outcome')
+
+      expect(outcome.textContent).toContain(c.outcomeRolledBack('running subject'))
+      expect(outcome.textContent).toContain('the new gateway did not start')
+    })
+
+    it('is loud, with a manual recovery, when the rollback itself failed', async () => {
+      install(
+        vi.fn<Jump>().mockResolvedValue(ok(withHistory([entry({ outcome: 'rollback_failed' })], { last_failure: 'x' })))
+      )
+      render(<HyperdriveJumpPanel />)
+
+      const outcome = await screen.findByTestId('jump-outcome')
+
+      expect(outcome.getAttribute('role')).toBe('alert')
+      expect(outcome.textContent).toContain(c.outcomeRollbackFailed)
+    })
+
+    it('shows nothing when there is no history', async () => {
+      install(vi.fn<Jump>().mockResolvedValue(ok(status())))
+      render(<HyperdriveJumpPanel />)
+      await screen.findByTestId('jump-running')
+
+      expect(screen.queryByTestId('jump-outcome')).toBeNull()
+    })
   })
 
   it('shows an unreadable status instead of buttons', async () => {

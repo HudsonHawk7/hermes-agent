@@ -27,6 +27,15 @@ export interface HyperdriveJumpCopy {
   confirmBack: (subject: string) => string
   confirmBackAction: string
   closing: string
+  /** Desktop was asked to close for a switch and is still open 30 s later. */
+  closeStalled: string
+  /** The newest history entry finished ok; `subject` names the version now running. */
+  outcomeOk: (subject: string) => string
+  outcomeRolledBack: (subject: string) => string
+  /** The rollback itself failed: loud, with a manual way back. */
+  outcomeRollbackFailed: string
+  /** Replaces the old in-place Update button on a slotted install. */
+  updatesViaJump: string
   /** A step was asked for and the helper has not answered yet. */
   starting: string
   refused: (reason: string) => string
