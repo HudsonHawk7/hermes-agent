@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -192,6 +193,57 @@ def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
     for name in ("python_deps", "desktop", "check_version", "stage_plugins"):
         for argv, cwd in io.commands(name, "B"):
             assert str(home.slot_path("A")) not in " ".join(argv) + cwd
+
+
+def test_python_deps_names_the_running_slot_so_the_new_slot_keeps_its_dependency_selection(home, io):
+    # 12/3 pre-flight: slot B came up with `all` alone, without slot A's local STT, TTS and SDK extras.
+    jump.make_junction(home.junction, home.slot_path("A"))
+    ((argv, cwd),) = io.commands("python_deps", "B")
+    assert argv == ["C:/base/python.exe", "-I", "-c", DEPS_BOOT, str(home.slot_path("B")),
+                    "--carry-from", str(io.junction_target())]
+    assert io.junction_target().name == "A" and cwd == str(home.slot_path("B"))
+
+
+def test_python_deps_carries_nothing_without_a_running_slot_or_into_the_running_slot_itself(home, io):
+    assert io.commands("python_deps", "B")[0][0][4:] == [str(home.slot_path("B"))]
+    jump.make_junction(home.junction, home.slot_path("B"))
+    assert io.commands("python_deps", "B")[0][0][4:] == [str(home.slot_path("B"))]
+
+
+def test_the_deps_boot_hands_every_argument_after_the_root_to_venv_sync(tmp_path):
+    fake = tmp_path / "hermes_cli"
+    fake.mkdir()
+    (fake / "__init__.py").write_text("", encoding="utf-8")
+    (fake / "venv_sync.py").write_text("import json\n\ndef main(argv):\n    print(json.dumps(argv))\n    return 0\n",
+                                       encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-I", "-c", DEPS_BOOT, str(tmp_path), "--carry-from", "C:/h/slots/A"],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == ["--project-root", str(tmp_path), "--carry-from", "C:/h/slots/A"]
+
+
+def test_the_gateway_proof_allows_a_cold_boot_not_only_the_health_budget(home, monkeypatch):
+    # 12/3 live: restart CLI plus 21 profiles took ~118 s to answer /health, past the 90 s budget.
+    clock = [datetime(2026, 12, 3, tzinfo=UTC)]
+    waited = []
+
+    def sleep(seconds):
+        waited.append(seconds)
+        clock[0] += timedelta(seconds=seconds)
+
+    io = RealJumpIO(home, run=Runner(), sleep=sleep, now=lambda: clock[0], config={"health_url": "http://h/health"},
+                    base_python="py")
+    monkeypatch.setattr(flu, "health_status", lambda url: 503)
+
+    result = io.prove_gateway(None, "a" * 40)
+
+    assert not result.ok and "gateway /health is 503" in result.line
+    assert sum(waited) == flu.BOOT_BUDGET_SECONDS + flu.HEALTH_BUDGET_SECONDS
+    configured = RealJumpIO(home, run=Runner(), sleep=sleep, now=lambda: clock[0],
+                            config={"health_url": "http://h/health", "budgets": {"health_seconds": 5}}, base_python="py")
+    waited.clear()
+    configured.prove_gateway(None, "a" * 40)
+    assert sum(waited) == 5
 
 
 def test_a_config_override_replaces_a_default_and_substitutes_placeholders(home):
