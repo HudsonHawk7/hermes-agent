@@ -12,7 +12,7 @@ No keychain reachable (no ``keyring`` package, headless box) means no save: the 
 text and never written beside its own decryption key.
 
 The key never goes to config.yaml, os.environ, a subprocess, a log line or an answer. ``presence`` is the only
-read the pane gets: "set" or "not set".
+read the pane gets: "set", "not set", or "damaged".
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from .owner import require_owner_home
 SERVICE = "Hermes Kalshi desk key"
 SUBDIR = Path("kalshi_desk", "live")
 FILENAME = "credentials.json"
-SET, NOT_SET = "set", "not set"
+SET, NOT_SET, DAMAGED = "set", "not set", "damaged"
 _KEY_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -52,7 +52,7 @@ def _keychain():
 
 
 def _presence(present):
-    value = SET if present else NOT_SET
+    value = present if isinstance(present, str) else (SET if present else NOT_SET)
     return {"api_key_id": value, "private_key": value}
 
 
@@ -74,10 +74,11 @@ class KeyStore:
         return "<Kalshi key store>"
 
     def presence(self):
+        """"set", "not set", or "damaged" (a key file is there but cannot be read): never the key itself."""
         try:
             record = self._read_record()
         except KalshiError:
-            return _presence(False)
+            return _presence(DAMAGED)
         return _presence(record is not None)
 
     def save(self, api_key_id, private_key_pem):

@@ -57,19 +57,27 @@ def created(order_id="ord-1", client_order_id="cid-1"):
 LIVE_ON = {"kalshi": {"live_orders_enabled": True, "live_order_cap_usd": 5, "live_daily_cap_usd": 8}}
 
 
+def write_config(home, cfg):
+    """The profile's real config.yaml: the connector reads it through Hermes's own loader for its own home."""
+    import hermes_yaml
+    (home / "config.yaml").write_text(hermes_yaml.safe_dump(cfg), encoding="utf-8")
+
+
 @pytest.fixture
 def desk(homes, keychain, ed25519_pem, key_id):
     root, _bot = homes
     keystore.KeyStore(root).save(key_id, ed25519_pem[1])
-    state = {"cfg": json.loads(json.dumps(LIVE_ON)), "now": T0}
+    write_config(root, LIVE_ON)
+    state = {"now": T0}
 
     def make(*answers, cfg=None):
         if cfg is not None:
-            state["cfg"] = cfg
+            write_config(root, cfg)
         transport = FakeTransport(*answers)
-        conn = live.Connector(root, lambda: state["cfg"], transport=transport, now=lambda: state["now"])
+        conn = live.Connector(transport=transport, now=lambda: state["now"])
         return conn, transport
     make.state = state
+    make.set_config = lambda cfg: write_config(root, cfg)
     make.public_key = ed25519_pem[0].public_key()
     make.root = root
     return make
@@ -100,14 +108,14 @@ def test_balance_is_a_signed_get_to_the_production_trade_api(desk, key_id):
 def test_demo_environment_uses_the_demo_server(desk, homes):
     transport = FakeTransport((200, {"balance": 1, "balance_dollars": "0.01", "portfolio_value": 0,
                                      "updated_ts": 1}))
-    conn = live.Connector(homes[0], lambda: LIVE_ON, transport=transport, now=lambda: T0, environment="demo")
+    conn = live.Connector(transport=transport, now=lambda: T0, environment="demo")
     conn.balance()
     assert transport.calls[0]["url"] == "https://external-api.demo.kalshi.co/trade-api/v2/portfolio/balance"
 
 
 def test_an_unknown_environment_is_refused(desk, homes):
     with pytest.raises(KalshiError):
-        live.Connector(homes[0], lambda: LIVE_ON, transport=FakeTransport(), environment="https://evil.example")
+        live.Connector(transport=FakeTransport(), environment="https://evil.example")
 
 
 def test_open_orders_reads_resting_orders_across_pages_and_signs_without_the_query(desk):
@@ -152,13 +160,42 @@ def test_a_read_timeout_is_an_error_not_a_retry(desk):
     assert len(transport.calls) == 1
 
 
-def test_a_bot_profile_home_never_reaches_the_transport(homes, keychain, ed25519_pem, key_id):
+def test_a_bot_profile_home_never_reaches_the_transport(homes, keychain, ed25519_pem, key_id, monkeypatch):
     root, bot = homes
     keystore.KeyStore(root).save(key_id, ed25519_pem[1])
+    write_config(bot, LIVE_ON)
+    monkeypatch.setenv("HERMES_HOME", str(bot))  # served for the bot's profile
     transport = FakeTransport()
     with pytest.raises(KalshiError) as exc:
-        live.Connector(bot, lambda: LIVE_ON, transport=transport, now=lambda: T0)
+        live.Connector(transport=transport, now=lambda: T0)
     assert exc.value.status == 403
+    assert transport.calls == []
+
+
+def test_the_connector_takes_no_home_or_config_of_its_own_choosing():
+    import inspect
+    params = set(inspect.signature(live.Connector).parameters)
+    assert params.isdisjoint({"home", "config", "config_reader", "cfg"}), params
+
+
+def test_the_connector_reads_only_its_own_homes_config(desk, homes):
+    root, bot = homes
+    write_config(bot, LIVE_ON)  # the bot's config says on ...
+    conn, transport = desk(cfg={"kalshi": {}})  # ... the owner's says nothing
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    assert "live_orders_enabled" in str(exc.value)
+    assert transport.calls == []
+
+
+def test_a_connector_whose_request_scope_moves_to_another_profile_refuses(desk, homes, monkeypatch):
+    root, bot = homes
+    write_config(bot, LIVE_ON)
+    conn, transport = desk()
+    monkeypatch.setenv("HERMES_HOME", str(bot))  # same object, now asked under the bot's profile
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    assert exc.value.status == 409 and "profile" in str(exc.value)
     assert transport.calls == []
 
 
@@ -241,7 +278,7 @@ def test_send_is_refused_without_a_stored_key(desk):
 def test_the_switch_is_read_at_send_time_not_when_the_connector_was_built(desk):
     conn, transport = desk(created())
     _order(conn, cid="cid-1")
-    desk.state["cfg"] = {"kalshi": {**LIVE_ON["kalshi"], "live_orders_enabled": None}}
+    desk.set_config({"kalshi": {**LIVE_ON["kalshi"], "live_orders_enabled": None}})
     with pytest.raises(KalshiError):
         _order(conn, cid="cid-2")
     assert len(transport.posts()) == 1
@@ -496,6 +533,62 @@ def test_a_torn_journal_line_refuses_every_send_with_a_named_recovery(desk):
     assert "JOURNAL DAMAGED" in text and "line 3" in text and str(journal_file) in text
     assert "remove only the damaged line" in text and "Kalshi" in text
     assert again_transport.calls == []
+
+
+def test_a_journal_lock_that_never_frees_is_a_named_refusal(desk, monkeypatch):
+    from plugins.kalshi_desk import journal
+
+    def busy(*_args, **_kwargs):
+        raise OSError(36, "Resource deadlock avoided")  # what msvcrt.locking LK_LOCK raises after ~10 s
+    if journal.fcntl:
+        monkeypatch.setattr(journal.fcntl, "flock", busy)
+    else:
+        monkeypatch.setattr(journal.msvcrt, "locking", busy)
+    conn, transport = desk()
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    assert exc.value.status == 503 and "JOURNAL BUSY" in str(exc.value) and "Nothing was sent" in str(exc.value)
+    assert transport.calls == []
+
+
+@pytest.mark.parametrize("answer", [ValueError("odd"), RuntimeError("odd"), KeyError("odd"), ("abc", b"{}"),
+                                    (None, b"{}")], ids=["ValueError", "RuntimeError", "KeyError", "text-status",
+                                                         "no-status"])
+def test_any_failure_after_the_sending_line_is_unknown_not_a_traceback(desk, answer):
+    conn, transport = desk(answer)
+    result = _order(conn)
+    assert result["state"] == "unknown" and "not re-sent" in result["message"]
+    assert len(transport.calls) == 1
+    assert [row["state"] for row in conn.journal_rows()] == ["sending", "unknown"]
+
+
+def test_an_outcome_that_cannot_be_journaled_is_a_named_unknown(desk, monkeypatch):
+    from plugins.kalshi_desk import journal
+    real_append = journal.Journal.append
+
+    def append(self, row):
+        if row.get("state") != "sending":
+            raise OSError(28, "No space left on device")
+        return real_append(self, row)
+
+    monkeypatch.setattr(journal.Journal, "append", append)
+    conn, transport = desk(created())
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    text = str(exc.value)
+    assert "UNKNOWN" in text and "not re-sent" in text and "still counted" in text
+    assert len(transport.calls) == 1
+    assert [row["state"] for row in conn.journal_rows()] == ["sending"]
+
+
+def test_a_damaged_key_file_is_named_damaged_not_missing(desk):
+    conn, transport = desk()
+    (desk.root / "kalshi_desk" / "live" / "credentials.json").write_text("{not json", encoding="utf-8")
+    assert keystore.KeyStore(desk.root).presence() == {"api_key_id": "damaged", "private_key": "damaged"}
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    assert "damaged" in str(exc.value) and "no Kalshi key" not in str(exc.value)
+    assert transport.calls == []
 
 
 # ---------------------------------------------------------------- cancel and reconcile

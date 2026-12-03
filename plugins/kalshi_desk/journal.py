@@ -55,11 +55,16 @@ class Journal:
             if msvcrt and (not self._lock_path.exists() or self._lock_path.stat().st_size == 0):
                 self._lock_path.write_text(" ", encoding="utf-8")  # msvcrt locks a byte range: it must exist
             with open(self._lock_path, "r+" if msvcrt else "a+", encoding="utf-8") as fd:
-                if fcntl:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                elif msvcrt:
-                    fd.seek(0)
-                    msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
+                try:
+                    if fcntl:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                    elif msvcrt:
+                        fd.seek(0)
+                        msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)  # retries for about 10 s, then OSError
+                except OSError:
+                    raise KalshiError(503, "JOURNAL BUSY: another live order from this desk is still being sent "
+                                           "(the journal lock did not free in time). Nothing was sent; try again "
+                                           "in a moment.", field="journal") from None
                 try:
                     yield
                 finally:

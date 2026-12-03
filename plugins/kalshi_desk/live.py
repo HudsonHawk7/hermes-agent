@@ -21,10 +21,11 @@ Only the owner's desk routes construct a ``Connector``; no agent tool imports th
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
-from http.client import HTTPException
-from urllib.error import HTTPError, URLError
+from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
@@ -32,6 +33,7 @@ from zoneinfo import ZoneInfo
 from . import fees, settings, signing
 from .errors import KalshiError
 from .journal import Journal
+from . import keystore
 from .keystore import SUBDIR, KeyStore
 from .owner import require_owner_home
 
@@ -116,15 +118,21 @@ def _price_text(cents):
     return f"{cents // 100}.{cents % 100:02d}"
 
 
+def _same_dir(left, right):
+    return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+
+
 class Connector:
-    def __init__(self, home, config_reader, transport=None, now=None, environment="production",
-                 timeout=TIMEOUT_SECONDS):
+    """Bound to the home the current request is served for. It takes no home and no config from its caller:
+    both come from that one profile scope, so one profile's home cannot be paired with another's settings."""
+
+    def __init__(self, transport=None, now=None, environment="production", timeout=TIMEOUT_SECONDS):
+        from hermes_constants import get_hermes_home
         if environment not in ENVIRONMENTS:
             raise KalshiError(400, f"the Kalshi environment is one of {', '.join(ENVIRONMENTS)}", field="environment")
-        self._home = require_owner_home(home)
+        self._home = require_owner_home(get_hermes_home())
         self._store = KeyStore(self._home)
         self._journal = Journal(self._home / SUBDIR)
-        self._config_reader = config_reader
         self._transport = transport or urllib_transport
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._base = ENVIRONMENTS[environment]
@@ -204,17 +212,30 @@ class Connector:
             credentials = self._send_gate(row)
             request = self._prepare("POST", "/portfolio/events/orders", body=body, credentials=credentials)
             self._journal.append({**row, "state": "sending", "day": self._today(), "at": self._now().isoformat()})
+            # from here on the order may be at Kalshi: every failure is UNKNOWN, recorded, and never re-sent
             try:
-                status, payload = self._exchange(request)
-            except _Outcome as exc:
-                return self._record(row, "unknown", message=f"No answer from Kalshi ({exc}). {_NOT_RESENT}")
-            return self._create_outcome(row, status, payload)
+                try:
+                    status, payload = self._exchange(request)
+                except _Outcome as exc:
+                    return self._record(row, "unknown", message=f"No answer from Kalshi ({exc}). {_NOT_RESENT}")
+                return self._create_outcome(row, status, payload)
+            except Exception as exc:
+                return self._unknown_after_send(row, exc)
+
+    def _unknown_after_send(self, row, exc):
+        try:
+            return self._record(row, "unknown", message=f"The desk hit {type(exc).__name__} after the order left; "
+                                                        f"Kalshi may have it. {_NOT_RESENT}")
+        except Exception as again:
+            raise KalshiError(500, f"UNKNOWN: the order left for Kalshi, but its result could not be written to the "
+                                   f"journal ({type(again).__name__}). It is still counted against today's cap as "
+                                   f"sending. {_NOT_RESENT}", field="journal") from None
 
     def _send_gate(self, row):
         cost, cid = row["cost_cents"], row["client_order_id"]
         counted = (f"${_price_text(row['contract_cents'])} contract cost + ${_price_text(row['fee_cents'])} "
                    f"worst-case taker fee = ${_price_text(cost)}")
-        cfg = self._config_reader()
+        cfg = self._config()
         if not settings.live_orders_on(cfg):
             raise KalshiError(403, f"{settings.setting_name(settings.LIVE_ORDERS)} is off. Nothing was sent.",
                               field=settings.setting_name(settings.LIVE_ORDERS))
@@ -227,8 +248,12 @@ class Connector:
                 raise KalshiError(400, f"{exc}. Nothing was sent.", field=name) from None
             if caps[key] is None:
                 raise KalshiError(403, f"{name} is not set. There is no default cap; nothing was sent.", field=name)
-        if self._store.presence() != {"api_key_id": "set", "private_key": "set"}:
+        presence = self._store.presence()["private_key"]
+        if presence == keystore.NOT_SET:
             raise KalshiError(403, "no Kalshi key is saved on this desk. Nothing was sent.", field="api_key_id")
+        if presence != keystore.SET:
+            raise KalshiError(409, "the saved Kalshi key file is damaged; enter the key again from the desk. "
+                                   "Nothing was sent.", field="keystore")
         if cost > caps[settings.LIVE_ORDER_CAP]:
             name = settings.setting_name(settings.LIVE_ORDER_CAP)
             raise KalshiError(403, f"this order counts {counted}, over {name} "
@@ -243,7 +268,10 @@ class Connector:
             raise KalshiError(403, f"today's live orders count ${_price_text(spent)}; this one ({counted}) would pass "
                                    f"{name} ${_price_text(caps[settings.LIVE_DAILY_CAP])}. {_COUNTED} Nothing was sent.",
                               field=name)
-        return self._store.credentials()
+        try:
+            return self._store.credentials()
+        except KalshiError as exc:
+            raise KalshiError(exc.status, f"{exc}. Nothing was sent.", field=exc.field) from None
 
     def _create_outcome(self, row, status, payload):
         code, details = _error_fields(payload)
@@ -277,6 +305,17 @@ class Connector:
         request = self._prepare("DELETE", path, query={"market_ticker": ticker})
         row = {"kind": "cancel", "order_id": oid, "ticker": ticker, "at": self._now().isoformat()}
         self._journal.append({**row, "state": "sending"})
+        try:
+            return self._cancel_outcome(row, request)
+        except Exception as exc:  # the cancel may be at Kalshi: unknown, never re-sent
+            try:
+                return self._cancel_record(row, "unknown", f"The desk hit {type(exc).__name__} after the cancel left. "
+                                                           f"{_NOT_RESENT}")
+            except Exception as again:
+                raise KalshiError(500, f"UNKNOWN: the cancel left for Kalshi, but its result could not be written to "
+                                       f"the journal ({type(again).__name__}). {_NOT_RESENT}", field="journal") from None
+
+    def _cancel_outcome(self, row, request):
         try:
             status, payload = self._exchange(request)
         except _Outcome as exc:
@@ -323,6 +362,19 @@ class Connector:
     def _today(self):
         return self._now().astimezone(CT).date().isoformat()
 
+    def _check_scope(self):
+        """The request must still be served for the home this connector was made for, and so must the config."""
+        from hermes_cli.config import get_config_path
+        from hermes_constants import get_hermes_home
+        if not (_same_dir(get_hermes_home(), self._home) and _same_dir(get_config_path().parent, self._home)):
+            raise KalshiError(409, "this connector was made for the owner's desk, but the request is now served for "
+                                   "another profile. Nothing was sent.", field="profile")
+
+    def _config(self):
+        from hermes_cli.config import load_config_readonly
+        self._check_scope()
+        return load_config_readonly()
+
     @staticmethod
     def _ticker(ticker):
         text = ticker if isinstance(ticker, str) else ""
@@ -358,6 +410,7 @@ class Connector:
     def _prepare(self, method, path, query=None, body=None, credentials=None):
         if (method, path) not in _SIGNABLE and not (method == "DELETE" and _CANCEL_PATH.match(path)):
             raise KalshiError(400, f"the desk does not sign {method} {path}", field="path")
+        self._check_scope()
         creds = credentials or self._store.credentials()
         url = self._base + path + (f"?{urlencode(query)}" if query else "")
         timestamp_ms = int(self._now().timestamp() * 1000)
@@ -374,6 +427,7 @@ class Connector:
         method, url, headers, data = request
         try:
             status, raw = self._transport(method, url, headers, data, self._timeout)
-        except (TimeoutError, URLError, HTTPException, OSError) as exc:
+            status = int(status)
+        except Exception as exc:  # timeout, dropped connection, or a transport fault: no answer to go on
             raise _Outcome(type(exc).__name__) from None
-        return int(status), _decode(raw)
+        return status, _decode(raw)
