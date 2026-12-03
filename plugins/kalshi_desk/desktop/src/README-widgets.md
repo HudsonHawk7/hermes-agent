@@ -128,7 +128,9 @@ mode: the handle is always there. A docked widget has no handle. The frame carri
 - `shot.mode` / `shot.modes`: the desk's one mode (`paper`) and every mode with `available` and, when not, `reason`.
   On the owner's desk `modes.live` also names what a Live click sends back: `environment`, `order_cap_usd` and
   `daily_cap_usd`; Live is available once that environment's key is connected. `modes.live.send_reason` is the
-  desk's one sentence on sending a real order, drawn by the top bar's status line and the Real ticket. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
+  desk's one sentence on sending a real order, drawn by the top bar's status line and the Real ticket.
+  `modes.live.caps_note` is set when config's caps are not the caps this desk last armed with: a Live click then
+  reads only, and the top bar draws the sentence beside the switch (Account shows it as the reason it is not armed). `shot.endpoints` names the read addresses in use; `shot.notes` holds the
   sentences about a refused address or a change that needs a restart.
 - `markets`, `marketsError`: the last /markets/list (`null` while a list is loading).
 - `history`: `{ ticker, minutes, market, bars, error, rows, rowsError }` from /market/history, or `null`. `rows` are

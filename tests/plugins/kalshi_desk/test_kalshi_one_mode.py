@@ -7,6 +7,8 @@ real session guard, with the in-memory keychain and a fake Kalshi transport.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests.plugins.kalshi_desk.test_kalshi_connector import TICKER, created, write_config
@@ -66,7 +68,7 @@ def test_with_a_key_live_is_available_and_names_what_a_click_must_echo(desk, tok
     _save_key(desk, token)
     live = _shot_modes(desk, token, monkeypatch)["modes"]["live"]
     assert live == {"available": True, "reason": None, "environment": "production", "order_cap_usd": None,
-                    "daily_cap_usd": None, "send_reason": NO_SEND_SCREEN}
+                    "daily_cap_usd": None, "send_reason": NO_SEND_SCREEN, "caps_note": None}
 
 
 def test_live_without_caps_reads_the_account_and_the_send_says_the_caps_come_first(desk, token):
@@ -109,6 +111,107 @@ def test_choosing_live_again_with_the_caps_the_desk_showed_arms_in_one_click(des
     assert live.status_code == 200, live.text
     assert (live.json()["mode"], live.json()["armed"]) == ("live", True)
     assert desk.root.joinpath(*SEAL).exists()
+
+
+# ---------------------------------------------------------------- one-click Live re-arms only caps the desk armed (A2)
+
+CAPS_OUTSIDE = "The caps changed outside the desk. Save them in Account to arm."
+RECORD = ("kalshi_desk", "live", "armed_caps.json")
+BIG = {"order_cap_usd": "5000.00", "daily_cap_usd": "10000.00"}
+
+
+def _config_caps(desk, order, daily):
+    write_config(desk.root, {"kalshi": {**_config(desk.root).get("kalshi", {}), "live_order_cap_usd": order,
+                                        "live_daily_cap_usd": daily}})
+
+
+def _reads_only_with_the_sentence(desk, token, response, monkeypatch):
+    assert response.status_code == 200, response.text
+    status = response.json()
+    assert (status["mode"], status["armed"], status["armed_reason"], status["caps_note"]) == (
+        "live", False, CAPS_OUTSIDE, CAPS_OUTSIDE)
+    assert not desk.root.joinpath(*SEAL).exists()
+    assert _call(desk.client, "get", "/live/status", headers=token).json()["armed"] is False
+    assert _shot_modes(desk, token, monkeypatch)["modes"]["live"]["caps_note"] == CAPS_OUTSIDE
+
+
+def test_caps_raised_in_config_after_paper_are_not_armed_by_the_one_click_live(desk, token, monkeypatch):
+    """Review r1 P2: armed at $5/$8, Paper, something writes $5,000/$10,000 into config, the Live click names them."""
+    _arm(desk, token)
+    _call(desk.client, "post", "/mode", PAPER, token)
+    _config_caps(desk, 5000.00, 10000.00)
+    live = _call(desk.client, "post", "/mode", {**GO_LIVE, **BIG}, token)
+    _reads_only_with_the_sentence(desk, token, live, monkeypatch)
+    assert _config(desk.root)["kalshi"]["live_orders_enabled"] is False
+
+
+def test_a_fresh_desk_with_caps_placed_in_config_is_not_armed_by_the_live_click(desk, token, monkeypatch):
+    _save_key(desk, token)
+    _config_caps(desk, 5, 8)
+    live = _call(desk.client, "post", "/mode", {**GO_LIVE, "order_cap_usd": "5.00", "daily_cap_usd": "8.00"}, token)
+    _reads_only_with_the_sentence(desk, token, live, monkeypatch)
+    assert not desk.root.joinpath(*RECORD).exists()
+    armed = _call(desk.client, "post", "/live/arm", ARM, token)
+    assert armed.status_code == 200 and armed.json()["armed"] is True and armed.json()["caps_note"] is None, \
+        "saving the caps in Account arms"
+
+
+def test_the_record_survives_paper_so_live_with_unchanged_caps_re_arms(desk, token):
+    _arm(desk, token)
+    assert desk.root.joinpath(*RECORD).exists()
+    _call(desk.client, "post", "/mode", PAPER, token)
+    assert desk.root.joinpath(*RECORD).exists() and not desk.root.joinpath(*SEAL).exists()
+    live = _call(desk.client, "post", "/mode", {**GO_LIVE, "order_cap_usd": "5.00", "daily_cap_usd": "8.00"}, token)
+    assert (live.json()["armed"], live.json()["caps_note"]) == (True, None)
+
+
+@pytest.mark.parametrize("tamper", ["caps-edited", "damaged", "secret-gone"])
+def test_a_tampered_record_is_no_record(desk, token, keychain, monkeypatch, tamper):
+    _arm(desk, token)
+    _call(desk.client, "post", "/mode", PAPER, token)
+    path = desk.root.joinpath(*RECORD)
+    shown = {"order_cap_usd": "5.00", "daily_cap_usd": "8.00"}
+    if tamper == "caps-edited":
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record.update(live_order_cap_cents=500000, live_daily_cap_cents=1000000)
+        path.write_text(json.dumps(record), encoding="utf-8")
+        _config_caps(desk, 5000.00, 10000.00)
+        shown = BIG
+    elif tamper == "damaged":
+        path.write_text("{", encoding="utf-8")
+    else:
+        seal = desk.module._part("seal")
+        keychain.entries = {key: value for key, value in keychain.entries.items() if key[0] != seal.CAPS_SERVICE}
+    live = _call(desk.client, "post", "/mode", {**GO_LIVE, **shown}, token)
+    _reads_only_with_the_sentence(desk, token, live, monkeypatch)
+
+
+def test_the_demo_record_does_not_arm_production(desk, token, monkeypatch):
+    _save_key(desk, token, "demo")
+    assert _call(desk.client, "post", "/settings", {"setting": "kalshi.live_environment", "value": "demo"},
+                 token).status_code == 200
+    _call(desk.client, "post", "/mode", {**GO_LIVE, "environment": "demo"}, token)
+    armed = _call(desk.client, "post", "/live/arm", {**ARM, "environment": "demo"}, token)
+    assert armed.status_code == 200 and armed.json()["armed"] is True
+    _call(desk.client, "post", "/mode", PAPER, token)
+    assert _call(desk.client, "post", "/settings", {"setting": "kalshi.live_environment", "value": "production"},
+                 token).status_code == 200
+    _save_key(desk, token)
+    live = _call(desk.client, "post", "/mode", {**GO_LIVE, "order_cap_usd": "5.00", "daily_cap_usd": "8.00"}, token)
+    _reads_only_with_the_sentence(desk, token, live, monkeypatch)
+    assert desk.root.joinpath("kalshi_desk", "demo", "armed_caps.json").exists()
+
+
+def test_the_seal_itself_refuses_a_live_click_whose_caps_were_not_armed_here(desk, token):
+    """The route chooses reads only; the seal holds the line too, inside its lock, for any other caller."""
+    _save_key(desk, token)
+    _config_caps(desk, 5, 8)
+    seal = desk.module._part("seal")
+    from hermes_cli.config import set_config_value
+    with pytest.raises(desk.module._part("errors").KalshiError) as exc:
+        seal.arm_from_desk(desk.root, set_config_value, 500, 800, live_click=True)
+    assert exc.value.status == 409 and CAPS_OUTSIDE in str(exc.value)
+    assert not desk.root.joinpath(*SEAL).exists() and _config(desk.root)["kalshi"].get("live_orders_enabled") is None
 
 
 @pytest.mark.parametrize("shown", [

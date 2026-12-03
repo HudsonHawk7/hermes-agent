@@ -122,21 +122,33 @@ def _cap_text(cents):
     return None if cents is None else f"{cents // 100}.{cents % 100:02d}"
 
 
+def _caps_note(home, env, caps):
+    """``seal.CAPS_OUTSIDE`` when both caps are set but are not the caps this desk last armed with in ``env``, else
+    None (no caps yet is said by ``SET_CAPS_FIRST`` instead)."""
+    order_cap, daily_cap = caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP]
+    if order_cap is None or daily_cap is None:
+        return None
+    return None if seal.remembered_caps(home, env) == (order_cap, daily_cap) else seal.CAPS_OUTSIDE
+
+
 def live_mode(home, cfg):
     """Whether the owner's desk can choose Live now, and what a Live click must name: the configured Kalshi
     environment and the caps config holds (each "5.00" or None). Live needs only a connected key for that
     environment; caps and the key's trade scope gate the Send, not the mode. ``send_reason`` is the sentence every
-    screen draws about sending a real order."""
+    screen draws about sending a real order; ``caps_note`` says when a Live click would not arm because config's
+    caps are not the ones this desk armed with."""
     try:
         env = settings.live_environment(cfg)
     except ValueError as exc:
-        return {"available": False, "reason": f"{exc}. Fix it in the Account widget.", "send_reason": _send_reason()}
+        return {"available": False, "reason": f"{exc}. Fix it in the Account widget.", "send_reason": _send_reason(),
+                "caps_note": None}
     caps, _problem = _caps(cfg)
     shown = {"environment": env, "order_cap_usd": _cap_text(caps[settings.LIVE_ORDER_CAP]),
-             "daily_cap_usd": _cap_text(caps[settings.LIVE_DAILY_CAP]), "send_reason": _send_reason()}
+             "daily_cap_usd": _cap_text(caps[settings.LIVE_DAILY_CAP]), "send_reason": _send_reason(),
+             "caps_note": None}
     if not _connected(home, env):
         return {"available": False, "reason": CONNECT_FIRST, **shown}
-    return {"available": True, "reason": None, **shown}
+    return {"available": True, "reason": None, **shown, "caps_note": _caps_note(home, env, caps)}
 
 
 def status(home, read_config, writer):
@@ -145,6 +157,7 @@ def status(home, read_config, writer):
 
     ``armed`` is True only when config says Live and ON for this environment with both caps and a valid desk seal
     matches them: exactly the gate a send passes before its per-order checks; ``armed_reason`` says why not.
+    ``caps_note`` is ``seal.CAPS_OUTSIDE`` when config's caps are not the ones this desk last armed with.
     ``send_ready`` is False and ``send_reason`` is ``NO_SEND_SCREEN`` in this build, armed or not."""
     cfg, reason = settled_config(home, read_config)
     answer = {"mode": "live" if settings.mode_is_live(cfg) else "paper", "environment": None,
@@ -154,7 +167,7 @@ def status(home, read_config, writer):
               "send_ready": False, "send_reason": None,
               "order_cap_cents": None, "daily_cap_cents": None, "cap_problem": None, "spent_today_cents": None,
               "remaining_today_cents": None, "key": _presence(home), "account": None, "writable": writer is not None,
-              "unresolved_orders": [], "journal_problem": None}
+              "unresolved_orders": [], "journal_problem": None, "caps_note": None}
     try:
         env = settings.live_environment(cfg)
     except ValueError as exc:
@@ -165,7 +178,7 @@ def status(home, read_config, writer):
     order_cap, daily_cap = caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP]
     account = _account(home, env)
     answer.update(environment=env, order_cap_cents=order_cap, daily_cap_cents=daily_cap, cap_problem=cap_problem,
-                  account=account)
+                  account=account, caps_note=_caps_note(home, env, caps))
     conn = live.Connector(environment=env)
     try:
         spent = conn.spent_today_cents()
@@ -183,6 +196,8 @@ def status(home, read_config, writer):
         answer["armed_reason"] = READ_ONLY
     elif order_cap is None or daily_cap is None:
         answer["armed_reason"] = cap_problem or SET_CAPS_FIRST
+    elif answer["caps_note"]:
+        answer["armed_reason"] = answer["caps_note"]
     elif not answer["live_orders_enabled"]:
         answer["armed_reason"] = f"{settings.setting_name(settings.LIVE_ORDERS)} is off: choose Live again."
     else:
@@ -236,8 +251,11 @@ def set_mode(home, read_config, writer, body):
     Paper is the off: every environment's seal and secret go, then config says off and paper (always reachable;
     a revoke that cannot finish is said, and without a seal nothing is sent). Live is the arming click: refused
     unless the configured environment's key is connected, and unless the environment and both caps the click names
-    are what config holds now (the pane showed them). With both caps it arms with them (config, then seal, one
-    locked step); with neither it puts the desk in Live with reads only, and the Send says the caps come first."""
+    are what config holds now (the pane showed them). With both caps, and only when they are the caps this desk last
+    armed with in this environment (``seal.remembered_caps``), it arms with them (config, then seal, one locked
+    step). Otherwise it puts the desk in Live with reads only: with no caps the status says the caps come first;
+    with caps the desk never armed (raised in config.yaml, or placed there before the first arm) it says
+    ``seal.CAPS_OUTSIDE``, pointing to Account, where ``/live/arm`` takes the caps he types."""
     if body.get("mode") == "paper":
         seal.disarm_from_desk(home, writer)
         return status(home, read_config, writer)
@@ -258,7 +276,7 @@ def set_mode(home, read_config, writer, body):
                                    f"{_dollars_or_unset(configured[key])} (it changed after the desk drew it). The "
                                    "desk stays on Paper; look again and click again.", field=name)
     order_cap, daily_cap = wanted[settings.LIVE_ORDER_CAP], wanted[settings.LIVE_DAILY_CAP]
-    if order_cap is not None and daily_cap is not None:
+    if order_cap is not None and daily_cap is not None and _caps_note(home, env, wanted) is None:
         seal.arm_from_desk(home, writer, order_cap, daily_cap, environment=env, read_config=read_config,
                            live_click=True)
     else:

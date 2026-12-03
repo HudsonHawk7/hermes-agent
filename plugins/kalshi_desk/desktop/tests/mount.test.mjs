@@ -2954,6 +2954,34 @@ test('A1: armed, the Account says the caps and the server\'s no-Send sentence, n
   }
 })
 
+test('A2: caps changed outside the desk: the server\'s sentence sits beside the one switch, the Live click reads only, and Account says why it is not armed', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const CAPS_OUTSIDE = 'The caps changed outside the desk. Save them in Account to arm.'
+    const { world, answer } = ownerDesk({
+      live: { available: true, reason: null, order_cap_usd: '5000.00', daily_cap_usd: '10000.00', caps_note: CAPS_OUTSIDE },
+      status: statusOf(accountOf('connected'), { order_cap_cents: 500000, daily_cap_cents: 1000000 }),
+      post: (path, body) => {
+        assert.equal(path, '/mode')
+        world.shot = { ...world.shot, mode: body.mode }
+        world.status = statusOf(accountOf('connected'), { mode: 'live', armed_reason: CAPS_OUTSIDE, caps_note: CAPS_OUTSIDE, order_cap_cents: 500000, daily_cap_cents: 1000000 })
+        return world.status
+      },
+    })
+    view = await mountWithRest(loaded.plugin, answer)
+    assert.equal(text('[data-mode-caps]'), CAPS_OUTSIDE)
+    assert.equal(document.querySelectorAll('[aria-label="Trading mode"] [role="radio"]').length, 2, 'still one Paper | Live switch, no new toggle')
+    await press([...document.querySelectorAll('[aria-label="Trading mode"] [role="radio"]')][1])
+    assert.deepEqual(posts(view), [['/mode', { mode: 'live', environment: 'production', order_cap_usd: '5000.00', daily_cap_usd: '10000.00' }]])
+    assert.equal(text('[data-mode-caps]'), CAPS_OUTSIDE, 'still beside the switch in Live')
+    assert.equal(text('[data-armed]', accountBody()), `Not armed: ${CAPS_OUTSIDE}`)
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
 test('D: on a bot desk the Account widget says the owner-only sentence and offers nothing to press', async () => {
   const loaded = await loadBundle()
   let view

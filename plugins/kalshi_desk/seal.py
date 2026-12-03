@@ -21,7 +21,8 @@ names its environment:
   snapshot on every poll, so a config-only OFF followed by a config-only ON stays OFF once either has read it.
 
 ``arm_from_desk`` and ``disarm_from_desk`` are what the owner's desk routes call on a person's click: arm writes
-config first and seals second; off revokes every environment's seal and secret itself (no later read needed) and
+config first, seals second and records the caps it armed with third (``armed_caps.json``, kept through Paper: the
+one-click Live re-arms only with exactly those caps, so caps raised in config.yaml never arm by a Live click); off revokes every environment's seal and secret itself (no later read needed) and
 writes config off. Every seal operation (arm, off, seal, revoke, settle, verify) runs under one lock across threads and
 processes, and ``settle`` reads config inside it, so a poll can never undo a click in progress. ``verify`` is the
 send gate's check: config values without a valid matching seal mean live orders are OFF, said in words.
@@ -53,6 +54,12 @@ from .owner import require_owner_home
 
 SERVICE = "Hermes Kalshi desk seal"
 FILENAME = "seal.json"
+# The caps this desk last armed with, per environment. It survives Paper, so the one-click Live can re-arm only with
+# caps the owner himself saved in the desk; MAC'd under its own keychain secret like the seal, so an edit, a copy or
+# a missing secret reads as no record at all.
+CAPS_SERVICE = "Hermes Kalshi desk armed caps"
+CAPS_FILENAME = "armed_caps.json"
+CAPS_OUTSIDE = "The caps changed outside the desk. Save them in Account to arm."
 _THREAD_LOCK = threading.Lock()
 _BUSY = ("the desk seal is busy (another arm, off or check did not finish in time). Nothing changed; try again in "
          "a moment.")
@@ -118,8 +125,10 @@ def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents, environment="p
     the switch), then the seal, as one locked step. Needs that environment's connected key and both caps; there is
     no default cap. ``environment`` is the one the person's click named; with ``read_config`` the arm is refused,
     before the lock and again inside it, when config names another, and (unless this is the click choosing Live,
-    ``live_click``) when the desk is not in Live mode: caps are set only in Live. A failed config write leaves it
-    OFF; a failed seal write sets the switch in config back off and says so."""
+    ``live_click``) when the desk is not in Live mode: caps are set only in Live. The Live click (``live_click``)
+    arms only with the caps this desk last armed in this environment (``remembered_caps``); every arm records its
+    caps as that. A failed config write leaves it OFF; a failed seal or record write sets the switch in config back
+    off and says so."""
     home = require_owner_home(home)
     subdir(environment)
     order_cap = _cap(order_cap_cents, "live_order_cap_cents")
@@ -136,6 +145,8 @@ def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents, environment="p
         _require_connected(home, environment)  # a key change takes this lock too: it cannot slip in between
         if read_config is not None:
             _require_configured(read_config(), environment, not live_click)
+        if live_click and _remembered(home, environment) != (order_cap, daily_cap):
+            raise KalshiError(409, f"{CAPS_OUTSIDE} Live orders stay OFF; nothing changed.", field="armed_caps")
         try:
             for key, text in ((settings.LIVE_ORDER_CAP, _dollars(order_cap)),
                               (settings.LIVE_DAILY_CAP, _dollars(daily_cap)), (settings.MODE, "live"),
@@ -149,6 +160,12 @@ def arm_from_desk(home, writer, order_cap_cents, daily_cap_cents, environment="p
         except Exception as exc:  # a raw keychain fault too: config must not stay ON with no seal behind it
             named = _named(exc)
             raise KalshiError(named.status, f"{named}{_switch_back_off(writer)}", field=named.field) from None
+        try:
+            _remember_caps(home, environment, order_cap, daily_cap)
+        except Exception as exc:  # an arm whose caps are not on record is not left armed
+            named = _named(exc)
+            note = _revoke_note(home, environment)
+            raise KalshiError(named.status, f"{named}{_switch_back_off(writer)}{note}", field=named.field) from None
     return {"armed": True, "live_orders_enabled": True, "environment": environment, "order_cap_cents": order_cap,
             "daily_cap_cents": daily_cap}
 
@@ -337,6 +354,83 @@ def _seal(home, environment, order_cap, daily_cap):
         raise KalshiError(500, f"the desk seal could not be written ({type(exc).__name__}); live orders are OFF",
                           field="seal") from None
     return {"live_orders_enabled": True, "sealed": True}
+
+
+def _caps_ref(home, environment):
+    digest = hashlib.sha256(f"{_home_key(home)}\n{environment}\narmed caps".encode()).hexdigest()[:32]
+    return {"service": CAPS_SERVICE, "account": f"kalshi-armed-caps-{digest}"}
+
+
+def _caps_path(home, environment):
+    return Path(home) / subdir(environment) / CAPS_FILENAME
+
+
+def _caps_mac(secret, home, environment, order_cap_cents, daily_cap_cents):
+    message = json.dumps({
+        "v": 1,
+        "kind": "armed caps",
+        "home": _home_key(home),
+        "environment": environment,
+        "live_order_cap_cents": order_cap_cents,
+        "live_daily_cap_cents": daily_cap_cents,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def _remember_caps(home, environment, order_cap, daily_cap):
+    """Record the caps an arm just sealed, under a new secret (an earlier record or a copy of it stops verifying).
+    The caller holds the seal lock."""
+    kc = _keychain()
+    ref = _caps_ref(home, environment)
+    secret = base64.urlsafe_b64encode(os.urandom(32))
+    try:
+        kc.store_key(ref, secret)
+    except kc.KeychainUnavailable as exc:
+        raise KalshiError(503, f"the desk could not keep the caps it armed with: {exc}", field="keychain") from None
+    record = {"version": 1, "environment": environment, "live_order_cap_cents": order_cap,
+              "live_daily_cap_cents": daily_cap, "mac": _caps_mac(secret, home, environment, order_cap, daily_cap)}
+    from hermes_dir_acl import make_user_dir
+    from utils import atomic_write_bytes
+    path = _caps_path(home, environment)
+    try:
+        make_user_dir(path.parent, mode=0o700, parents=True, exist_ok=True)
+        atomic_write_bytes(path, json.dumps(record, indent=2).encode("utf-8"), mode=0o600, fsync_dir=True)
+    except OSError as exc:
+        kc.delete_key(ref)
+        raise KalshiError(500, f"the caps the desk armed with could not be written ({type(exc).__name__})",
+                          field="armed_caps") from None
+
+
+def remembered_caps(home, environment="production"):
+    """``(order cap, daily cap)`` in cents that this desk last armed with in this environment, or None when there is
+    no record or it does not verify (edited, copied, damaged, or its secret is gone or unreachable). Read only; on a
+    home that never armed it touches nothing, not even the lock file."""
+    home = require_owner_home(home)
+    if not _caps_path(home, environment).exists():
+        return None
+    with _lock(home):
+        return _remembered(home, environment)
+
+
+def _remembered(home, environment):
+    try:
+        record = json.loads(_caps_path(home, environment).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("environment") != environment:
+        return None
+    caps = (record.get("live_order_cap_cents"), record.get("live_daily_cap_cents"))
+    if any(isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0 for cap in caps):
+        return None
+    kc = _keychain()
+    try:
+        secret = kc.load_key(_caps_ref(home, environment))
+    except kc.KeychainUnavailable:
+        return None
+    if not secret or not hmac.compare_digest(str(record.get("mac") or ""),
+                                             _caps_mac(secret, home, environment, *caps)):
+        return None
+    return caps
 
 
 def revoke(home, environment="production"):
