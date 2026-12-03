@@ -106,28 +106,43 @@ def live_orders_on(cfg):
     return isinstance(value, str) and value.strip().lower() == "true"
 
 
+LIVE_CAP_MAX_DOLLARS = 1_000_000_000  # far past any real cap; keeps every figure exact in cents, JSON and the seal
+
+
 def live_cap_cents(cfg, key):
     """A live dollar cap in integer cents, or None when NULL. There is no default cap. A cap is never rounded:
-    one that is not whole cents, not a number, or not above $0 is refused by name, never read as "no limit"."""
-    from decimal import Decimal, InvalidOperation
+    one that is not whole cents, not a number, not above $0 or past ``LIVE_CAP_MAX_DOLLARS`` is refused by name,
+    never read as "no limit". The math runs with every rounding trapped, so a long or huge-exponent number is a
+    named refusal, never a silently rounded cap or a raw decimal exception."""
+    from decimal import Decimal, Inexact, InvalidOperation, localcontext
+    name = setting_name(key)
     value = raw(cfg, key)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ValueError(f"{setting_name(key)} is set but not a number")
+        raise ValueError(f"{name} is set but not a number")
     text = str(value).strip()
     if not text:
         return None
     try:
-        cents = Decimal(text) * 100
+        amount = Decimal(text)  # parsing a string is exact; no context applies
     except InvalidOperation:
-        raise ValueError(f"{setting_name(key)} is set but not a number") from None
-    if not cents.is_finite():
-        raise ValueError(f"{setting_name(key)} is set but not a number")
+        raise ValueError(f"{name} is set but not a number") from None
+    if not amount.is_finite():
+        raise ValueError(f"{name} is set but not a number")
+    if amount <= 0:
+        raise ValueError(f"{name} must be more than $0")
+    if amount > LIVE_CAP_MAX_DOLLARS:  # comparison is exact too, whatever the exponent
+        raise ValueError(f"{name} is more than ${LIVE_CAP_MAX_DOLLARS:,}; that is not a cap this desk takes")
+    with localcontext() as ctx:
+        ctx.prec = 40
+        ctx.traps[Inexact] = True
+        try:
+            cents = amount * 100
+        except ArithmeticError:  # Inexact: more significant digits than any whole-cent amount under the limit
+            raise ValueError(f"{name} must be whole cents (at most two decimals); {text[:40]} is not") from None
     if cents != cents.to_integral_value():
-        raise ValueError(f"{setting_name(key)} must be whole cents (at most two decimals); {text} is not")
-    if cents <= 0:
-        raise ValueError(f"{setting_name(key)} must be more than $0")
+        raise ValueError(f"{name} must be whole cents (at most two decimals); {text[:40]} is not")
     return int(cents)
 
 

@@ -32,6 +32,20 @@ def test_a_cap_that_is_not_a_positive_amount_is_refused(value):
         settings.live_cap_cents(_cfg(value), ORDER_CAP)
 
 
+HUGE = ["1e999999999999", "1E+999999", "9" * 5000, "1e-999999999999", "0." + "0" * 60 + "1",
+        "1234567890123456789012345678901234567890.01", "123456789." + "0" * 40 + "1"]
+
+
+@pytest.mark.parametrize("value", HUGE, ids=["exp-huge", "exp-past-emax", "5000-digits", "exp-tiny", "60-decimals",
+                                             "40-digits", "50-significant-digits-under-the-limit"])
+def test_a_cap_too_large_or_too_fine_for_exact_math_is_the_same_named_refusal(value):
+    """decimal.Overflow, Inexact and the like are not ValueError: they must not escape as a raw exception, and a
+    number too big to carry exactly must not reach the seal or the journal."""
+    with pytest.raises(ValueError) as exc:
+        settings.live_cap_cents(_cfg(value), ORDER_CAP)
+    assert settings.setting_name(ORDER_CAP) in str(exc.value)
+
+
 def test_a_missing_cap_is_none_not_a_default():
     assert settings.live_cap_cents({}, ORDER_CAP) is None
     assert settings.live_cap_cents(_cfg("  "), ORDER_CAP) is None

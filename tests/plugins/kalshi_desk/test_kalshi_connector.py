@@ -397,6 +397,16 @@ def test_a_malformed_order_is_refused_before_anything_is_sent(desk, kwargs):
     assert conn.journal_rows() == []
 
 
+@pytest.mark.parametrize("key", ["live_order_cap_usd", "live_daily_cap_usd"])
+def test_a_huge_exponent_cap_is_a_named_refusal_not_a_raw_exception(desk, key):
+    conn, transport = desk(cfg={"kalshi": {**LIVE_ON["kalshi"], key: "1e999999999999"}})
+    with pytest.raises(KalshiError) as exc:
+        _order(conn)
+    assert exc.value.status == 400 and f"kalshi.{key}" in str(exc.value) and "Nothing was sent" in str(exc.value)
+    assert transport.calls == []
+    assert conn.journal_rows() == []
+
+
 def test_the_journal_holds_no_key_material(desk, key_id):
     conn, _transport = desk(created())
     _order(conn)
