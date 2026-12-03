@@ -28,6 +28,7 @@ from hermes_constants import mkdir_under_hermes_home
 from pm.filesystem import durable_write_bytes
 
 from . import engine, rules as rules_mod, windows
+from .board import Board
 from .fills import STALE_MS
 from .lock import RunnerLock, cup_dir, now_ms, root_of
 from .store import CupExists, CupHalted, CupStore, EventConflict
@@ -245,6 +246,9 @@ class _Log:
         return sum(1 for window in self.windows.values()
                    if window.n is not None and not window.counted and window.void_all_ms is None)
 
+    def closed(self):
+        return sum(1 for window in self.windows.values() if window.n is not None and window.closed)
+
     def next_window_n(self):
         return 1 + max((window.n for window in self.windows.values() if window.n is not None), default=0)
 
@@ -353,7 +357,7 @@ class Runner:
 
     def __init__(self, cup_dir, *, feed, client, clock=now_ms, sleeper=None, rules_loader=rules_mod.load_default,
                  thread_factory=None, pid=None, started_ms=None, disk_usage=shutil.disk_usage, fd_write=os.write,
-                 git_sha=None):
+                 git_sha=None, standings_threads=None, standings_compute=None):
         self.dir = Path(cup_dir)
         self.feed = FeedAdapter(feed) if not isinstance(feed, FeedAdapter) else feed
         self.client = client
@@ -366,6 +370,8 @@ class Runner:
         self._disk_usage = disk_usage
         self._fd_write = fd_write
         self._git_sha = git_sha
+        self._standings_threads = standings_threads
+        self._standings_compute = standings_compute
         self.lock = RunnerLock(self.dir, clock=clock)
         self.epoch = None
         self.store = None
@@ -396,6 +402,7 @@ class Runner:
         self.quotes_good_ms = None
         self._watched_books: list[str] = []
         self._due: dict[str, int] = {}
+        self.board = None
 
     @property
     def is_owner(self):
@@ -556,6 +563,15 @@ class Runner:
             self.open[window.id] = _Open(window, playing, states,
                                          max(window.closes_ms - _entry_left_ms(rule, window) for rule in playing),
                                          gap=gap)
+        self._want_standings()
+
+    def _want_standings(self):
+        if self.board is None:
+            epoch = self.epoch
+            self.board = Board(self.dir, thread_factory=self._standings_threads or self._thread_factory,
+                               fence=lambda: self.lock.fenced(epoch), clock=self._clock,
+                               compute=self._standings_compute)
+        self.board.request()
 
     # ---- one second as the owner -----------------------------------------------------------------------------------
 
@@ -629,6 +645,7 @@ class Runner:
         self.paused = False
         self._clear("start_refused")
         logger.info("Kalshi Cup started: %s", self.cup["id"])
+        self._want_standings()
 
     # ---- finding windows -------------------------------------------------------------------------------------------
 
@@ -923,6 +940,7 @@ class Runner:
             "void": logged.void_all_ms is not None})
         self.store.close_path(window.id)
         del self.open[window.id]
+        self._want_standings()
 
     # ---- writing ---------------------------------------------------------------------------------------------------
 
@@ -951,6 +969,17 @@ class Runner:
                    and any(leg["ticker"] not in window.settles for leg in window.legs)]
         if not waiting:
             return
+        before = self._scoring()
+        try:
+            self._settle_waiting(waiting, now)
+        finally:
+            if self._scoring() != before:
+                self._want_standings()
+
+    def _scoring(self):
+        return self.log.scored(), sum(1 for window in self.log.windows.values() if window.void_all_ms is not None)
+
+    def _settle_waiting(self, waiting, now):
         tickers = [leg["ticker"] for window in waiting for leg in window.legs if leg["ticker"] not in window.settles]
         rows = {}
         try:
@@ -994,8 +1023,9 @@ class Runner:
             return
         lanes = (self.live or {}).get("feed") or {}
         body = {"ts_ms": now, "epoch": self.epoch, "pid": self.pid, "status": self.status(), "paused": self.paused,
-                "scored": self.log.scored(), "in_flight": self.log.in_flight(),
+                "scored": self.log.scored(), "in_flight": self.log.in_flight(), "closed": self.log.closed(),
                 "target": self.cup["target"] if self.cup else TARGET,
+                "standings": self.board.view() if self.board is not None else None,
                 "feed": {"quotes": lanes.get("kalshi"), "book": lanes.get("book"), "spot": lanes.get("spot")},
                 "problems": sorted(self.problems.values(), key=lambda item: (item["since_ms"], item["code"])),
                 "windows": [self._window_now(opened, now) for opened in
@@ -1020,14 +1050,18 @@ class Runner:
         return {"id": window.id, "family": window.family, "n": window.n, "opens_ms": window.opens_ms,
                 "closes_ms": window.closes_ms, "left_s": max(0, (window.closes_ms - now) // 1000), "legs": legs,
                 "void": logged.void_all_ms is not None,
-                "strategies": [self._strategy_now(opened.states[rule["id"]], logged, opened.gap)
+                "strategies": [self._strategy_now(rule, opened.states[rule["id"]], logged, opened, markets, now)
                                for rule in opened.rules]}
 
-    @staticmethod
-    def _strategy_now(state, logged, gap):
+    def _strategy_now(self, rule, state, logged, opened, markets, now):
+        """One player in one open window: what it holds or waits for, its money in this window marked at the book
+        bid, and its last decision or skip."""
+        window = opened.window
         held = [ls for ls in state.legs if ls.position is not None]
         row = {"id": state.strategy, "state": "done", "side": None, "contracts": 0, "entry_price": None,
-               "why": None, "gap": gap}
+               "why": None, "gap": opened.gap, **_money_now(logged.fills.get(state.strategy, ()), markets),
+               "last": _last_move(logged.events, state.strategy), "waiting_for": None, "entry_ms": None,
+               "next_bet": None}
         if held:
             offer = next((ls.offer for ls in held if ls.offer is not None), None)
             return dict(row, state="holding", side=held[0].position.side,
@@ -1036,10 +1070,59 @@ class Runner:
                         why=f"offered at {offer.price} ({offer.why})" if offer else "holding to the close")
         if any(ls.pending is not None or (ls.entry == "waiting" and not ls.done) or
                (ls.sold_on_target and not ls.done) for ls in state.legs):
-            return dict(row, state="waiting", why="waiting for its moment")
+            entry = rule["hourly_entry"] if window.family == "hourly" and "hourly_entry" in rule else rule["entry"]
+            if any(ls.pending is not None for ls in state.legs):
+                waiting_for = "fill"
+            elif any(ls.sold_on_target and not ls.done for ls in state.legs):
+                waiting_for = "rebuy"
+            elif entry.get("side") == rules_mod.FOLLOW_SIDE:
+                waiting_for = "m15_call"
+            else:
+                waiting_for = "scan" if "scan" in entry["at"] else "time"
+            return dict(row, state="waiting", why="waiting for its moment", waiting_for=waiting_for,
+                        entry_ms=window.closes_ms - _entry_left_ms(rule, window),
+                        next_bet=engine.ladder(rule, self.log.results(rule["id"], window.family, now))[0])
         if all(ls.entry == "skipped" for ls in state.legs):
             return dict(row, state="skipped", why=logged.last_skip.get(state.strategy))
         return dict(row, why="traded and flat" if any(ls.entry == "taken" for ls in state.legs) else None)
+
+
+def _cc(price):
+    return int(Decimal(str(price)) * engine.PAYOUT_CC)
+
+
+def _money_now(fills, markets):
+    """``at_risk_cc`` (own money still in an open position), ``pnl_at_bid_cc`` (this window's money with what is
+    held marked at the live book bid; None while a held side has no bid) and that ``bid``."""
+    cash, held = 0, {}
+    for fill in fills:
+        cost = _cc(fill["price"]) * fill["contracts"]
+        key = (fill["ticker"], fill["side"])
+        if fill["action"] == "buy":
+            cash -= cost + fill["fee_cc"]
+            held[key] = held.get(key, 0) + fill["contracts"]
+        else:
+            cash += cost - fill["fee_cc"]
+            held[key] = held.get(key, 0) - fill["contracts"]
+    holding = {key: count for key, count in held.items() if count}
+    if not holding:
+        return {"at_risk_cc": 0, "pnl_at_bid_cc": cash if fills else None, "bid": None}
+    marked, bid = cash, None
+    for (ticker, side), count in holding.items():
+        text = (markets.get(ticker) or {}).get(f"{side}_bid_dollars")
+        if text in (None, ""):
+            return {"at_risk_cc": max(0, -cash), "pnl_at_bid_cc": None, "bid": None}
+        bid = bid or str(text)
+        marked += _cc(text) * count
+    return {"at_risk_cc": max(0, -cash), "pnl_at_bid_cc": marked, "bid": bid}
+
+
+def _last_move(events, strategy):
+    for event in reversed(events):
+        if event.get("strategy") == strategy and event["kind"] in ("decision", "skip"):
+            return {key: event[key] for key in ("kind", "ts_ms", "why", "reason", "action", "side", "contracts",
+                                                "price") if event.get(key) is not None}
+    return None
 
 
 # ---- one runner per process ----------------------------------------------------------------------------------------

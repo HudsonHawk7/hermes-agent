@@ -188,7 +188,7 @@ CUP_LADDER_COLUMNS = (
     "net_without_worst_run_cc", "four_loss_run_chance", "skips_thin_book", "skips_ask_out_of_range",
     "skips_while_stake_high", "stale_ladder_bets", "saved_cc", "at_risk_cc", "lowest_at_risk_cc",
 )
-_CUP_STANDINGS = {"key": None, "value": None}
+CUP_TABLES = ("combined", "m15", "hourly")
 
 
 def cup_folder():
@@ -257,14 +257,16 @@ def _cup_events(store):
     return key, store.events() if key != (0, 0) else []
 
 
-def _cup_standings(cup, store):
-    key, events = _cup_events(store)
-    key = (cup["id"], *key)
-    if _CUP_STANDINGS["key"] != key:
-        value = _part("cup.standings").standings(events, cup["rules"], says=_part("cup.rules").says,
-                                                 target=cup["target"])
-        _CUP_STANDINGS.update(key=key, value=(value, events))
-    return _CUP_STANDINGS["value"]
+def _cup_board(cup):
+    """The runner's ``standings.json`` for this cup, or None when it has not written one yet."""
+    body = _cup_json(_part("cup.board").STANDINGS_FILE)
+    return body if body is not None and body.get("cup_id") == cup["id"] else None
+
+
+def _cup_about_hours(target):
+    windows_mod = _part("cup.windows")
+    per_hour = windows_mod.HOURLY_MS // windows_mod.M15_MS + 1
+    return -(-target // per_hour)
 
 
 def _cup_now():
@@ -298,42 +300,46 @@ def _cup_paused(cup, store):
     return paused
 
 
-def _cup_in_flight(events):
-    admitted, settled, voided = set(), set(), set()
-    for event in events:
-        if event["kind"] == "window_open" and event.get("n") is not None:
-            admitted.add(event["window"])
-        elif event["kind"] == "settle":
-            settled.add(event["window"])
-        elif event["kind"] == "void" and event.get("strategy") is None:
-            voided.add(event["window"])
-    return len(admitted - settled - voided)
+def _cup_standings_note(board, behind):
+    if not behind:
+        return None
+    if board is None:
+        return "No standings yet: the contest runner works them out after each window."
+    return f"Standings as of window {board['scored']}; window {board['scored'] + 1} is being scored."
 
 
 @router.get("/cup")
 @_cup_route
 def cup_status():
+    """cup.json, standings.json and now.json (plus the owner and control files the runner view and pause need);
+    never the event log and never a standings run: the runner writes standings.json off its tick."""
     store = _cup_store()
     cup = store.load_cup()
     now_body, now_age = _cup_now()
     runner_view = _cup_runner_view(now_body, now_age)
     fresh_now = now_body is not None and now_age <= CUP_NOW_STALE_MS
     if cup is None:
+        target = _part("cup.runner").TARGET
         return {
-            "cup": {"status": "not started", "scored": 0, "target": _part("cup.runner").TARGET, "in_flight": 0,
-                    "starts_at": None, "sha": None, "primary": None, "primary_group": [], "paused": False},
-            "runner": runner_view, "void_rate_by_hour": [], "tables": {"combined": [], "m15": [], "hourly": []},
+            "cup": {"status": "not started", "scored": 0, "target": target, "in_flight": 0,
+                    "starts_at": None, "sha": None, "primary": None, "primary_group": [], "paused": False,
+                    "about_hours": _cup_about_hours(target)},
+            "runner": runner_view, "void_rate_by_hour": [], "tables": {name: [] for name in CUP_TABLES},
             "ladder": [], "verdict": {"state": "not started", "text": "No cup has been started.", "leader": None,
                                       "primary": None},
+            "verdicts": {}, "windows": [], "standings_as_of_window": None, "standings_ts_ms": None,
+            "standings_ms": None, "standings_behind": False, "standings_note": None,
         }
-    result, events = _cup_standings(cup, store)
-    scored = result["valid_windows"]
+    board = _cup_board(cup)
+    behind = board is None or (fresh_now and (now_body.get("scored"), now_body.get("closed")) !=
+                               (board["scored"], board["closed"]))
+    scored = now_body["scored"] if fresh_now else (board["scored"] if board else 0)
+    in_flight = now_body["in_flight"] if fresh_now else (board["in_flight"] if board else 0)
     if fresh_now:
         status = now_body["status"]
     else:
         status = "finished" if scored >= cup["target"] else "waiting for a runner"
-    tables = {"combined": result["tables"]["overall"], "m15": result["tables"]["m15"],
-              "hourly": result["tables"]["hourly"]}
+    tables = dict(board["tables"]) if board else {name: [] for name in CUP_TABLES}
     by_family = {name: {row["id"]: row for row in tables[name]} for name in ("m15", "hourly")}
     runner_mod = _part("cup.runner")
     ladder = []
@@ -343,15 +349,25 @@ def cup_status():
                            **{column: row[column] for column in CUP_LADDER_COLUMNS},
                            "m15_net_cc": by_family["m15"].get(row["id"], {}).get("net_cc"),
                            "hourly_net_cc": by_family["hourly"].get(row["id"], {}).get("net_cc")})
+    waiting = {"state": "waiting", "text": "No standings yet: the contest runner works them out after each window.",
+               "leader": None}
     return {
-        "cup": {"status": status, "scored": scored, "target": cup["target"], "in_flight": _cup_in_flight(events),
+        "cup": {"status": status, "scored": scored, "target": cup["target"], "in_flight": in_flight,
                 "starts_at": cup["starts_ms"], "sha": cup["rules_sha256"], "primary": cup.get("primary"),
-                "primary_group": cup.get("primary_group", []), "paused": _cup_paused(cup, store)},
+                "primary_group": cup.get("primary_group", []), "paused": _cup_paused(cup, store),
+                "about_hours": _cup_about_hours(cup["target"])},
         "runner": runner_view,
-        "void_rate_by_hour": result["void_rate_by_hour"],
+        "void_rate_by_hour": board["void_rate_by_hour"] if board else [],
         "tables": tables,
         "ladder": ladder,
-        "verdict": dict(result["verdict"], primary=cup.get("primary")),
+        "verdict": dict(board["verdict"] if board else waiting, primary=cup.get("primary")),
+        "verdicts": board["verdicts"] if board else {},
+        "windows": board["windows"] if board else [],
+        "standings_as_of_window": board["scored"] if board else None,
+        "standings_ts_ms": board["ts_ms"] if board else None,
+        "standings_ms": board["standings_ms"] if board else None,
+        "standings_behind": behind,
+        "standings_note": _cup_standings_note(board, behind),
     }
 
 
@@ -371,9 +387,13 @@ def cup_rules():
     rules_mod = _part("cup.rules")
     frozen = cup is not None
     listed = cup["rules"] if frozen else rules_mod.load_default()
-    return {"frozen": frozen, "rules": [{"id": rule["id"], "owner": rule["owner"], "control": rule["control"],
-                                         "family": rule["family"], "says": rules_mod.says(rule), "rule": rule}
-                                        for rule in listed]}
+    runner_mod = _part("cup.runner")
+    return {"frozen": frozen,
+            "primary": cup.get("primary") if frozen else runner_mod.PRIMARY,
+            "primary_group": cup.get("primary_group", []) if frozen else list(runner_mod.PRIMARY_GROUP),
+            "rules": [{"id": rule["id"], "owner": rule["owner"], "control": rule["control"],
+                       "family": rule["family"], "says": rules_mod.says(rule), "rule": rule}
+                      for rule in listed]}
 
 
 def _cup_require():
@@ -434,25 +454,41 @@ def cup_strategy(id: str):
     if rule is None:
         raise _CupRefused(404, f"No rule {id} in this cup.")
     _key, events = _cup_events(store)
+    engine = _part("cup.engine")
+    by_window = {}
+    for event in events:
+        by_window.setdefault(event.get("window"), []).append(event)
     opened = [event for event in events if event["kind"] == "window_open" and event.get("n") is not None
               and rule["family"] in ("both", event["family"])]
-    voided = {(event["window"], event.get("strategy")) for event in events if event["kind"] == "void"}
-    settled = {event["window"] for event in events if event["kind"] == "settle"}
-    bets = {}
-    for event in events:
-        if event["kind"] == "fill" and event.get("strategy") == id and event["action"] == "buy" \
-                and event["why"] == "entry":
-            bets[event["window"]] = bets.get(event["window"], 0) + event["contracts"]
+    nets = {"m15": [], "hourly": []}
     results = []
-    for event in sorted(opened, key=lambda item: (item["closes_ms"], item["window"])):
-        window = event["window"]
-        if window not in settled or (window, None) in voided or (window, id) in voided:
+    for event in sorted(opened, key=lambda item: (item["closes_ms"], item["family"] != "m15", item["window"])):
+        window, family = event["window"], event["family"]
+        mine = by_window.get(window, [])
+        line = {"window": window, "family": family, "n": event["n"], "opens_ms": event["opens_ms"],
+                "closes_ms": event["closes_ms"], "net_cc": None, "bet": None, "result": None, "void": None,
+                "skip_reason": None, "next_bet": None, "at_cap": None}
+        void = next((item.get("reason") for item in mine
+                     if item["kind"] == "void" and item.get("strategy") in (None, id)), None)
+        if void is not None:
+            results.append(dict(line, result="void", void=void))
             continue
-        net = _cup_window_nets(events, window).get(id, 0)
-        if net is None:
+        settles = [item for item in mine if item["kind"] == "settle"]
+        if not settles:
             continue
-        results.append({"window": window, "family": event["family"], "n": event["n"], "net_cc": net,
-                        "bet": bets.get(window)})
+        fills = [item for item in mine if item["kind"] == "fill" and item.get("strategy") == id]
+        try:
+            net = engine.score_window(fills, settles) if fills else 0
+        except ValueError:
+            continue
+        if fills:
+            nets[family].append(net)
+        skips = [item["reason"] for item in mine if item["kind"] == "skip" and item.get("strategy") == id]
+        next_bet, at_cap = engine.ladder(rule, tuple(nets[family]))
+        bet = sum(item["contracts"] for item in fills if item["action"] == "buy" and item["why"] == "entry")
+        results.append(dict(line, net_cc=net, bet=bet or None, next_bet=next_bet, at_cap=at_cap,
+                            result=("won" if net > 0 else "lost" if net < 0 else "even") if fills else "did not trade",
+                            skip_reason=None if fills or not skips else skips[-1]))
     return {"id": id, "says": _part("cup.rules").says(rule), "rule": rule, "windows": results,
             "ladder_path": [item["bet"] for item in results if item["bet"] is not None]}
 

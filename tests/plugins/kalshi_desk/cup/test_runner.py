@@ -1,18 +1,20 @@
 """The Cup runner driven one second at a time: a fake clock, a fake feed whose ``live`` returns scripted
 order-book rows, and a fake Kalshi client. Every test works in the cup folder of its own tmp_path; nothing opens
-a socket, starts a real thread or sleeps."""
+a socket or sleeps. The standings worker runs on a held thread the test runs by hand, except in the one test that
+proves a slow standings run on a real thread (released by an Event) never holds up the tick."""
 from __future__ import annotations
 
 import copy
 import json
 import logging
 import sys
+import threading
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 
-from plugins.kalshi_desk.cup import engine, rules, runner as runner_mod, standings
+from plugins.kalshi_desk.cup import board, engine, rules, runner as runner_mod, standings
 from plugins.kalshi_desk.cup.lock import OWNER_FILE, RunnerLock, cup_dir
 from plugins.kalshi_desk.cup.store import CupStore
 from plugins.kalshi_desk.cup.types import M15Call
@@ -147,6 +149,28 @@ def _close(row):
     return int(datetime.fromisoformat(row["close_time"]).timestamp() * 1000)
 
 
+class Held:
+    """A thread factory whose threads only run when the test says so: the standings worker's runs are visible
+    as queued work, and the tick that queued them never ran them."""
+
+    def __init__(self):
+        self.queued = []
+
+    def __call__(self, target, name):
+        held = self
+
+        class Thread:
+            def start(self):
+                held.queued.append((name, target))
+
+        return Thread()
+
+    def run_all(self):
+        while self.queued:
+            _name, target = self.queued.pop(0)
+            target()
+
+
 class Rig:
     def __init__(self, tmp_path, at=T0 - 2 * MINUTE, rule_set=RULES):
         self.folder = cup_dir(tmp_path)
@@ -155,14 +179,18 @@ class Rig:
         self.client = FakeClient(self.clock)
         self.disk = Disk()
         self.rules = rule_set
+        self.workers = Held()
         self.runner = self.make()
 
-    def make(self, *, started_ms=None, pid=4242, thread_factory=None):
+    def make(self, *, started_ms=None, pid=4242, thread_factory=None, standings_threads=None,
+             standings_compute=None):
         return runner_mod.Runner(self.folder, feed=self.feed, client=self.client, clock=self.clock,
                                  rules_loader=lambda: copy.deepcopy(self.rules), pid=pid,
                                  thread_factory=thread_factory,
                                  started_ms=self.clock() - HOUR if started_ms is None else started_ms,
-                                 disk_usage=self.disk, git_sha="abc1234")
+                                 disk_usage=self.disk, git_sha="abc1234",
+                                 standings_threads=standings_threads or self.workers,
+                                 standings_compute=standings_compute)
 
     @property
     def store(self):
@@ -354,9 +382,10 @@ def test_a_kill_after_the_fill_keeps_the_position_logs_the_gap_and_settles_once(
     assert (gap["from_ms"], gap["to_ms"]) == (T0 + SECOND, T0 + 12 * SECOND)
     held = second.open[m15_id(T0 + QUARTER)].states["open-yes"].legs[0]
     assert (held.position.contracts, held.position.entry, held.pending) == (10, Decimal("0.5000"), None)
-    assert [row for row in rig.now_json()["windows"][0]["strategies"] if row["id"] == "open-yes"] == [
-        {"id": "open-yes", "state": "holding", "side": "yes", "contracts": 10, "entry_price": "0.5000",
-         "why": "holding to the close", "gap": True}]
+    row, = [row for row in rig.now_json()["windows"][0]["strategies"] if row["id"] == "open-yes"]
+    assert {key: row[key] for key in ("id", "state", "side", "contracts", "entry_price", "why", "gap", "bid")} == {
+        "id": "open-yes", "state": "holding", "side": "yes", "contracts": 10, "entry_price": "0.5000",
+        "why": "holding to the close", "gap": True, "bid": "0.4900"}
 
     rig.client.results[m15_ticker(T0 + QUARTER)] = ("yes", "60123.45")
     rig.to(T0 + QUARTER + MINUTE, step=15 * SECOND, runner=second)
@@ -620,10 +649,11 @@ def test_now_json_has_its_shape_and_is_written_every_2_s(tmp_path):
     now = rig.now_json()
 
     assert now["ts_ms"] == T0 + 2 * SECOND
-    assert set(now) == {"ts_ms", "epoch", "pid", "status", "paused", "scored", "in_flight", "target", "feed",
-                        "problems", "windows"}
-    assert (now["epoch"], now["pid"], now["status"], now["paused"], now["scored"], now["in_flight"],
-            now["target"], now["problems"]) == (1, 4242, "running", False, 0, 1, 100, [])
+    assert set(now) == {"ts_ms", "epoch", "pid", "status", "paused", "scored", "in_flight", "closed", "target",
+                        "standings", "feed", "problems", "windows"}
+    assert (now["epoch"], now["pid"], now["status"], now["paused"], now["scored"], now["in_flight"], now["closed"],
+            now["target"], now["problems"]) == (1, 4242, "running", False, 0, 1, 0, 100, [])
+    assert now["standings"] == {"ts_ms": None, "as_of_window": None, "ms": None, "busy": True, "error": None}
     assert now["feed"]["quotes"]["ok"] is True and set(now["feed"]) == {"quotes", "book", "spot"}
     window, = now["windows"]
     assert {key: window[key] for key in ("id", "family", "n", "opens_ms", "closes_ms", "left_s", "void")} == {
@@ -633,10 +663,18 @@ def test_now_json_has_its_shape_and_is_written_every_2_s(tmp_path):
                                "yes_bid": "0.4900", "yes_ask": "0.5000", "no_bid": "0.5000", "no_ask": "0.5100"}]
     rows = {row["id"]: row for row in window["strategies"]}
     assert set(rows) == {"open-yes", "late-yes", *runner_mod.PRIMARY_GROUP}
-    assert rows["open-yes"] == {"id": "open-yes", "state": "holding", "side": "yes", "contracts": 10,
-                                "entry_price": "0.5000", "why": "holding to the close", "gap": False}
-    assert rows["late-yes"] == {"id": "late-yes", "state": "waiting", "side": None, "contracts": 0,
-                                "entry_price": None, "why": "waiting for its moment", "gap": False}
+    decided = rig.events("decision", strategy="open-yes")[0]
+    fee = rig.events("fill", strategy="open-yes")[0]["fee_cc"]
+    assert rows["open-yes"] == {
+        "id": "open-yes", "state": "holding", "side": "yes", "contracts": 10, "entry_price": "0.5000",
+        "why": "holding to the close", "gap": False, "at_risk_cc": 50_000 + fee, "pnl_at_bid_cc": -1000 - fee,
+        "bid": "0.4900", "last": {"kind": "decision", "ts_ms": decided["ts_ms"], "why": "entry", "action": "buy",
+                                  "side": "yes", "contracts": 10, "price": "0.5000"},
+        "waiting_for": None, "entry_ms": None, "next_bet": None}
+    assert rows["late-yes"] == {
+        "id": "late-yes", "state": "waiting", "side": None, "contracts": 0, "entry_price": None,
+        "why": "waiting for its moment", "gap": False, "at_risk_cc": 0, "pnl_at_bid_cc": None, "bid": None,
+        "last": None, "waiting_for": "time", "entry_ms": T0 + QUARTER - MINUTE, "next_bet": 10}
 
     rig.to(T0 + 3 * SECOND)
     assert rig.now_json()["ts_ms"] == T0 + 2 * SECOND
@@ -755,3 +793,90 @@ def test_the_git_sha_is_read_from_the_checkout_files(tmp_path):
     (repo / ".git" / "HEAD").write_text("ref: refs/heads/gone\n")
     (repo / ".git" / "packed-refs").write_text(f"# pack-refs\n{'b' * 40} refs/heads/gone\n")
     assert runner_mod.read_git_sha(repo / "plugins") == "b" * 40
+
+
+# ---- 18. standings.json, worked out off the tick ---------------------------------------------------------------------------
+
+def _standings_file(rig):
+    return json.loads((rig.folder / board.STANDINGS_FILE).read_bytes())
+
+
+def test_standings_json_is_written_off_the_tick_at_start_after_a_close_a_score_and_a_restart(tmp_path):
+    runs = []
+
+    def compute(events, cup):
+        runs.append(len(events))
+        return standings.standings(events, cup["rules"], says=rules.says, target=cup["target"])
+
+    rig = Rig(tmp_path)
+    rig.runner = rig.make(standings_compute=compute)
+    rig.start()
+    assert runs == [] and not (rig.folder / board.STANDINGS_FILE).exists(), "the tick only asked for a run"
+    assert [name for name, _target in rig.workers.queued] == [board.THREAD_NAME]
+    rig.workers.run_all()
+    first = _standings_file(rig)
+    assert (first["cup_id"], first["scored"], first["closed"], first["in_flight"], first["windows"]) == (
+        rig.store.load_cup()["id"], 0, 0, 0, [])
+    assert set(first["tables"]) == {"combined", "m15", "hourly"} and len(runs) == 1
+    rig.to(rig.clock.now + 2 * SECOND)
+    assert rig.now_json()["standings"] == {"ts_ms": first["ts_ms"], "as_of_window": 0, "ms": first["standings_ms"],
+                                           "busy": False, "error": None}
+
+    rig.to(T0 + 2 * SECOND)
+    rig.to(T0 + QUARTER - SECOND, step=15 * SECOND)
+    rig.to(T0 + QUARTER + 5 * SECOND)
+    assert len(runs) == 1 and len(rig.workers.queued) == 1, "the close asked once more; nothing ran on the tick"
+    rig.workers.run_all()
+    closed = _standings_file(rig)
+    assert (closed["scored"], closed["closed"], closed["in_flight"]) == (0, 1, 2)
+    assert [(window["id"], window["closed"], window["scored"]) for window in closed["windows"]] == [
+        (m15_id(T0 + QUARTER), True, False), (m15_id(T0 + 2 * QUARTER), False, False)]
+
+    rig.client.results[m15_ticker(T0 + QUARTER)] = ("yes", "60100")
+    rig.to(T0 + QUARTER + MINUTE, step=5 * SECOND)
+    assert len(rig.workers.queued) == 1, "the window being scored asked for a run"
+    rig.workers.run_all()
+    scored = _standings_file(rig)
+    assert (scored["scored"], scored["closed"], scored["in_flight"]) == (1, 1, 1)
+    row = next(row for row in scored["tables"]["m15"] if row["id"] == "open-yes")
+    assert (row["windows"], row["trades"], row["net_cc"]) == (1, 1, 100_000 - 50_000 - 1750)
+    assert len(runs) == 3
+
+    _kill(rig)
+    rig.clock.now += 12 * SECOND
+    second = rig.make(pid=5151, standings_compute=compute)
+    rig.tick(second)
+    assert second.is_owner and len(rig.workers.queued) == 1, "a runner that takes over asks for a run"
+    rig.workers.run_all()
+    restarted = _standings_file(rig)
+    assert (restarted["ts_ms"], restarted["scored"], len(runs)) == (rig.clock.now, 1, 4)
+
+
+def test_a_slow_standings_run_never_holds_up_the_tick(tmp_path):
+    began, release = threading.Event(), threading.Event()
+    workers = []
+
+    def slow(events, cup):
+        began.set()
+        assert release.wait(30), "the test never released the standings run"
+        return standings.standings(events, cup["rules"], says=rules.says, target=cup["target"])
+
+    def real(target, name):
+        workers.append(threading.Thread(target=target, name=name, daemon=True))
+        return workers[-1]
+
+    rig = Rig(tmp_path)
+    rig.runner = rig.make(standings_threads=real, standings_compute=slow)
+    rig.start()
+    assert began.wait(30), "the start asked for a run on the worker thread"
+    rig.to(T0 + 30 * SECOND)
+
+    assert rig.now_json()["ts_ms"] == T0 + 30 * SECOND, "every second's work went on while the standings ran"
+    assert rig.events("fill", strategy="open-yes"), "and the players traded"
+    assert rig.now_json()["standings"]["busy"] is True
+    assert not (rig.folder / board.STANDINGS_FILE).exists()
+    release.set()
+    workers[0].join(30)
+    assert not workers[0].is_alive()
+    assert _standings_file(rig)["scored"] == 0
+    assert [thread.name for thread in workers] == [board.THREAD_NAME]

@@ -9,14 +9,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
-import time
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from plugins.kalshi_desk.cup import rules as rules_mod
+from plugins.kalshi_desk.cup import board, rules as rules_mod
 from plugins.kalshi_desk.cup.lock import OWNER_FILE, RunnerLock, cup_dir
 from plugins.kalshi_desk.cup.store import CupStore
 from plugins.kalshi_desk.cup.windows import window_id
@@ -89,7 +88,7 @@ def _owner(folder, pid, heartbeat_ms, root):
 
 def _now_body(ts_ms):
     return {"ts_ms": ts_ms, "epoch": 1, "pid": 4242, "status": "running", "paused": False, "scored": 1,
-            "in_flight": 1, "target": 100, "feed": {"quotes": None, "book": None, "spot": None},
+            "in_flight": 1, "closed": 1, "target": 100, "feed": {"quotes": None, "book": None, "spot": None},
             "problems": [{"code": "settle_late", "text": "late", "level": "amber", "since_ms": ts_ms}],
             "windows": []}
 
@@ -100,7 +99,7 @@ def _leg(ticker):
 
 def build(folder, root, clock):
     """One cup: window 1 traded by gm-blackjack-a-early (10 yes at 0.50, won), skipped by the flat luck control,
-    closed and settled; window 2 open; the runner's owner file and a fresh now.json."""
+    closed and settled; window 2 open; the runner's owner file, its standings.json and a fresh now.json."""
     folder.mkdir(parents=True)
     CupStore(folder, None).write_control("start")
     store = _store(folder, T0 - 2 * MINUTE)
@@ -128,6 +127,7 @@ def build(folder, root, clock):
     summary = {"id": FIRST, "family": "m15", "n": 1, "opens_ms": T0, "closes_ms": T0 + QUARTER, "legs": [_leg(K1)],
                "gap": False, "void": False}
     store.write_window(FIRST, summary)
+    board.Board(folder, thread_factory=None, clock=lambda: clock() - 30 * SECOND).write_once(seq=1)
     _owner(folder, 4242, clock() - 2 * SECOND, root)
     (folder / "now.json").write_text(json.dumps(_now_body(clock() - SECOND)))
     return stored, summary
@@ -157,10 +157,12 @@ def test_cup_with_no_cup_says_not_started(api):
     assert response.status_code == 200, response.text
     assert response.json() == {
         "cup": {"status": "not started", "scored": 0, "target": 100, "in_flight": 0, "starts_at": None, "sha": None,
-                "primary": None, "primary_group": [], "paused": False},
+                "primary": None, "primary_group": [], "paused": False, "about_hours": 20},
         "runner": {"state": "no runner", "owner_pid": None, "heartbeat_age_s": None, "problems": []},
         "void_rate_by_hour": [], "tables": {"combined": [], "m15": [], "hourly": []}, "ladder": [],
-        "verdict": {"state": "not started", "text": "No cup has been started.", "leader": None, "primary": None}}
+        "verdict": {"state": "not started", "text": "No cup has been started.", "leader": None, "primary": None},
+        "verdicts": {}, "windows": [], "standings_as_of_window": None, "standings_ts_ms": None, "standings_ms": None,
+        "standings_behind": False, "standings_note": None}
 
 
 def test_cup_shows_the_counts_the_runner_the_tables_the_ladder_and_the_verdict(api, tmp_path):
@@ -169,10 +171,19 @@ def test_cup_shows_the_counts_the_runner_the_tables_the_ladder_and_the_verdict(a
 
     body = client.get(PREFIX + "/cup").json()
 
-    assert set(body) == {"cup", "runner", "void_rate_by_hour", "tables", "ladder", "verdict"}
+    assert set(body) == {"cup", "runner", "void_rate_by_hour", "tables", "ladder", "verdict", "verdicts", "windows",
+                         "standings_as_of_window", "standings_ts_ms", "standings_ms", "standings_behind",
+                         "standings_note"}
     assert body["cup"] == {"status": "running", "scored": 1, "target": 100, "in_flight": 1,
                            "starts_at": T0 - 2 * MINUTE, "sha": rules_mod.rules_sha256(DEFAULTS),
-                           "primary": "gm-blackjack-a-early", "primary_group": PRIMARY_GROUP, "paused": False}
+                           "primary": "gm-blackjack-a-early", "primary_group": PRIMARY_GROUP, "paused": False,
+                           "about_hours": 20}
+    written = board.read(folder)
+    assert (body["standings_as_of_window"], body["standings_ts_ms"], body["standings_ms"], body["standings_behind"],
+            body["standings_note"]) == (1, clock() - 30 * SECOND, written["standings_ms"], False, None)
+    assert [(item["id"], item["n"], item["closed"], item["scored"]) for item in body["windows"]] == [
+        (FIRST, 1, True, True), (SECOND_WINDOW, 2, False, False)]
+    assert set(body["verdicts"]) == {"combined", "m15", "hourly"}
     assert body["runner"] == {"state": "running", "owner_pid": 4242, "heartbeat_age_s": 2.0,
                               "problems": [{"code": "settle_late", "text": "late", "level": "amber",
                                             "since_ms": clock() - SECOND}]}
@@ -210,76 +221,63 @@ def test_cup_names_the_owner_pid_when_another_process_runs_it(api, tmp_path):
     assert client.get(PREFIX + "/cup").json()["runner"]["state"] == "standby here, owner pid 9999"
 
 
-def test_standings_are_cached_until_the_event_log_changes(api, tmp_path, monkeypatch):
+def test_cup_never_works_out_standings_it_reads_the_runners_file(api, tmp_path, monkeypatch):
     module, client, folder, clock = api
     build(folder, tmp_path, clock)
     standings = module._part("cup.standings")
-    calls = []
-    real = standings.standings
-    monkeypatch.setattr(standings, "standings", lambda *args, **kwargs: calls.append(1) or real(*args, **kwargs))
 
-    client.get(PREFIX + "/cup")
-    client.get(PREFIX + "/cup")
-    assert len(calls) == 1
+    def refused(*args, **kwargs):
+        raise AssertionError("a route ran the standings")
+
+    monkeypatch.setattr(standings, "standings", refused)
+    monkeypatch.setattr(standings, "block_bootstrap", refused)
     _store(folder, T0 + 16 * MINUTE).append(
         {"kind": "skip", "window": SECOND_WINDOW, "strategy": "gm-blackjack-a-early", "reason": "stale",
          "ladder_contracts": 10, "ts_ms": T0 + 16 * MINUTE}, n=0)
-    client.get(PREFIX + "/cup")
-    assert len(calls) == 2
+
+    response = client.get(PREFIX + "/cup")
+    assert response.status_code == 200, response.text
+    assert response.json()["tables"] == board.read(folder)["tables"]
+    (folder / "events.jsonl").write_bytes(b"{not an event}\n" * 3)
+    assert client.get(PREFIX + "/cup").status_code == 200, "the event log is not read at all"
 
 
-def _hundred_windows(folder):
-    """100 windows (75 quarter hours, 25 hours), every default rule buying 10 at 0.50 in each and every leg
-    settled; written as the runner's lines, straight to the file."""
-    store = _store(folder, T0 - MINUTE)
-    store.start(DEFAULTS, "0.07", 100, T0 - MINUTE, "cup-engine-1", "abc1234",
-                extra={"primary": "gm-blackjack-a-early", "primary_group": PRIMARY_GROUP, "control_seq": 0})
-    lines = []
+def test_standings_behind_the_runner_are_said_in_the_answer(api, tmp_path):
+    _module, client, folder, clock = api
+    build(folder, tmp_path, clock)
+    now = _now_body(clock() - SECOND)
 
-    def add(event, n=0):
-        key = f"{event['window']}|{event.get('strategy') or '-'}|{event['kind']}|{n}"
-        lines.append(json.dumps({"id": key, **event, "epoch": 1}, separators=(",", ":")))
+    (folder / "now.json").write_text(json.dumps(dict(now, closed=2)))
+    body = client.get(PREFIX + "/cup").json()
+    assert (body["standings_behind"], body["standings_as_of_window"], body["standings_note"]) == (
+        True, 1, "Standings as of window 1; window 2 is being scored.")
 
-    for k in range(100):
-        family = "m15" if k < 75 else "hourly"
-        length = QUARTER if family == "m15" else HOUR
-        opens = T0 + k * HOUR
-        closes = opens + length
-        wid = window_id(family, closes)
-        ticker = f"K{k}"
-        legs = [{"ticker": ticker, "role": "m15" if family == "m15" else "strike", "line": "60000", "cap": None}]
-        add({"kind": "window_open", "window": wid, "family": family, "opens_ms": opens, "closes_ms": closes,
-             "n": k + 1, "legs": legs, "ts_ms": opens})
-        for rule in DEFAULTS:
-            side = "yes" if (k + len(rule["id"])) % 3 else "no"
-            add({"kind": "decision", "window": wid, "strategy": rule["id"], "ticker": ticker, "action": "buy",
-                 "side": side, "contracts": 10, "price": "0.5000", "why": "entry", "tick_ts_ms": opens,
-                 "ts_ms": opens, "state": {}, "unscored_own_windows": 0})
-            add({"kind": "fill", "window": wid, "strategy": rule["id"], "ticker": ticker, "action": "buy",
-                 "side": side, "contracts": 10, "price": "0.5000", "fee_cc": 1750, "why": "entry",
-                 "decision": f"{wid}|{rule['id']}|decision|0", "tick_ts_ms": opens + SECOND,
-                 "ts_ms": opens + SECOND})
-        add({"kind": "window_close", "window": wid, "ts_ms": closes})
-        add({"kind": "settle", "window": wid, "ticker": ticker, "result": "yes" if k % 2 else "no",
-             "expiration_value": "60000", "settled_ms": closes + MINUTE, "ts_ms": closes + MINUTE})
-    (folder / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (folder / "now.json").write_text(json.dumps(dict(now, scored=2, closed=2)))
+    body = client.get(PREFIX + "/cup").json()
+    assert (body["cup"]["scored"], body["standings_behind"]) == (2, True), "the live count leads the standings"
+
+    (folder / "now.json").write_text(json.dumps(now))
+    assert client.get(PREFIX + "/cup").json()["standings_behind"] is False
+
+    (folder / board.STANDINGS_FILE).unlink()
+    body = client.get(PREFIX + "/cup").json()
+    assert (body["standings_behind"], body["standings_as_of_window"], body["tables"]["combined"]) == (True, None, [])
+    assert body["standings_note"] == "No standings yet: the contest runner works them out after each window."
+    assert body["verdict"]["state"] == "waiting"
+
+    clock.now += 20 * SECOND
+    body = client.get(PREFIX + "/cup").json()
+    assert (body["cup"]["status"], body["cup"]["scored"], body["standings_behind"]) == ("waiting for a runner", 0, True)
 
 
-def test_one_uncached_cup_call_over_100_windows_and_every_default_rule_is_timed(api, tmp_path):
-    module, _client, folder, _clock = api
-    folder.mkdir(parents=True)
-    _hundred_windows(folder)
-
-    began = time.perf_counter()
-    body = module.cup_status()
-    spent = time.perf_counter() - began
-    print(f"uncached /cup over 100 windows x {len(DEFAULTS)} rules: {spent:.2f} s")
-
-    assert (body["cup"]["scored"], body["cup"]["in_flight"]) == (100, 0)
-    assert len(body["tables"]["combined"]) == len(DEFAULTS)
-    began = time.perf_counter()
-    module.cup_status()
-    assert time.perf_counter() - began < spent
+def test_a_half_written_standings_file_is_never_served(api, tmp_path):
+    _module, client, folder, clock = api
+    build(folder, tmp_path, clock)
+    whole = (folder / board.STANDINGS_FILE).read_bytes()
+    (folder / board.STANDINGS_FILE).write_bytes(whole[: len(whole) // 2])
+    response = client.get(PREFIX + "/cup")
+    assert response.status_code == 500
+    assert response.json()["detail"].startswith("standings.json is not readable JSON (")
 
 
 # ---- GET /cup/now -----------------------------------------------------------------------------------------------------
@@ -313,10 +311,12 @@ def test_cup_rules_lists_the_defaults_before_start_and_the_frozen_rules_after(ap
     before = client.get(PREFIX + "/cup/rules").json()
     expected = [{"id": rule["id"], "owner": rule["owner"], "control": rule["control"], "family": rule["family"],
                  "says": rules_mod.says(rule), "rule": rule} for rule in DEFAULTS]
-    assert before == {"frozen": False, "rules": expected}
+    assert before == {"frozen": False, "primary": "gm-blackjack-a-early", "primary_group": PRIMARY_GROUP,
+                      "rules": expected}
 
     build(folder, tmp_path, clock)
-    assert client.get(PREFIX + "/cup/rules").json() == {"frozen": True, "rules": expected}
+    assert client.get(PREFIX + "/cup/rules").json() == {"frozen": True, "primary": "gm-blackjack-a-early",
+                                                         "primary_group": PRIMARY_GROUP, "rules": expected}
 
 
 # ---- GET /cup/window and /cup/strategy --------------------------------------------------------------------------------
@@ -342,9 +342,22 @@ def test_cup_strategy_gives_the_rule_its_sentence_its_windows_and_its_ladder_pat
     rule = next(rule for rule in DEFAULTS if rule["id"] == "gm-blackjack-a-early")
 
     body = client.get(PREFIX + "/cup/strategy", params={"id": "gm-blackjack-a-early"}).json()
+    line = {"window": FIRST, "family": "m15", "n": 1, "opens_ms": T0, "closes_ms": T0 + QUARTER, "void": None}
     assert body == {"id": "gm-blackjack-a-early", "says": rules_mod.says(rule), "rule": rule,
-                    "windows": [{"window": FIRST, "family": "m15", "n": 1, "net_cc": NET, "bet": 10}],
+                    "windows": [dict(line, net_cc=NET, bet=10, result="won", skip_reason=None, next_bet=13,
+                                     at_cap=False)],
                     "ladder_path": [10]}
+    skipped = client.get(PREFIX + "/cup/strategy", params={"id": "gm-blackjack-flat-early"}).json()["windows"]
+    assert skipped == [dict(line, net_cc=0, bet=None, result="did not trade", skip_reason="thin book", next_bet=10,
+                            at_cap=False)]
+
+    _store(folder, T0 + 16 * MINUTE).append(
+        {"kind": "void", "window": SECOND_WINDOW, "strategy": None, "reason": "feed outage",
+         "ts_ms": T0 + 16 * MINUTE}, n=0)
+    voided = client.get(PREFIX + "/cup/strategy", params={"id": "gm-blackjack-a-early"}).json()["windows"]
+    assert voided[1] == {"window": SECOND_WINDOW, "family": "m15", "n": 2, "opens_ms": T0 + QUARTER,
+                         "closes_ms": T0 + 2 * QUARTER, "net_cc": None, "bet": None, "result": "void",
+                         "void": "feed outage", "skip_reason": None, "next_bet": None, "at_cap": None}
 
     missing = client.get(PREFIX + "/cup/strategy", params={"id": "nobody"})
     assert (missing.status_code, missing.json()) == (404, {"detail": "No rule nobody in this cup."})

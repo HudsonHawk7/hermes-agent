@@ -1272,7 +1272,7 @@ test('A: the /kalshi page draws the pane\'s own store, reads while the pane is h
     assert.deepEqual(calls, [], 'the pane is hidden and no page is open: nothing is read')
     page = await render(contributions.find(item => item.area === 'routes').render())
     assert.deepEqual(calls.slice(0, 3), ['/snapshot', '/live', '/markets/list'], 'opening the page reads at once')
-    assert.deepEqual(clock.armed().map(item => item.ms).sort((a, b) => a - b), [1000, 15000, 30000])
+    assert.deepEqual(clock.armed().map(item => item.ms).sort((a, b) => a - b), [1000, 1000, 15000, 30000], 'the desk\'s three timers and the Contest widget\'s 1 s timer')
     const paneDesk = pane.node.querySelector('.kd-pane')
     const pageDesk = page.node.querySelector('.kd-page')
     assert.ok(paneDesk && pageDesk)
@@ -1524,14 +1524,14 @@ function hostStorage() {
 const GRIP = title => `button[aria-label="Move ${title}. Drag it, or use the arrow keys."]`
 
 // The widgets the desk ships with their spans and docks, as canvas.test.mjs's DESK list has them.
-const SPANS = [['market', '6', false], ['orderbook', '3', false], ['review', '3', false], ['paperbook', '12', false], ['ticket', '4', true]]
+const SPANS = [['market', '6', false], ['orderbook', '3', false], ['review', '3', false], ['paperbook', '12', false], ['contest', '12', false], ['ticket', '4', true]]
 
-test('the canvas opens on Market, Order book, Market review and Paper book with the ticket docked; + Widget offers the other three; every control has a name', async () => {
+test('the canvas opens on Market, Order book, Market review, Paper book and Contest with the ticket docked; + Widget offers the other three; every control has a name', async () => {
   const loaded = await loadBundle()
   let view
   try {
     view = await mount(loaded.plugin, { ...shotWith(ON_RULE), owner: 'owner-a' })
-    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book'])
+    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book', 'Contest'])
     assert.deepEqual(dockTitles(), ['Paper ticket'])
     assert.equal(document.querySelector('.kd-dock').tagName, 'ASIDE')
     assert.equal(document.querySelector('.kd-dock').getAttribute('aria-label'), 'Docked widgets')
@@ -1553,12 +1553,12 @@ test('the canvas opens on Market, Order book, Market review and Paper book with 
     const unnamed = [...document.querySelectorAll('.kd button')].filter(item => !(item.getAttribute('aria-label') || item.textContent.trim()))
     assert.deepEqual(unnamed.map(item => item.outerHTML), [])
     assert.deepEqual([...document.querySelectorAll('.kd-w-head button[aria-label^="Close"]')].map(item => item.getAttribute('aria-label')), [
-      'Close Market widget', 'Close Order book widget', 'Close Market review widget', 'Close Paper book widget',
+      'Close Market widget', 'Close Order book widget', 'Close Market review widget', 'Close Paper book widget', 'Close Contest widget',
     ])
     await addWidget('Research')
     await addWidget('Opening limits')
     await addWidget('Real ticket')
-    assert.deepEqual(spans(), [...SPANS.slice(0, 4), ['research', '12', false], ['opening', '12', false], ['realticket', '6', false], SPANS[4]],
+    assert.deepEqual(spans(), [...SPANS.slice(0, 5), ['research', '12', false], ['opening', '12', false], ['realticket', '6', false], SPANS[5]],
       'the real registry carries the spans and docks the layout tests use')
     assert.equal(document.querySelector('[data-widget="paperdesk"]'), null, 'E: the old paper desk is gone')
   } finally {
@@ -1576,25 +1576,25 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
     const said = () => text('.kd-sr')
     assert.equal(document.querySelector('.kd-sr').getAttribute('aria-live'), 'polite')
-    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book'])
+    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book', 'Contest'])
     assert.equal(document.querySelector('.kd-nokeep'), null, 'a host with storage keeps the layout, so the pane does not warn')
     await closeWidget('Order book')
     assert.equal(said(), 'Order book closed. + Widget brings it back.')
     assert.equal(document.activeElement.textContent, '+ Widget', 'P20: focus goes to + Widget, not to the page')
     await addWidget('Research')
-    assert.deepEqual(widgetTitles(), ['Market', 'Market review', 'Paper book', 'Research'])
-    assert.equal(said(), 'Research added at position 4 of 4')
+    assert.deepEqual(widgetTitles(), ['Market', 'Market review', 'Paper book', 'Contest', 'Research'])
+    assert.equal(said(), 'Research added at position 5 of 5')
     assert.equal(document.activeElement.getAttribute('aria-label'), 'Move Research. Drag it, or use the arrow keys.', 'the added widget\'s grip takes focus')
     await fire(document.querySelector(GRIP('Research')), new window.Event('dragstart', { bubbles: true }))
     const market = document.querySelector('[data-widget="market"]')
     await fire(market, new window.Event('dragover', { bubbles: true, cancelable: true }))
     assert.equal(market.classList.contains('drop'), true, 'the widget under the drag shows where it lands')
     await fire(market, new window.Event('drop', { bubbles: true, cancelable: true }))
-    assert.deepEqual(widgetTitles(), ['Research', 'Market', 'Market review', 'Paper book'])
-    assert.equal(said(), 'Research moved to position 1 of 4')
+    assert.deepEqual(widgetTitles(), ['Research', 'Market', 'Market review', 'Paper book', 'Contest'])
+    assert.equal(said(), 'Research moved to position 1 of 5')
     await fire(document.querySelector(GRIP('Research')), new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
-    assert.deepEqual(widgetTitles(), ['Market', 'Research', 'Market review', 'Paper book'])
-    assert.equal(said(), 'Research moved to position 2 of 4')
+    assert.deepEqual(widgetTitles(), ['Market', 'Research', 'Market review', 'Paper book', 'Contest'])
+    assert.equal(said(), 'Research moved to position 2 of 5')
     assert.equal(document.activeElement.getAttribute('aria-label'), 'Move Research. Drag it, or use the arrow keys.', 'the grip keeps focus for the next key')
     const expand = () => document.querySelector('[data-widget="paperbook"] .kd-expand')
     assert.equal(expand().getAttribute('aria-label'), 'Expand Paper book')
@@ -1606,16 +1606,16 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     assert.equal(said(), 'Paper book back to its size')
     assert.equal(expand().getAttribute('aria-pressed'), 'false')
     await press(expand())
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'paperbook'], expanded: 'paperbook' })
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'paperbook', 'contest'], expanded: 'paperbook' })
     await view.unmount()
     view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
-    assert.deepEqual(widgetTitles(), ['Market', 'Research', 'Market review', 'Paper book'], 'the reloaded pane reads the saved order')
+    assert.deepEqual(widgetTitles(), ['Market', 'Research', 'Market review', 'Paper book', 'Contest'], 'the reloaded pane reads the saved order')
     assert.equal(document.querySelector('[data-widget="paperbook"]').classList.contains('expanded'), true)
     assert.equal(expand().getAttribute('aria-pressed'), 'true')
     await press(button('Reset layout'))
     assert.equal(said(), 'Layout reset to the default')
-    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book'])
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook'], expanded: null })
+    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book', 'Contest'])
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook', 'contest'], expanded: null })
   } finally {
     if (view) await view.unmount()
     window.localStorage.clear()
@@ -1631,13 +1631,13 @@ test('P26: a saved layout that is not JSON opens the default canvas; a storage t
   try {
     const shot = shotWith(ON_RULE)
     view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
-    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book'])
+    assert.deepEqual(widgetTitles(), ['Market', 'Order book', 'Market review', 'Paper book', 'Contest'])
     await view.unmount()
     const refusing = { get: (_key, fallback) => fallback, set: () => { throw new Error('QuotaExceededError') } }
     view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: refusing })
     assert.equal(document.querySelector('.kd-nokeep'), null)
     await closeWidget('Order book')
-    assert.deepEqual(widgetTitles(), ['Market', 'Market review', 'Paper book'], 'the close applies though the write failed')
+    assert.deepEqual(widgetTitles(), ['Market', 'Market review', 'Paper book', 'Contest'], 'the close applies though the write failed')
     assert.equal(text('.kd-nokeep'), 'This Hermes gives the pane no storage, so the layout resets when the pane reloads.')
   } finally {
     if (view) await view.unmount()
@@ -1781,7 +1781,7 @@ test('the bundle loads against Desktop React, and adding and closing widgets kee
     await closeWidget('Market')
     await addWidget('Opening limits')
     await addWidget('Market')
-    assert.deepEqual(widgetTitles(), ['Order book', 'Market review', 'Paper book', 'Research', 'Real ticket', 'Opening limits', 'Market'])
+    assert.deepEqual(widgetTitles(), ['Order book', 'Market review', 'Paper book', 'Contest', 'Research', 'Real ticket', 'Opening limits', 'Market'])
     assert.deepEqual(dockTitles(), ['Paper ticket'])
     assert.match(document.body.textContent, /Opening limits/)
   } finally {
