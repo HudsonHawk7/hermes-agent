@@ -2,9 +2,9 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 
 import { buildDesktopBackendEnv } from './backend-env'
-import { execProbe, PROBE_TIMEOUT_MS } from './backend-probes'
-import { enterRuntimeProbe, noteProbeFailure, probeWithBackoff } from './startup-resilience'
-import { resolveInstallationLauncher } from './updater-process'
+import { execProbe, isTimeoutError, PROBE_TIMEOUT_MS } from './backend-probes'
+import { CheckoutProbeError, classifyProbeError, enterRuntimeProbe, noteProbeFailure } from './startup-resilience'
+import { type InstallationLauncherIdentity, resolveInstallationLauncherIdentity } from './updater-process'
 
 export interface SourceBackend {
   kind: 'command' | 'python'
@@ -21,9 +21,25 @@ export interface SourceBackend {
 interface SourceOptions {
   isWindows?: boolean
   env?: NodeJS.ProcessEnv
-  hermesHome?: string
-  log?: (line: string) => void
-  sleep?: (ms: number) => Promise<void>
+  /**
+   * What a probe that times out on every attempt means.
+   *
+   * A timeout is "unknown", not "broken": the launcher answered slowly, it did not
+   * say the install is gone. The two callers need opposite answers, so the policy is
+   * explicit rather than a widened default.
+   *
+   *  - 'reject' (default) — an unproven runtime is not runnable. Keeps
+   *    `isSourceRuntimeUsable()` strict so `chooseUpdaterArgs()` picks `--repair`
+   *    for unproven pairs (`windows-hermes-path.ts`: only a runnable pair may
+   *    use `--update`).
+   *  - 'accept' — the boot rung, where the only alternative is the first-run setup
+   *    card. Presence beats a probe that never ran, so a stalled machine must not be
+   *    reported as a missing install (#79087).
+   */
+  onProbeTimeout?: 'reject' | 'accept'
+  /** Records an accepted timeout, so desktop.log says why an unproven runtime launched. */
+  log?: (message: string) => void
+  /** Test seam: stands in for the launcher's `--version` probe. */
   probe?: () => Promise<void>
 }
 
@@ -31,16 +47,23 @@ interface SourceOptions {
 export async function resolveSourceInstallationBackend(
   root: string,
   args: string[],
-  options: SourceOptions = {}
+  options: SourceOptions & { hermesHome?: string } = {}
 ): Promise<SourceBackend | null> {
   if (!existsSync(path.join(root, 'hermes_cli', 'main.py'))) {
     return null
   }
 
   const isWindows: boolean = options.isWindows ?? process.platform === 'win32'
-  const launcher: string | null = resolveInstallationLauncher(root, isWindows, options.hermesHome)
+  const identity: InstallationLauncherIdentity = resolveInstallationLauncherIdentity(root, isWindows, options.hermesHome)
+  const launcher: string | null = identity.launcher
 
   if (!launcher) {
+    // The same timeout policy as --version below: a launcher that never answered the
+    // identity probe is unknown, so the boot rung refuses instead of reading "not installed".
+    if (identity.timedOut && options.onProbeTimeout === 'accept') {
+      throw new Error(`Hermes at ${identity.timedOut} did not answer in time. Retry the gateway connection.`)
+    }
+
     return null
   }
 
@@ -48,43 +71,7 @@ export async function resolveSourceInstallationBackend(
   const command: string = shell ? `"${launcher}"` : launcher
   const env: NodeJS.ProcessEnv = buildDesktopBackendEnv({ currentEnv: options.env ?? process.env })
 
-  const leaveProbe = enterRuntimeProbe()
-
-  try {
-    const probe =
-      options.probe ??
-      (() =>
-        execProbe(
-          command,
-          ['--version'],
-          {
-            cwd: root,
-            env: { ...process.env, ...options.env, ...env },
-            shell,
-            stdio: 'ignore',
-            timeout: PROBE_TIMEOUT_MS,
-            windowsHide: true
-          },
-          false
-        ))
-
-    const probed = await probeWithBackoff(probe, { sleep: options.sleep })
-
-    // strictNullChecks:false (tsconfig.electron) does not narrow `if (!ok)` on
-    // a boolean-literal discriminant under tsc 6.0.3 — use === false.
-    if (probed.ok === false) {
-      noteProbeFailure(probed.failure)
-      options.log?.(
-        `[bootstrap] hermes --version probe ${probed.failure.reason} (exit ${probed.failure.exitCode ?? 'n/a'}) after ${probed.failure.elapsedMs}ms, ${probed.failure.attempts} tries, at ${root}`
-      )
-
-      return null
-    }
-  } finally {
-    leaveProbe()
-  }
-
-  return {
+  const backend: SourceBackend = {
     kind: 'command',
     label: `Hermes at ${root}`,
     command,
@@ -94,6 +81,56 @@ export async function resolveSourceInstallationBackend(
     bootstrap: false,
     shell,
     local: 'installed'
+  }
+
+  // Counted while it runs, so the boot overlay can say "still starting" instead of first-run setup.
+  const leaveProbe = enterRuntimeProbe()
+  const started = Date.now()
+
+  try {
+    // execProbe already retries a timeout once internally, so this is the whole
+    // budget: two invocations, not a loop that multiplies that retry (#157543 review).
+    const probe =
+      options.probe ??
+      (() =>
+        execProbe(command, ['--version'], {
+          cwd: root,
+          env: { ...process.env, ...options.env, ...env },
+          shell,
+          stdio: 'ignore',
+          timeout: PROBE_TIMEOUT_MS,
+          windowsHide: true
+        }))
+
+    await probe()
+
+    return backend
+  } catch (err) {
+    if (isTimeoutError(err) && options.onProbeTimeout === 'accept') {
+      options.log?.(
+        `[bootstrap] --version probe for ${root} timed out twice (${PROBE_TIMEOUT_MS}ms each); ` +
+          'launching the existing install instead of first-run setup'
+      )
+
+      return backend
+    }
+
+    // A definitive failure (ENOENT, non-zero exit) proves the install is unusable; an unaccepted
+    // timeout is recorded so the first-run decision can tell "slow" from "missing".
+    const failure = new CheckoutProbeError({
+      ...classifyProbeError(err),
+      elapsedMs: Date.now() - started,
+      attempts: options.probe ? 1 : 2
+    })
+
+    noteProbeFailure(failure)
+    options.log?.(
+      `[bootstrap] hermes --version probe ${failure.reason} (exit ${failure.exitCode ?? 'n/a'}) after ${failure.elapsedMs}ms at ${root}`
+    )
+
+    return null
+  } finally {
+    leaveProbe()
   }
 }
 

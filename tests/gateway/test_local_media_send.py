@@ -23,7 +23,8 @@ import pytest
 from gateway.config import Platform
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.run import GatewayRunner, _collect_cron_inbound_media_tags
+from gateway.run import GatewayRunner
+from gateway.run_media_append import _collect_cron_inbound_media_tags
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
 from gateway.session_local import LocalSessionAdapter

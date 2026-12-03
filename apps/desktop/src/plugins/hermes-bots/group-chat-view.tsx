@@ -39,7 +39,7 @@ import {
 import type { ClipboardEvent, DragEvent, ReactNode } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import { avatarColor, botAppearance, BotFace } from './avatar'
+import { avatarColor, botAppearance, BotBadge } from './avatar'
 import { isBackfilledFacePng } from './avatar-image'
 import { groupCreationSource, groupDrivenByDesktop, groupExecutionMode, groupRoomRecorded } from './canonical-group-capabilities'
 import type { GroupExecutionMode } from './canonical-group-capabilities'
@@ -1397,8 +1397,8 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
   }
 
   const activityPanel = (
-    <div className="border-b border-(--ui-stroke-tertiary) px-4">
-      <div className="mx-auto flex w-full max-w-3xl items-center gap-1">
+    <div className="border-b border-(--ui-stroke-tertiary) px-4" data-room-activity-panel="">
+      <div className="mx-auto flex w-full max-w-[var(--portal-conversation-column,48rem)] items-center gap-1" data-room-activity-inner="">
         <RowButton
           aria-controls={`group-activity:${group}`}
           aria-expanded={activityOpen}
@@ -1428,7 +1428,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
         ) : null}
       </div>
       {activityOpen ? (
-        <div className="mx-auto grid w-full max-w-3xl gap-0.5 px-2.5 pb-1.5" id={`group-activity:${group}`}>
+        <div className="mx-auto grid w-full max-w-[var(--portal-conversation-column,48rem)] gap-0.5 px-2.5 pb-1.5" data-room-activity-inner="" id={`group-activity:${group}`}>
           {activityEvents.length ? (
             [...activityEvents].reverse().map((event, i) => (
               <div className="flex items-center gap-1.5 text-[0.7rem]" key={`${event.at}:${i}`}>
@@ -1698,7 +1698,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     const image = appearance.image ?? null
 
     return (
-      <BotFace
+      <BotBadge
         color={avatarColor(appearance.color, name)}
         image={image && !isBackfilledFacePng(image) ? image : null}
         name={name}
@@ -1931,7 +1931,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
       data-preview-annotate-composer-key={composerKey}
       data-preview-annotate-destination="group"
       data-preview-annotate-group={group}
-      data-preview-annotate-owner-key={groupWorkspaceOwnerKey(group)}
+      data-preview-annotate-owner-key={groupWorkspaceOwnerKey(group)} data-room-surface=""
       onDragLeave={event => {
         // Only clear when leaving the room container itself, not when the
         // cursor moves between its children. React types relatedTarget as a
@@ -1983,12 +1983,20 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
       />
       {activityPanel}
       <div className="relative min-h-0 flex-1">
-        <div className="flex h-full min-h-0 flex-col overflow-y-auto overscroll-contain px-4" ref={logViewportRef}>
+        <div
+          className="flex h-full min-h-0 flex-col overflow-y-auto overscroll-contain px-4"
+          data-room-transcript=""
+          ref={logViewportRef}
+        >
         {/* minmax(0,1fr): an implicit grid track is min-content sized, so one */}
         {/* unbreakable code line widened every entry to its own width and the */}
         {/* log scrolled sideways as a whole instead of the code block (#91878). */}
         {/* mt-auto anchors a short room on the composer, like a chat thread. */}
-        <div className="mx-auto mt-auto grid w-full max-w-3xl grid-cols-[minmax(0,1fr)] gap-0.5 py-4" ref={logContentRef}>
+        <div
+          className="mx-auto mt-auto grid w-full max-w-[var(--portal-conversation-column,48rem)] grid-cols-[minmax(0,1fr)] gap-1.5 py-5"
+          data-room-transcript-column=""
+          ref={logContentRef}
+        >
           {room.log.length
             ? logChildren
             : [
@@ -2044,7 +2052,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
           </div>
         }
         canSend={Boolean(draft.trim() || imagesFor(null).length)}
-        className="mx-auto w-full max-w-3xl"
+        className="mx-auto w-full max-w-[var(--portal-conversation-column,48rem)]"
         onSubmit={submit}
         sendLabel={b.group.newThread}>
         <GroupMentionInput
