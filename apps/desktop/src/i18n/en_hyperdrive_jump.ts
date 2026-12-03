@@ -10,6 +10,7 @@ export const enHyperdriveJump: HyperdriveJumpCopy = {
   spareEmpty: 'Empty',
   spareBuilding: 'Building…',
   spareChecksFailed: 'Built, but its checks did not pass',
+  spareNotReady: 'Saved copy cannot run right now. Get update ready repairs it.',
   spareReady: 'Ready to switch to',
   sparePrevious: 'Your previous version, kept as it was',
   upToDate: 'You are on the latest version.',
