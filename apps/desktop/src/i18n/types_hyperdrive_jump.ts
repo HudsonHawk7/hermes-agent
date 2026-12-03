@@ -9,6 +9,8 @@ export interface HyperdriveJumpCopy {
   spareEmpty: string
   spareBuilding: string
   spareChecksFailed: string
+  /** A saved copy whose environment is gone: it can be seen but not run until Get update ready repairs it. */
+  spareNotReady: string
   spareReady: string
   /** The spare copy holds the version this install ran before the last switch. */
   sparePrevious: string

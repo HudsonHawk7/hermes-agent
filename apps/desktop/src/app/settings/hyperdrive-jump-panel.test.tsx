@@ -114,6 +114,42 @@ describe('deriveJumpPanel', () => {
     expect(deriveJumpPanel(reprepared).canGoBack).toBe(false)
   })
 
+  it('never offers Go back for a spare that cannot run, whatever it last ran', () => {
+    const notPrepared = {
+      ...wentBack,
+      slots: { ...wentBack.slots, B: slot('bbb2222333', 'previous subject', false, false, 'bbb2222333') }
+    }
+
+    const unchecked = {
+      ...wentBack,
+      slots: { ...wentBack.slots, B: slot('bbb2222333', 'previous subject', true, false, 'bbb2222333') }
+    }
+
+    expect(deriveJumpPanel(notPrepared).canGoBack).toBe(false)
+    expect(deriveJumpPanel(notPrepared).spareState).toBe('not-ready')
+    expect(deriveJumpPanel(unchecked).canGoBack).toBe(false)
+    expect(deriveJumpPanel(unchecked).spareState).toBe('checks-failed')
+  })
+
+  it('always leaves Get update ready enabled to repair a spare that cannot run', () => {
+    const upToDate = { behind_count: 0, sha: 'aaa1111222', subject: 'running subject' }
+
+    const notPrepared = {
+      ...wentBack,
+      slots: { ...wentBack.slots, B: slot('bbb2222333', 'previous subject', false, false, 'bbb2222333') },
+      upstream: upToDate
+    }
+
+    const unchecked = {
+      ...wentBack,
+      slots: { ...wentBack.slots, B: slot('bbb2222333', 'previous subject', true, false, 'bbb2222333') },
+      upstream: upToDate
+    }
+
+    expect(deriveJumpPanel(notPrepared).canPrepare).toBe(true)
+    expect(deriveJumpPanel(unchecked).canPrepare).toBe(true)
+  })
+
   it('decides Go back from the spare slot last_ran_sha, never from history', () => {
     const noHistory = { ...wentBack, history: [] }
     const wrongHistory = { ...ready, history: [entry({ from: 'ccc3333444', to: 'aaa1111222' })] }
@@ -227,6 +263,26 @@ describe('HyperdriveJumpPanel', () => {
     await waitFor(() => expect($confirmRequest.get()).not.toBeNull())
     settleConfirm(true)
     await waitFor(() => expect(jump).toHaveBeenCalledWith({ action: 'back' }))
+  })
+
+  it('greys out Go back and offers Get update ready when the spare can no longer run', async () => {
+    const stale = status({
+      active: 'A',
+      slots: {
+        A: slot('aaa1111222', 'running subject', true, true, 'aaa1111222'),
+        B: slot('bbb2222333', 'previous subject', false, false, 'bbb2222333')
+      },
+      upstream: { behind_count: 0, sha: 'aaa1111222', subject: 'running subject' }
+    })
+
+    install(vi.fn<Jump>().mockResolvedValue(ok(stale)))
+    render(<HyperdriveJumpPanel />)
+
+    await screen.findByTestId('jump-running')
+    expect(screen.getByTestId('jump-spare').textContent).toBe(c.spareNotReady)
+    expect(button(c.goBack).disabled).toBe(true)
+    expect(button(c.getReady).disabled).toBe(false)
+    expect(button(c.switchNow).disabled).toBe(true)
   })
 
   it('Get update ready starts prepare, then polls every 2 seconds while busy and stops when done', async () => {
