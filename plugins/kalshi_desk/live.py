@@ -203,6 +203,17 @@ class Connector:
     def journal_rows(self):
         return self._journal.rows()
 
+    def unresolved(self):
+        """Each order whose result the desk does not know (unknown, or sending with no outcome): reconcile these."""
+        keep = ("client_order_id", "ticker", "side", "price_cents", "count", "cost_cents", "day", "at", "state",
+                "message")
+        return [{key: row.get(key) for key in keep} for row in self._journal.orders().values()
+                if row.get("state") in ("unknown", "sending")]
+
+    @property
+    def environment(self):
+        return self._environment
+
     # ------------------------------------------------------------------ send
 
     def prepare_order(self, ticker, side, price_cents, count):
@@ -486,6 +497,8 @@ class Connector:
 
     def reconcile(self, client_order_id):
         """Look a journaled order up on Kalshi by its client order id. Reads only; nothing is ever re-sent."""
+        if not isinstance(client_order_id, str) or not _CLIENT_ORDER_ID.fullmatch(client_order_id):
+            raise KalshiError(400, "that is not a client order id this desk sent", field="client_order_id")
         orders = self._journal.orders()
         if client_order_id not in orders:
             raise KalshiError(404, "the desk never sent an order with that client order id", field="client_order_id")

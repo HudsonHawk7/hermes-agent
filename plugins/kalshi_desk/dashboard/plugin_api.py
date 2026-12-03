@@ -85,8 +85,8 @@ def require_dashboard_session(request: Request):
     _require_token(request)
 
 
-def _key_store(home=None):
-    return _part("keystore").KeyStore(home if home is not None else profile_home())
+def _key_store(home=None, environment="production"):
+    return _part("keystore").KeyStore(home if home is not None else profile_home(), environment)
 
 
 def _owner_key_presence():
@@ -108,13 +108,14 @@ def _key_answer(action):
 
 
 @router.get("/live/key", dependencies=[Depends(require_dashboard_session)])
-def live_key():
-    return _key_answer(lambda: _key_store().presence())
+def live_key(environment: str = "production"):
+    return _key_answer(lambda: _key_store(environment=environment).presence())
 
 
 @router.post("/live/key", dependencies=[Depends(require_dashboard_session)])
-async def live_key_save(request: Request):
-    """Save the owner's Kalshi key id and private key. The body is read here, not by FastAPI's validator, so a
+async def live_key_save(request: Request, environment: str = "production"):
+    """Save the owner's Kalshi key id and private key for one Kalshi environment (``?environment=demo`` for the
+    demo key, kept apart from the production one). The body is read here, not by FastAPI's validator, so a
     malformed body is refused in words that never repeat what was sent."""
     raw = await request.body()
     if len(raw) > MAX_KEY_BODY_BYTES:
@@ -128,12 +129,13 @@ async def live_key_save(request: Request):
     if set(body) != KEY_BODY_KEYS:
         raise HTTPException(status_code=400, detail="the key body takes exactly api_key_id and private_key")
     home = profile_home()  # resolved on the request's own scope, before the save moves to a worker thread
-    return await run_in_threadpool(_key_answer, lambda: _key_store(home).save(body["api_key_id"], body["private_key"]))
+    return await run_in_threadpool(
+        _key_answer, lambda: _key_store(home, environment).save(body["api_key_id"], body["private_key"]))
 
 
 @router.post("/live/key/clear", dependencies=[Depends(require_dashboard_session)])
-def live_key_clear():
-    return _key_answer(lambda: _key_store().clear())
+def live_key_clear(environment: str = "production"):
+    return _key_answer(lambda: _key_store(environment=environment).clear())
 
 
 def _settled_config():
@@ -148,7 +150,7 @@ def _settled_config():
     except errors.KalshiError:
         return config_reader()
     try:
-        cfg, _revoked = _part("seal").settle(home, config_reader)
+        cfg, _revoked = _part("live_desk").settled_config(home, config_reader)
         return cfg
     except Exception as exc:
         logger.warning("kalshi desk: the live seal could not be settled on snapshot: %s", exc)
@@ -224,3 +226,132 @@ def opening_rule(body: dict):
     except Exception as exc:
         status = getattr(exc, "status", 400)
         raise HTTPException(status_code=status, detail=str(exc)) from None
+
+
+# ---- the owner's live desk and settings ---------------------------------------------------------------------------
+# Every route: Hermes's own session guard first (``_require_token``: 401 without the dashboard session), then the
+# owner's default home, checked on the request's own profile scope (a bot profile's desk gets 403), then the work on
+# a worker thread. The answer is plain JSON; a key or secret is never in it and never logged.
+
+MAX_LIVE_BODY_BYTES = 4 * 1024
+
+
+async def _live_body(request, keys):
+    """The JSON object a live route takes, exactly ``keys``; refused in words that never repeat what was sent."""
+    raw = await request.body()
+    if len(raw) > MAX_LIVE_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="the body is too large")
+    try:
+        body = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        raise HTTPException(status_code=400, detail="the body must be a JSON object") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="the body must be a JSON object")
+    if REFUSED_BODY_KEYS.intersection(body):
+        raise HTTPException(status_code=400, detail="key fields are not accepted on this desk")
+    if set(body) != set(keys):
+        takes = ", ".join(sorted(keys)) or "no fields"
+        raise HTTPException(status_code=400, detail=f"this route takes exactly: {takes}")
+    return body
+
+
+def _live_answer(action):
+    try:
+        return action()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        status = getattr(exc, "status", None)
+        if status is None:  # not one of the desk's named refusals: say what kind, never the text
+            raise HTTPException(status_code=500,
+                                detail=f"the desk could not finish that ({type(exc).__name__})") from None
+        raise HTTPException(status_code=status, detail=str(exc)) from None
+
+
+async def _owner_work(work):
+    """Run ``work(home)`` for the owner's desk only. The home is resolved and checked on the request's scope,
+    before the work moves to a worker thread (which carries the same scope)."""
+    home = profile_home()
+    _live_answer(lambda: _part("owner").require_owner_home(home))
+    return await run_in_threadpool(_live_answer, lambda: work(home))
+
+
+def _desk():
+    return _part("live_desk")
+
+
+@router.get("/live/status", dependencies=[Depends(require_dashboard_session)])
+async def live_status():
+    writer, _unsetter = settings_writers()
+    return await _owner_work(lambda home: _desk().status(home, config_reader, writer))
+
+
+@router.post("/live/arm", dependencies=[Depends(require_dashboard_session)])
+async def live_arm(request: Request):
+    body = await _live_body(request, ("order_cap_usd", "daily_cap_usd"))
+    writer, _unsetter = settings_writers()
+    return await _owner_work(lambda home: _desk().arm(home, config_reader, writer, body))
+
+
+@router.post("/live/disarm", dependencies=[Depends(require_dashboard_session)])
+async def live_disarm(request: Request):
+    await _live_body(request, ())
+    writer, _unsetter = settings_writers()
+    return await _owner_work(lambda home: _desk().disarm(home, config_reader, writer))
+
+
+@router.get("/live/balance", dependencies=[Depends(require_dashboard_session)])
+async def live_balance():
+    return await _owner_work(lambda _home: _desk().balance(config_reader))
+
+
+@router.get("/live/orders", dependencies=[Depends(require_dashboard_session)])
+async def live_orders(ticker: str | None = None):
+    return await _owner_work(lambda _home: _desk().open_orders(config_reader, ticker))
+
+
+@router.get("/live/fills", dependencies=[Depends(require_dashboard_session)])
+async def live_fills(ticker: str | None = None, limit: int = 100):
+    return await _owner_work(lambda _home: _desk().fills(config_reader, ticker, limit))
+
+
+@router.get("/live/positions", dependencies=[Depends(require_dashboard_session)])
+async def live_positions():
+    return await _owner_work(lambda _home: _desk().positions(config_reader))
+
+
+@router.post("/live/ticket/prepare", dependencies=[Depends(require_dashboard_session)])
+async def live_ticket_prepare(request: Request):
+    body = await _live_body(request, ("ticker", "side", "price_cents", "count"))
+    return await _owner_work(lambda _home: _desk().prepare(config_reader, body))
+
+
+@router.post("/live/ticket/send", dependencies=[Depends(require_dashboard_session)])
+async def live_ticket_send(request: Request):
+    body = await _live_body(request, ("client_order_id",))
+    return await _owner_work(lambda _home: _desk().send(config_reader, body))
+
+
+@router.post("/live/orders/cancel", dependencies=[Depends(require_dashboard_session)])
+async def live_order_cancel(request: Request):
+    body = await _live_body(request, ("order_id", "ticker"))
+    return await _owner_work(lambda _home: _desk().cancel(config_reader, body))
+
+
+@router.post("/live/orders/reconcile", dependencies=[Depends(require_dashboard_session)])
+async def live_order_reconcile(request: Request):
+    body = await _live_body(request, ("client_order_id",))
+    return await _owner_work(lambda _home: _desk().reconcile(config_reader, body))
+
+
+@router.get("/settings", dependencies=[Depends(require_dashboard_session)])
+async def desk_settings_view():
+    writer, _unsetter = settings_writers()
+    return await _owner_work(lambda home: _desk().settings_view(home, config_reader, writer))
+
+
+@router.post("/settings", dependencies=[Depends(require_dashboard_session)])
+async def desk_settings_write(request: Request):
+    body = await _live_body(request, ("setting", "value"))
+    writer, unsetter = settings_writers()
+    return await _owner_work(lambda home: _desk().settings_write(home, config_reader, writer, unsetter, body))
