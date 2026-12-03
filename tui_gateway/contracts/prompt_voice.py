@@ -36,6 +36,9 @@ class PromptSubmitParams(SessionParams):
     surface: str | None = None  # a ClientSurface value; unknown values clear the surface
     voice_context: str | None = None  # recent spoken transcript, model input only (voice-live)
     voice_turn: bool | None = None  # a spoken voice-conversation turn: runs on auxiliary.voice_chat
+    # The live voice listener that spoke this line (t_c5a41e71): admission refuses a line
+    # that is not the live listener's line for the chat it is bound to. Read and dropped.
+    listener_id: str | None = None
     # Desktop-generated large-paste preview (first ~1000 chars); TITLE input only, never the model turn.
     title_preview: str | None = None
     truncate_before_user_ordinal: int | None = None

@@ -505,6 +505,19 @@ async def stt_lease(payload: STTLeaseRequest, profile: Optional[str] = None):
     if not lease:
         raise HTTPException(status_code=400, detail="lease is required")
 
+    # The mic is live: claim the one live listener for the chat it was armed in, and
+    # hand back the id every spoken line must carry (t_c5a41e71). A new claim is a
+    # takeover, so a stale window can never keep sending into another chat.
+    from gateway.voice_listener import claim, live, release as release_listener, release_lease
+
+    if payload.active:
+        claim(lease=lease, profile=profile, session_id=payload.session_id)
+    elif payload.listener_id:
+        release_listener(payload.listener_id)
+    else:
+        # A window that closes without naming its id still releases only its own claim.
+        release_lease(lease)
+
     def _apply():
         from tools.stt_lease import warm_stt_provider
         if not payload.active:
@@ -521,7 +534,10 @@ async def stt_lease(payload: STTLeaseRequest, profile: Optional[str] = None):
         result = {"action": "error", "error": str(exc)}
     if result.get("error"):  # warm-up never raises: a load failure returns as error=str(exc)
         result = {**result, "error": client_error(result["error"])}
-    return {"ok": True, "lease": lease, "active": payload.active, **result}
+    armed = live()
+    return {"ok": True, "lease": lease, "active": payload.active,
+            "listener_id": armed.listener_id if armed else None,
+            "listener_session_id": armed.session_id if armed else None, **result}
 
 
 @router.websocket("/api/audio/transcribe-stream")
