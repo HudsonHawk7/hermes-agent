@@ -215,7 +215,8 @@ def test_the_config_file_is_read_from_the_slots_folder(home):
 @pytest.mark.parametrize("name, tail", [
     ("pause", ["pause", "--reason", flu.PAUSE_REASON]),
     ("resume", ["resume"]),
-    ("gateway_stop", ["gateway", "stop", "--yes"]),
+    ("gateway_stop", ["gateway", "stop"]),
+    ("gateway_stop_now", ["gateway", "stop", "--yes"]),
 ])
 def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_every_slot(home, io, name, tail):
     make_home_launcher(home)
@@ -224,6 +225,56 @@ def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_ever
     assert argv[0] == str(launcher), "the launcher that reaches the code through the junction, not a slot's own"
     assert argv[-len(tail):] == tail
     assert not any(slot_path in Path(argv[0]).parents for slot_path in (home.slot_path("A"), home.slot_path("B"), home.junction))
+
+
+def test_the_default_stop_lets_the_gateway_guard_refuse_and_only_the_now_variant_interrupts(home, io):
+    make_home_launcher(home)
+    assert "--yes" not in io.commands("gateway_stop")[0][0]
+    assert io.commands("gateway_stop_now")[0][0][-1] == "--yes"
+    override = RealJumpIO(home, run=Runner(), config={"commands": {"gateway_stop": [["stand-in", "stop"]]}})
+    assert override.commands("gateway_stop_now") == override.commands("gateway_stop"), "one override serves both"
+
+
+def _write_live_state(home, *, pid, updated_at, work, agents):
+    (home.home / "gateway.lock").write_text(json.dumps({"pid": os.getpid(), "kind": "hermes-gateway"}), encoding="utf-8")
+    (home.home / "gateway_state.json").write_text(json.dumps({
+        "pid": pid, "kind": "hermes-gateway", "gateway_state": "running", "updated_at": updated_at,
+        "active_agents": agents, "active_work": work}), encoding="utf-8")
+
+
+def test_live_sessions_names_the_gateway_work_from_its_fresh_state_record(home, io):
+    from datetime import datetime, UTC
+
+    fresh = datetime.now(UTC).isoformat()
+    work = [
+        {"kind": "chat", "session": "agent:architect:local:dm:x", "elapsed_s": 4186.4, "model": "m"},
+        {"kind": "cron", "job_id": "1d40753a57e0", "elapsed_s": 1188},
+        {"kind": "delegation", "delegation_id": "d1"},
+    ]
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=work, agents=4)
+    assert io.live_sessions() == [
+        "chat turn agent:architect:local:dm:x, running 4186s",
+        "cron job 1d40753a57e0, running 1188s",
+        "background delegation d1",
+        "1 active agent run(s) the gateway does not name",
+    ]
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=None, agents=1)
+    assert io.live_sessions() == ["1 active agent run(s) the gateway does not name"], "the live install's shape tonight"
+    _write_live_state(home, pid=os.getpid(), updated_at=fresh, work=[], agents=0)
+    assert io.live_sessions() == []
+
+
+def test_live_sessions_ignores_a_stale_or_foreign_record(home, io):
+    from datetime import datetime, timedelta, UTC
+
+    unit = [{"kind": "chat", "session": "s"}]
+    stale = (datetime.now(UTC) - timedelta(seconds=121)).isoformat()
+    _write_live_state(home, pid=os.getpid(), updated_at=stale, work=unit, agents=1)
+    assert io.live_sessions() == [], "older than the gateway's own 120 s freshness rule"
+    _write_live_state(home, pid=os.getpid() + 7919, updated_at=datetime.now(UTC).isoformat(), work=unit, agents=1)
+    assert io.live_sessions() == [], "a record written by another pid than the gateway.lock one"
+    (home.home / "gateway_state.json").write_text("{torn", encoding="utf-8")
+    assert io.live_sessions() == []
 
 
 def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slot_or_localappdata(home):
@@ -464,6 +515,57 @@ def test_ensure_fetch_resolve_and_checkout_build_the_inactive_slot_from_real_git
     assert io.slot_head("A") == head_a, "the active slot never moved"
     with pytest.raises(jump.JumpRefused, match="cannot resolve"):
         io.resolve_sha("B", "0" * 40, "origin", "force/carry")
+
+
+def test_a_new_slot_fetches_a_tracking_remote_that_is_not_origin_and_stays_a_partial_clone(tmp_path):
+    """The live install is a blob:none partial clone of the public fork (``origin``) that tracks a second
+    remote (``hyperdrive``). The new slot must fetch and build from the tracking remote, and keep the
+    partial-clone settings so a blob it lacks is still fetched lazily instead of failing the checkout."""
+    layout = jump.Layout(tmp_path / "home")
+    layout.slots_root.mkdir(parents=True)
+    public, private, seed = tmp_path / "public.git", tmp_path / "private.git", tmp_path / "seed"
+    git(tmp_path, "init", "--bare", "-b", "force/carry", str(public))
+    git(public, "config", "uploadpack.allowFilter", "true")
+    git(tmp_path, "clone", str(public), str(seed))
+    (seed / "f.txt").write_text("zero", encoding="utf-8")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-m", "zero")
+    old = git(seed, "rev-parse", "HEAD")
+    (seed / "f.txt").write_text("one", encoding="utf-8")
+    git(seed, "commit", "-am", "one")
+    git(seed, "push", "origin", "HEAD:force/carry")
+    git(tmp_path, "clone", "--bare", str(public), str(private))
+    (seed / "f.txt").write_text("private", encoding="utf-8")
+    git(seed, "commit", "-am", "private only")
+    git(seed, "push", str(private), "HEAD:force/carry")
+    tip = git(seed, "rev-parse", "HEAD")
+    live = layout.slot_path("A")
+    git(tmp_path, "clone", "--filter=blob:none", "-b", "force/carry", public.as_uri(), str(live))
+    git(live, "remote", "add", "hyperdrive", str(private))
+    git(live, "fetch", "--quiet", "hyperdrive")
+    git(live, "branch", "--set-upstream-to=hyperdrive/force/carry")
+    jump.make_junction(layout.junction, live)
+    io = RealJumpIO(layout, sleep=lambda s: None, config={})
+    try:
+        assert io.tracking(live) == ("hyperdrive", "force/carry")
+        io.ensure_slot("B")
+        b = layout.slot_path("B")
+        assert git(b, "remote", "get-url", "hyperdrive") == git(live, "remote", "get-url", "hyperdrive")
+        assert git(b, "remote", "get-url", "origin") == git(live, "remote", "get-url", "origin")
+        assert git(b, "config", "--get", "remote.origin.promisor") == "true"
+        assert git(b, "config", "--get", "remote.origin.partialclonefilter") == "blob:none"
+        old_blob = git(b, "rev-parse", f"{old}:f.txt")
+        missing = subprocess.run(["git", "-C", str(live), "cat-file", "--batch-check=%(objectname)", "--batch-all-objects"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        assert old_blob not in missing, "the old blob must be absent locally, so the read below can only be lazy"
+        assert git(b, "show", f"{old}:f.txt") == "zero", "a blob the slot lacks is fetched lazily from the promisor"
+        io.fetch("B", "hyperdrive", "force/carry")
+        assert io.resolve_sha("B", None, "hyperdrive", "force/carry") == tip
+        io.checkout("B", tip)
+        assert (b / "f.txt").read_text(encoding="utf-8") == "private"
+        assert io.slot_head("A") == git(live, "rev-parse", "HEAD") != tip, "the active slot never moved"
+    finally:
+        drop_links_then_rmtree(tmp_path)
 
 
 def test_tracking_reads_the_upstream_remote_and_branch_of_a_real_checkout(repo_world):

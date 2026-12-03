@@ -172,7 +172,7 @@ def test_switch_runs_the_steps_in_order_and_records_everything(layout, io):
     outcome = jump.run_switch(io, layout, by="tester")
     assert outcome.exit_code == jump.EXIT_OK, outcome
     assert core(io) == [
-        "lock", "pause", "running_cards", "run_check", "stop_gateway", "repoint", "swap_desktop_plugins",
+        "lock", "pause", "running_cards", "live_sessions", "run_check", "stop_gateway", "repoint", "swap_desktop_plugins",
         "start_gateway", "prove_gateway", "write_restart_pending", "resume", "unlock",
     ]
     assert ("run_check", "B", "version") in io.calls
@@ -197,7 +197,7 @@ def test_the_desktop_pid_is_waited_on_after_every_precheck_and_accepted_comes_be
                               accepted=io.accepted)
     assert outcome.exit_code == jump.EXIT_OK, outcome
     assert core(io) == [
-        "lock", "pause", "running_cards", "run_check", "ACCEPTED", "wait_for_pid_exit", "stop_gateway", "repoint",
+        "lock", "pause", "running_cards", "live_sessions", "run_check", "ACCEPTED", "wait_for_pid_exit", "stop_gateway", "repoint",
         "swap_desktop_plugins", "start_gateway", "prove_gateway", "write_restart_pending", "resume",
         "relaunch_desktop", "clear_restart_pending", "unlock",
     ]
@@ -305,6 +305,51 @@ def test_running_cards_refuse_the_switch_unless_now_and_the_pause_is_lifted(layo
     io.calls.clear()
     forced = jump.run_switch(io, layout, now=True)
     assert forced.exit_code == jump.EXIT_OK and "overridden by --now" in " ".join(forced.notes)
+
+
+def test_live_gateway_sessions_refuse_the_switch_before_accepted_unless_now(layout, io):
+    """A chat turn, cron job or delegation the gateway is running is not a card: the switch must still see it
+    and refuse before Desktop is told to close (12/3: a restart cut an architect turn 70 min in)."""
+    prepared(layout, io)
+    io.live = ["chat turn agent:architect:local:dm:x, running 4200s", "cron job 1d40753a57e0, running 1188s"]
+    lines = []
+    refused = jump.run_switch(io, layout, relaunch_desktop=True, desktop_pid=7, accepted=lambda: lines.append("ACCEPTED"))
+    assert refused.exit_code == jump.EXIT_REFUSED
+    assert "2 live gateway session(s) would be interrupted" in refused.summary and "pass --now" in refused.summary
+    assert "chat turn agent:architect:local:dm:x" in refused.summary and "cron job 1d40753a57e0" in refused.summary
+    assert lines == [] and not {"wait_for_pid_exit", "stop_gateway", "repoint", "relaunch_desktop"} & set(io.names())
+    assert core(io)[-2:] == ["resume", "unlock"]
+    io.calls.clear()
+    forced = jump.run_switch(io, layout, now=True)
+    assert forced.exit_code == jump.EXIT_OK, forced
+    assert ("stop_gateway", True) in io.calls, "--now is the only way the stop interrupts live work"
+    assert "2 live gateway session(s) interrupted by --now" in forced.notes
+
+
+def test_without_now_the_stop_never_asks_to_interrupt(layout, io):
+    prepared(layout, io)
+    assert jump.run_switch(io, layout).exit_code == jump.EXIT_OK
+    assert ("stop_gateway", False) in io.calls and ("stop_gateway", True) not in io.calls
+
+
+def test_a_stop_the_gateway_refuses_after_desktop_closed_changes_nothing_and_brings_desktop_back(layout, io):
+    """Work went live during the Desktop wait: the gateway's guard keeps it up. Nothing has changed, so there
+    is nothing to roll back (a rollback would restart the gateway and cut that work) and Desktop comes back."""
+    prepared(layout, io)
+    before = jump.load_state(layout)
+    io.stop_refuses = True
+    outcome = jump.run_switch(io, layout, relaunch_desktop=True, desktop_pid=7, accepted=lambda: None)
+    assert outcome.exit_code == jump.EXIT_REFUSED, outcome
+    assert outcome.summary.startswith("jump switch refused: the gateway would not stop, nothing was changed")
+    assert "1 live session(s) would be interrupted" in outcome.summary
+    assert not {"repoint", "swap_desktop_plugins", "start_gateway", "prove_gateway", "write_restart_pending"} & set(io.names())
+    assert io.gateway_up and io.pid == 100, "the running gateway was never touched"
+    assert ("relaunch_desktop", "A") in io.calls and io.calls.index(("relaunch_desktop", "A")) > io.names().index("resume")
+    state = jump.load_state(layout)
+    assert state["active"] == "A" and state["history"] == before["history"] and jump.read_active_file(layout) == "A"
+    assert "the gateway would not stop" in state["last_failure"]["error"]
+    last = json.loads(layout.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["outcome"] == "stop-refused"
 
 
 def test_a_failed_pause_refuses_before_touching_anything(layout, io):
