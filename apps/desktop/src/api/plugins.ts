@@ -36,8 +36,21 @@ export interface PluginServingMap {
 
 let pluginServingMap: PluginServingMap | null = null
 
+const pluginServingListeners = new Set<() => void>()
+
+/** Notified whenever the serving map is rebuilt, so pane banners repaint. */
+export function subscribePluginServingMap(listener: () => void): () => void {
+  pluginServingListeners.add(listener)
+
+  return () => {
+    pluginServingListeners.delete(listener)
+  }
+}
+
 export function setPluginServingMap(map: PluginServingMap | null): void {
   pluginServingMap = map
+
+  pluginServingListeners.forEach(listener => listener())
 }
 
 export function getPluginServingMap(): PluginServingMap | null {

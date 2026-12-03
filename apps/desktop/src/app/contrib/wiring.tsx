@@ -909,6 +909,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     } else {
       stopVoiceHubPolling()
     }
+
     return () => {
       stopVoiceHubPolling()
     }
