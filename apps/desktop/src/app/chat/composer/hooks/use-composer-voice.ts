@@ -28,7 +28,15 @@ import { resumeWakeAfterVoice } from '@/store/wake-word'
 
 import { pinFloatingComposerCapture } from '../floating-target'
 import type { ComposerTarget } from '../focus'
-import { onComposerDictationRequest, onComposerVoiceMuteRequest, onComposerVoiceStartRequest, onComposerVoiceStopRequest, onComposerVoiceSubmitLineRequest, onComposerVoiceToggleRequest } from '../focus'
+import {
+  onComposerDictationRequest,
+  onComposerVoiceCallTargetRequest,
+  onComposerVoiceMuteRequest,
+  onComposerVoiceStartRequest,
+  onComposerVoiceStopRequest,
+  onComposerVoiceSubmitLineRequest,
+  onComposerVoiceToggleRequest
+} from '../focus'
 import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
@@ -37,6 +45,7 @@ import { useVoiceConversation } from './use-voice-conversation'
 import { useVoiceLiveConversation } from './use-voice-live-conversation'
 import { useVoiceRecorder } from './use-voice-recorder'
 import { applyVoiceStart, applyVoiceStop, requireVoiceSubmitLineText } from './voice-call-door'
+import { markVoiceCallSurface } from './voice-call-scope'
 
 interface UseComposerVoiceArgs {
   busy: boolean
@@ -77,7 +86,8 @@ export function useComposerVoice({
 }: UseComposerVoiceArgs) {
   const { t } = useI18n()
   // A tile's composer speaks ITS transcript, not the primary chat's.
-  const { $messages } = useComposerScope()
+  const composerScope = useComposerScope()
+  const { $messages } = composerScope
 
   // Wake the voice loop once when a pending reply first becomes speakable,
   // without re-rendering the composer for every streamed token. The live
@@ -289,9 +299,7 @@ export function useComposerVoice({
   // plugin can read the state and ask for a toggle, never assert one.
   const sessionStates = useStore($sessionStates)
 
-  const voiceDoorSessionKey = sessionId
-    ? sessionStates[sessionId]?.storedSessionId ?? sessionId
-    : freshDraftScope()
+  const voiceDoorSessionKey = sessionId ? (sessionStates[sessionId]?.storedSessionId ?? sessionId) : freshDraftScope()
 
   useEffect(() => {
     publishVoiceConversation({
@@ -398,10 +406,7 @@ export function useComposerVoice({
   const callDoorRef = useRef(callDoor)
   callDoorRef.current = callDoor
 
-  useEffect(
-    () => onComposerVoiceToggleRequest(toggled => toggled === target && callDoorRef.current.toggle()),
-    [target]
-  )
+  useEffect(() => onComposerVoiceToggleRequest(toggled => toggled === target && callDoorRef.current.toggle()), [target])
 
   // The call-pane door (`host.voice.start`) uses the same recorder. Start while
   // already on does not call activate — that would be a second stream. The flag
@@ -429,6 +434,53 @@ export function useComposerVoice({
     [target]
   )
 
+  // One scripted-line path, shared by the live focus bus and the call-scoped
+  // target the door keeps after this composer unmounts (#/call). Reads refs
+  // only, so it still answers once the surface is gone.
+  const submitCallLine = useCallback(async (text: string) => {
+    const line = requireVoiceSubmitLineText(text)
+    const door = callDoorRef.current
+
+    if (door.disabled) {
+      throw new Error('voice.submitLine: composer is disabled')
+    }
+
+    if (!voiceActiveRef.current) {
+      throw new Error('voice.submitLine: start the call first')
+    }
+
+    if (liveEngineRef.current) {
+      throw new Error('voice.submitLine: the GPT-Live engine cannot speak a scripted line')
+    }
+
+    return door.submitScriptedLine(line)
+  }, [])
+
+  // The call's submit target, handed to the voice door at `start` and kept by
+  // it across the route change to #/call, where this composer no longer
+  // exists. Owner tags and the transcript travel with it so her reply is still
+  // spoken against the call's own chat.
+  useEffect(
+    () =>
+      onComposerVoiceCallTargetRequest(target, () => ({
+        $messages,
+        connectionId: composerScope.connectionId,
+        profile: composerScope.profile,
+        submitLine: submitCallLine,
+        target
+      })),
+    [$messages, composerScope.connectionId, composerScope.profile, submitCallLine, target]
+  )
+
+  // Tell the door whether this composer is still on screen: while it is, the
+  // conversation loop speaks her replies; once it unmounts, the door's call
+  // scope speaks them instead.
+  useEffect(() => {
+    markVoiceCallSurface(target, true)
+
+    return () => markVoiceCallSurface(target, false)
+  }, [target])
+
   // Scripted call line → same spoken path as the mic (voice turn + speak flag).
   // The GPT-Live engine speaks only what its own voice model delegates back to
   // Hermes (`submitLiveDelegation` ← onDelegation): its speak loop is the live
@@ -442,28 +494,7 @@ export function useComposerVoice({
   // It is also where the line is admitted when the call started in this same
   // tick: the conversation's own `enabled` flag lands a render later, so the
   // call flags here are read from refs, not from this render's state.
-  useEffect(
-    () =>
-      onComposerVoiceSubmitLineRequest(target, async text => {
-        const line = requireVoiceSubmitLineText(text)
-        const door = callDoorRef.current
-
-        if (door.disabled) {
-          throw new Error('voice.submitLine: composer is disabled')
-        }
-
-        if (!voiceActiveRef.current) {
-          throw new Error('voice.submitLine: start the call first')
-        }
-
-        if (liveEngineRef.current) {
-          throw new Error('voice.submitLine: the GPT-Live engine cannot speak a scripted line')
-        }
-
-        return door.submitScriptedLine(line)
-      }),
-    [target]
-  )
+  useEffect(() => onComposerVoiceSubmitLineRequest(target, submitCallLine), [submitCallLine, target])
 
   // The bindable `composer.dictate` action shares the mic button's callback,
   // including its recording/transcribing state machine. Ignore disabled
