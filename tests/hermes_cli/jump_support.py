@@ -69,6 +69,9 @@ class FakeIO:
         self.desktop_up = False
         self.inside: list[str] = []
         self.desktop_exits = True
+        self.upstream_info: dict | None = {"sha": SHA_C, "subject": "upstream tip", "behind_count": 3}
+        self.fetch_error: str | None = None
+        self.subjects: dict[str, str] = {}
         self.tracked: tuple[str, str] | None = ("origin", "force/carry")
         self.resolved = SHA_B
         self.check_results: dict[str, flu.StepResult] = {}
@@ -109,6 +112,20 @@ class FakeIO:
 
     def junction_target(self):
         return self.layout.slot_path(self.link) if self.link else None
+
+    def commit_subject(self, slot, sha):
+        return self.subjects.get(sha, f"subject {sha[:7]}")
+
+    def upstream(self, remote, branch):
+        self.calls.append(("upstream", remote, branch))
+        return self.upstream_info
+
+    def fetch_upstream(self, remote, branch, timeout):
+        self.calls.append(("fetch_upstream", remote, branch, timeout))
+        return self.fetch_error
+
+    def lock_holder(self):
+        return {"pid": 4242} if self.busy else None
 
     def head_of(self, path):
         return self.heads.get(Path(path).name, SHA_A)
@@ -258,3 +275,30 @@ def mark_prepared(layout: jump.Layout, slot: str, sha: str, *, last_ran: str | N
         "last_ran_sha": last_ran,
     })
     jump.save_state(layout, state)
+
+
+SLOT_KEYS = {"sha", "subject", "prepared", "checks_ok", "prepared_at", "last_ran_sha"}
+
+
+def assert_contract(report: dict) -> None:
+    """The exact shape Desktop parses: no missing key, no extra key, right types."""
+    assert set(report) == {"schema", "active", "slots", "busy", "step", "restart_pending", "upstream", "history",
+                           "last_failure"}, sorted(report)
+    assert report["schema"] == 1 and report["active"] in ("A", "B")
+    assert set(report["slots"]) == {"A", "B"}
+    for slot in report["slots"].values():
+        assert set(slot) == SLOT_KEYS, sorted(slot)
+        for key in ("sha", "subject", "prepared_at", "last_ran_sha"):
+            assert slot[key] is None or isinstance(slot[key], str)
+        assert isinstance(slot["prepared"], bool) and isinstance(slot["checks_ok"], bool)
+    assert isinstance(report["busy"], bool) and (report["step"] is None or isinstance(report["step"], str))
+    assert isinstance(report["restart_pending"], bool)
+    up = report["upstream"]
+    assert up is None or (set(up) == {"sha", "subject", "behind_count"} and isinstance(up["sha"], str)
+                          and isinstance(up["subject"], str) and isinstance(up["behind_count"], int))
+    assert isinstance(report["history"], list)
+    for entry in report["history"]:
+        assert set(entry) == {"at", "from", "to", "by", "kind", "outcome"}, sorted(entry)
+        assert entry["kind"] in ("switch", "back", "adopt")
+        assert entry["outcome"] in ("ok", "rolled_back", "rollback_failed")
+    assert report["last_failure"] is None or isinstance(report["last_failure"], str)

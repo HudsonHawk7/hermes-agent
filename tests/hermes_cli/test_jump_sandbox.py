@@ -25,7 +25,7 @@ import pytest
 
 from hermes_cli import jump
 from hermes_cli.jump_io import install_key
-from tests.hermes_cli.jump_support import drop_links_then_rmtree, git, tree_digest
+from tests.hermes_cli.jump_support import assert_contract, drop_links_then_rmtree, git, tree_digest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="junctions and detached processes are Windows-specific here")
 
@@ -311,10 +311,18 @@ def test_prepare_leaves_the_running_slot_untouched_then_switch_and_back(world):
     assert tree_digest(slot_a) == digest_a and holder.poll() is None, "switch changed slot A or killed what ran in it"
     assert (world.home / "quiet-window.log").read_text(encoding="utf-8").split() == ["pause", "resume"]
     history = world.state()["history"]
-    assert [(h["kind"], h["from_slot"], h["to_slot"], h["by"]) for h in history] == [("switch", "A", "B", "gm-test")]
+    assert [(h["kind"], h["from_slot"], h["to_slot"], h["by"]) for h in history] == [
+        ("adopt", None, "A", "test"), ("switch", "A", "B", "gm-test")]
 
     status = world.jump("status")
     assert status.returncode == 0 and "active slot : B" in status.stdout and "by gm-test" in status.stdout
+    as_json = world.jump("status", "--json")
+    assert as_json.returncode == 0, as_json.stdout + as_json.stderr
+    contract = json.loads(as_json.stdout)
+    assert_contract(contract)
+    assert contract["active"] == "B" and contract["busy"] is False and contract["slots"]["B"]["sha"] == tip
+    assert [(h["kind"], h["by"], h["outcome"]) for h in contract["history"]] == [
+        ("switch", "gm-test", "ok"), ("adopt", "test", "ok")]
     assert "Desktop restart is pending" in status.stdout
     for name in ("wt1", "wt2", "wt3"):
         assert git(world.worktrees / name, "rev-parse", "--abbrev-ref", "HEAD") == f"agent-{name}"
@@ -326,7 +334,7 @@ def test_prepare_leaves_the_running_slot_untouched_then_switch_and_back(world):
     assert restored["pid"] not in (gateway["pid"], after["pid"]) and Path(restored["root"]) == slot_a.resolve()
     assert (world.layout.desktop_plugins / "demo-plugin" / "plugin.js").read_text(encoding="utf-8") == plugins_before
     assert tree_digest(slot_a) == digest_a and holder.poll() is None
-    assert [h["kind"] for h in world.state()["history"]] == ["switch", "back"]
+    assert [h["kind"] for h in world.state()["history"]] == ["adopt", "switch", "back"]
     log = [json.loads(x)["outcome"] for x in world.layout.publish_log_path.read_text(encoding="utf-8").splitlines()]
     assert log == ["adopted", "ready", "switched", "switched"]
     for name in ("wt1", "wt2", "wt3"):
@@ -352,7 +360,7 @@ def test_a_switch_whose_new_gateway_cannot_start_rolls_back_to_the_old_slot(worl
     assert Path(back_up["root"]) == slot_a.resolve() and back_up["pid"] != gateway["pid"], "the old gateway is running again"
     assert (world.layout.desktop_plugins / "demo-plugin" / "plugin.js").read_text(encoding="utf-8") == plugins_before
     assert (world.layout.desktop_plugins_next / "demo-plugin" / "plugin.js").is_file(), "the staged plugins were put back"
-    assert tree_digest(slot_a) == digest_a and world.state()["history"] == []
+    assert tree_digest(slot_a) == digest_a and [(h["kind"], h["outcome"]) for h in world.state()["history"]] == [("adopt", "ok"), ("switch", "rolled_back")]
     assert (world.home / "quiet-window.log").read_text(encoding="utf-8").split()[-1] == "resume"
     status = world.jump("status")
     assert "last failed switch" in status.stdout

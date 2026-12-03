@@ -527,3 +527,31 @@ def test_only_an_invalid_pid_error_means_gone_an_access_denied_error_is_a_refusa
 
     monkeypatch.setattr(_winapi, "OpenProcess", invalid)
     assert io.wait_for_pid_exit(4242, 1) is True
+
+
+def test_upstream_subject_and_behind_count_come_from_the_tracking_ref_and_fetch_moves_it(repo_world):
+    layout, io, _origin, seed = repo_world
+    first = io.upstream("origin", "force/carry")
+    assert first is not None and first["behind_count"] == 0 and first["subject"] == "one"
+    assert first["sha"] == git(layout.junction, "rev-parse", "HEAD")
+    (seed / "f.txt").write_text("two", encoding="utf-8")
+    git(seed, "commit", "-am", "second change")
+    git(seed, "push", "origin", "HEAD:force/carry")
+    assert io.upstream("origin", "force/carry")["behind_count"] == 0, "no network until a fetch is asked for"
+    assert io.fetch_upstream("origin", "force/carry", 60) is None
+    after = io.upstream("origin", "force/carry")
+    assert after["behind_count"] == 1 and after["subject"] == "second change"
+    assert after["sha"] == git(seed, "rev-parse", "HEAD")
+    assert io.upstream("origin", "no/such-branch") is None
+
+
+def test_a_fetch_that_fails_is_reported_not_raised(repo_world):
+    layout, io, _origin, _seed = repo_world
+    problem = io.fetch_upstream("nowhere", "force/carry", 60)
+    assert problem and "git fetch nowhere force/carry failed" in problem
+
+
+def test_commit_subject_reads_the_slots_own_history(repo_world):
+    layout, io, _origin, _seed = repo_world
+    assert io.commit_subject("A", git(layout.slot_path("A"), "rev-parse", "HEAD")) == "one"
+    assert io.commit_subject("A", "0" * 40) is None

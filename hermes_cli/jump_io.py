@@ -325,6 +325,46 @@ class RealJumpIO:
         if proc.returncode != 0:
             raise JumpRefused(f"git fetch {remote} {branch} failed: {(proc.stderr or proc.stdout or '').strip()[-300:]}")
 
+    def commit_subject(self, slot: str, sha: str) -> str | None:
+        proc = self._git(self.layout.slot_path(slot), "log", "-1", "--format=%s", sha)
+        text = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+        return text or None
+
+    def fetch_upstream(self, remote: str, branch: str, timeout: float) -> str | None:
+        """A quiet fetch of the tracking remote into the active checkout's object store (no working file is
+        touched). Returns the problem as text, or None."""
+        try:
+            proc = self.run(["git", *GIT_NO_DETACH, "-C", str(self.layout.junction), "fetch", "--quiet", remote, branch],
+                            env=self._env(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return f"git fetch {remote} {branch} timed out after {timeout:g} s"
+        except OSError as exc:
+            return f"git fetch {remote} {branch} could not start: {exc}"
+        if proc.returncode != 0:
+            return f"git fetch {remote} {branch} failed: {(proc.stderr or proc.stdout or '').strip()[-300:]}"
+        return None
+
+    def upstream(self, remote: str, branch: str) -> dict | None:
+        """The tracking ref's tip, its subject, and how many commits the active checkout is behind it."""
+        ref = f"{remote}/{branch}"
+        tip = self._git(self.layout.junction, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        sha = (tip.stdout or "").strip() if tip.returncode == 0 else ""
+        if not sha:
+            return None
+        subject = self._git(self.layout.junction, "log", "-1", "--format=%s", sha)
+        behind = self._git(self.layout.junction, "rev-list", "--count", f"HEAD..{sha}")
+        try:
+            count = int((behind.stdout or "").strip())
+        except ValueError:
+            return None
+        return {"sha": sha, "subject": (subject.stdout or "").strip(), "behind_count": count}
+
+    def lock_holder(self) -> dict | None:
+        """The live update marker (a prepare, switch, adopt or ``hermes update`` is running), else None."""
+        from hermes_cli.update_lock import read_live_update, update_marker_path
+
+        return read_live_update(path=update_marker_path(), install_root=self.layout.slots_root)
+
     def resolve_sha(self, slot: str, to: str | None, remote: str, branch: str) -> str:
         spec = f"{to}^{{commit}}" if to else f"{remote}/{branch}^{{commit}}"
         proc = self._git(self.layout.slot_path(slot), "rev-parse", "--verify", spec)

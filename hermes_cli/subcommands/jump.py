@@ -24,6 +24,8 @@ def build_jump_parser(subparsers, *, cmd_jump, **_ignored):
 
     status = actions.add_parser("status", help="Active slot, the other slot's state, the last 5 switches")
     status.add_argument("--json", action="store_true", help="Machine-readable output")
+    status.add_argument("--fetch", action="store_true",
+                        help="Fetch the tracking remote first (quiet, 60 s limit); without it status never uses the network")
 
     prepare = actions.add_parser("prepare", help="Build the next version in the inactive slot")
     prepare.add_argument("--to", default=None, help="Commit to build (default: the tracked branch's tip)")

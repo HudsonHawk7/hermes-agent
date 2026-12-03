@@ -18,6 +18,7 @@ from hermes_cli import force_live_update as flu
 from hermes_cli import jump
 from hermes_cli.subcommands.jump import build_jump_parser
 from tests.hermes_cli.jump_support import (
+    assert_contract,
     NOW, SHA_A, SHA_B, SHA_C, FakeIO, fake_layout, mark_prepared,
 )
 
@@ -507,7 +508,8 @@ def test_status_reports_both_slots_and_the_last_five_switches(layout, io, capsys
     assert "ready" in out and out.count("by tester") == jump.STATUS_HISTORY
     assert jump.main(parse("status", "--json"), layout=layout, io=io) == 0
     report = json.loads(capsys.readouterr().out)
-    assert report["active"] == "A" and report["junction_ok"] and len(report["history"]) == jump.STATUS_HISTORY
+    assert_contract(report)
+    assert report["active"] == "A" and len(report["history"]) == 8 and report["history"][0]["kind"] == "back"
 
 
 def test_status_without_slots_says_so(tmp_path, capsys):
@@ -774,3 +776,136 @@ def test_hermes_update_refuses_on_a_slotted_install_with_exit_2_and_touches_noth
         main_mod.cmd_update(types.SimpleNamespace(gateway=False))
     assert raised.value.code == 2
     assert UPDATE_REFUSAL in capsys.readouterr().err
+
+
+# --- status --json is the SPEC-J2 contract -----------------------------------------------------
+
+def status_json(layout, io, capsys, *extra) -> dict:
+    assert jump.main(parse("status", "--json", *extra), layout=layout, io=io) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def test_status_json_is_exactly_the_desktop_contract(layout, io, capsys):
+    prepared(layout, io)
+    io.subjects[SHA_A], io.subjects[SHA_B] = "the running one", "the next one"
+    report = status_json(layout, io, capsys)
+    assert_contract(report)
+    assert report["active"] == "A" and report["busy"] is False and report["step"] is None
+    a, b = report["slots"]["A"], report["slots"]["B"]
+    assert a["sha"] == SHA_A and a["subject"] == "the running one"
+    assert b == {"sha": SHA_B, "subject": "the next one", "prepared": True, "checks_ok": True,
+                 "prepared_at": "t", "last_ran_sha": None}
+    assert report["upstream"] == {"sha": SHA_C, "subject": "upstream tip", "behind_count": 3}
+    assert report["restart_pending"] is False and report["history"] == [] and report["last_failure"] is None
+
+
+def test_a_slot_that_does_not_exist_yet_is_all_nulls_and_falses(layout, io, capsys):
+    report = status_json(layout, io, capsys)
+    assert_contract(report)
+    assert report["slots"]["B"] == {"sha": None, "subject": None, "prepared": False, "checks_ok": False,
+                                    "prepared_at": None, "last_ran_sha": None}
+
+
+def test_a_slot_whose_prepare_failed_is_not_prepared_and_its_checks_are_not_ok(layout, io, capsys):
+    io.fail["run_check:plugins"] = flu.StepResult(False, "plugins FAILED")
+    jump.run_prepare(io, layout)
+    b = status_json(layout, io, capsys)["slots"]["B"]
+    assert b["sha"] == SHA_B and b["prepared"] is False and b["checks_ok"] is False
+
+
+def test_busy_and_step_come_from_the_lock_and_the_progress_prepare_writes(layout, io, capsys):
+    seen = []
+    original = io.install_python
+
+    def while_installing(slot):
+        io.busy = False  # the fake lock is already held by this very run; the lock holder is what status reads
+        report = status_json_now(layout, io)
+        seen.append(report)
+        return original(slot)
+
+    def status_json_now(layout_, io_):
+        io_.busy = True
+        try:
+            import contextlib
+            import io as stdio
+
+            buffer = stdio.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                assert jump.main(parse("status", "--json"), layout=layout_, io=io_) == 0
+            return json.loads(buffer.getvalue())
+        finally:
+            io_.busy = False
+
+    io.install_python = while_installing
+    jump.run_prepare(io, layout)
+    assert seen[0]["busy"] is True and seen[0]["step"] == "installing Python dependencies"
+    assert_contract(seen[0])
+    after = status_json(layout, io, capsys)
+    assert after["busy"] is False and after["step"] is None
+
+
+def test_a_stale_preparing_marker_without_a_live_lock_is_not_busy(layout, io, capsys):
+    state = jump.load_state(layout)
+    state["slots"]["B"].update({"state": "preparing", "step": "packing Desktop"})
+    jump.save_state(layout, state)
+    report = status_json(layout, io, capsys)
+    assert report["busy"] is False and report["step"] is None
+
+
+def test_history_is_newest_first_with_every_outcome_and_adopt_is_a_kind(layout, io, capsys):
+    prepared(layout, io)
+    assert jump.run_switch(io, layout, by="one").exit_code == jump.EXIT_OK
+    io.fail["start_gateway"] = [flu.StepResult(False, "forced")]
+    assert jump.run_switch(io, layout, kind="back", by="two").exit_code == jump.EXIT_ROLLED_BACK
+    state = jump.load_state(layout)
+    state["history"].insert(0, {"at": "t0", "kind": "adopt", "by": "gm", "from_slot": None, "to_slot": "A",
+                                "from_sha": SHA_A, "to_sha": SHA_A, "outcome": "ok"})
+    jump.save_state(layout, state)
+    report = status_json(layout, io, capsys)
+    assert_contract(report)
+    assert [(h["kind"], h["by"], h["outcome"]) for h in report["history"]] == [
+        ("back", "two", "rolled_back"), ("switch", "one", "ok"), ("adopt", "gm", "ok")]
+    assert report["history"][1]["from"] == SHA_A and report["history"][1]["to"] == SHA_B
+    assert isinstance(report["last_failure"], str) and "forced" in report["last_failure"]
+
+
+def test_restart_pending_is_reported(layout, io, capsys):
+    jump.atomic_write_json(layout.restart_pending_path, {"slot": "B"})
+    assert status_json(layout, io, capsys)["restart_pending"] is True
+
+
+def test_upstream_is_null_without_a_tracking_ref(layout, io, capsys):
+    io.upstream_info = None
+    assert status_json(layout, io, capsys)["upstream"] is None
+
+
+def test_plain_status_never_touches_the_network_and_fetch_does_it_once_with_a_timeout(layout, io, capsys):
+    status_json(layout, io, capsys)
+    assert "fetch_upstream" not in io.names()
+    io.calls.clear()
+    status_json(layout, io, capsys, "--fetch")
+    assert [c for c in io.calls if c[0] == "fetch_upstream"] == [("fetch_upstream", "origin", "force/carry", 60)]
+    assert io.names().index("fetch_upstream") < io.names().index("upstream"), "fetch first, then read the ref"
+
+
+def test_a_failed_fetch_still_answers_with_the_stale_ref_and_says_so_on_stderr(layout, io, capsys):
+    io.fetch_error = "git fetch origin force/carry failed: offline"
+    assert jump.main(parse("status", "--json", "--fetch"), layout=layout, io=io) == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert_contract(report)
+    assert report["upstream"] is not None
+    assert "offline" in captured.err
+
+
+def test_status_without_slots_exits_2_with_a_plain_message(tmp_path, capsys):
+    bare = jump.Layout(tmp_path / "home")
+    assert jump.main(parse("status", "--json"), layout=bare, io=FakeIO(bare)) == jump.EXIT_REFUSED
+    assert "no slots yet" in capsys.readouterr().out
+
+
+def test_adopt_records_an_adopt_entry_in_the_history_with_who_did_it(live):
+    io = adopt_io(live)
+    assert jump.run_adopt(io, live, by="gm").exit_code == jump.EXIT_OK
+    [entry] = jump.load_state(live)["history"]
+    assert (entry["kind"], entry["by"], entry["outcome"], entry["to_slot"]) == ("adopt", "gm", "ok", "A")

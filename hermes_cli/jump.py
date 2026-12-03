@@ -334,16 +334,26 @@ def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool) -
     checks: dict[str, dict] = {}
     desktop = {"packed": False, "skipped": bool(skip_desktop), "plugins_staged": False}
     failure: str | None = None
+
+    def progress(label: str) -> None:
+        """What status shows as the running step."""
+        record["step"] = label
+        state["slots"][slot] = record
+        save_state(layout, state)
+
     try:
+        progress("fetching")
         io.ensure_slot(slot)
         io.fetch(slot, state["remote"], state["branch"])
         sha = io.resolve_sha(slot, to, state["remote"], state["branch"])
         notes.append(f"slot {slot} -> {sha}")
+        progress("checking out")
         io.checkout(slot, sha)
         for label, step in (
             ("python deps", lambda: io.install_python(slot)),
             ("first launch", lambda: io.complete_source(slot, sha)),
         ):
+            progress({"python deps": "installing Python dependencies", "first launch": "first launch"}[label])
             result = step()
             notes.append(f"{label}: {result.line}")
             if not result.ok:
@@ -351,16 +361,19 @@ def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool) -
         if skip_desktop:
             notes.append("desktop pack skipped (--skip-desktop)")
         else:
+            progress("packing Desktop")
             packed = io.install_desktop(slot)
             notes.append(f"desktop: {packed.line}")
             if not packed.ok:
                 raise JumpRefused(f"desktop pack failed: {packed.line}")
             desktop["packed"] = True
+        progress("staging Desktop plugins")
         staged = io.stage_desktop_plugins(slot)
         notes.append(f"desktop plugins: {staged.line}")
         if not staged.ok:
             raise JumpRefused(f"desktop plugin staging failed: {staged.line}")
         desktop["plugins_staged"] = True
+        progress("running checks")
         for name in CHECK_NAMES:
             result = io.run_check(slot, name)
             checks[name] = {"ok": result.ok, "detail": result.line}
@@ -752,7 +765,7 @@ def plan_adopt(io, layout: Layout) -> JumpOutcome:
     return _plan(lines, "jump adopt plan")
 
 
-def run_adopt(io, layout: Layout, *, wait_seconds: float = 0.0) -> JumpOutcome:
+def run_adopt(io, layout: Layout, *, wait_seconds: float = 0.0, by: str = "") -> JumpOutcome:
     """Turn today's real ``hermes-agent`` folder into slot A and put a junction in its place."""
     try:
         with io.lock():
@@ -761,12 +774,12 @@ def run_adopt(io, layout: Layout, *, wait_seconds: float = 0.0) -> JumpOutcome:
                 raise JumpRefused(
                     "processes still run from inside the live folder: " + "; ".join(io.processes_inside(layout.junction))
                 )
-            return _adopt_locked(io, layout)
+            return _adopt_locked(io, layout, by=by)
     except JumpRefused as exc:
         return JumpOutcome(EXIT_REFUSED, f"jump adopt refused: {exc}")
 
 
-def _adopt_locked(io, layout: Layout) -> JumpOutcome:
+def _adopt_locked(io, layout: Layout, *, by: str = "") -> JumpOutcome:
     live = layout.junction
     slot_a = layout.slot_path(ADOPT_SLOT)
     sha = io.head_of(live)
@@ -824,6 +837,10 @@ def _adopt_locked(io, layout: Layout) -> JumpOutcome:
         state = new_state(ADOPT_SLOT, active_sha=sha, now=stamp(io), remote=remote, branch=branch)
         state["slots"][ADOPT_SLOT]["checks"] = checks
         state["slots"][ADOPT_SLOT]["adopted"] = True
+        state["history"].append({
+            "at": stamp(io), "kind": "adopt", "by": by or "unknown", "from_slot": None, "to_slot": ADOPT_SLOT,
+            "from_sha": sha, "to_sha": sha, "outcome": "ok",
+        })
         save_state(layout, state)
         write_active_file(layout, ADOPT_SLOT)
         append_publish_log(layout, io, {"step": "adopt", "slot": ADOPT_SLOT, "sha": sha, "outcome": "adopted"})
@@ -875,6 +892,54 @@ def status_report(layout: Layout, io) -> dict:
         "restart_pending": layout.restart_pending_path.is_file(),
     }
     return report
+
+
+FETCH_TIMEOUT_SECONDS = 60
+STATUS_SCHEMA = 1
+
+
+def _slot_contract(io, record: dict, slot: str) -> dict:
+    sha = record.get("sha")
+    checks = record.get("checks") or {}
+    return {
+        "sha": sha,
+        "subject": io.commit_subject(slot, sha) if sha else None,
+        "prepared": bool(sha) and bool(record.get("ready")),
+        "checks_ok": bool(checks) and all(bool(c.get("ok")) for c in checks.values()),
+        "prepared_at": record.get("prepared_at"),
+        "last_ran_sha": record.get("last_ran_sha"),
+    }
+
+
+def status_contract(layout: Layout, io, *, fetch: bool = False) -> tuple[dict, list[str]]:
+    """The machine-readable status Desktop parses (``hermes jump status --json``), plus warnings for stderr.
+    Without ``fetch`` it never uses the network."""
+    state = load_state(layout)
+    warnings: list[str] = []
+    if fetch:
+        problem = io.fetch_upstream(state["remote"], state["branch"], FETCH_TIMEOUT_SECONDS)
+        if problem:
+            warnings.append(f"fetch failed, showing the last known upstream: {problem}")
+    busy = io.lock_holder() is not None
+    preparing = next((r for r in state["slots"].values() if r.get("state") == "preparing"), None)
+    failure = state.get("last_failure")
+    return {
+        "schema": STATUS_SCHEMA,
+        "active": state["active"],
+        "slots": {name: _slot_contract(io, state["slots"][name], name) for name in SLOT_NAMES},
+        "busy": busy,
+        "step": (preparing.get("step") if preparing and busy else None),
+        "restart_pending": layout.restart_pending_path.is_file(),
+        "upstream": io.upstream(state["remote"], state["branch"]),
+        "history": [
+            {
+                "at": h.get("at"), "from": h.get("from_sha"), "to": h.get("to_sha"), "by": h.get("by", "unknown"),
+                "kind": h.get("kind"), "outcome": h.get("outcome", "ok"),
+            }
+            for h in reversed(state["history"])
+        ],
+        "last_failure": f"{failure.get('kind')}: {failure.get('error')}" if isinstance(failure, dict) else None,
+    }, warnings
 
 
 def format_status(report: dict) -> str:
@@ -1010,11 +1075,14 @@ def main(args, *, layout: Layout | None = None, io=None, spawn=None) -> int:
     apply = bool(getattr(args, "apply", False))
     if action == "status":
         try:
-            report = status_report(layout, io)
+            contract, warnings = status_contract(layout, io, fetch=bool(getattr(args, "fetch", False)))
+            report = None if getattr(args, "json", False) else status_report(layout, io)
         except JumpRefused as exc:
             print(f"jump status: {exc}")
             return EXIT_REFUSED
-        print(json.dumps(report, indent=2, sort_keys=True) if getattr(args, "json", False) else format_status(report))
+        for warning in warnings:
+            print(warning, file=sys.stderr)
+        print(json.dumps(contract, indent=2) if report is None else format_status(report))
         return EXIT_OK
     if action == "prepare":
         to, skip = getattr(args, "to", None), bool(getattr(args, "skip_desktop", False))
@@ -1170,7 +1238,7 @@ def helper_main(argv: list[str]) -> int:
     layout = Layout(Path(os.environ["HERMES_HOME"]))
     io = RealJumpIO(layout)
     if args.kind == "adopt":
-        outcome = run_adopt(io, layout, wait_seconds=args.wait_seconds)
+        outcome = run_adopt(io, layout, wait_seconds=args.wait_seconds, by=args.by)
     else:
         outcome = run_switch(io, layout, kind=args.kind, now=args.now,
                              relaunch_desktop=args.relaunch_desktop, by=args.by,
