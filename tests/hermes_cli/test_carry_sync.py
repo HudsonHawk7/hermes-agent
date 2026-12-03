@@ -263,7 +263,8 @@ def test_clean_merge_that_failed_to_publish_still_reaches_carry_later(world):
     assert _git(world.origin, "branch", "--list", "sync/upstream") == ""
 
 
-def test_after_a_squash_merged_review_the_next_clean_merge_reaches_carry(world):
+@pytest.mark.parametrize("review_branch", ["left behind", "deleted"])
+def test_after_a_squash_merged_review_the_next_clean_merge_reaches_carry(world, review_branch):
     world.conflicting_upstream_change()
     wf = world.workflow()
     assert run_sync(wf)["state"] == "conflicts"
@@ -272,14 +273,16 @@ def test_after_a_squash_merged_review_the_next_clean_merge_reaches_carry(world):
     reviewed = _git(world.origin, "rev-parse", "refs/heads/sync/upstream^{tree}")
     squash = _git(world.origin, "commit-tree", reviewed, "-p", world.origin_sha("force/carry"), "-m", "squash")
     _git(world.origin, "update-ref", "refs/heads/force/carry", squash)
-    _git(world.origin, "update-ref", "-d", "refs/heads/sync/upstream")  # merging the review deletes its branch
+    if review_branch == "deleted":  # a repository may or may not delete a branch when its review merges
+        _git(world.origin, "update-ref", "-d", "refs/heads/sync/upstream")
     later = world.land_upstream({"theirs.py": "value = 3\n"})
     status = run_sync(wf)
     assert status["state"] == "published", status
     assert world.origin_has("force/carry", later)
 
 
-def test_resolution_keeping_carry_unchanged_waits_for_review_while_carry_moves(world):
+@pytest.mark.parametrize("lost", ["nothing", "the status file", "the review branch", "both"])
+def test_resolution_keeping_carry_unchanged_waits_for_review_while_carry_moves(world, lost):
     world.conflicting_upstream_change()
     wf = world.workflow()
     assert run_sync(wf)["state"] == "conflicts"
@@ -287,9 +290,30 @@ def test_resolution_keeping_carry_unchanged_waits_for_review_while_carry_moves(w
     _git(world.tree, "add", "shared.txt")
     assert run_sync(wf)["state"] == "awaiting_review"
     moved = world.land_carry({"carried.txt": "ours, again\n"})
+    # Nothing the sync remembers and nothing on the remote decides this: only the history does.
+    if lost in ("the status file", "both"):
+        (world.state / "status.json").unlink()
+    if lost in ("the review branch", "both"):  # a review closed without merging
+        _git(world.origin, "update-ref", "-d", "refs/heads/sync/upstream")
     status = run_sync(wf)
     assert status["state"] == "awaiting_review", status
     assert world.origin_sha("force/carry") == moved
+
+
+def test_resolution_keeping_carry_unchanged_lands_once_its_history_is_merged(world):
+    upstream = world.conflicting_upstream_change()
+    wf = world.workflow()
+    assert run_sync(wf)["state"] == "conflicts"
+    _git(world.tree, "checkout", "--ours", "--", "shared.txt")
+    _git(world.tree, "add", "shared.txt")
+    status = run_sync(wf)
+    assert status["state"] == "awaiting_review", status
+    assert "merging it into origin/force/carry approves it" in status["detail"]
+    # A reviewer accepts dropping upstream's change the only way that records it: a merge commit.
+    _git(world.origin, "update-ref", "refs/heads/force/carry", world.origin_sha("sync/upstream"))
+    status = run_sync(wf)
+    assert status["state"] == "current", status
+    assert world.origin_has("force/carry", upstream)
 
 
 def test_resolution_that_keeps_carry_unchanged_still_waits_for_review(world):
