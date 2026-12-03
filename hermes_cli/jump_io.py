@@ -202,7 +202,7 @@ def lock_holder_label(record: dict | None) -> str | None:
 class RealJumpIO:
     def __init__(self, layout: Layout, *, run=None, popen=None, sleep=time.sleep, now=None,
                  config: dict | None = None, base_python: str | None = None):
-        self.layout = layout
+        self.layout = layout if (layout.slot_paths or layout.junction_path is not None) else Layout.for_home(layout.home)
         self.run = run or _default_run
         self.popen = popen or flu.hidden_popen
         self.sleep = sleep
@@ -318,7 +318,7 @@ class RealJumpIO:
             f"sync may not stand in. Update slot {slot} so its code knows --carry-from, then prepare again."
         )
 
-    def _default_commands(self, name: str, slot: str | None) -> list:
+    def _default_commands(self, name: str, slot: str | None, sha: str | None = None) -> list:
         root = self.layout.slot_path(slot) if slot else self.layout.junction
         launcher = str(self.launcher(root))
         if name == "python_deps":
@@ -331,6 +331,21 @@ class RealJumpIO:
         if name == "complete_source":
             return [[launcher, "skills", "list"]]
         if name == "desktop":
+            if self.layout.junction_path is not None:
+                # A tree slot carries its own sealed Python payload (GM 12/3 04:15: one Python per slot,
+                # never a shared %LOCALAPPDATA%\hermes\installs\<key>): the documented bundled recipe
+                # builds the payload inside the slot and packs the app over it.
+                script = root / "scripts" / "bundles" / "desktop.py"
+                commit = sha or self._head_or_empty(root)
+                # Settings stay in the one home (GM 12/3: build_slot_a|b hold builds, never a copy of
+                # his settings): the app is pointed at the home at build time, so no launcher can miss it.
+                settings = json.dumps({"HERMES_DESKTOP_USER_DATA_DIR": self.layout.home.as_posix()})
+                # ``_subst`` runs str.format over every command value, so the JSON's braces are doubled.
+                settings = settings.replace("{", "{{").replace("}", "}}")
+                return [{"argv": [str(self.slot_python(slot)), str(script), "--repo", str(root),
+                                  "--commit", commit, "--variant", "bundled", "--clean"],
+                         "cwd": str(root), "env": {"HERMES_DESKTOP_VARIANT": "bundled",
+                                                   "HERMES_BUNDLE_ENV_JSON": settings}}]
             # PM inside the slot picks the pinned node and pnpm; the jump keeps no second recipe.
             return [{"argv": [str(self.slot_python(slot)), "-c", DESKTOP_BOOT, str(root)], "cwd": str(root)}]
         if name == "stage_plugins":
@@ -354,14 +369,20 @@ class RealJumpIO:
             return [[str(self.require_home_launcher()), "gateway", "stop", "--yes"]]
         raise KeyError(name)
 
-    def commands(self, name: str, slot: str | None = None, sha: str | None = None) -> list[tuple[list[str], str]]:
-        """``[(argv, cwd)]`` for a named step: the config's override, else the real default."""
+    def _raw_commands(self, name: str, slot: str | None, sha: str | None) -> list:
+        """The step's command entries: the config's override, else the real default (built once per run)."""
         overrides = self.config.get("commands") or {}
         raw = overrides.get(name)
         if raw is None and name == "gateway_stop_now":
             raw = overrides.get("gateway_stop")
         if raw is None:
-            raw = self._default_commands(name, slot)
+            raw = self._default_commands(name, slot, sha)
+        return raw
+
+    def commands(self, name: str, slot: str | None = None, sha: str | None = None, *,
+                 raw: list | None = None) -> list[tuple[list[str], str]]:
+        """``[(argv, cwd)]`` for a named step: the config's override, else the real default."""
+        raw = self._raw_commands(name, slot, sha) if raw is None else raw
         out = []
         for entry in raw:
             argv, cwd = (entry["argv"], entry.get("cwd")) if isinstance(entry, dict) else (entry, None)
@@ -371,16 +392,29 @@ class RealJumpIO:
             out.append((argv, cwd))
         return out
 
+    def command_env(self, name: str, slot: str | None = None, sha: str | None = None, *,
+                    raw: list | None = None) -> dict[str, str]:
+        """The per-command environment overrides a step declares (``{"env": {...}}``), substitutions applied."""
+        raw = self._raw_commands(name, slot, sha) if raw is None else raw
+        merged: dict[str, str] = {}
+        for entry in raw:
+            if isinstance(entry, dict) and entry.get("env"):
+                merged.update({str(key): self._subst(str(value), slot, sha) for key, value in entry["env"].items()})
+        return merged
+
     def _run_commands(self, name: str, slot: str | None = None, sha: str | None = None, *,
                       env: dict | None = None) -> StepResult:
         last = ""
         try:
-            steps = self.commands(name, slot, sha)
+            raw = self._raw_commands(name, slot, sha)
+            steps = self.commands(name, slot, sha, raw=raw)
+            overrides = self.command_env(name, slot, sha, raw=raw)
         except JumpRefused as exc:
             return StepResult(False, f"{name}: {exc}")
         for argv, cwd in steps:
+            step_env = {**(env or self._env()), **overrides}
             try:
-                proc = self.run(argv, cwd=cwd, env=env or self._env())
+                proc = self.run(argv, cwd=cwd, env=step_env)
             except OSError as exc:
                 return StepResult(False, f"{name}: cannot start {argv[0]}: {exc}")
             last = ((proc.stdout or "").strip().splitlines() or [""])[-1][:200]
@@ -402,6 +436,14 @@ class RealJumpIO:
         except OSError:
             return ""
         return f" (full output: {log})"
+
+    def _head_or_empty(self, path: Path) -> str:
+        """The checkout's HEAD, or "" — a slot without a checkout is the step's refusal to make, not ours."""
+        try:
+            proc = self._git(path, "rev-parse", "HEAD")
+        except OSError:
+            return ""
+        return (proc.stdout or "").strip() if proc.returncode == 0 else ""
 
     def _git(self, path: Path, *args: str):
         return self.run(["git", *GIT_NO_DETACH, "-C", str(path), *args], env=self._env())

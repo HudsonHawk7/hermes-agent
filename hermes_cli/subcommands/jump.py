@@ -51,5 +51,10 @@ def build_jump_parser(subparsers, *, cmd_jump, **_ignored):
     adopt.add_argument("--wait-seconds", type=float, default=60, help="How long to wait for processes inside it to exit")
     adopt.add_argument("--detach", action="store_true", help="Run in the background and return at once")
     common(adopt)
+    layout = actions.add_parser("layout", help="Use a tree of builds: build_slot_a, build_slot_b and a current link")
+    layout.add_argument("--tree", required=True, help="The tree folder (for example C:\\HyperDrive_GM)")
+    layout.add_argument("--cutover", action="store_true",
+                        help="Also point the home's hermes-agent link at the tree's current link (needs everything stopped)")
+    common(layout)
     parser.set_defaults(func=cmd_jump)
     return parser

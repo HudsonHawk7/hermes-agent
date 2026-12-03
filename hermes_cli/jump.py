@@ -57,9 +57,60 @@ class JumpRefused(Exception):
     """A precondition failed. Nothing was changed."""
 
 
+def _read_json_quiet(path: Path) -> dict:
+    """A JSON file as a dict, or {} — the layout probe must never raise (the switch helper reads it)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 @dataclass(frozen=True)
 class Layout:
+    """Where a home's builds and its switch link live.
+
+    ``Layout(home)`` is today's layout (``<home>\\slots\\A|B`` and ``<home>\\hermes-agent``). A home whose
+    builds live elsewhere names them in its own bookkeeping: ``state.json`` first (``slots.<L>.path`` and
+    ``junction``), then ``jump-config.json`` (``layout.slots`` and ``layout.junction``) as the seed. Use
+    :meth:`for_home` to read them; the two override fields are then carried into every path answer.
+    """
+
     home: Path
+    slot_paths: tuple[tuple[str, Path], ...] = ()
+    junction_path: Path | None = None
+
+    @classmethod
+    def for_home(cls, home: str | Path) -> Layout:
+        home = Path(home)
+        slots: dict[str, Path] = {}
+        junction: Path | None = None
+        for name, value in (_read_json_quiet(home / "slots" / "state.json").get("slots") or {}).items():
+            if name in SLOT_NAMES and isinstance(value, dict) and value.get("path"):
+                slots.setdefault(name, Path(str(value["path"])))
+        state = _read_json_quiet(home / "slots" / "state.json")
+        if state.get("junction"):
+            junction = Path(str(state["junction"]))
+        layout_cfg = _read_json_quiet(home / "slots" / "jump-config.json").get("layout") or {}
+        for name, value in (layout_cfg.get("slots") or {}).items():
+            if name in SLOT_NAMES and value:
+                slots.setdefault(name, Path(str(value)))
+        if junction is None and layout_cfg.get("junction"):
+            junction = Path(str(layout_cfg["junction"]))
+        if not slots and junction is None:
+            return cls(home)
+        return cls(home, tuple(sorted(slots.items())), junction)
+
+    def with_state(self, state: dict) -> Layout:
+        """The same layout, with the state's own per-slot paths and junction applied (state wins)."""
+        slots = dict(self.slot_paths)
+        for name, record in (state.get("slots") or {}).items():
+            if name in SLOT_NAMES and isinstance(record, dict) and record.get("path"):
+                slots[name] = Path(str(record["path"]))
+        junction = Path(str(state["junction"])) if state.get("junction") else self.junction_path
+        if slots == dict(self.slot_paths) and junction == self.junction_path:
+            return self
+        return Layout(self.home, tuple(sorted(slots.items())), junction)
 
     @property
     def slots_root(self) -> Path:
@@ -67,7 +118,7 @@ class Layout:
 
     @property
     def junction(self) -> Path:
-        return self.home / "hermes-agent"
+        return self.junction_path or (self.home / "hermes-agent")
 
     @property
     def state_path(self) -> Path:
@@ -120,6 +171,9 @@ class Layout:
     def slot_path(self, slot: str) -> Path:
         if slot not in SLOT_NAMES:
             raise ValueError(f"unknown slot {slot!r}")
+        for name, path in self.slot_paths:
+            if name == slot:
+                return Path(path)
         return self.slots_root / slot
 
 
@@ -193,15 +247,18 @@ def same_path(a: str | Path, b: str | Path) -> bool:
 
 
 def _empty_slot() -> dict:
-    return {"sha": None, "prepared_at": None, "ready": False, "checks": {}, "last_ran_sha": None}
+    return {"sha": None, "prepared_at": None, "ready": False, "checks": {}, "last_ran_sha": None, "path": None}
 
 
 def new_state(active: str, *, active_sha: str, now: str, remote: str = DEFAULT_REMOTE,
-              branch: str = DEFAULT_BRANCH) -> dict:
+              branch: str = DEFAULT_BRANCH, layout: Layout | None = None) -> dict:
     """The state of a fresh pair of slots: the active one holds ``active_sha``, the other is empty."""
     slots = {name: _empty_slot() for name in SLOT_NAMES}
     slots[active].update({"sha": active_sha, "prepared_at": now, "ready": True, "last_ran_sha": active_sha})
-    return {
+    for name in SLOT_NAMES:
+        if layout is not None:
+            slots[name]["path"] = str(layout.slot_path(name))
+    state = {
         "schemaVersion": STATE_VERSION,
         "active": active,
         "remote": remote,
@@ -209,6 +266,9 @@ def new_state(active: str, *, active_sha: str, now: str, remote: str = DEFAULT_R
         "slots": slots,
         "history": [],
     }
+    if layout is not None:
+        state["junction"] = str(layout.junction)
+    return state
 
 
 def load_state(layout: Layout) -> dict:
@@ -228,6 +288,9 @@ def load_state(layout: Layout) -> dict:
         state["slots"].setdefault(name, _empty_slot())
         for key, value in _empty_slot().items():
             state["slots"][name].setdefault(key, value)
+        if not state["slots"][name].get("path"):
+            state["slots"][name]["path"] = str(layout.slot_path(name))
+    state.setdefault("junction", str(layout.junction))
     state.setdefault("history", [])
     state.setdefault("remote", DEFAULT_REMOTE)
     state.setdefault("branch", DEFAULT_BRANCH)
@@ -419,6 +482,7 @@ def _restart_guard(io, layout: Layout, slot: str, notes: list[str]) -> None:
 
 def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool, by: str = "") -> JumpOutcome:
     state = load_state(layout)
+    layout = layout.with_state(state)
     active = require_agreement(io, layout, state)
     slot = other(active)
 
@@ -536,6 +600,7 @@ def run_auto(io, layout: Layout) -> JumpOutcome:
 
     try:
         state = load_state(layout)
+        layout = layout.with_state(state)
         active = require_agreement(io, layout, state)
         spare = other(active)
         free, floor = io.free_space_gb(), io.auto_min_free_gb()
@@ -618,6 +683,7 @@ def run_switch(io, layout: Layout, *, kind: str = "switch", now: bool = False,
 def _switch_locked(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: bool, by: str,
                    desktop_pid: int | None, desktop_wait: float, accepted) -> JumpOutcome:
     state = load_state(layout)
+    layout = layout.with_state(state)
     active, target = _check_switchable(io, layout, state, kind)
     from_sha = state["slots"][active]["sha"]
     to_sha = state["slots"][target]["sha"]
@@ -757,6 +823,10 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
         if not proof.ok:
             raise RuntimeError(proof.line)
         state = load_state(layout)
+        layout = layout.with_state(state)
+        state["slots"][active]["last_ran_sha"] = from_sha
+        state["active"] = target
+        state.pop("last_failure", None)
         state["history"].append({
             "at": stamp(io), "kind": kind, "by": by or "unknown",
             "from_slot": active, "to_slot": target, "from_sha": from_sha, "to_sha": to_sha, "outcome": "ok",
@@ -860,7 +930,129 @@ def _rollback(io, layout: Layout, active: str, from_sha: str, old_pid, *, stoppe
 
 
 
-# --- plans (no --apply) --------------------------------------------------------------------
+# --- where the builds live (the GM's HyperDrive tree) ---------------------------------------
+
+def tree_layout(home: str | Path, tree: str | Path) -> Layout:
+    """The layout a tree folder gives: ``build_slot_a``/``build_slot_b`` and ``current`` under ``tree``."""
+    tree = Path(tree)
+    return Layout(Path(home), tuple((name, tree / f"build_slot_{name.lower()}") for name in SLOT_NAMES),
+                  tree / "current")
+
+
+def _layout_problems(tree: str | Path) -> list[str]:
+    tree = Path(tree)
+    problems: list[str] = []
+    if not tree.is_dir():
+        problems.append(f"{tree} is not a folder")
+    for name in SLOT_NAMES:
+        slot = tree / f"build_slot_{name.lower()}"
+        if not slot.is_dir():
+            problems.append(f"{slot} is missing: a tree keeps both build slots")
+    current = tree / "current"
+    if current.exists() and not is_link(current):
+        problems.append(f"{current} is a real folder, not a junction: move it aside first (a junction is removed with rmdir)")
+    return problems
+
+
+def layout_config(layout: Layout, tree: str | Path) -> dict:
+    new = tree_layout(layout.home, tree)
+    return {"layout": {"slots": {name: str(new.slot_path(name)) for name in SLOT_NAMES},
+                       "junction": str(new.junction)}}
+
+
+def write_layout_config(layout: Layout, tree: str | Path) -> Path:
+    """Record the tree in ``jump-config.json`` (merged into whatever else it holds)."""
+    data = _read_json_quiet(layout.config_path)
+    data.update(layout_config(layout, tree))
+    layout.config_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(layout.config_path, data)
+    return layout.config_path
+
+
+def _retire_old_entries(layout: Layout, new: Layout, notes: list[str]) -> None:
+    """Drop the old slot *junctions*; a real folder is named and left alone (it may be the live checkout)."""
+    for name in SLOT_NAMES:
+        old = layout.slots_root / name
+        if Path(old) == Path(new.slot_path(name)):
+            continue
+        if is_link(old):
+            remove_junction(old)
+            notes.append(f"removed the old slot junction {old}")
+        elif old.exists():
+            notes.append(f"left {old} in place: it is a real folder, not a link")
+
+
+def plan_layout(io, layout: Layout, *, tree: str | Path) -> JumpOutcome:
+    new = tree_layout(layout.home, tree)
+    problems = _layout_problems(tree)
+    if problems:
+        return JumpOutcome(EXIT_REFUSED, "jump layout refused: " + "; ".join(problems))
+    lines = [
+        f"slots: A -> {new.slot_path('A')}, B -> {new.slot_path('B')}",
+        f"switch link: {new.junction} (flipped by switch/back; {layout.junction} is left alone until --cutover)",
+        f"record it in {layout.config_path}",
+        "retire the old entries: a junction is unlinked (never recursed), a real folder is left and named",
+        "cutover (the GM-gated step): repoint " + f"{layout.junction} -> {new.junction}, refuse while the gateway or "
+        "Desktop runs or a process sits inside the live folder",
+    ]
+    return _plan(lines, f"jump layout plan for {Path(tree)}")
+
+
+def run_layout(io, layout: Layout, *, tree: str | Path, cutover: bool, by: str = "") -> JumpOutcome:
+    """Point jump at a tree of builds. ``--apply`` records it; ``--cutover`` also flips the live link."""
+    problems = _layout_problems(tree)
+    if problems:
+        raise JumpRefused("; ".join(problems))
+    state = load_state(layout)
+    layout = layout.with_state(state)
+    active = state["active"]
+    new = tree_layout(layout.home, tree)
+    notes: list[str] = []
+
+    if cutover:
+        holders = list(io.gateway_holders()) + list(io.desktop_holders()) + list(io.processes_inside(layout.junction))
+        if holders:
+            raise JumpRefused("cutover needs the gateway, Desktop and every process inside the live folder stopped; "
+                              "still running: " + ", ".join(holders))
+        live_sha = state["slots"][active]["sha"]
+        target = new.slot_path(active)
+        try:
+            head = io.head_of(target)
+        except Exception as exc:
+            raise JumpRefused(f"{target} is not a checkout of slot {active}: {exc}") from exc
+        if head != live_sha:
+            raise JumpRefused(f"{target} is at {head[:12]}, not at the live {live_sha[:12]}; prepare it first")
+        if is_link(new.junction):
+            if not same_path(os.path.realpath(new.junction), target):
+                raise JumpRefused(f"{new.junction} already points at another slot; run switch-slot there first")
+        elif new.junction.exists():
+            raise JumpRefused(f"{new.junction} is a real folder, not a junction")
+
+    config_path = write_layout_config(layout, tree)
+    notes.append(f"recorded in {config_path}")
+
+    if cutover:
+        new.junction.parent.mkdir(parents=True, exist_ok=True)
+        target = new.slot_path(active)
+        if not is_link(new.junction):
+            make_junction(new.junction, target)
+            notes.append(f"created {new.junction} -> {target}")
+        for name in SLOT_NAMES:
+            state["slots"][name]["path"] = str(new.slot_path(name))
+        state["junction"] = str(new.junction)
+        save_state(layout, state)
+        notes.append(f"state now names the tree's slots ({layout.state_path})")
+        if hasattr(io, "layout"):
+            io.layout = new
+        io.repoint(new.junction)
+        notes.append(f"{layout.junction} -> {new.junction}")
+        _retire_old_entries(layout, new, notes)
+    else:
+        notes.append("running state unchanged: the paths take effect at --cutover")
+
+    return JumpOutcome(EXIT_OK, f"jump layout {'applied' if cutover else 'recorded'}: {Path(tree)}", notes)
+
+
 
 
 def _plan(lines: list[str], summary: str) -> JumpOutcome:
@@ -870,6 +1062,7 @@ def _plan(lines: list[str], summary: str) -> JumpOutcome:
 def plan_prepare(io, layout: Layout, *, to: str | None, skip_desktop: bool) -> JumpOutcome:
     try:
         state = load_state(layout)
+        layout = layout.with_state(state)
         active = require_agreement(io, layout, state, repair=False)
     except JumpRefused as exc:
         return JumpOutcome(EXIT_REFUSED, f"jump prepare refused: {exc}")
@@ -892,6 +1085,7 @@ def plan_prepare(io, layout: Layout, *, to: str | None, skip_desktop: bool) -> J
 def plan_switch(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: bool) -> JumpOutcome:
     try:
         state = load_state(layout)
+        layout = layout.with_state(state)
         active, target = _check_switchable(io, layout, state, kind, repair=False)
     except JumpRefused as exc:
         return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {exc}")
@@ -1041,7 +1235,7 @@ def _adopt_locked(io, layout: Layout, *, by: str = "") -> JumpOutcome:
             raise RuntimeError("verification failed: " + ", ".join(failed))
         remote, branch = io.tracking(slot_a) or (DEFAULT_REMOTE, DEFAULT_BRANCH)
         notes.append(f"tracking: {remote}/{branch}")
-        state = new_state(ADOPT_SLOT, active_sha=sha, now=stamp(io), remote=remote, branch=branch)
+        state = new_state(ADOPT_SLOT, active_sha=sha, now=stamp(io), remote=remote, branch=branch, layout=layout)
         state["slots"][ADOPT_SLOT]["checks"] = checks
         state["slots"][ADOPT_SLOT]["adopted"] = True
         state["history"].append({
@@ -1096,6 +1290,7 @@ def _recover_quietly(io, layout: Layout, state: dict) -> list[str]:
 
 def status_report(layout: Layout, io) -> dict:
     state = load_state(layout)
+    layout = layout.with_state(state)
     notes = _recover_quietly(io, layout, state)
     active = state["active"]
     inactive = other(active)
@@ -1137,6 +1332,7 @@ def status_contract(layout: Layout, io, *, fetch: bool = False) -> tuple[dict, l
     """The machine-readable status Desktop parses (``hermes jump status --json``), plus warnings for stderr.
     Without ``fetch`` it never uses the network."""
     state = load_state(layout)
+    layout = layout.with_state(state)
     warnings = _recover_quietly(io, layout, state)
     if fetch:
         problem = io.fetch_upstream(state["remote"], state["branch"], FETCH_TIMEOUT_SECONDS)
@@ -1285,7 +1481,7 @@ def slotted_install_refusal(layout: Layout | None = None) -> str | None:
 def current_layout() -> Layout:
     from hermes_constants import get_default_hermes_root
 
-    return Layout(Path(get_default_hermes_root()))
+    return Layout.for_home(get_default_hermes_root())
 
 
 def main(args, *, layout: Layout | None = None, io=None, spawn=None) -> int:
@@ -1311,6 +1507,19 @@ def main(args, *, layout: Layout | None = None, io=None, spawn=None) -> int:
             print(warning, file=sys.stderr)
         print(json.dumps(contract, indent=2) if report is None else format_status(report))
         return EXIT_OK
+    if action == "layout":
+        tree = getattr(args, "tree", None)
+        if not tree:
+            print("REFUSED: jump layout needs --tree (for example C:\\HyperDrive_GM)", file=sys.stderr)
+            return EXIT_REFUSED
+        try:
+            outcome = (run_layout(io, layout, tree=tree, cutover=bool(getattr(args, "cutover", False)),
+                                  by=default_actor()) if apply else plan_layout(io, layout, tree=tree))
+        except JumpRefused as exc:
+            print(f"REFUSED: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+        _print_outcome(outcome)
+        return outcome.exit_code
     if action == "prepare" and getattr(args, "auto", False):
         if getattr(args, "to", None) or getattr(args, "skip_desktop", False) or getattr(args, "dry_run", False):
             print("REFUSED: --auto takes no other arguments (it picks the fetched tip itself and implies --apply)",
@@ -1472,7 +1681,7 @@ def helper_main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     from hermes_cli.jump_io import RealJumpIO
 
-    layout = Layout(Path(os.environ["HERMES_HOME"]))
+    layout = Layout.for_home(Path(os.environ["HERMES_HOME"]))
     io = RealJumpIO(layout)
     if args.kind == "adopt":
         outcome = run_adopt(io, layout, wait_seconds=args.wait_seconds, by=args.by)
