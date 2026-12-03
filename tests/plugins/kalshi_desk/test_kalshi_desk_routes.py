@@ -11,7 +11,6 @@ bot's profile gets 403; neither writes config, seals, journals or sends.
 from __future__ import annotations
 
 import importlib.util
-import json
 import logging
 import sys
 import threading
@@ -200,12 +199,10 @@ def test_without_the_dashboard_session_every_route_is_401_and_touches_nothing(de
     assert desk.state["transport"].calls == []
 
 
-def test_an_agent_without_the_session_cannot_confirm_an_order_the_owner_prepared(desk, token):
+def test_an_agent_without_the_session_cannot_send_arm_or_move_the_mode(desk, token):
     _arm(desk, token)
-    desk.answers(NO_POSITION)
-    confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
     transport = desk.answers(created())
-    for path, body in (("/live/ticket/send", _send_body(confirm)),
+    for path, body in (("/live/ticket/send", {"client_order_id": "desk-0123456789abcdef", "terms_digest": DIGEST}),
                        ("/live/arm", {**ARM, "order_cap_usd": "500.00", "daily_cap_usd": "800.00"}),
                        ("/mode", {**GO_LIVE, "order_cap_usd": "500.00", "daily_cap_usd": "800.00"}),
                        ("/mode", PAPER)):
@@ -284,7 +281,7 @@ def test_there_is_no_separate_live_off_route(desk, token):
 def test_status_says_why_it_is_not_armed(desk, token):
     first = _call(desk.client, "get", "/live/status", headers=token).json()
     assert first["armed"] is False and first["armed_reason"] == "The desk is in Paper mode. Paper sends nothing."
-    assert first["send_reason"] == first["armed_reason"] and first["key"]["production"] == "not set"
+    assert first["send_reason"] == NO_SEND_SCREEN and first["key"]["production"] == "not set"
     _arm(desk, token)
     write_config(desk.root, {"kalshi": {**_config(desk.root)["kalshi"], "live_order_cap_usd": 50}})
     raised = _call(desk.client, "get", "/live/status", headers=token).json()
@@ -311,46 +308,64 @@ def test_arm_without_a_key_is_refused(desk, token):
     assert "kalshi" not in _config(desk.root)
 
 
-# ---------------------------------------------------------------- the ticket
+# ---------------------------------------------------------------- the ticket: this build has no Send screen
 
-def test_prepare_answers_what_the_confirm_must_show_and_send_sends_it_once(desk, token):
-    _arm(desk, token)
-    desk.answers(NO_POSITION)
+NO_SEND_SCREEN = "This build cannot send a real order: it has no Send screen."
+
+
+def _ticket_files(root):
+    return [name for name in _live_files(root) if name.endswith(("orders.jsonl", "confirms.json"))]
+
+
+def test_an_armed_desk_refuses_to_prepare_or_send_a_real_order_and_touches_nothing(desk, token):
+    """Review r1 P1: with the session token any local program could prepare and send. With no Send screen in this
+    build, both routes refuse before a gate, the journal or a transport is touched, armed or not."""
+    status = _arm(desk, token)
+    assert status["armed"] is True
+    transport = desk.answers(NO_POSITION, created())
     prepared = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token)
-    assert prepared.status_code == 200, prepared.text
-    confirm = prepared.json()
-    assert set(confirm) == {"client_order_id", "ticker", "side", "price_cents", "count", "environment",
-                            "prepared_at", "expires_at", "action", "contract_cents", "fee_cents", "total_cents",
-                            "order_cap_cents", "daily_cap_cents", "spent_today_cents", "remaining_today_cents",
-                            "remaining_after_cents", "netting", "warnings", "counted", "fee_basis", "terms_digest"}
-    assert (confirm["contract_cents"], confirm["fee_cents"], confirm["total_cents"]) == (168, 6, 174)
-    assert (confirm["remaining_today_cents"], confirm["remaining_after_cents"]) == (800, 626)
-    transport = desk.answers(created(client_order_id=confirm["client_order_id"]))
-    sent = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
-    assert sent.status_code == 200, sent.text
-    assert sent.json()["state"] == "accepted" and sent.json()["order_id"] == "ord-1"
-    (post,) = transport.posts()
-    assert json.loads(post["body"])["client_order_id"] == confirm["client_order_id"]
-    again = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
-    assert again.status_code == 409 and len(transport.posts()) == 1
-    _no_secret(desk, prepared, sent, again)
+    assert prepared.status_code == 410 and prepared.json()["detail"] == NO_SEND_SCREEN
+    sent = _call(desk.client, "post", "/live/ticket/send",
+                 {"client_order_id": "desk-0123456789abcdef", "terms_digest": DIGEST}, token)
+    assert sent.status_code == 410 and sent.json()["detail"] == NO_SEND_SCREEN
+    assert transport.calls == []
+    assert _ticket_files(desk.root) == []
+    status = _call(desk.client, "get", "/live/status", headers=token).json()
+    assert (status["armed"], status["send_ready"], status["send_reason"]) == (True, False, NO_SEND_SCREEN)
+    _no_secret(desk, prepared, sent)
 
 
-def test_a_no_buy_against_held_yes_carries_the_netting_warning(desk, token):
-    _arm(desk, token)
-    desk.answers((200, {"market_positions": [{"ticker": TICKER, "position_fp": "5.00", "netting_enabled": True}],
-                        "event_positions": [], "cursor": ""}))
-    confirm = _call(desk.client, "post", "/live/ticket/prepare", {**TICKET, "side": "no", "price_cents": 40},
-                    token).json()
-    assert confirm["netting"]["nets_against_held"] is True
-    (warning,) = confirm["warnings"]
-    assert "NO buy" in warning and "5 YES" in warning
+@pytest.mark.parametrize("state", ["paper", "live-no-caps", "armed"])
+def test_the_status_says_the_one_no_send_sentence_in_every_state(desk, token, state):
+    if state != "paper":
+        _save_key(desk, token)
+        _go_live(desk, token)
+    if state == "armed":
+        assert _call(desk.client, "post", "/live/arm", ARM, token).status_code == 200
+    status = _call(desk.client, "get", "/live/status", headers=token).json()
+    assert (status["send_ready"], status["send_reason"]) == (False, NO_SEND_SCREEN)
+    assert status["armed"] is (state == "armed")
 
 
-def test_prepare_with_live_orders_off_is_403_and_sends_nothing(desk, token):
+def test_the_refusal_comes_before_config_or_a_connector(desk, monkeypatch):
+    """The switch is a code constant read first: no config read, no connector (so no journal and no transport)."""
+    live_desk = desk.module._part("live_desk")
+    assert live_desk.SEND_INSTALLED is False
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("reached past the refusal")
+    monkeypatch.setattr(desk.module._part("live"), "Connector", must_not_run)
+    for action, body in ((live_desk.prepare, TICKET),
+                         (live_desk.send, {"client_order_id": "desk-0123456789abcdef", "terms_digest": DIGEST})):
+        with pytest.raises(desk.module._part("errors").KalshiError) as exc:
+            action(must_not_run, body)
+        assert (exc.value.status, str(exc.value)) == (410, NO_SEND_SCREEN)
+
+
+def test_prepare_with_live_orders_off_is_refused_and_sends_nothing(desk, token):
     _save_key(desk, token)
     response = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token)
-    assert response.status_code == 403
+    assert response.status_code == 410
     assert desk.state["transport"].calls == []
 
 
@@ -366,12 +381,12 @@ def test_a_ticket_body_is_exact_and_never_echoed(desk, token, body):
 
 
 def test_an_unknown_send_is_listed_and_reconcile_finds_it(desk, token):
+    """The unknown order is made below the routes' refusal, by the connector itself (as a send screen would)."""
     _arm(desk, token)
-    desk.answers(NO_POSITION)
-    confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
+    conn = desk.module._part("live").Connector(transport=FakeTransport(NO_POSITION, TimeoutError("timed out")))
+    confirm = conn.prepare_order(TICKET["ticker"], TICKET["side"], TICKET["price_cents"], TICKET["count"])
     cid = confirm["client_order_id"]
-    desk.answers(TimeoutError("timed out"))
-    assert _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token).json()["state"] == "unknown"
+    assert conn.send_prepared(cid, confirm["terms_digest"])["state"] == "unknown"
     status = _call(desk.client, "get", "/live/status", headers=token).json()
     assert [row["client_order_id"] for row in status["unresolved_orders"]] == [cid]
     assert status["spent_today_cents"] == 174
@@ -489,10 +504,9 @@ def test_no_answer_or_log_line_carries_the_key(desk, token, caplog):
 
 @pytest.mark.parametrize("path,body", [
     ("/live/arm", ARM),
-    ("/live/ticket/prepare", TICKET),
     ("/live/orders/cancel", {"order_id": "ord-1", "ticker": TICKER, "environment": "production"}),
     ("/live/orders/reconcile", {"client_order_id": "desk-0123456789abcdef", "environment": "production"}),
-], ids=["arm", "prepare", "cancel", "reconcile"])
+], ids=["arm", "cancel", "reconcile"])
 def test_a_click_for_one_environment_is_refused_when_config_names_the_other(desk, token, path, body):
     """The pane showed production; a config-only edit flipped kalshi.live_environment to demo before the click."""
     _save_key(desk, token)
@@ -506,25 +520,9 @@ def test_a_click_for_one_environment_is_refused_when_config_names_the_other(desk
     assert desk.state["transport"].calls == []
 
 
-def test_a_confirm_edited_on_disk_is_refused_by_the_send_route(desk, token):
-    _arm(desk, token)
-    desk.answers(NO_POSITION)
-    confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
-    path = desk.root / "kalshi_desk" / "live" / "confirms.json"
-    stored = json.loads(path.read_text(encoding="utf-8"))
-    stored[confirm["client_order_id"]]["count"] = 8
-    path.write_text(json.dumps(stored), encoding="utf-8")
-    transport = desk.answers(created())
-    response = _call(desk.client, "post", "/live/ticket/send", _send_body(confirm), token)
-    assert response.status_code == 409 and "changed" in response.json()["detail"]
-    assert transport.calls == []
-
-
 def test_the_send_body_needs_the_terms_digest(desk, token):
     _arm(desk, token)
-    desk.answers(NO_POSITION)
-    confirm = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token).json()
     transport = desk.answers(created())
-    response = _call(desk.client, "post", "/live/ticket/send", {"client_order_id": confirm["client_order_id"]}, token)
+    response = _call(desk.client, "post", "/live/ticket/send", {"client_order_id": "desk-0123456789abcdef"}, token)
     assert response.status_code == 400
     assert transport.calls == []

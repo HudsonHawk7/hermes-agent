@@ -4954,13 +4954,15 @@ function OpeningWidget({ state, store }) {
 registerWidget({ id: 'opening', title: 'Opening limits', defaultOn: false, span: 12, minSpan: 4, dock: null, note: paperNote(), render: OpeningWidget })
 
 // ---- widgets/realticket.mjs ----
-// Real ticket: what a real order on the ticket draft would cost, and that live trading is not installed in this
-// build. It has no control: nothing here can send an order.
+// Real ticket: what a real order on the ticket draft would cost, and the desk's own sentence on sending one. It has
+// no control: nothing here can send an order.
 
-// The snapshot's own reason when it sends one, so the words match the top bar's disabled Live.
+// The snapshot's own sentence: why Live cannot be chosen when it cannot, else what the desk says about sending a
+// real order (the same words the top bar and the Account widget draw). Before the first read, LIVE_NOT_INSTALLED.
 function liveReason(shot) {
   const live = shot && shot.modes && shot.modes.live
-  return live && live.available !== true && live.reason ? live.reason : LIVE_NOT_INSTALLED
+  if (live && live.available !== true && live.reason) return live.reason
+  return (live && live.send_reason) || LIVE_NOT_INSTALLED
 }
 
 function RealTicket({ shot, ticket, market, words }) {
@@ -4983,7 +4985,7 @@ function RealTicket({ shot, ticket, market, words }) {
       : 'No open market in this read.'),
     h('p', { className: 'fdesk-fine' }, amount == null
       ? 'Nothing to price without a market.'
-      : `A real order like this would cost ${dollars(amount)}${fee == null ? '' : `, plus about ${dollars(fee)} in taker fees at the schedule`}. This build cannot place it.`),
+      : `A real order like this would cost ${dollars(amount)}${fee == null ? '' : `, plus about ${dollars(fee)} in taker fees at the schedule`}.`),
     h('div', { style: { margin: '12px 0' } },
       setrow('kalshi.api_key_id', `${keys.api_key_id || 'NULL'} · secret, never shown`, keys.api_key_id === 'set' ? undefined : 'kalshi-null fdesk-null'),
       setrow('kalshi.private_key', `${keys.private_key || 'NULL'} · secret, never shown`, keys.private_key === 'set' ? undefined : 'kalshi-null fdesk-null')),
@@ -5640,7 +5642,12 @@ function Account({ state, store }) {
     said ? h('p', { className: said.ok ? 'kd-acct-ok' : 'kd-acct-said', role: 'status', 'data-test-result': said.ok ? 'ok' : 'failed' }, said.text) : null,
     error ? h('p', { className: 'kalshi-null fdesk-null kd-acct-error', role: 'alert' }, error) : null,
     status.mode === 'live'
-      ? h('p', { className: 'kd-acct-send', 'data-send': status.send_ready ? 'ready' : 'off' }, status.send_ready ? 'Send is ready.' : `Send is off: ${status.send_reason}`)
+      ? h('p', { className: 'kd-acct-send', 'data-armed': status.armed ? 'yes' : 'no' }, status.armed
+        ? `Armed: caps $${capText(status.order_cap_cents)} per order, $${capText(status.daily_cap_cents)} per day.`
+        : `Not armed: ${status.armed_reason}`)
+      : null,
+    status.mode === 'live' && status.send_reason
+      ? h('p', { className: 'kd-acct-send', 'data-send': status.send_ready ? 'ready' : 'off' }, status.send_reason)
       : null)
 }
 
@@ -5682,7 +5689,8 @@ function liveTerms(live) {
 }
 
 // Paper | Live, one choice: there is no other on/off for live orders. Choosing Live is the owner's arming click and
-// choosing Paper the off, both on the server. Live stays drawn when it cannot be chosen, disabled, with why as its
+// choosing Paper the off, both on the server. Live re-arms only with the caps the desk itself armed with before; when
+// config's caps are other ones, the server's sentence (modes.live.caps_note) sits beside the switch. Live stays drawn when it cannot be chosen, disabled, with why as its
 // accessible description; on the owner's desk "Connect account" beside it opens the Account widget.
 function ModeSwitch({ state, shot, store }) {
   const uid = useId()
@@ -5731,6 +5739,7 @@ function ModeSwitch({ state, shot, store }) {
       ? h('button', { type: 'button', className: 'kd-ghost kd-connect', onClick: openAccount }, 'Connect account')
       : null,
     terms ? h('span', { className: 'kd-mode-why', 'data-mode-terms': 'live' }, terms) : null,
+    live.available === true && live.caps_note ? h('span', { className: 'kd-mode-why', 'data-mode-caps': 'outside', role: 'status' }, live.caps_note) : null,
     write.error ? h('span', { className: 'kalshi-null fdesk-null kd-mode-error', role: 'alert' }, write.error) : null)
 }
 
@@ -5742,6 +5751,7 @@ function TopBar({ state, store, onOpenPage = null }) {
   const owner = shot.owner || (state.live && state.live.owner) || null
   const status = liveStatus(state, store.now(), shot.timezone)
   const testData = readingTestData(state)
+  const sendReason = shot.modes && shot.modes.live && shot.modes.live.send_reason
   return h('div', { className: 'kd-head' },
     h('header', { className: 'kd-top' },
       h('h1', null, 'Desk'),
@@ -5760,7 +5770,7 @@ function TopBar({ state, store, onOpenPage = null }) {
     status.banner ? h('p', { className: 'kd-amber', role: 'status' }, status.banner) : null,
     ...(read && Array.isArray(shot.notes) ? shot.notes : []).map((note, index) => h('p', { key: `note-${index}`, className: 'kd-amber kd-note' }, note)),
     h('p', { className: 'kd-status' },
-      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? 'Live: your Kalshi account is read here; no screen in this build sends an order yet' : 'paper only, nothing here sends an order'}`),
+      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? `Live: your Kalshi account is read here.${sendReason ? ` ${sendReason}` : ''}` : 'paper only, nothing here sends an order'}`),
   )
 }
 

@@ -332,17 +332,17 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
     for path in ("/live/balance", "/live/orders", "/live/fills", "/live/positions"):
         call("GET", path, 200)
     ticket = {"ticker": WINDOW, "side": "yes", "price_cents": 56, "count": 1, "environment": "production"}
-    call("POST", "/live/ticket/prepare", 403, json=ticket)
-    # caps saved in Live arm the desk; a confirm is prepared and never sent, and Paper disarms below
+    call("POST", "/live/ticket/prepare", 410, json=ticket)
+    # caps saved in Live arm the desk; this build still refuses to prepare or send, and Paper disarms below
     armed = call("POST", "/live/arm", 200, json={"order_cap_usd": "5.00", "daily_cap_usd": "8.00",
                                                  "environment": "production"})
-    assert (armed["armed"], armed["send_ready"], armed["order_cap_cents"]) == (True, True, 500), armed
-    assert call("POST", "/live/ticket/prepare", 200, json=ticket)["client_order_id"]
+    assert (armed["armed"], armed["send_ready"], armed["order_cap_cents"]) == (True, False, 500), armed
+    call("POST", "/live/ticket/prepare", 410, json=ticket)
     call("POST", "/live/orders/reconcile", 404, json={"client_order_id": "desk-0123456789abcdef",
                                                       "environment": "production"})
     call("POST", "/live/orders/cancel", 400, json={"order_id": "not an order id", "ticker": WINDOW,
                                                    "environment": "production"})
-    call("POST", "/live/ticket/send", 400, json={"client_order_id": "not-one-the-desk-made", "terms_digest": "0"})
+    call("POST", "/live/ticket/send", 410, json={"client_order_id": "not-one-the-desk-made", "terms_digest": "0"})
     call("GET", "/settings", 200)
     assert (call("POST", "/mode", 200, json={"mode": "paper"})["mode"], cfg["kalshi"]["mode"]) == ("paper", "paper")
     call("POST", "/live/key/clear", 200, json={"environment": "production"})

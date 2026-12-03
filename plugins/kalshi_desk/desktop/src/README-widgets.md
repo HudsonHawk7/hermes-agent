@@ -37,7 +37,8 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 | `account` | Account | 6 | 3 | | |
 
 `realticket` has no controls: it says the top bar's reason Live cannot be chosen (`shot.modes.live.reason`), else
-"Live trading is not installed in this build." (`LIVE_NOT_INSTALLED` in ui.mjs), and what a live ticket would need.
+the desk's own sentence on sending a real order (`shot.modes.live.send_reason`, the words the top bar and Account
+draw), else, before the first read, `LIVE_NOT_INSTALLED` (ui.mjs); and what a real order like the draft would cost.
 Opening limits keeps the paper rule only (the "Paper rule" switch); its live box says `LIVE_NOT_INSTALLED` and has no
 button.
 
@@ -50,7 +51,9 @@ writes (`store.liveRead` / `store.liveWrite`), never on a timer. Not connected, 
    link);
 3. the Key ID box and "Save and test" (POST /live/key/id, then POST /live/key/test: reads only).
 Connected, it shows the environment, fingerprint, the key's scopes in words, the last test, "Test again" and
-"Disconnect" (asks first; POST /live/key/clear). Caps are edited here only in Live mode (POST /live/arm). It never
+"Disconnect" (asks first; POST /live/key/clear). Caps are edited here only in Live mode (POST /live/arm). In Live
+it says "Armed: caps $X per order, $Y per day." or "Not armed: " and the status's `armed_reason`, then the status's
+`send_reason` as it comes (this build: it cannot send a real order; it never says a send is ready). It never
 asks for, shows or accepts a private key, and uses nothing a phone browser lacks: controls are at least 44 px.
 The top bar's "Connect account" opens it; Reset layout in Live mode keeps it.
 
@@ -135,7 +138,11 @@ says "<Title> is already at position N of M".
   `daily_cap_usd`; Live is available once that environment's key is connected. On any other desk Live is never
   available, `modes.live` names `owner_desk` (the default profile's display name) and `here`, and its reason says
   "Live trading is on <owner_desk>'s desk. You are on <here>'s." The host gives a plugin no profile switch, so
-  the desk offers no button to go there. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
+  the desk offers no button to go there. `modes.live.send_reason` is the desk's one sentence on sending a real
+  order, drawn by the top bar's status line and the Real ticket. `modes.live.caps_note` is set when config's caps
+  are not the caps this desk last armed with: a Live click then reads only, and the top bar draws the sentence
+  beside the switch (Account shows it as the reason it is not armed). `shot.endpoints` names the read addresses in
+  use; `shot.notes` holds the
   sentences about a refused address or a change that needs a restart.
 - `markets`, `marketsError`: the last /markets/list (`null` while a list is loading). `markets.partial` is true when
   `open` may lack markets Kalshi has open (a read failed or ran out of its time budget, or Kalshi lists more than one

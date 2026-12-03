@@ -39,7 +39,8 @@ export function liveTerms(live) {
 }
 
 // Paper | Live, one choice: there is no other on/off for live orders. Choosing Live is the owner's arming click and
-// choosing Paper the off, both on the server. Live stays drawn when it cannot be chosen, disabled, with why as its
+// choosing Paper the off, both on the server. Live re-arms only with the caps the desk itself armed with before; when
+// config's caps are other ones, the server's sentence (modes.live.caps_note) sits beside the switch. Live stays drawn when it cannot be chosen, disabled, with why as its
 // accessible description; on the owner's desk "Connect account" beside it opens the Account widget.
 function ModeSwitch({ state, shot, store }) {
   const uid = useId()
@@ -88,6 +89,7 @@ function ModeSwitch({ state, shot, store }) {
       ? h('button', { type: 'button', className: 'kd-ghost kd-connect', onClick: openAccount }, 'Connect account')
       : null,
     terms ? h('span', { className: 'kd-mode-why', 'data-mode-terms': 'live' }, terms) : null,
+    live.available === true && live.caps_note ? h('span', { className: 'kd-mode-why', 'data-mode-caps': 'outside', role: 'status' }, live.caps_note) : null,
     write.error ? h('span', { className: 'kalshi-null fdesk-null kd-mode-error', role: 'alert' }, write.error) : null)
 }
 
@@ -99,6 +101,7 @@ export function TopBar({ state, store, onOpenPage = null }) {
   const owner = shot.owner || (state.live && state.live.owner) || null
   const status = liveStatus(state, store.now(), shot.timezone)
   const testData = readingTestData(state)
+  const sendReason = shot.modes && shot.modes.live && shot.modes.live.send_reason
   return h('div', { className: 'kd-head' },
     h('header', { className: 'kd-top' },
       h('h1', null, 'Desk'),
@@ -117,6 +120,6 @@ export function TopBar({ state, store, onOpenPage = null }) {
     status.banner ? h('p', { className: 'kd-amber', role: 'status' }, status.banner) : null,
     ...(read && Array.isArray(shot.notes) ? shot.notes : []).map((note, index) => h('p', { key: `note-${index}`, className: 'kd-amber kd-note' }, note)),
     h('p', { className: 'kd-status' },
-      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? 'Live: your Kalshi account is read here; no screen in this build sends an order yet' : 'paper only, nothing here sends an order'}`),
+      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · ${shot.mode === 'live' ? `Live: your Kalshi account is read here.${sendReason ? ` ${sendReason}` : ''}` : 'paper only, nothing here sends an order'}`),
   )
 }
