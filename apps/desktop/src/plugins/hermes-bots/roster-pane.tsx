@@ -231,6 +231,10 @@ function useReconcileRosterOwner(
   }, [data, error, selectionHydrated, roster, sourceSnapshot, allMeta])
 }
 
+/** Older cores have no `focusedChatOwnerState`; keep `useValue` a constant
+ *  shape so the hook order never depends on the core version. */
+const $noChatOwnerState = { get: () => null, listen: () => () => {} }
+
 export function BotsPane() {
   const { t } = useI18n()
   const b = useBots()
@@ -424,6 +428,16 @@ export function BotsPane() {
         (gatewayUp ? '' : ' Waiting for the gateway to reconnect…')
       : null
 
+  // A chat is on screen and this app cannot name the bot that owns it. Say so
+  // in the pane — the alternative used to be quietly acting as whichever
+  // profile the socket happened to be homed on (the wrong bot).
+  const ownerState = useValue(host.state.focusedChatOwnerState ?? $noChatOwnerState)
+
+  const ownerUnknownNotice =
+    ownerState?.status === 'unresolved'
+      ? b.roster.chatOwnerUnknown(String(ownerState.sessionId || '').trim() || 'this chat')
+      : null
+
   const groupChatMembers = groupChatName ? groupChatMemberBots(groupChatName, roster, allMeta) : []
 
   if (shouldRenderGroupChatInPane(groupChatName) && groupChatMembers.length) {
@@ -512,6 +526,7 @@ export function BotsPane() {
       {renderRosterContent({
         b,
         staleNotice,
+        ownerUnknownNotice,
         isLoading,
         initialRosterLoading,
         listedCount: roster.length + gatewayRooms.length,

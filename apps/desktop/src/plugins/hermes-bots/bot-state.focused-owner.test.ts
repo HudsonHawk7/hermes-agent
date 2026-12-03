@@ -139,6 +139,24 @@ describe('a desktop with neither focus atom', () => {
   })
 })
 
+// GM 12/1: a chat on screen whose bot cannot be named must SAY SO. The socket
+// home is only where the socket happens to be homed — it is never the chat's
+// bot, so it must not be named as one.
+describe('a chat on screen whose owner is unknown', () => {
+  it('names no bot and highlights nothing', async () => {
+    state.focusedProfile = ''
+    state.profile = 'default'
+
+    const { $focusedBotOwner, focusedMentionProfile, focusedRosterOwner, isActiveRosterBot } = await load()
+    const owner = focusedRosterOwner($focusedBotOwner.get())
+
+    expect(focusedMentionProfile()).toBe('')
+    expect(owner).toBeNull()
+    expect(isActiveRosterBot({ name: 'default' }, owner)).toBe(false)
+    expect(isActiveRosterBot({ connectionId: 'source-a', name: 'default' }, owner)).toBe(false)
+  })
+})
+
 describe('focusedRosterOwner', () => {
   it('reports nothing for an owner with no profile', async () => {
     const { focusedRosterOwner } = await load()
