@@ -547,6 +547,29 @@ def test_a_torn_journal_line_refuses_every_send_with_a_named_recovery(desk):
     assert again_transport.calls == []
 
 
+def test_a_cancel_after_a_torn_line_survives_the_named_repair(desk):
+    """Cancel is allowed while sends are refused, so it can be the next append after a crash. It must start its own
+    line: the repair the refusal names (remove only the damaged line) must not also delete the cancel's record."""
+    import re
+    conn, _transport = desk(created())
+    _order(conn, cid="whole")
+    journal_file = desk.root / "kalshi_desk" / "live" / "orders.jsonl"
+    with open(journal_file, "a", encoding="utf-8") as fd:
+        fd.write('{"client_order_id":"torn","kind":"create","st')  # a crash mid-append
+    canceler, _cancel_transport = desk((200, {"order_id": "ord-1", "reduced_by": "3.00", "ts_ms": 1}))
+    assert canceler.cancel_order("ord-1", TICKER)["state"] == "canceled"
+    with pytest.raises(KalshiError) as exc:
+        canceler.journal_rows()
+    damaged = int(re.search(r"line (\d+) of", str(exc.value)).group(1))
+    lines = journal_file.read_text(encoding="utf-8").splitlines()
+    del lines[damaged - 1]  # exactly the repair the message asks a person to make
+    journal_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    rows = canceler.journal_rows()
+    assert [(r["kind"], r["state"]) for r in rows if r["kind"] == "cancel"] == [("cancel", "sending"),
+                                                                              ("cancel", "canceled")]
+    assert [r["client_order_id"] for r in rows if r["kind"] == "create"] == ["whole", "whole"]
+
+
 def test_a_journal_lock_that_never_frees_is_a_named_refusal(desk, monkeypatch):
     from plugins.kalshi_desk import journal
 

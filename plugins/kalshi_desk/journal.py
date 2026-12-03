@@ -98,10 +98,17 @@ class Journal:
         return rows
 
     def append(self, row):
+        """One whole line. If the file ends mid-line (a crash tore the last append), this row starts a new line,
+        so removing the damaged line, the repair ``damaged_message`` names, never deletes it too."""
         self._ensure_dir()
-        line = json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n"
-        with open(self._path, "a", encoding="utf-8") as fd:
-            fd.write(line)
+        line = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        with open(self._path, "a+b") as fd:
+            end = fd.seek(0, os.SEEK_END)
+            if end:
+                fd.seek(end - 1)
+                if fd.read(1) != b"\n":
+                    line = b"\n" + line
+            fd.write(line)  # append mode: always lands at the end, whatever was read
             fd.flush()
             os.fsync(fd.fileno())
 
