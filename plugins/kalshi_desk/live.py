@@ -48,13 +48,8 @@ MAX_PAGES = 20
 _CLIENT_ORDER_ID = re.compile(r"^[A-Za-z0-9_\-:+=/]{1,64}$")  # Kalshi's documented client_order_id alphabet
 _TICKER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ORDER_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
-_SIGNABLE = frozenset({
-    ("GET", "/portfolio/balance"),
-    ("GET", "/portfolio/orders"),
-    ("GET", "/portfolio/fills"),
-    ("GET", "/portfolio/positions"),
-    ("POST", "/portfolio/events/orders"),
-})
+_READS = frozenset({"/portfolio/balance", "/portfolio/orders", "/portfolio/fills", "/portfolio/positions"})
+_CREATE_PATH = "/portfolio/events/orders"
 _CANCEL_PATH = re.compile(r"^/portfolio/events/orders/[A-Za-z0-9-]{1,64}$")
 # Kalshi's order-errors page: on these statuses an unknown code is still a rejection; 408 and 5xx are not.
 _REJECTED_STATUSES = frozenset({400, 401, 403, 404, 409, 410, 429})
@@ -70,6 +65,19 @@ def _said(status, code):
 
 class _Outcome(Exception):
     """The transport could not say what happened (timeout, dropped connection)."""
+
+
+class _Cleared:
+    """What ``_prepare`` needs before it signs a write: made only at the end of ``_send_gate`` (every send check
+    passed, under the journal lock) and by ``cancel_order``, for one method and path. A test holds both."""
+
+    __slots__ = ("method", "path", "credentials")
+
+    def __init__(self, method, path, credentials=None):
+        self.method, self.path, self.credentials = method, path, credentials
+
+    def __repr__(self):
+        return f"<cleared {self.method} {self.path}>"
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -209,8 +217,8 @@ class Connector:
         row = {"kind": "create", "client_order_id": cid, "ticker": ticker, "side": side, "price_cents": price,
                "count": count, "contract_cents": contract, "fee_cents": fee, "cost_cents": cost}
         with self._journal.locked():
-            credentials = self._send_gate(row)
-            request = self._prepare("POST", "/portfolio/events/orders", body=body, credentials=credentials)
+            cleared = self._send_gate(row)
+            request = self._prepare("POST", _CREATE_PATH, body=body, cleared=cleared)
             self._journal.append({**row, "state": "sending", "day": self._today(), "at": self._now().isoformat()})
             # from here on the order may be at Kalshi: every failure is UNKNOWN, recorded, and never re-sent
             try:
@@ -270,9 +278,10 @@ class Connector:
                                    f"{name} ${_price_text(caps[settings.LIVE_DAILY_CAP])}. {_COUNTED} Nothing was sent.",
                               field=name)
         try:
-            return self._store.credentials()
+            credentials = self._store.credentials()
         except KalshiError as exc:
             raise KalshiError(exc.status, f"{exc}. Nothing was sent.", field=exc.field) from None
+        return _Cleared("POST", _CREATE_PATH, credentials)
 
     def _create_outcome(self, row, status, payload):
         code, details = _error_fields(payload)
@@ -303,7 +312,7 @@ class Connector:
             raise KalshiError(400, "that is not a Kalshi order id", field="order_id")
         ticker = self._ticker(ticker)
         path = f"/portfolio/events/orders/{oid}"
-        request = self._prepare("DELETE", path, query={"market_ticker": ticker})
+        request = self._prepare("DELETE", path, query={"market_ticker": ticker}, cleared=_Cleared("DELETE", path))
         row = {"kind": "cancel", "order_id": oid, "ticker": ticker, "at": self._now().isoformat()}
         self._journal.append({**row, "state": "sending"})
         try:
@@ -404,15 +413,18 @@ class Connector:
                 return rows, True
         return rows, False
 
-    def _signed_request(self, method, path, query=None, body=None):
-        """Sign and send one request to an allow-listed desk endpoint (reads, create, cancel)."""
-        return self._exchange(self._prepare(method, path, query=query, body=body))
-
-    def _prepare(self, method, path, query=None, body=None, credentials=None):
-        if (method, path) not in _SIGNABLE and not (method == "DELETE" and _CANCEL_PATH.match(path)):
+    def _prepare(self, method, path, query=None, body=None, cleared=None):
+        """Sign one request. A read needs only an allow-listed path. A write (create or cancel) also needs the
+        ``_Cleared`` its guarded path made for this exact method and path; nothing else can mint one."""
+        is_create = method == "POST" and path == _CREATE_PATH
+        is_cancel = method == "DELETE" and isinstance(path, str) and bool(_CANCEL_PATH.match(path))
+        if not ((method == "GET" and path in _READS) or is_create or is_cancel):
             raise KalshiError(400, f"the desk does not sign {method} {path}", field="path")
+        if method != "GET" and not (type(cleared) is _Cleared and cleared.method == method and cleared.path == path):
+            raise KalshiError(403, f"the desk signs {method} only from its guarded send or cancel; nothing was sent",
+                              field="path")
         self._check_scope()
-        creds = credentials or self._store.credentials()
+        creds = (cleared.credentials if cleared is not None else None) or self._store.credentials()
         url = self._base + path + (f"?{urlencode(query)}" if query else "")
         timestamp_ms = int(self._now().timestamp() * 1000)
         headers = signing.signed_headers(creds.api_key_id, creds.key, timestamp_ms, method,

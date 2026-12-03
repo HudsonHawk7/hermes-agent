@@ -212,8 +212,61 @@ def test_a_connector_whose_request_scope_moves_to_another_profile_refuses(desk, 
 def test_only_the_documented_desk_endpoints_can_be_signed(desk, method, path):
     conn, transport = desk()
     with pytest.raises(KalshiError):
-        conn._signed_request(method, path)
+        conn._prepare(method, path)
     assert transport.calls == []
+
+
+@pytest.mark.parametrize("method,path", [("POST", "/portfolio/events/orders"),
+                                         ("DELETE", "/portfolio/events/orders/ord-1")])
+def test_a_write_is_never_signed_without_the_guarded_paths_clearance(desk, method, path):
+    """The seal, caps, key and journal checks live in ``create_order``; a direct call to the signer must not skip
+    them. Without the clearance only ``_send_gate`` and ``cancel_order`` mint, a write is refused before signing."""
+    conn, transport = desk()
+
+    class LookAlike:
+        method, path, credentials = "POST", "/portfolio/events/orders", None
+    for cleared in (None, LookAlike(), {"method": method, "path": path}):
+        with pytest.raises(KalshiError) as exc:
+            conn._prepare(method, path, body={"ticker": TICKER}, cleared=cleared)
+        assert exc.value.status == 403
+    assert transport.calls == []
+
+
+def _live_functions():
+    """Each function in live.py, by name, with its AST."""
+    import ast
+    tree = ast.parse(open(live.__file__, encoding="utf-8").read())
+    return {node.name: node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def _where(predicate):
+    import ast
+    return {name for name, fn in _live_functions().items()
+            for node in ast.walk(fn) if predicate(node)}
+
+
+def test_only_the_guarded_send_and_cancel_can_sign_a_write():
+    """Static hold over live.py, so a new helper like the old ``_signed_request`` (which could sign and send
+    POST /portfolio/events/orders with no seal, caps or journal) fails here, not in review."""
+    import ast
+
+    def call_to(node, attr):
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == attr
+
+    def names(node, name):
+        return isinstance(node, ast.Name) and node.id == name
+
+    assert _where(lambda n: names(n, "signing")) == {"_prepare"}, "only _prepare may sign"
+    assert _where(lambda n: call_to(n, "_transport")) == {"_exchange"}, "only _exchange may reach the transport"
+    assert _where(lambda n: isinstance(n, ast.Call) and names(n.func, "_Cleared")) == {"_send_gate", "cancel_order"}
+    assert _where(lambda n: call_to(n, "_send_gate")) == {"create_order"}
+
+    def write_prepare(node):
+        if not call_to(node, "_prepare"):
+            return False
+        method = node.args[0] if node.args else None
+        return not (isinstance(method, ast.Constant) and method.value == "GET")
+    assert _where(write_prepare) == {"create_order", "cancel_order"}, "a non-GET _prepare outside send/cancel"
 
 
 # ---------------------------------------------------------------- send gate
