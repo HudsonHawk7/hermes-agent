@@ -13,7 +13,7 @@ import * as path from 'node:path'
 
 import { expect, test } from '@playwright/test'
 
-import { coreAppEnv, createCoreSandbox, launchCoreApp, waitForInteractive, writeProviderHome } from './harness'
+import { composer, coreAppEnv, createCoreSandbox, launchCoreApp, writeProviderHome } from './harness'
 import { startScriptedProvider } from './provider'
 
 const slot = (sha: null | string, subject: null | string, prepared: boolean) => ({
@@ -51,6 +51,8 @@ const FAKE_LAUNCHER = [
 ].join('\r\n')
 
 test('Hermes updates panel: status, Get update ready, progress, then Switch now becomes available', async () => {
+  // A cold sandbox gateway can take most of 180 s to attach; the test needs that plus the prepare walk.
+  test.setTimeout(360_000)
   test.skip(process.platform !== 'win32', 'the staged helper is a Windows .cmd launcher')
 
   const provider = await startScriptedProvider()
@@ -76,7 +78,8 @@ test('Hermes updates panel: status, Get update ready, progress, then Switch now 
   const { app, page } = await launchCoreApp(coreAppEnv(sandbox))
 
   try {
-    await waitForInteractive(app, page)
+    // waitForInteractive also polls BrowserWindow.isVisible(), which a hidden agent run never satisfies.
+    await expect(composer(page)).toBeVisible({ timeout: 180_000 })
     await page.evaluate(() => {
       window.location.hash = '#/settings?tab=about'
     })
@@ -88,6 +91,9 @@ test('Hermes updates panel: status, Get update ready, progress, then Switch now 
     await expect(panel.getByRole('button', { name: 'Get update ready' })).toBeEnabled()
     await expect(panel.getByRole('button', { name: 'Switch now' })).toBeDisabled()
     await expect(panel.getByRole('button', { name: 'Go back' })).toBeDisabled()
+
+    // The full-window connecting overlay covers the page until the gateway attaches; a click needs it gone.
+    await expect(page.locator('div.fixed.inset-0[class*="z-(--z-connecting)"]')).toHaveCount(0, { timeout: 180_000 })
 
     await panel.getByRole('button', { name: 'Get update ready' }).click()
 
