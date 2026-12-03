@@ -21,7 +21,7 @@ def _workflow_path(args: argparse.Namespace) -> Path:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    from hermes_cli.carry_sync.runner import record_unusable_workflow, run_sync
+    from hermes_cli.carry_sync.runner import record_failure, run_sync
     from hermes_cli.carry_sync.workflow import WorkflowError, load_workflow
 
     path = _workflow_path(args)
@@ -30,7 +30,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except WorkflowError as exc:
         print(str(exc), file=sys.stderr)
         if path.is_file():
-            record_unusable_workflow(path, str(exc))
+            record_failure(path.parent, str(exc), alarm=f"the upstream sync cannot use its workflow file: {exc}")
         return 1
     status = run_sync(workflow, background=args.background, say=None if args.background else print)
     if not args.background:

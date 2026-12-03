@@ -50,9 +50,12 @@ class Run:
     git: Git
     now: float
     stamp: str
+    # The head an earlier run merged with nobody's help and could not publish (a failed check or push).
+    clean_head: str | None = None
     facts: dict[str, Any] = field(default_factory=dict)
     prepared: bool = False
     merged: bool = False
+    verified: bool = False
     clean: bool = False
 
 
@@ -153,7 +156,8 @@ def _with_markers(tree: Path, paths: list[str]) -> list[str]:
 def _finish_held_merge(run: Run) -> StepResult:
     """A merge an earlier run left for someone. Commit it once nothing is left to resolve."""
     git, tree = run.git, run.wf.worktree
-    listed = _listed_conflicts(run)
+    # Without git's list (someone rewrote the message), every file the merge changes is checked.
+    listed = _listed_conflicts(run) or git.lines(tree, *_PLAIN_PATHS, "diff", "--cached", "--name-only", "HEAD")
     waiting = _unresolved(run)
     what = "still need a manual merge"
     if not waiting:
@@ -183,10 +187,29 @@ def prepare(run: Run) -> StepResult:
     if head != carry and git.is_ancestor(tree, head, carry):
         git.out(tree, "merge", "--ff-only", carry, timeout=MERGE_TIMEOUT)
         head = carry
-    run.clean, run.prepared = head == carry, True
-    if run.clean:
+    run.prepared = True
+    if head == carry:
+        run.clean = True
         return StepResult(f"{wf.sync_branch} starts at the tip of {wf.carry.name}")
+    if head == run.clean_head:
+        run.clean = True
+        return StepResult(f"{wf.sync_branch} holds an earlier merge that needed nobody and was not published")
+    if _adds_nothing(run, head, carry):
+        # Carry already has every file as this branch has it (its review was squash-merged, say).
+        # Merging carry in changes no file on carry and brings upstream's history back with it.
+        run.clean = True
+        return StepResult(f"{wf.sync_branch} holds history {wf.carry.name} lacks but no change it lacks")
     return StepResult(f"{wf.sync_branch} holds work that is not on {wf.carry.name} yet")
+
+
+def _adds_nothing(run: Run, head: str, carry: str) -> bool:
+    """Merging *head* into *carry* would leave carry's tree as it is."""
+    proc = run.git.run(run.wf.worktree, "merge-tree", "--write-tree", "--no-messages", carry, head,
+                       timeout=MERGE_TIMEOUT)
+    if proc.returncode != 0:
+        return False
+    merged = (proc.stdout or "").split("\n", 1)[0].strip()
+    return merged == run.git.out(run.wf.worktree, "rev-parse", f"{carry}^{{tree}}")
 
 
 def _card_body(run: Run, ref: Ref, files: list[str]) -> str:
@@ -252,6 +275,7 @@ def _merge_ref(run: Run, ref: Ref, sha: str, into: str) -> StepResult | None:
         said = (proc.stderr or proc.stdout or "").strip()[-600:]
         raise SyncError(f"merging {ref.name} into {into} failed before it started. {said}")
     run.clean = False
+    run.facts["clean_head"] = None
     waiting = _unresolved(run)
     run.facts["rerere_resolved"] = sorted(set(_listed_conflicts(run)) - set(waiting))
     if waiting:
@@ -280,6 +304,8 @@ def merge(run: Run) -> StepResult:
             return stopped
         done.append(ref.name)
     run.merged = True
+    # Remembered, so a later run can still publish this head to carry if verify or the push fails now.
+    run.facts["clean_head"] = git.sha(tree, "HEAD") if run.clean else None
     return StepResult(f"merged {' and '.join(done)}" if done else "nothing left to merge")
 
 
@@ -341,6 +367,7 @@ def verify(run: Run) -> StepResult:
     for command in wf.verify_commands:
         _run_command(run, command)
         checks.append(f"{command.name} passed")
+    run.verified = True
     return StepResult(", ".join(checks) if checks else "no checks are configured")
 
 
@@ -381,6 +408,8 @@ def publish(run: Run) -> StepResult:
     head = run.git.sha(wf.worktree, "HEAD")
     run.facts["head_sha"] = head
     action = wf.publish_clean if run.clean else wf.publish_resolved
+    if action == "push_carry":
+        _need(run, run.verified, "verify", "publishing to carry")
     return _PUBLISHERS[action](run, head)
 
 

@@ -163,7 +163,7 @@ def test_start_runs_the_sync_in_a_detached_child_then_holds(world, monkeypatch):
     world.state = kick.default_workflow_path().parent
     world.state.mkdir(parents=True)
     upstream = world.land_upstream({"theirs.py": "value = 2\n"})
-    world.workflow()
+    world.workflow(start_delay_seconds=10)  # the child is still waiting when the start reads status
     # A real start of Hermes, with any command: the start itself is what kicks the sync.
     started = subprocess.run(
         runtime_command(install_root(), ("carry", "sync", "status", "--json")),
@@ -239,6 +239,52 @@ def test_staged_file_that_still_holds_markers_is_not_committed(world):
     assert status["conflicts"] == ["shared.txt"]
     assert "conflict markers" in status["detail"]
     assert _git(world.tree, "rev-parse", "--verify", "MERGE_HEAD")
+
+
+def test_markers_are_found_even_when_git_list_of_conflicts_is_gone(world):
+    world.conflicting_upstream_change()
+    wf = world.workflow()
+    assert run_sync(wf)["state"] == "conflicts"
+    message = Path(_git(world.tree, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_MSG"))
+    message.write_text("Merge upstream\n", encoding="utf-8")
+    _git(world.tree, "add", "shared.txt")
+    status = run_sync(wf)
+    assert status["state"] == "conflicts", status
+    assert status["conflicts"] == ["shared.txt"]
+
+
+def test_clean_merge_that_failed_to_publish_still_reaches_carry_later(world):
+    upstream = world.land_upstream({"theirs.py": "value = 2\n"})
+    failing = {"name": "flaky", "argv": [sys.executable, "-c", "raise SystemExit(1)"]}
+    assert run_sync(world.workflow(verify={"commands": [failing]}))["state"] == "failed"
+    status = run_sync(world.workflow())
+    assert status["state"] == "published", status
+    assert world.origin_has("force/carry", upstream)
+    assert _git(world.origin, "branch", "--list", "sync/upstream") == ""
+
+
+def test_after_a_squash_merged_review_the_next_clean_merge_reaches_carry(world):
+    world.conflicting_upstream_change()
+    wf = world.workflow()
+    assert run_sync(wf)["state"] == "conflicts"
+    world.resolve()
+    assert run_sync(wf)["state"] == "awaiting_review"
+    reviewed = _git(world.origin, "rev-parse", "refs/heads/sync/upstream^{tree}")
+    squash = _git(world.origin, "commit-tree", reviewed, "-p", world.origin_sha("force/carry"), "-m", "squash")
+    _git(world.origin, "update-ref", "refs/heads/force/carry", squash)
+    later = world.land_upstream({"theirs.py": "value = 3\n"})
+    status = run_sync(wf)
+    assert status["state"] == "published", status
+    assert world.origin_has("force/carry", later)
+
+
+def test_publishing_to_carry_requires_verify(world):
+    before = world.origin_sha("force/carry")
+    world.land_upstream({"theirs.py": "value = 2\n"})
+    status = run_sync(world.workflow(steps=["fetch", "measure", "prepare", "merge", "publish"]))
+    assert status["state"] == "failed", status
+    assert "publishing to carry needs verify before it" in status["detail"]
+    assert world.origin_sha("force/carry") == before
 
 
 def test_merge_someone_committed_themselves_is_still_only_reviewed(world):
@@ -398,6 +444,7 @@ def test_unusable_workflow_file_is_a_failed_status_with_an_alarm(world):
     assert status is not None
     assert status["state"] == "failed"
     assert "cannot use its workflow file" in status["alarm"]
+    assert kick.read_next_check(world.state) > time.time() + 3600  # not retried on every start
 
 
 def test_init_writes_a_workflow_that_loads_and_never_overwrites(world):

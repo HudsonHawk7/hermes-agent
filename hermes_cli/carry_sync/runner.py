@@ -43,6 +43,8 @@ STATUS_VERSION = 1
 STATUS_FILE = "status.json"
 LOCK_FILE = "run.lock"
 KEEP_RUNS = 30
+# How soon a run that broke before it could read its interval is tried again.
+RETRY_HOURS = 6.0
 _STAMP = "%Y%m%dT%H%M%SZ"
 _SETTLED = frozenset({"current", "published"})
 _MEASURED = ("upstream_sha", "carry_sha", "behind", "ahead", "behind_days")
@@ -79,11 +81,19 @@ def _write_json(target: Path, data: dict[str, Any]) -> None:
 
 
 def _lower_priority() -> None:
-    """Idle priority for this process and the git and check children it starts."""
+    """Idle CPU and lowest disk priority for this process and the git and check children it starts.
+
+    A merge of thousands of commits is mostly disk work, so the disk priority matters as much.
+    """
     import psutil
 
+    me = psutil.Process()
     try:
-        psutil.Process().nice(psutil.IDLE_PRIORITY_CLASS if IS_WINDOWS else 19)
+        me.nice(psutil.IDLE_PRIORITY_CLASS if IS_WINDOWS else 19)
+        if IS_WINDOWS:
+            me.ionice(psutil.IOPRIO_VERYLOW)
+        elif hasattr(psutil, "IOPRIO_CLASS_IDLE"):
+            me.ionice(psutil.IOPRIO_CLASS_IDLE)
     except (psutil.Error, OSError):
         logger.warning("upstream sync could not lower its priority (continuing)", exc_info=True)
 
@@ -127,6 +137,7 @@ def _status(wf: Workflow, run: Run, previous: dict[str, Any], state: str, detail
         "conflicts": facts.get("conflicts", []),
         "rerere_resolved": facts.get("rerere_resolved", []),
         "published_ref": facts.get("published_ref"),
+        "clean_head": facts.get("clean_head", previous.get("clean_head")),
         "card": facts.get("card") or (previous.get("card") if state == "conflicts" else None),
         "failing_since": (previous.get("failing_since") or _iso(run.now)) if state == "failed" else None,
         "steps": steps,
@@ -156,8 +167,9 @@ def _running_install(wf: Workflow) -> str | None:
 
 def _run_steps(wf: Workflow, say: Callable[[str], None]) -> dict[str, Any]:
     now = time.time()
-    run = Run(wf=wf, git=Git(wf.repo), now=now, stamp=time.strftime(_STAMP, time.gmtime(now)))
     previous = read_status(wf.state_dir) or {}
+    run = Run(wf=wf, git=Git(wf.repo), now=now, stamp=time.strftime(_STAMP, time.gmtime(now)),
+              clean_head=previous.get("clean_head"))
     steps: list[dict[str, Any]] = []
     refusal = _running_install(wf)
     state, detail = ("failed", refusal) if refusal else ("", "")
@@ -188,22 +200,27 @@ def _run_steps(wf: Workflow, say: Callable[[str], None]) -> dict[str, Any]:
     return status
 
 
-def record_unusable_workflow(path: Path, detail: str) -> dict[str, Any]:
-    """A workflow file that cannot be read is a failed run with an alarm, not a silent stop."""
-    previous = read_status(path.parent) or {}
-    now = _iso(time.time())
+def record_failure(state_dir: Path, detail: str, *, alarm: str) -> dict[str, Any]:
+    """A run that broke outside its steps is still a failed status with an alarm, never a silent stop.
+
+    The next check moves out by the default interval, so a broken setup is not retried on every start.
+    """
+    previous = read_status(state_dir) or {}
+    when = time.time()
     status = {
         **previous,
         "version": STATUS_VERSION,
         "state": "failed",
         "detail": detail,
-        "checked_at": now,
+        "checked_at": _iso(when),
+        "next_check_at": _iso(when + RETRY_HOURS * 3600),
         "stale": True,
-        "failing_since": previous.get("failing_since") or now,
+        "failing_since": previous.get("failing_since") or _iso(when),
         "steps": [],
-        "alarm": f"the upstream sync cannot use its workflow file: {detail}",
+        "alarm": alarm,
     }
-    _write_json(path.parent / STATUS_FILE, status)
+    write_next_check(state_dir, when + RETRY_HOURS * 3600)
+    _write_json(state_dir / STATUS_FILE, status)
     return status
 
 
@@ -220,9 +237,15 @@ def run_sync(wf: Workflow, *, background: bool = False,
                 wf.state_dir / LOCK_FILE, threading.local(), 1.0, "another upstream sync is running"))
         except TimeoutError:
             return {"state": "running"}
-        # Written before the work, so a start of Hermes during a long run does not spawn again.
-        write_next_check(wf.state_dir, time.time() + wf.check_every_hours * 3600)
-        _lower_priority()
-        if background:
-            time.sleep(wf.start_delay_seconds)
-        return _run_steps(wf, say or (lambda line: None))
+        try:
+            # Written before the work, so a start of Hermes during a long run does not spawn again.
+            write_next_check(wf.state_dir, time.time() + wf.check_every_hours * 3600)
+            _lower_priority()
+            if background:
+                time.sleep(wf.start_delay_seconds)
+            return _run_steps(wf, say or (lambda line: None))
+        except Exception as exc:
+            # The background child's output goes nowhere: what broke has to land in the status file.
+            logger.exception("upstream sync broke outside its steps")
+            detail = f"the sync broke outside its steps: {type(exc).__name__}: {exc}"
+            return record_failure(wf.state_dir, detail, alarm=detail)

@@ -3374,9 +3374,12 @@ def main():
         from hermes_cli.boot_bootstrap import maybe_run_boot_bootstrap
         from pm.paths import install_root
         maybe_run_boot_bootstrap(install_root())
-        # One stat when no workflow file turns the upstream sync on; never raises.
-        from hermes_cli.carry_sync.kick import kick_on_start
-        kick_on_start()
+        # One stat when no workflow file turns the upstream sync on; a start never fails for it.
+        try:
+            from hermes_cli.carry_sync.kick import kick_on_start
+            kick_on_start()
+        except Exception:
+            logger.warning("upstream sync check skipped", exc_info=True)
 
     # Every dispatch, including fast chat/serve, gets one passive PM verdict.
     try:

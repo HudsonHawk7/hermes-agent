@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from hermes_cli._subprocess_compat import no_prompt_git_kwargs, windows_hide_flags
+from hermes_cli._subprocess_compat import bounded_probe_run, no_prompt_git_kwargs
 from hermes_cli.carry_merge import _redact, command_text
 
 LOCAL_TIMEOUT = 300.0
@@ -27,16 +27,18 @@ class Git:
     def run(
         self, where: Path, *args: str, timeout: float = LOCAL_TIMEOUT, network: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        """The finished call, whatever its exit code. A timeout is a :class:`GitError`."""
+        """The finished call, whatever its exit code. A timeout is a :class:`GitError`.
+
+        A hung call is tree-killed: ``subprocess.run`` would kill only git and then wait without a
+        bound on a helper (``git-remote-https``, a credential helper) that still holds the pipes,
+        and the sync would sit on its run lock for good.
+        """
         argv = ["git", "-C", str(where), *args]
-        kwargs = no_prompt_git_kwargs() if network else {
-            "stdin": subprocess.DEVNULL, "creationflags": windows_hide_flags()}
-        try:
-            return subprocess.run(
-                argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                check=False, timeout=timeout, **kwargs)
-        except subprocess.TimeoutExpired as exc:
-            raise GitError(f"{command_text(argv)} did not finish in {timeout:.0f}s") from exc
+        env = no_prompt_git_kwargs()["env"] if network else None
+        proc = bounded_probe_run(argv, timeout=timeout, env=env, raise_on_spawn_failure=True)
+        if proc is None:
+            raise GitError(f"{command_text(argv)} did not finish in {timeout:.0f}s and was stopped")
+        return proc
 
     def out(self, where: Path, *args: str, timeout: float = LOCAL_TIMEOUT, network: bool = False) -> str:
         """Stdout of a call that must succeed."""
