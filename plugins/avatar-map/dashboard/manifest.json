@@ -1,0 +1,9 @@
+{
+  "name": "avatar-map",
+  "label": "Avatar map",
+  "description": "Her clips on a call: the call screen answers cues on /ack and reports on /state; Her moves reads /library and keeps routes on /routes. No dashboard tab: the screens live in Hermes Desktop.",
+  "icon": "Film",
+  "version": "0.1.0",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}

@@ -1,0 +1,7 @@
+{
+  "spark": "spark-nod-01",
+  "wave": "closer-wave-01",
+  "leanIn": "closer-lean-in-01",
+  "leanBack": "closer-lean-back-01",
+  "rest": ["base-breathe-01", "base-blink-01", "base-sway-01", "base-move-01"]
+}
