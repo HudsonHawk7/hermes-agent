@@ -7,6 +7,7 @@ any dependency from that environment has been imported.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -53,6 +54,20 @@ def named_install_state_dir() -> Path | None:
 
 def install_state_dir(project_root: Path) -> Path:
     return named_install_state_dir() or installs_root() / install_key(project_root)
+
+
+LAST_USED_MARKER = "last-used"
+
+
+def mark_install_state_used(state: Path) -> None:
+    """Stamp *state* as used now; retention keeps the environments used recently.
+
+    A file mtime is the reliable clock here: NTFS updates a directory's timestamp lazily, so the
+    lease directories alone can look abandoned while still in use. One ``utime`` per launch, no
+    content. A read-only state (a sandbox that mounts one) must never fail the launch.
+    """
+    with contextlib.suppress(OSError):
+        (state / LAST_USED_MARKER).touch(exist_ok=True)
 
 
 def refuse_dependency_change() -> None:

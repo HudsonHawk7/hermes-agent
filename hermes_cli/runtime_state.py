@@ -14,7 +14,12 @@ import shutil
 import time
 import uuid
 
-from pm.environments import dependency_home_root, install_state_dir, runtime_facts_path
+from pm.environments import (
+    dependency_home_root,
+    install_state_dir,
+    mark_install_state_used,
+    runtime_facts_path,
+)
 # Private aliases: this module calls them through its globals (tests patch ``_atomic_bytes``
 # here) and updaters shipped before PM import them by these names mid-swap
 # (tests/compat/old_updater_surface.json). New code imports the pm.filesystem names.
@@ -161,8 +166,20 @@ def lease_dirs(generation: Path) -> list[Path]:
     return [old]
 
 
+def install_state_of(generation: Path) -> Path | None:
+    """The ``installs/<key>`` state dir *generation* lives in, or None for an unknown layout."""
+    leases = lease_dirs(generation)[0]
+    if leases.name == ".leases":
+        return None
+    return leases.parents[2]
+
+
 def lease_directory(generation: Path) -> Callable[[], None]:
     """Pin a lease-managed generation directory for this process's lifetime."""
+    state = install_state_of(generation)
+    if state is not None:
+        # Every launch is a use, so retention can keep this environment for the next run.
+        mark_install_state_used(state)
     if not (generation / ".lease-managed").is_file():
         return lambda: None  # Generations produced before leases stay conservatively retained.
     leases = lease_dirs(generation)[0]

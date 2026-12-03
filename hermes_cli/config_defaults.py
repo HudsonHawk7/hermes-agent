@@ -480,6 +480,13 @@ DEFAULT_CONFIG = {
         # removed first. Live, young and Kanban trees are never counted or touched. 0 = off.
         "max_total_gb": 0,
         "install_state_retention_days": 14,  # installs/<key> of a missing checkout, unused this long, goes; 0 = never
+        # A non-live install state (a worktree's environment) used inside this window is kept,
+        # however many there are, so a bot's next run reuses it instead of rebuilding. 0 = keep
+        # none by use (live installs and Jump slots are always kept).
+        "install_state_keep_hours": 24,
+        # Disk budget (GB) across the kept non-live states: over it the oldest-used go first.
+        # 0 = off. Live installs and Jump slots are never counted or removed.
+        "install_state_max_gb": 12,
     },
     # Filesystem checkpoints: snapshot the working directory once per turn (on the first
     # write_file/patch call); restore with /rollback. Opt-in via `hermes chat --checkpoints` or
