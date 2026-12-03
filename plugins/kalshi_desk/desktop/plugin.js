@@ -652,6 +652,16 @@ function secondsClock(value, timeZone, now) {
   return today == null || dayKey(ms, timeZone) === today ? clock : `${parts.month} ${parts.day}, ${clock}`
 }
 
+// A resting paper order's expiration: "until the market closes at 12:00 PM", with the date when it is not today.
+function untilCloseWords(value, timeZone, now) {
+  const ms = timeOf(value)
+  const parts = ms == null ? null : zoneParts(ms, timeZone)
+  if (!parts) return 'until the market closes'
+  const clock = `until the market closes at ${parts.hour}:${parts.minute} ${parts.dayPeriod}`
+  const today = now == null ? null : dayKey(now, timeZone)
+  return today == null || dayKey(ms, timeZone) === today ? clock : `${clock} on ${parts.month} ${parts.day}`
+}
+
 // How long until a close, to the second: "4:07", "1:04:07"; null once it has passed or when there is no close.
 function timeLeft(closeValue, now) {
   const close = timeOf(closeValue)
@@ -795,9 +805,19 @@ function lineGeometry(points, { width = 560, height = 200, lines = [], marks = [
 
 const DONE = new Set(['settled', 'closed'])
 
-// Contracts held now: bought, at least partly filled, not yet settled or sold.
+// A buy row's contracts still held: filled less what resting sells have sold of it.
+function heldCount(row) {
+  return Math.max(0, Number(row.filled || 0) - Number(row.sold || 0))
+}
+
+// What the held contracts cost: the row's cost less the share the sells took with them.
+function heldCost(row) {
+  return Number(row.cost_cents || 0) - Number(row.sold_cost_cents || 0)
+}
+
+// Contracts held now: bought, at least partly filled, not yet settled, closed or sold away.
 function heldRows(placements) {
-  return (placements || []).filter(row => row && row.action === 'buy' && Number(row.filled || 0) > 0 && !DONE.has(row.status))
+  return (placements || []).filter(row => row && row.action === 'buy' && heldCount(row) > 0 && !DONE.has(row.status))
 }
 
 // Limits still resting: open rows with contracts not yet filled.
@@ -829,9 +849,8 @@ function bidCents(quote, side) {
 
 // A held row's open P&L marked to the live bid when there is one, else to the mark of the last desk read.
 function openPnl(row, quote) {
-  const filled = Number(row.filled || 0)
   const bid = bidCents(quote, row.side)
-  if (bid != null) return { cents: bid * filled - Number(row.cost_cents || 0), mark: bid, live: true }
+  if (bid != null) return { cents: bid * heldCount(row) - heldCost(row), mark: bid, live: true }
   if (row.unrealized_cents == null) return { cents: null, mark: row.mark_cents ?? null, live: false }
   return { cents: Number(row.unrealized_cents), mark: row.mark_cents ?? null, live: false }
 }
@@ -948,6 +967,33 @@ function gate(title, text, isRed) {
   )
 }
 
+// The watchlist star of one market: ☆ pins it, ★ unpins it, named for what it does. A refusal (the list is full,
+// this Hermes cannot write settings) is one red sentence beside it; the next press clears it.
+function PinButton({ ticker, words, pinned, onPin }) {
+  const [state, setState] = useState({ busy: false, error: null })
+  async function press() {
+    setState({ busy: true, error: null })
+    try {
+      await onPin(ticker, !pinned)
+      setState({ busy: false, error: null })
+    } catch (error) {
+      setState({ busy: false, error: restReason(error) })
+    }
+  }
+  const name = words || ticker
+  return h('span', { className: 'kd-pinbox' },
+    h('button', {
+      type: 'button',
+      className: `kd-pin${pinned ? ' on' : ''}`,
+      'aria-label': pinned ? `Remove ${name} from the watchlist` : `Add ${name} to the watchlist`,
+      'aria-pressed': pinned ? 'true' : 'false',
+      'data-pin': ticker,
+      disabled: state.busy,
+      onClick: press,
+    }, pinned ? '★' : '☆'),
+    state.error ? h('span', { className: 'kalshi-null fdesk-null kd-pin-error', role: 'alert' }, state.error) : null)
+}
+
 // A market as the desk names it, with its ticker under it in small type. A market the desk cannot name is its
 // ticker once, not twice.
 function marketLabel(words, ticker, small = ticker) {
@@ -956,7 +1002,7 @@ function marketLabel(words, ticker, small = ticker) {
 }
 
 // ---- paper-ui.mjs ----
-// Pieces the Paper ticket and the Paper book share: the line of paper values in use with its Change form, and the
+// Pieces the Paper ticket and the Portfolio share: the line of paper values in use with its Change form, and the
 // Close button of a held row. Paper works out of the box on its starting values. Nothing here sends anything to
 // Kalshi.
 
@@ -1124,15 +1170,30 @@ function defaultLayout(widgets) {
   return { v: LAYOUT_VERSION, order: widgets.filter(widget => widget.defaultOn && !widget.dock).map(widget => widget.id), expanded: null }
 }
 
+// Widget ids a saved layout may still hold, and the widget each one became. A layout saved with the Paper book
+// predates the Portfolio and the Positions and watchlist rail: the rail joins it, just before the Portfolio.
+const RENAMED_WIDGETS = { paperbook: 'portfolio' }
+const JOINS_RENAMED = { paperbook: 'watchlist' }
+
+function renamed(id) {
+  return RENAMED_WIDGETS[id] || id
+}
+
 function cleanLayout(saved, widgets) {
   if (!saved || typeof saved !== 'object' || saved.v !== LAYOUT_VERSION || !Array.isArray(saved.order)) return null
   const known = new Set(canvasIds(widgets))
   const order = []
-  for (const id of saved.order) {
+  for (const old of saved.order) {
+    const id = renamed(old)
+    const joins = JOINS_RENAMED[old]
+    if (joins && known.has(joins) && !order.includes(joins) && !saved.order.includes(joins)) order.push(joins)
     if (known.has(id) && !order.includes(id)) order.push(id)
   }
-  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(saved.expanded) ? saved.expanded : null }
-  const sizes = cleanSizes(saved.sizes, widgets)
+  const expanded = renamed(saved.expanded)
+  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(expanded) ? expanded : null }
+  const sizes = cleanSizes(saved.sizes && typeof saved.sizes === 'object' && !Array.isArray(saved.sizes)
+    ? Object.fromEntries(Object.entries(saved.sizes).map(([id, size]) => [renamed(id), size]))
+    : saved.sizes, widgets)
   return sizes ? { ...layout, sizes } : layout
 }
 
@@ -1306,8 +1367,20 @@ const BOOT_SHOT = {
   ticket: { api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
 }
 
+// `outside` is the row of a market picked from outside the list on screen (a search result, a position or a pin in
+// another series): the list's 30 s re-read keeps it selected instead of moving to the list's opening market.
 function blankSelection(range = 'live') {
-  return { series: null, event: null, ticker: null, range }
+  return { series: null, event: null, ticker: null, range, outside: null }
+}
+
+// A new market (or series, or owner) starts the ticket over: a buy whose limit follows the ask.
+function freshTicket(ticket) {
+  return { ...ticket, auto: true, action: 'buy' }
+}
+
+function listsTicker(markets, ticker) {
+  const has = list => Array.isArray(list) && list.some(row => row && row.ticker === ticker)
+  return Boolean(markets && ticker && (has(markets.open) || has(markets.settled)))
 }
 
 // ---- selectors: what a widget reads -------------------------------------------------------------------------
@@ -1369,14 +1442,28 @@ function staleBookReason(state, ticker, now) {
   return `The order book for this market is ${age == null ? 'old' : `${Math.round(age / 1000)} s old`}; buying and closing wait for a fresh one.`
 }
 
-// The books the pane asks /live for: the selected market first, then the markets with open paper positions,
-// newest position first, MAX_BOOKS at most.
-function booksAsked(state, ticker) {
+// The held positions as `{ ticker, side, opened_at }`, newest first: the portfolio's when it has been read, else the
+// snapshot's paper rows.
+function heldPositions(state) {
+  const portfolio = state.portfolio
+  if (portfolio && Array.isArray(portfolio.positions)) return portfolio.positions.filter(item => item && item.ticker)
   const paper = state.shot && state.shot.paper
-  const held = heldRows(paper && Array.isArray(paper.placements) ? paper.placements : [])
+  return heldRows(paper && Array.isArray(paper.placements) ? paper.placements : [])
     .slice()
     .sort((a, b) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')))
-  return [...new Set([ticker, ...held.map(row => row.ticker)].filter(Boolean))].slice(0, MAX_BOOKS)
+}
+
+// The books the pane asks /live for: the markets with positions first, newest position first, then the selected
+// market, MAX_BOOKS at most. The backend adds the pinned markets after these while there is room, and always reads
+// the selected market's own book.
+function booksAsked(state, ticker) {
+  return [...new Set([...heldPositions(state).map(row => row.ticker), ticker].filter(Boolean))].slice(0, MAX_BOOKS)
+}
+
+// The pinned tickers, newest pin first (kalshi.watchlist, read with the snapshot).
+function watchlistTickers(state) {
+  const watch = state.shot && state.shot.watchlist
+  return watch && Array.isArray(watch.tickers) ? watch.tickers.filter(Boolean) : []
 }
 
 // True when the desk reads from a stand-in address, not the market (kalshi.public_base_url and its two siblings).
@@ -1391,7 +1478,8 @@ function selectedMarket(state) {
   if (!ticker) return null
   const shot = state.shot || {}
   const markets = state.markets || {}
-  const lists = [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : []]
+  const outside = state.selection.outside && state.selection.outside.ticker === ticker ? [state.selection.outside] : []
+  const lists = [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : [], outside]
   for (const list of lists) {
     const row = Array.isArray(list) ? list.find(item => item && item.ticker === ticker) : null
     if (row) return marketQuote(state, row)
@@ -1405,16 +1493,19 @@ function namer(state, now) {
   return row => marketWords(row, options)
 }
 
-// A ticker the desk holds or lists, as the row it knows best (for a name), else null.
+// A ticker the desk holds or lists, as the row it knows best (for a name), else null. A market outside the list on
+// screen (a pin, a position in another series) is known from the row /live sent for it.
 function knownMarket(state, ticker) {
   const shot = state.shot || {}
   const markets = state.markets || {}
   const history = state.history && state.history.market ? [state.history.market] : []
-  for (const list of [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : [], history]) {
+  const outside = state.selection && state.selection.outside ? [state.selection.outside] : []
+  for (const list of [markets.open, markets.settled, shot.open, shot.settled, shot.selected ? [shot.selected] : [], history, outside]) {
     const row = Array.isArray(list) ? list.find(item => item && item.ticker === ticker) : null
     if (row) return row
   }
-  return null
+  const live = state.live && state.live.markets ? state.live.markets[ticker] : null
+  return live && typeof live === 'object' ? { ...live, ticker } : null
 }
 
 // A paper row's market in plain words when the desk knows that market's strikes, else its ticker.
@@ -1591,12 +1682,14 @@ function liveChanges(prev, next) {
   return out
 }
 
-// With AUTO on, the ticket's limit is the selected market's ask on the ticket's side, every time either moves.
+// With AUTO on, the ticket's limit is the selected market's ask on the ticket's side (a buy) or its bid rounded down
+// (a sell), every time either moves.
 function syncTicket(state) {
   const ticket = state.ticket
   if (!ticket.auto) return state
-  const ask = askFor(selectedMarket(state), ticket.side)
-  const limit = ask == null ? '' : ask
+  const market = selectedMarket(state)
+  const price = ticket.action === 'sell' ? bidCents(market, ticket.side) : askFor(market, ticket.side)
+  const limit = price == null ? '' : price
   return limit === ticket.limit ? state : { ...state, ticket: { ...ticket, limit } }
 }
 
@@ -1623,7 +1716,9 @@ function createDesk({
     marketsError: null,
     history: null,
     selection: blankSelection(),
-    ticket: { side: 'yes', count: 1, limit: '', auto: true },
+    ticket: { action: 'buy', side: 'yes', count: 1, limit: '', auto: true },
+    portfolio: null,
+    portfolioError: null,
     layout: readLayout(storage, widgets),
     layoutKept: storage != null,
     switching: null,
@@ -1638,6 +1733,7 @@ function createDesk({
   let shotAsk = 0
   let marketsAsk = 0
   let historyAsk = 0
+  let portfolioAsk = 0
 
   function set(patch) {
     state = syncTicket({ ...state, ...patch })
@@ -1656,6 +1752,7 @@ function createDesk({
     pendingOwner = rereadSnapshot ? owner : null
     liveSeq = null
     historyAsk += 1
+    portfolioAsk += 1
     abandonLive()
     const patch = {
       selection: blankSelection(state.selection.range),
@@ -1667,7 +1764,9 @@ function createDesk({
       liveAsked: [],
       liveError: null,
       flash: {},
-      ticket: { ...state.ticket, auto: true },
+      ticket: freshTicket(state.ticket),
+      portfolio: null,
+      portfolioError: null,
     }
     if (rereadSnapshot) Object.assign(patch, { shot: { ...BOOT_SHOT, owner }, switching: owner })
     set(patch)
@@ -1687,12 +1786,31 @@ function createDesk({
       set({ shot: next, switching: arrived ? null : state.switching })
       if (arrived) pendingOwner = null
       else if (pendingOwner == null && before && before.owner && next && next.owner && before.owner !== next.owner) followOwner(next.owner, false)
+      await loadPortfolio()
     } catch (error) {
       if (ask !== shotAsk || disposed) return
       // the GM's 404 of 12/1 was exactly this promise, rejected and unread: the pane stayed on its boot state
       set({ shot: { ...state.shot, read_error: restReason(error) } })
     }
     snapshotPoll.follow()
+  }
+
+  // The portfolio rides the snapshot's timer and every write; its numbers between reads move with /live (the
+  // Portfolio widget lays the live bids over it). Only the newest read applies.
+  async function loadPortfolio() {
+    if (disposed) return
+    const ask = ++portfolioAsk
+    try {
+      const answer = await rest('/portfolio')
+      if (ask !== portfolioAsk || disposed) return
+      if (!answer || typeof answer !== 'object' || !answer.summary || !Array.isArray(answer.positions)) {
+        set({ portfolioError: 'the portfolio came back without its summary and positions' })
+        return
+      }
+      set({ portfolio: answer, portfolioError: null })
+    } catch (error) {
+      if (ask === portfolioAsk && !disposed) set({ portfolioError: restReason(error) })
+    }
   }
 
   // A /live that never answers is given up after LIVE_TIMEOUT_MS, said on the chip, and the next tick asks again.
@@ -1779,13 +1897,14 @@ function createDesk({
       }
       const pinned = state.selection.ticker
       const listed = list => Array.isArray(list) && list.some(row => row && row.ticker === pinned)
-      // a pinned window that ended and left the list: the desk moves to the list's opening market, not a dead one
-      const unpin = pinned && !listed(answer.open) && !listed(answer.settled)
+      // a picked window that ended and left the list: the desk moves to the list's opening market, not a dead one. A
+      // market picked from outside this list (search, a position, a pin) stays.
+      const unpin = pinned && !state.selection.outside && !listed(answer.open) && !listed(answer.settled)
       const before = selectedTicker(state)
       set({
         markets: answer,
         marketsError: null,
-        ...(unpin ? { selection: { ...state.selection, ticker: null }, ticket: { ...state.ticket, auto: true } } : {}),
+        ...(unpin ? { selection: { ...state.selection, ticker: null }, ticket: freshTicket(state.ticket) } : {}),
       })
       const after = selectedTicker(state)
       if (after !== before) {
@@ -1854,9 +1973,27 @@ function createDesk({
     abandonLive()
   }
 
+  function selectMarket(ticker, row = null) {
+    const name = ticker || null
+    const outside = name && !listsTicker(state.markets, name)
+      ? (row && row.ticker === name ? row : knownMarket(state, name) || { ticker: name })
+      : null
+    set({ selection: { ...state.selection, ticker: name, outside }, ticket: freshTicket(state.ticket) })
+    if (state.selection.range !== 'live') loadHistory()
+    abandonLive()
+    liveTick()
+  }
+
+  function setTicket(patch) {
+    const next = { ...state.ticket, ...(typeof patch === 'function' ? patch(state.ticket) : patch) }
+    set({ ticket: { action: next.action === 'sell' ? 'sell' : 'buy', side: next.side === 'no' ? 'no' : 'yes', count: next.count, limit: next.limit, auto: next.auto === true } })
+  }
+
   return {
     get state() { return state },
     now,
+    later,
+    cancel,
     subscribe(fn) {
       listeners.add(fn)
       return () => listeners.delete(fn)
@@ -1885,18 +2022,16 @@ function createDesk({
     watch(id, tickers) {
       watched.set(id, Array.isArray(tickers) ? tickers.filter(Boolean) : [])
     },
-    selectMarket(ticker) {
-      set({ selection: { ...state.selection, ticker: ticker || null }, ticket: { ...state.ticket, auto: true } })
-      if (state.selection.range !== 'live') loadHistory()
-      abandonLive()
-      liveTick()
-    },
+    loadPortfolio,
+    // `row` is the market's row when it comes from outside the list on screen (a search result), so the desk can
+    // name and trade it before /live has quoted it.
+    selectMarket,
     setSeries(series) {
-      set({ selection: { ...blankSelection(state.selection.range), series: series || null }, markets: null, marketsError: null, ticket: { ...state.ticket, auto: true } })
+      set({ selection: { ...blankSelection(state.selection.range), series: series || null }, markets: null, marketsError: null, ticket: freshTicket(state.ticket) })
       loadMarkets()
     },
     setEvent(event) {
-      set({ selection: { ...state.selection, event: event || null, ticker: null }, markets: null, marketsError: null, ticket: { ...state.ticket, auto: true } })
+      set({ selection: { ...state.selection, event: event || null, ticker: null, outside: null }, markets: null, marketsError: null, ticket: freshTicket(state.ticket) })
       loadMarkets()
     },
     setRange(range) {
@@ -1905,9 +2040,12 @@ function createDesk({
       const history = state.history
       if (range !== 'live' && (!history || history.ticker !== selectedTicker(state) || history.minutes !== RANGE_MINUTES[range])) loadHistory()
     },
-    setTicket(patch) {
-      const next = { ...state.ticket, ...(typeof patch === 'function' ? patch(state.ticket) : patch) }
-      set({ ticket: { side: next.side === 'no' ? 'no' : 'yes', count: next.count, limit: next.limit, auto: next.auto === true } })
+    setTicket,
+    // A position's Sell: its market on the desk, the ticket in sell mode on its side for every held contract, the
+    // limit following the book's bid.
+    sellFrom(position, row = null) {
+      selectMarket(position.ticker, row)
+      setTicket({ action: 'sell', side: position.side, count: Number(position.contracts), auto: true })
     },
     // The layout applies at once; a storage that refuses the write turns the "layout resets on reload" line on.
     setLayout(layout) {
@@ -1954,7 +2092,192 @@ function createDesk({
       checkOwner()
       return afterWrite(await rest('/paper/close', { method: 'POST', body: { id } }))
     },
+    // A position held over several paper rows closes row by row, oldest first; the first refusal stops it and is
+    // thrown, and the desk is re-read either way so what did close shows.
+    async closePosition(ids) {
+      checkOwner()
+      const answers = []
+      try {
+        for (const id of ids) answers.push(await rest('/paper/close', { method: 'POST', body: { id } }))
+      } finally {
+        await refresh()
+      }
+      return answers
+    },
+    // `{ id }` cancels one resting paper order, `{ ticker }` every one resting on that market.
+    async cancelPaper(body) {
+      checkOwner()
+      return afterWrite(await rest('/paper/cancel', { method: 'POST', body }))
+    },
+    // `{ id, contracts?, limit_cents? }`: only the fields that changed.
+    async editPaper(body) {
+      checkOwner()
+      return afterWrite(await rest('/paper/edit', { method: 'POST', body }))
+    },
+    // Pin or unpin a market (kalshi.watchlist). The answer is the list as written; the backend quotes it from the
+    // next /live.
+    async pin(ticker, pinned) {
+      checkOwner()
+      const answer = await rest('/watchlist', { method: 'POST', body: { ticker, pinned: pinned === true } })
+      if (answer && Array.isArray(answer.tickers)) {
+        set({ shot: { ...state.shot, watchlist: { ...(state.shot.watchlist || {}), ...answer, error: null } } })
+      }
+      return answer
+    },
+    searchKalshi(query) {
+      return rest(`/markets/search?q=${encodeURIComponent(query)}`)
+    },
   }
+}
+
+// ---- portfolio-model.mjs ----
+// The portfolio as the widgets draw it: the /portfolio shape (README-widgets.md, "The portfolio shape") with /live
+// laid over it, so a position's mark, value and change move every second between reads. Pure functions of the
+// store's state; the same for a paper portfolio and a Kalshi account.
+
+const SOURCE_LABELS = { paper: 'Paper portfolio', live: 'Kalshi account' }
+
+function sourceLabel(portfolio) {
+  return SOURCE_LABELS[portfolio && portfolio.source === 'live' ? 'live' : 'paper']
+}
+
+function pct(part, whole) {
+  if (part == null || !whole) return null
+  return Math.round((part * 10000) / whole) / 100
+}
+
+// The /live row of a ticker with the desk's best-known row under it, or null when /live has not quoted it.
+function liveQuote(state, ticker) {
+  if (!state.live || !state.live.markets || !state.live.markets[ticker]) return null
+  return marketQuote(state, knownMarket(state, ticker) || { ticker })
+}
+
+function sourceOf(quote) {
+  return quote.quote_source === 'book' ? 'book' : 'list'
+}
+
+// A position re-marked to the live bid of its side when /live holds one; else as the portfolio sent it.
+function markPosition(state, position) {
+  const quote = liveQuote(state, position.ticker)
+  const bid = quote ? bidCents(quote, position.side) : null
+  if (bid == null) return { ...position, live: false, stale: false }
+  const cost = Number(position.cost_cents || 0)
+  const value = bid * Number(position.contracts || 0)
+  const unrealized = value - cost
+  const start = position.day_start_mark_cents
+  return {
+    ...position,
+    mark_cents: bid,
+    mark_source: sourceOf(quote),
+    value_cents: value,
+    unrealized_cents: unrealized,
+    unrealized_pct: pct(unrealized, cost),
+    change_cents: start == null ? null : bid - Number(start),
+    live: true,
+    stale: quote.stale === true,
+  }
+}
+
+// A resting order's current price on its side: the ask for a buy, the bid for a sell, live when /live has it.
+function priceOrder(state, order) {
+  const quote = liveQuote(state, order.ticker)
+  const price = quote ? (order.action === 'sell' ? bidCents(quote, order.side) : askFor(quote, order.side)) : null
+  if (price == null) return order
+  return { ...order, current_cents: price, current_source: sourceOf(quote) }
+}
+
+// The summary re-added from the re-marked positions: cash and reserved as sent, the positions at their live marks,
+// the change against the value the day started at (the sent change moved by the same amount when the account gave
+// no day-start value).
+function liveSummary(base, positions) {
+  if (!positions.some(item => item.live)) return base
+  const marked = positions.filter(item => item.value_cents != null)
+  const positionsValue = marked.reduce((sum, item) => sum + Number(item.value_cents), 0)
+  const value = Number(base.value_cents) - Number(base.positions_value_cents || 0) + positionsValue
+  const cost = marked.reduce((sum, item) => sum + Number(item.cost_cents || 0), 0)
+  const unrealized = marked.length ? marked.reduce((sum, item) => sum + Number(item.unrealized_cents), 0) : base.unrealized_cents
+  const start = base.day_start_value_cents != null
+    ? Number(base.day_start_value_cents)
+    : (base.change_today_cents == null ? null : Number(base.value_cents) - Number(base.change_today_cents))
+  const change = start == null ? null : value - start
+  return {
+    ...base,
+    value_cents: value,
+    positions_value_cents: positionsValue,
+    unrealized_cents: unrealized,
+    unrealized_pct: pct(unrealized, cost),
+    change_today_cents: change,
+    change_today_pct: change == null ? null : pct(change, start),
+  }
+}
+
+// The portfolio the widgets draw, or null before the first read.
+function livePortfolio(state) {
+  const portfolio = state.portfolio
+  if (!portfolio || typeof portfolio !== 'object' || !portfolio.summary) return null
+  const positions = (Array.isArray(portfolio.positions) ? portfolio.positions : []).map(item => markPosition(state, item))
+  return {
+    ...portfolio,
+    summary: liveSummary(portfolio.summary, positions),
+    positions,
+    orders: (Array.isArray(portfolio.orders) ? portfolio.orders : []).map(item => priceOrder(state, item)),
+    history: Array.isArray(portfolio.history) ? portfolio.history : [],
+    notes: Array.isArray(portfolio.notes) ? portfolio.notes : [],
+  }
+}
+
+// Resting orders grouped by market, in the order their markets first appear (newest order first).
+function ordersByMarket(orders) {
+  const groups = new Map()
+  for (const order of orders || []) {
+    if (!groups.has(order.ticker)) groups.set(order.ticker, { ticker: order.ticker, title: order.title, orders: [] })
+    groups.get(order.ticker).orders.push(order)
+  }
+  return [...groups.values()]
+}
+
+// What a resting sell may still sell on one side of a market: the held contracts less those other resting sells
+// already cover.
+function sellRoom(portfolio, ticker, side) {
+  const held = (portfolio && Array.isArray(portfolio.positions) ? portfolio.positions : [])
+    .filter(item => item.ticker === ticker && item.side === side)
+    .reduce((sum, item) => sum + Number(item.contracts || 0), 0)
+  const covered = (portfolio && Array.isArray(portfolio.orders) ? portfolio.orders : [])
+    .filter(item => item.action === 'sell' && item.ticker === ticker && item.side === side)
+    .reduce((sum, item) => sum + Number(item.contracts || 0) - Number(item.filled || 0), 0)
+  return { held, covered, free: Math.max(0, held - covered) }
+}
+
+const SIDE_WORD = side => (side === 'no' ? 'NO' : 'YES')
+
+// A history line's event in words: "Bought YES", "Sold NO", "Settled YES".
+function eventWords(event) {
+  const side = SIDE_WORD(event.side)
+  if (event.kind === 'fill') return `Bought ${side}`
+  if (event.kind === 'sell') return `Sold ${side}`
+  if (event.kind === 'close') return `Closed ${side} at the bid`
+  if (event.kind === 'settle') return `Settled ${String(event.result || '').toUpperCase() || 'with no result'}`
+  if (event.kind === 'cancel') return `Cancelled ${event.action === 'sell' ? 'sell' : 'buy'} ${side}`
+  if (event.kind === 'expire') return `Expired ${event.action === 'sell' ? 'sell' : 'buy'} ${side}`
+  if (event.kind === 'edit') return `Edited ${event.action === 'sell' ? 'sell' : 'buy'} ${side}`
+  return String(event.kind || '')
+}
+
+// The history lines that match: one market's when `ticker` is set, and every word of `text` somewhere in the line's
+// words, its market's name or its reason.
+function filterHistory(history, { ticker = null, text = '', nameOf = value => value } = {}) {
+  const words = String(text || '').toLowerCase().split(/\s+/).filter(Boolean)
+  return (history || []).filter(event => {
+    if (ticker && event.ticker !== ticker) return false
+    if (!words.length) return true
+    const said = `${eventWords(event)} ${event.ticker || ''} ${event.title || ''} ${nameOf(event.ticker)} ${event.reason || ''}`.toLowerCase()
+    return words.every(word => said.includes(word))
+  })
+}
+
+// Every trade that paid a fee (a buy fill, a sale, a close), newest first.
+function feeEvents(history) {
+  return (history || []).filter(event => ['fill', 'sell', 'close'].includes(event.kind))
 }
 
 // ---- canvas-css.mjs ----
@@ -2214,6 +2537,60 @@ const CANVAS_CSS = `
 @container fdesk (max-width: 719px){
 .kd-asks .kd-lev:nth-child(n+6),.kd-bids .kd-lev:nth-child(n+6){display:none}
 }
+.kd-mtitle-row{display:flex;align-items:center;gap:6px}
+.kd-pinbox{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;vertical-align:middle}
+.kd-pin{border:1px solid transparent;background:transparent;border-radius:6px;min-width:30px;height:30px;padding:0 6px;font-size:16px;line-height:1;color:var(--ui-text-secondary)}
+.kd-pin:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
+.kd-pin.on{color:var(--kd-amber)}
+.kd-pin-error{font-size:13px}
+.kd-strike-wrap{display:flex;align-items:center;gap:4px;margin-bottom:2px}
+.kd-strike-wrap > .kd-strike{flex:1;min-width:0;margin-bottom:0}
+.kd-list-head{padding-right:44px}
+.kd-kalshi-search{margin:0 0 10px}
+.kd-search-say,.kd-search-note{margin:6px 0 0}
+.kd-search-error{margin:6px 0 0;font-size:14px}
+.kd-found-list{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:2px;max-height:360px;overflow:auto}
+.kd-found{display:flex;align-items:center;gap:4px}
+.kd-found-open{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:2px 8px;border:0;background:transparent;border-radius:8px;padding:6px 8px;text-align:left;color:var(--ui-text-primary)}
+.kd-found-open:hover{background:var(--ui-row-hover-background)}
+.kd-found-open .title{display:block;font-size:14.5px;font-weight:600;overflow-wrap:anywhere}
+.kd-found-open .meta{display:block;font-size:13px;color:var(--ui-text-secondary);overflow-wrap:anywhere}
+.kd-found-px{font-size:14px;font-weight:650;white-space:nowrap}
+.kd-tk-actions{margin:0 0 10px}
+.kd-tk-action{display:inline-flex}
+.kd-sell-off,.kd-sell-room{margin:4px 0 0}
+.kd-oversold{font-size:14px}
+.kd-pf-mode{margin:0 0 8px;font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-pf-label{font-size:15px;font-weight:650;color:var(--ui-text-primary)}
+.kd .kd-pf-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+@container fdesk (min-width: 640px){
+.kd .kd-pf-summary{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+.kd-pf-note{margin:6px 0 0}
+.kd-pf-filter{margin:0 0 8px;width:100%}
+.kd-pf-acts{white-space:nowrap}
+.kd-pf-acts > *{margin-right:4px}
+.kd-order-groups{display:grid;gap:12px}
+.kd-order-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:0 0 4px}
+.kd-order-what b{display:block;font-size:14px}
+.kd-order-note{display:block;color:var(--kd-amber)}
+.kd-edit{width:5.5rem;font-size:14.5px;background:var(--ui-bg-elevated);border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:4px 6px;color:var(--ui-text-primary)}
+.kd-save{padding:4px 10px}
+.kd-cancel{color:var(--kd-down)}
+.kd-cancel-all{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}
+.kd-confirm{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:14px;color:var(--ui-text-primary)}
+.kd-rail-title{margin:0 0 6px;font-size:14px;font-weight:650;color:var(--ui-text-secondary)}
+.kd-rail-title:not(:first-child){margin-top:14px}
+.kd-rail-list{list-style:none;margin:0;padding:0;display:grid;gap:2px}
+.kd-rail-row{display:flex;align-items:center;gap:4px}
+.kd-rail-open{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:1px;border:0;background:transparent;border-radius:8px;padding:6px 8px;text-align:left;color:var(--ui-text-primary)}
+.kd-rail-open:hover{background:var(--ui-row-hover-background)}
+.kd-rail-name{font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.kd-rail-meta{font-size:13px;color:var(--ui-text-secondary)}
+.kd-rail-move{font-size:13px;font-weight:600;color:var(--ui-text-secondary)}
+.kd-rail-move.up{color:var(--kd-up)}
+.kd-rail-move.down{color:var(--kd-down)}
+.kd-rail-empty,.kd-rail-fine{margin:4px 0 0}
 @keyframes kd-up-0{from{background:color-mix(in srgb,var(--ui-green) 38%,transparent)}to{background:transparent}}
 @keyframes kd-up-1{from{background:color-mix(in srgb,var(--ui-green) 38%,transparent)}to{background:transparent}}
 @keyframes kd-down-0{from{background:color-mix(in srgb,var(--ui-red) 38%,transparent)}to{background:transparent}}
@@ -2410,7 +2787,9 @@ function MarketHead({ state, store, market, spot, words }) {
   return h('div', { className: 'kalshi-quote-card' },
     h('div', { className: 'kd-mhead' },
       h('div', { className: 'kd-mname' },
-        h('div', { className: 'kd-mtitle' }, words),
+        h('div', { className: 'kd-mtitle-row' },
+          h('div', { className: 'kd-mtitle' }, words),
+          h(PinButton, { ticker: market.ticker, words, pinned: watchlistTickers(state).includes(market.ticker), onPin: store.pin })),
         h('div', { className: 'kd-mtick' }, `${market.ticker} · ${closesLabel(market, timeZone)}`)),
       h('div', { className: 'kd-beat' },
         h('div', { className: 'l' }, `${beat.label} `, h('b', { className: 'kd-num' }, beat.target)),
@@ -2441,7 +2820,7 @@ function StrikeRow({ state, store, row, on, name }) {
   const old = oldWords(state, store, quote)
   const dim = old ? 'kd-stale-v ' : ''
   const said = old ? `, ${old}` : ''
-  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+  return h('div', { className: 'kd-strike-wrap' }, h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
     h('span', { className: 'kd-sname' },
       h('span', { className: 'title' }, words),
       h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(quote, timeZone)} · vol ${volumeText(quote.volume_fp)}`,
@@ -2451,16 +2830,104 @@ function StrikeRow({ state, store, row, on, name }) {
       : [
         h('span', { key: 'yes', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:yes_ask_dollars`)}`, 'aria-label': `Yes ask ${quoteWord(quote, 'yes', 'ask')}${said}` }, quoteWord(quote, 'yes', 'ask')),
         h('span', { key: 'no', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:no_ask_dollars`)}`, 'aria-label': `No ask ${quoteWord(quote, 'no', 'ask')}${said}` }, quoteWord(quote, 'no', 'ask')),
-      ])
+      ]),
+  h(PinButton, { ticker: row.ticker, words, pinned: watchlistTickers(state).includes(row.ticker), onPin: store.pin }))
 }
 
 function SettledRow({ state, store, row, on, name }) {
   const badge = rowBadge(row)
-  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+  const words = name(row)
+  return h('div', { className: 'kd-strike-wrap' },
+    h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+      h('span', { className: 'kd-sname' },
+        h('span', { className: 'title' }, words),
+        h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(row, state.shot && state.shot.timezone)}`)),
+      h('span', { className: 'kd-px kd-result' }, h('span', { className: `fdesk-badge ${badge.kind}` }, badge.kind === 'yes' || badge.kind === 'no' ? `${badge.label} won` : badge.label))),
+    h(PinButton, { ticker: row.ticker, words, pinned: watchlistTickers(state).includes(row.ticker), onPin: store.pin }))
+}
+
+const SEARCH_WAIT_MS = 400
+
+// One market found across Kalshi: its event and outcome in Kalshi's words, when it closes, its Yes and No asks
+// from Kalshi's list; a click opens it on the desk (Market card, book, ticket and review follow).
+function FoundRow({ state, store, row, timeZone, onOpened }) {
+  const outcome = row.yes_sub_title || row.title || row.ticker
+  const words = row.event_title && row.event_title !== outcome ? `${row.event_title}: ${outcome}` : outcome
+  return h('li', { className: 'kd-found', 'data-ticker': row.ticker },
+    h('button', {
+      type: 'button',
+      className: 'kd-found-open',
+      onClick: () => {
+        store.selectMarket(row.ticker, row)
+        onOpened(words)
+      },
+    },
     h('span', { className: 'kd-sname' },
-      h('span', { className: 'title' }, name(row)),
-      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(row, state.shot && state.shot.timezone)}`)),
-    h('span', { className: 'kd-px kd-result' }, h('span', { className: `fdesk-badge ${badge.kind}` }, badge.kind === 'yes' || badge.kind === 'no' ? `${badge.label} won` : badge.label)))
+      h('span', { className: 'title' }, words),
+      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(row, timeZone)}`)),
+    h('span', { className: 'kd-found-px kd-num', 'aria-label': `Yes ask ${quoteWord(row, 'yes', 'ask')}, No ask ${quoteWord(row, 'no', 'ask')}` },
+      `Yes ${quoteWord(row, 'yes', 'ask')} · No ${quoteWord(row, 'no', 'ask')}`)),
+    h(PinButton, { ticker: row.ticker, words, pinned: watchlistTickers(state).includes(row.ticker), onPin: store.pin }))
+}
+
+// "Search all of Kalshi": every open Kalshi market by its words, asked 400 ms after the typing stops, at most 25
+// rows. A failed or turned-away read is said in Kalshi's words; nothing is retried behind the owner's back.
+function KalshiSearch({ state, store }) {
+  const [query, setQuery] = useState('')
+  const [found, setFound] = useState({ status: 'idle', answer: null, error: null })
+  const [opened, setOpened] = useState('')
+  const timer = useRef(null)
+  const asked = useRef(0)
+  useEffect(() => () => {
+    if (timer.current != null) store.cancel(timer.current)
+  }, [store])
+  async function run(words) {
+    timer.current = null
+    const mine = ++asked.current
+    setFound({ status: 'busy', answer: null, error: null })
+    try {
+      const answer = await store.searchKalshi(words)
+      if (mine === asked.current) setFound({ status: 'done', answer: answer && Array.isArray(answer.results) ? answer : { results: [], notes: [] }, error: null })
+    } catch (error) {
+      if (mine === asked.current) setFound({ status: 'error', answer: null, error: restReason(error) })
+    }
+  }
+  function change(value) {
+    setQuery(value)
+    setOpened('')
+    if (timer.current != null) store.cancel(timer.current)
+    timer.current = null
+    asked.current += 1
+    const words = value.trim()
+    if (words.length < 2) {
+      setFound({ status: words ? 'short' : 'idle', answer: null, error: null })
+      return
+    }
+    setFound({ status: 'waiting', answer: null, error: null })
+    timer.current = store.later(() => run(words), SEARCH_WAIT_MS)
+  }
+  const timeZone = state.shot && state.shot.timezone
+  const answer = found.answer
+  let body = null
+  if (found.status === 'short') body = h('p', { className: 'fdesk-fine kd-search-say' }, 'Type at least 2 characters to search Kalshi.')
+  else if (found.status === 'waiting' || found.status === 'busy') body = h('p', { className: 'fdesk-fine kd-search-say', role: 'status' }, 'Searching Kalshi…')
+  else if (found.status === 'error') body = h('p', { className: 'kalshi-null fdesk-null kd-search-error', role: 'alert' }, found.error)
+  else if (found.status === 'done') {
+    const notes = (answer.notes || []).map((note, index) => h('p', { key: `note-${index}`, className: 'fdesk-fine kd-search-note' }, note))
+    body = answer.results.length
+      ? h('div', null,
+        h('p', { className: 'fdesk-fine kd-search-say', role: 'status' }, answer.total > answer.results.length
+          ? `The first ${answer.results.length} of ${answer.total} open markets that match, soonest close first.`
+          : `${answer.results.length} open market${answer.results.length === 1 ? '' : 's'} match, soonest close first.`),
+        h('ul', { className: 'kd-found-list', 'aria-label': 'Kalshi markets found' },
+          ...answer.results.map(row => h(FoundRow, { key: row.ticker, state, store, row, timeZone, onOpened: setOpened }))),
+        ...notes)
+      : h('div', null, h('p', { className: 'fdesk-fine kd-search-say', role: 'status' }, `No open Kalshi market matches “${query.trim()}”.`), ...notes)
+  }
+  return h('section', { className: 'kd-kalshi-search', 'aria-label': 'Search all of Kalshi' },
+    h('input', { className: 'fdesk-search', type: 'search', placeholder: 'Search all of Kalshi: a word, a name, a ticker', 'aria-label': 'Search all of Kalshi', value: query, onChange: event => change(event.target.value) }),
+    body,
+    opened ? h('p', { className: 'kd-book-set kd-search-opened', role: 'status' }, `${opened} is open on the desk.`) : null)
 }
 
 function MarketWidget({ state, store }) {
@@ -2497,9 +2964,10 @@ function MarketWidget({ state, store }) {
         h('select', { value: markets.selected_event || '', onChange: event => store.setEvent(event.target.value) },
           ...events.map(item => h('option', { key: item.event_ticker, value: item.event_ticker }, item.sub_title || item.title || item.event_ticker))))
       : null,
+    h(KalshiSearch, { state, store }),
     h(MarketHead, { state, store, market, spot, words: market ? name(market) : '' }),
     h(MarketChart, { state, store, market }),
-    h('input', { className: 'fdesk-search', type: 'search', placeholder: 'Search strike, time or ticker', 'aria-label': 'Search markets', value: query, onChange: event => setQuery(event.target.value) }),
+    h('input', { className: 'fdesk-search', type: 'search', placeholder: 'Search this list: strike, time or ticker', 'aria-label': 'Search markets', value: query, onChange: event => setQuery(event.target.value) }),
     state.marketsError ? red(`The markets list could not be read: ${state.marketsError}`) : null,
     markets && markets.error ? red(markets.error) : null,
     !markets
@@ -2705,12 +3173,133 @@ function ReviewWidget({ state, store }) {
 
 registerWidget({ id: 'review', title: 'Market review', defaultOn: true, span: 3, minSpan: 2, dock: null, render: ReviewWidget })
 
+// ---- widgets/watchlist.mjs ----
+// Positions and watchlist: a narrow rail. "Positions" lists every held market with its side, its bid and how far that
+// bid moved since the day started; "Watchlist" lists the pinned markets (kalshi.watchlist, newest pin first) with
+// the yes bid and its move against Kalshi's price a day ago. A row opens its market on the desk. Pinned markets are
+// quoted by the feed after the positions and the selected market (8 books at most); a pin without a book shows
+// Kalshi's listed quote and says so. A settled pin shows its result and offers Remove.
+
+// "▲ +3¢ today": the arrow, the sign and the words together, so the move never rests on colour alone.
+function moveWords(units, since) {
+  if (units == null) return { text: `no change ${since} known yet`, cls: '' }
+  if (units === 0) return { text: `no change ${since}`, cls: '' }
+  return { text: `${units > 0 ? '▲ +' : '▼ −'}${priceText(Math.abs(units))} ${since}`, cls: units > 0 ? 'up' : 'down' }
+}
+
+// A settled pin's way off the list; a refusal is said beside it.
+function RemoveButton({ ticker, words, onPin }) {
+  const [state, setState] = useState({ busy: false, error: null })
+  async function remove() {
+    setState({ busy: true, error: null })
+    try {
+      await onPin(ticker, false)
+      setState({ busy: false, error: null })
+    } catch (error) {
+      setState({ busy: false, error: restReason(error) })
+    }
+  }
+  return h('span', { className: 'kd-pinbox' },
+    h('button', { type: 'button', className: 'kd-ghost kd-rail-remove', 'aria-label': `Remove ${words} from the watchlist`, disabled: state.busy, onClick: remove }, 'Remove'),
+    state.error ? h('span', { className: 'kalshi-null fdesk-null kd-pin-error', role: 'alert' }, state.error) : null)
+}
+
+function RailRow({ ticker, words, meta, move, onOpen, extra = null }) {
+  return h('li', { className: 'kd-rail-row', 'data-ticker': ticker },
+    h('button', { type: 'button', className: 'kd-rail-open', onClick: onOpen },
+      h('span', { className: 'kd-rail-name' }, words),
+      h('span', { className: 'kd-rail-meta kd-num' }, meta),
+      move ? h('span', { className: `kd-rail-move kd-num ${move.cls}` }, move.text) : null),
+    extra)
+}
+
+function WatchlistWidget({ state, store }) {
+  const uid = useId()
+  const portfolio = livePortfolio(state)
+  const positions = portfolio ? portfolio.positions : []
+  const watchKey = [...new Set(positions.map(item => item.ticker))].join(',')
+  useEffect(() => {
+    store.watch(`watchlist${uid}`, watchKey ? watchKey.split(',') : [])
+    return () => store.watch(`watchlist${uid}`, [])
+  }, [store, uid, watchKey])
+  const shot = state.shot
+  if (!hasSnapshot(shot)) return readingLine()
+  const name = namer(state, store.now())
+  const nameOf = (ticker, title = null) => {
+    const row = knownMarket(state, ticker)
+    return row ? name(row) : (title || ticker)
+  }
+  const open = ticker => store.selectMarket(ticker, knownMarket(state, ticker))
+  const pins = watchlistTickers(state)
+  const watch = shot.watchlist || {}
+  let held
+  if (!portfolio) held = state.portfolioError ? red(`The positions could not be read: ${state.portfolioError}`) : h('p', { className: 'kalshi-reading fdesk-reading' }, 'Reading the positions…')
+  else if (!positions.length) held = h('p', { className: 'fdesk-fine kd-rail-empty' }, 'No position held.')
+  else {
+    held = h('ul', { className: 'kd-rail-list', 'aria-label': 'Positions' },
+      ...positions.map(position => {
+        const SIDE = String(position.side).toUpperCase()
+        const mark = position.mark_cents == null ? 'no bid' : `${position.mark_cents}¢ bid`
+        return h(RailRow, {
+          key: position.key,
+          ticker: position.ticker,
+          words: nameOf(position.ticker, position.title),
+          meta: `${SIDE} · ${position.contracts} held · ${mark}`,
+          move: moveWords(position.change_cents == null ? null : position.change_cents * 100, 'today'),
+          onOpen: () => open(position.ticker),
+        })
+      }))
+  }
+  const pinned = pins.length
+    ? h('ul', { className: 'kd-rail-list', 'aria-label': 'Watchlist' },
+      ...pins.map(ticker => {
+        const row = knownMarket(state, ticker)
+        const quote = row ? marketQuote(state, row) : null
+        const words = row ? name(row) : ticker
+        if (quote && isSettled(quote)) {
+          return h(RailRow, {
+            key: ticker,
+            ticker,
+            words,
+            meta: `Settled ${String(quote.result).toUpperCase()}`,
+            move: null,
+            onOpen: () => open(ticker),
+            extra: h(RemoveButton, { ticker, words, onPin: store.pin }),
+          })
+        }
+        const live = state.live && state.live.markets ? state.live.markets[ticker] : null
+        const bid = quote && live ? unitsOf(quote.yes_bid_dollars) : null
+        const before = quote ? unitsOf(quote.previous_yes_bid_dollars) : null
+        const source = !live ? 'no quote yet' : quote.quote_source === 'book' ? 'book' : 'listed quote'
+        return h(RailRow, {
+          key: ticker,
+          ticker,
+          words,
+          meta: `Yes bid ${live ? quoteWord(quote, 'yes', 'bid') : '—'} · ${source}`,
+          move: live ? moveWords(bid == null || before == null ? null : bid - before, 'vs a day ago') : null,
+          onOpen: () => open(ticker),
+          extra: h(PinButton, { ticker, words, pinned: true, onPin: store.pin }),
+        })
+      }))
+    : h('p', { className: 'fdesk-fine kd-rail-empty' }, 'No pinned market. Press ☆ on a market to pin it here.')
+  return h('section', { className: 'kd-rail' },
+    h('h3', { className: 'kd-rail-title' }, 'Positions'),
+    held,
+    h('h3', { className: 'kd-rail-title' }, 'Watchlist'),
+    watch.error ? red(watch.error) : null,
+    pinned,
+    h('p', { className: 'fdesk-fine kd-rail-fine' }, `${pins.length} of ${watch.max || 30} pinned. Pinned markets are quoted after your positions and the selected market; one without a fresh book shows Kalshi's listed quote and says so.`))
+}
+
+registerWidget({ id: 'watchlist', title: 'Positions and watchlist', defaultOn: true, span: 3, minSpan: 2, dock: null, render: WatchlistWidget })
+
 // ---- widgets/ticket.mjs ----
 // Paper ticket, docked right on a wide desk (first under 720 px): the paper values in use with their Change, the
-// selected market in plain words, a side with its ask, contracts, a limit that follows the ask until it is edited,
-// what the order costs, its fee and what a win pays; then this market's position with a Close per held row. A paper
-// buy fills at the order book's ask, never Kalshi's listed quote; nothing is sent to Kalshi. While /live holds this
-// market's book as stale, buying and closing wait, and say so under the button.
+// selected market in plain words, Buy | Sell, a side with its ask (or bid), contracts, a limit that follows that
+// price until it is edited, and the money lines for the chosen action; then this market's position with a Close per
+// held row. A paper buy fills at the order book's ask and a sell at its bid, never Kalshi's listed quote; a sell is
+// off where nothing is held (paper never sells short); nothing is sent to Kalshi. While /live holds this market's
+// book as stale, buying and closing wait, and say so under the button.
 
 function wholeCount(value) {
   const count = Number(value)
@@ -2735,22 +3324,50 @@ function askProblem(market, side, words) {
   return null
 }
 
-// What the order would cost at its limit, its taker fee, and what a win pays, in three plain lines.
-function MoneyLines({ count, limit, facts }) {
+function feeLine(fee, facts) {
+  if (fee != null) return `Fee ${dollars(fee)}`
+  return facts.feeError ? `Fee not counted: ${facts.feeSetting} cannot be read` : `Fee not counted: ${facts.feeSetting} is NULL, so this is before fees`
+}
+
+// What the order would cost at its limit, its taker fee, and what a win pays, in three plain lines. A sell says what
+// it brings in, its fee, and its P&L against what the contracts cost.
+function MoneyLines({ count, limit, facts, selling, average }) {
   if (count == null || limit == null) {
-    return h('div', { className: 'kd-money' }, h('p', { className: 'fdesk-fine' }, 'Enter whole contracts and a limit from 1¢ to 99¢ to see the cost.'))
+    return h('div', { className: 'kd-money' }, h('p', { className: 'fdesk-fine' }, `Enter whole contracts and a limit from 1¢ to 99¢ to see the ${selling ? 'proceeds' : 'cost'}.`))
+  }
+  const fee = facts.rate == null ? null : feeEstimateCents(count, limit, facts.rate)
+  if (selling) {
+    const proceeds = count * limit
+    const net = proceeds - (fee || 0)
+    const pnl = average == null ? null : net - Math.round(average * count)
+    return h('div', { className: 'kd-money', 'aria-label': 'What this paper sell brings in' },
+      h('p', { 'data-money': 'proceeds' }, `Proceeds ${dollars(proceeds)}`),
+      h('p', { 'data-money': 'fee' }, feeLine(fee, facts)),
+      h('p', { 'data-money': 'net' }, `If it fills you get ${dollars(net)}${fee == null ? ' before fees' : ' after the fee'}${pnl == null ? '' : ` (P&L ${signed(pnl)} against the ${priceText(Math.round(average * 100))} a contract they cost)`}`),
+    )
   }
   const cost = count * limit
-  const fee = facts.rate == null ? null : feeEstimateCents(count, limit, facts.rate)
   const payout = count * 100
   const profit = payout - cost - (fee || 0)
   return h('div', { className: 'kd-money', 'aria-label': 'What this paper buy costs' },
     h('p', { 'data-money': 'cost' }, `Cost ${dollars(cost)}`),
-    h('p', { 'data-money': 'fee' }, fee != null
-      ? `Fee ${dollars(fee)}`
-      : facts.feeError ? `Fee not counted: ${facts.feeSetting} cannot be read` : `Fee not counted: ${facts.feeSetting} is NULL, so this is before fees`),
+    h('p', { 'data-money': 'fee' }, feeLine(fee, facts)),
     h('p', { 'data-money': 'win' }, `If you are right you get ${dollars(payout)} (profit ${dollars(profit)}${fee == null ? ' before fees' : ''})`),
   )
+}
+
+// What this side of the selected market holds and what a new sell may still take: the portfolio's numbers when it
+// has been read, else the snapshot's paper rows.
+function holding(state, facts, ticker, side) {
+  if (state.portfolio && Array.isArray(state.portfolio.positions)) {
+    const room = sellRoom(state.portfolio, ticker, side)
+    const position = state.portfolio.positions.find(item => item.ticker === ticker && item.side === side)
+    return { ...room, average: position && position.contracts ? Number(position.cost_cents) / Number(position.contracts) : null }
+  }
+  const rows = heldRows(facts.placements).filter(row => row.ticker === ticker && row.side === side)
+  const held = rows.reduce((sum, row) => sum + heldCount(row), 0)
+  const cost = rows.reduce((sum, row) => sum + heldCost(row), 0)
+  return { held, covered: 0, free: held, average: held ? cost / held : null }
 }
 
 // This market's held rows: per side the contracts, the average price and the open P&L at the live bid, then each
@@ -2762,8 +3379,8 @@ function Position({ state, store, market, facts, words }) {
   const sides = ['yes', 'no'].map(side => {
     const mine = rows.filter(row => row.side === side)
     if (!mine.length) return null
-    const held = mine.reduce((sum, row) => sum + Number(row.filled || 0), 0)
-    const cost = mine.reduce((sum, row) => sum + Number(row.cost_cents || 0), 0)
+    const held = mine.reduce((sum, row) => sum + heldCount(row), 0)
+    const cost = mine.reduce((sum, row) => sum + heldCost(row), 0)
     const pnls = mine.map(row => openPnl(row, quote).cents)
     const pnl = pnls.some(value => value == null) ? null : pnls.reduce((sum, value) => sum + value, 0)
     const bid = bidCents(quote, side)
@@ -2778,52 +3395,95 @@ function Position({ state, store, market, facts, words }) {
     ...sides.filter(Boolean),
     h('ul', { className: 'kd-position-rows' },
       ...rows.map(row => h('li', { key: row.id },
-        h('span', null, `${row.side.toUpperCase()} ${row.filled}/${row.contracts} at ${averagePrice(row)}`),
-        h(CloseButton, { row, label: `Close ${row.side.toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper, wait })))),
+        h('span', null, `${row.side.toUpperCase()} ${heldCount(row)}/${row.contracts} at ${averagePrice(row)}`),
+        h(CloseButton, { row, label: `Close ${row.side.toUpperCase()} ${heldCount(row)} on ${words}`, onClose: store.closePaper, wait })))),
   )
+}
+
+// Why the limit cannot follow the bid on a sell, in words, or null when it can.
+function bidProblem(market, side, words) {
+  if (market.missing) return `No fresh quote for ${words} right now, so the limit cannot follow the bid. Type a limit to rest a sell.`
+  if (bidCents(market, side) == null) return `No ${side.toUpperCase()} bid on ${words} right now; nobody is buying that side. Type a limit to rest a sell until someone bids it.`
+  return null
+}
+
+// Buy | Sell. Sell is off, with its reason under it, while nothing is held on this side of this market.
+function ActionSwitch({ store, selling, room, side, words, reasonId }) {
+  const SIDE = side.toUpperCase()
+  const options = [
+    { id: 'buy', label: 'Buy', disabled: false },
+    { id: 'sell', label: 'Sell', disabled: room.held <= 0 },
+  ]
+  return h('div', { className: 'kd-tk-actions' },
+    h('div', { className: 'kd-modes kd-tk-action', role: 'radiogroup', 'aria-label': 'Buy or sell' },
+      ...options.map(option => h('button', {
+        key: option.id,
+        type: 'button',
+        role: 'radio',
+        className: 'kd-mode-opt',
+        'aria-checked': (option.id === 'sell') === selling ? 'true' : 'false',
+        'aria-describedby': option.id === 'sell' && option.disabled ? reasonId : undefined,
+        disabled: option.disabled,
+        onClick: () => store.setTicket({ action: option.id, auto: true, ...(option.id === 'sell' ? { count: room.free || room.held } : {}) }),
+      }, option.label))),
+    room.held <= 0
+      ? h('p', { id: reasonId, className: 'fdesk-fine kd-sell-off' }, `Sell is off: no ${SIDE} contracts are held on ${words}, and paper never sells short.`)
+      : h('p', { className: 'fdesk-fine kd-sell-room' }, `You hold ${room.held} ${SIDE} here${room.covered ? `; resting sells already cover ${room.covered}, so a new sell can be at most ${room.free}` : ''}.`))
 }
 
 function TicketForm({ state, store, market, facts, words }) {
   const [write, setWrite] = useState({ busy: false, error: null, done: null })
+  const reasonId = `kd-sell-off${useId()}`
   const ticket = state.ticket
   const side = ticket.side
   const SIDE = side.toUpperCase()
+  const room = holding(state, facts, market.ticker, side)
+  const selling = ticket.action === 'sell' && room.held > 0
+  const quoteKind = selling ? 'bid' : 'ask'
   const count = wholeCount(ticket.count)
   const limit = wholeLimit(ticket.limit)
-  const problem = askProblem(market, side, words)
-  const askText = market[`${side}_ask_dollars`]
-  const askUnits = unitsOf(askText)
-  const rounded = askUnits != null && askUnits % 100 !== 0 && ticket.auto && limit != null
+  const problem = selling ? bidProblem(market, side, words) : askProblem(market, side, words)
+  const quoteText = market[`${side}_${quoteKind}_dollars`]
+  const priceUnits = unitsOf(quoteText)
+  const rounded = priceUnits != null && priceUnits % 100 !== 0 && ticket.auto && limit != null
   const wait = staleBookReason(state, market.ticker, store.now())
-  const blocked = facts.feeError != null || wait != null
+  const overSold = selling && count != null && count > room.free
+  const blocked = facts.feeError != null || wait != null || overSold
   async function add() {
     setWrite({ busy: true, error: null, done: null })
     try {
       const answer = await store.addPaperFill({
         ticker: market.ticker,
         side,
-        action: 'buy',
+        action: selling ? 'sell' : 'buy',
         limit_cents: limit,
         contracts: count,
         market_open: market.open_time || null,
         market_close: market.close_time || null,
+        title: market.title || null,
       })
-      // the order is booked; the next limit follows the live ask again, not the one just used
+      // the order is booked; the next limit follows the live quote again, not the one just used
       store.setTicket({ auto: true })
       const row = answer && answer.placement
-      const fill = row && row.status === 'filled' && Array.isArray(row.fills) && row.fills.length ? row.fills[row.fills.length - 1] : null
-      setWrite({
-        busy: false,
-        error: null,
-        done: fill
+      const fill = row && Array.isArray(row.fills) && row.fills.length ? row.fills[row.fills.length - 1] : null
+      let done
+      if (selling) {
+        done = row && row.status === 'sold' && fill
+          ? `Paper sell filled: ${count} ${SIDE} on ${words} at ${fill.price_cents}¢, the order book's bid. Nothing was sent to Kalshi.`
+          : `Paper sell resting: ${count} ${SIDE} on ${words} at ${limit}¢; ${row && row.note ? row.note : 'the book\'s bid is under it'}. Nothing was sent to Kalshi.`
+      } else {
+        done = row && row.status === 'filled' && fill
           ? `Paper buy filled: ${count} ${SIDE} on ${words} at ${fill.price_cents}¢, the order book's ask. Nothing was sent to Kalshi.`
-          : `Paper limit resting: ${count} ${SIDE} on ${words} at ${limit}¢; the book's ask is above it. Nothing was sent to Kalshi.`,
-      })
+          : `Paper limit resting: ${count} ${SIDE} on ${words} at ${limit}¢; the book's ask is above it. Nothing was sent to Kalshi.`
+      }
+      setWrite({ busy: false, error: null, done })
     } catch (error) {
       setWrite({ busy: false, error: restReason(error), done: null })
     }
   }
-  return h('form', { className: 'kd-ticket-form kalshi-paper-ticket', onSubmit: event => { event.preventDefault(); if (!write.busy && count != null && limit != null && !blocked) add() } },
+  const verb = selling ? 'Sell' : 'Buy'
+  return h('form', { className: 'kd-ticket-form kalshi-paper-ticket', 'data-action': selling ? 'sell' : 'buy', onSubmit: event => { event.preventDefault(); if (!write.busy && count != null && limit != null && !blocked) add() } },
+    h(ActionSwitch, { store, selling, room, side, words, reasonId }),
     h('div', { className: 'kd-tk-sides', role: 'group', 'aria-label': 'Side' },
       ...['yes', 'no'].map(name => h('button', {
         key: name,
@@ -2831,24 +3491,33 @@ function TicketForm({ state, store, market, facts, words }) {
         className: `kd-tk-side ${name}`,
         'aria-pressed': side === name ? 'true' : 'false',
         onClick: () => store.setTicket({ side: name, auto: true }),
-      }, h('span', { className: 'l' }, `Buy ${name.toUpperCase()}`), h('span', { className: 'v kd-num' }, quoteWord(market, name, 'ask'))))),
+      }, h('span', { className: 'l' }, `${verb} ${name.toUpperCase()}`), h('span', { className: 'v kd-num' }, quoteWord(market, name, quoteKind))))),
     h('div', { className: 'kd-tk-fields' },
       h('label', null, 'Contracts',
         h('input', { type: 'number', min: 1, step: 1, inputMode: 'numeric', value: ticket.count, onChange: event => store.setTicket({ count: event.target.value }) })),
       h('label', null, 'Limit ¢',
         h('input', { type: 'number', min: 1, max: 99, step: 1, inputMode: 'numeric', value: ticket.limit, onChange: event => store.setTicket({ limit: event.target.value, auto: false }) }))),
     h('p', { className: 'fdesk-fine kd-limit-mode' },
-      ticket.auto ? `Limit follows the ${SIDE} ask.` : 'Limit set by hand. ',
-      ticket.auto ? null : h('button', { type: 'button', className: 'kd-link', onClick: () => store.setTicket({ auto: true }) }, 'Reset to ask')),
-    rounded ? h('p', { className: 'fdesk-fine kd-rounded' }, `Ask ${deciCents(askText)} → limit ${limit}¢: paper buys in whole cents, rounded up so the limit reaches the ask.`) : null,
+      ticket.auto ? `Limit follows the ${SIDE} ${quoteKind}.` : 'Limit set by hand. ',
+      ticket.auto ? null : h('button', { type: 'button', className: 'kd-link', onClick: () => store.setTicket({ auto: true }) }, `Reset to ${quoteKind}`)),
+    rounded
+      ? h('p', { className: 'fdesk-fine kd-rounded' }, selling
+        ? `Bid ${deciCents(quoteText)} → limit ${limit}¢: paper sells in whole cents, rounded down so the limit never asks above the bid.`
+        : `Ask ${deciCents(quoteText)} → limit ${limit}¢: paper buys in whole cents, rounded up so the limit reaches the ask.`)
+      : null,
     problem ? h('p', { className: 'kalshi-null fdesk-null kalshi-no-ask' }, problem) : null,
-    h(MoneyLines, { count, limit, facts }),
-    facts.feeError != null ? red(`No paper fill is booked until ${facts.feeSetting} is fixed; the Paper book says what is wrong with it.`) : null,
-    h('button', { type: 'submit', className: 'fdesk-btn primary kd-add', disabled: write.busy || count == null || limit == null || blocked }, write.busy ? 'Adding paper fill…' : 'Add paper fill'),
+    overSold ? h('p', { className: 'kalshi-null fdesk-null kd-oversold' }, `A sell can be at most ${room.free} ${SIDE} here; paper never sells more than it holds.`) : null,
+    h(MoneyLines, { count, limit, facts, selling, average: room.average }),
+    facts.feeError != null ? red(`No paper fill is booked until ${facts.feeSetting} is fixed; the Portfolio says what is wrong with it.`) : null,
+    selling
+      ? h('button', { type: 'submit', className: 'fdesk-btn primary kd-add', disabled: write.busy || count == null || limit == null || blocked }, write.busy ? 'Placing paper sell…' : 'Place paper sell')
+      : h('button', { type: 'submit', className: 'fdesk-btn primary kd-add', disabled: write.busy || count == null || limit == null || blocked }, write.busy ? 'Adding paper fill…' : 'Add paper fill'),
     wait ? h('p', { className: 'kd-wait', role: 'status' }, wait) : null,
     write.error ? h('p', { className: 'kalshi-null fdesk-null kd-write-error', role: 'alert' }, write.error) : null,
     write.done ? h('p', { className: 'fdesk-fine kd-write-done', role: 'status' }, write.done) : null,
-    h('p', { className: 'fdesk-fine' }, `A paper buy reads this market's order book: at or under your limit it fills now at the book's ${SIDE} ask, rounded up to a whole cent, if the best offer holds the whole order, and pays the fee; above it the limit rests. Never at Kalshi's listed quote. Nothing is sent to Kalshi.`),
+    h('p', { className: 'fdesk-fine' }, selling
+      ? `A paper sell reads this market's order book: at or under the book's ${SIDE} bid it fills now at that bid, rounded down to a whole cent, if the best bid holds the whole order, and pays the fee; above it the sell rests until the bid comes up to it, or the market closes. Never at Kalshi's listed quote. Nothing is sent to Kalshi.`
+      : `A paper buy reads this market's order book: at or under your limit it fills now at the book's ${SIDE} ask, rounded up to a whole cent, if the best offer holds the whole order, and pays the fee; above it the limit rests. Never at Kalshi's listed quote. Nothing is sent to Kalshi.`),
   )
 }
 
@@ -2883,46 +3552,64 @@ registerWidget({
   render: PaperTicketWidget,
 })
 
-// ---- widgets/paperbook.mjs ----
-// Paper book: this desk's paper ledger in four tabs (held positions, resting limits, every fill with how it ended,
-// every fee paid), under a strip of cash, money in positions and P&L. Open rows are marked to the book bid when /live
-// holds a fresh book, else the listed bid, and say which. Read-only but for Close, which sells a held row at the book
-// bid on paper. A row written while the desk read test data says so. Nothing here sends anything to Kalshi.
+// ---- widgets/portfolio.mjs ----
+// Portfolio: the whole book at a glance, the way Kalshi's own Portfolio page lays it out. A summary row (value, change
+// today, unrealized return, positions, cash, realized), then Positions | Orders | History | Fees. It reads the one
+// portfolio shape (`GET /portfolio`, README-widgets.md), so the same widget shows the paper book today and a Kalshi
+// account when one is wired ("Kalshi account" instead of "Paper portfolio"). Marks move with /live between reads.
+// On paper every order can be edited, cancelled, sold or closed here; nothing is sent to Kalshi.
 
-const BOOK_TABS = [
+const PF_TABS = [
   { id: 'positions', label: 'Positions' },
   { id: 'orders', label: 'Orders' },
-  { id: 'fills', label: 'Fills history' },
+  { id: 'history', label: 'History' },
   { id: 'fees', label: 'Fees' },
 ]
 
-function bookTile(label, value, cls, sub) {
+// Up, down or even, in a word: a number's colour is never the only way it says which.
+function wayWord(cents) {
+  if (cents == null) return ''
+  return cents > 0 ? 'up' : cents < 0 ? 'down' : 'even'
+}
+
+function pctWords(cents, pct) {
+  if (cents == null) return ''
+  return pct == null ? wayWord(cents) : `${wayWord(cents)} ${Math.abs(pct).toFixed(2)}%`
+}
+
+function pfTile(label, value, cls, sub) {
   return h('div', { className: 'fdesk-kpi', 'data-kpi': label },
     h('div', { className: 'l' }, label),
     h('div', { className: `v kd-num${cls ? ' ' + cls : ''}` }, value),
     sub ? h('div', { className: 's' }, sub) : null)
 }
 
-// How the held rows were valued: at the live bid, at the last desk read's mark, or not at all.
-function markWords(marked) {
-  const rows = count => `${count} row${count === 1 ? '' : 's'}`
-  return [
-    marked.live ? `${rows(marked.live)} at the live bid` : null,
-    marked.read ? `${rows(marked.read)} at the last desk read` : null,
-    marked.none ? `${rows(marked.none)} with no bid to mark` : null,
-  ].filter(Boolean).join(', ')
+function Summary({ portfolio, view, facts }) {
+  const s = portfolio.summary
+  const paper = portfolio.source !== 'live'
+  const reserved = Number(s.reserved_cents || 0)
+  const change = s.change_today_cents
+  const since = s.change_today_since ? `since you started today at ${view.clock(s.change_today_since)}` : 'today'
+  const held = portfolio.positions.length
+  const feeWord = paper && facts.beforeFees ? 'before fees' : 'after fees'
+  return h('div', { className: 'fdesk-kpis kd-kpis kd-pf-summary' },
+    pfTile('Portfolio value', dollars(s.value_cents), '', `cash ${dollars(s.cash_cents)} + positions ${dollars(s.positions_value_cents)}${reserved ? ` + ${dollars(reserved)} held for resting buys` : ''}`),
+    pfTile('Change today', change == null ? '—' : signed(change), tone(change), change == null ? 'Nothing booked yet today' : `${pctWords(change, s.change_today_pct)} ${since}`),
+    pfTile('Unrealized return', s.unrealized_cents == null ? '—' : signed(s.unrealized_cents), tone(s.unrealized_cents),
+      held ? (s.unrealized_cents == null ? 'no bid to mark to' : `${pctWords(s.unrealized_cents, s.unrealized_pct)} on what the held contracts cost`) : 'Nothing held'),
+    pfTile('Positions', dollars(s.positions_value_cents), '', held ? `${held} position${held === 1 ? '' : 's'} at the bid` : 'Nothing held'),
+    pfTile('Cash', dollars(s.cash_cents), '', reserved ? `${dollars(reserved)} more held for resting buys` : (paper && s.starting_cash_cents != null ? `of ${dollars(s.starting_cash_cents)} paper` : 'free to trade')),
+    pfTile('Realized', s.realized_cents == null ? '—' : signed(s.realized_cents), tone(s.realized_cents), `fees paid ${dollars(s.fees_paid_cents)}, ${feeWord}`))
 }
 
-// A row's market, as a button that opens that market on the desk (the same as picking it in the Market list). A row
-// written while the desk read from a stand-in address carries `test_data`; it says so wherever it is listed.
-function MarketCell({ words, ticker, row = null, onOpen }) {
+function MarketCell({ words, ticker, testData = false, onOpen }) {
   return h('td', { className: 'kd-mcell' },
     h('button', { type: 'button', className: 'kd-open-market', 'aria-label': `Open ${ticker}`, onClick: () => onOpen(ticker) }, ...marketLabel(words, ticker)),
-    row && row.test_data === true ? h('span', { className: 'kd-tdtag', 'data-test-data': 'true' }, 'test data') : null)
+    testData ? h('span', { className: 'kd-tdtag', 'data-test-data': 'true' }, 'test data') : null)
 }
 
-// A click anywhere on a row opens its market, except on a control of its own (Close).
-function rowOpens(view, ticker) {
+// A click anywhere on a row opens its market, except on a control of its own.
+function opensOnClick(view, ticker) {
   return {
     className: 'kd-open-row',
     onClick: event => {
@@ -2932,190 +3619,223 @@ function rowOpens(view, ticker) {
   }
 }
 
-// Which bid a mark is: the order book's or Kalshi's listed one, now or at the last desk read.
-function markText(pnl, quote, row) {
-  if (pnl.mark == null) return '—'
-  if (pnl.live) return `${pnl.mark}¢ ${quote && quote.quote_source === 'book' ? 'book' : 'listed'} bid`
-  return `${pnl.mark}¢ ${row.mark_source === 'book' ? 'book' : 'listed'} bid at the last read`
-}
-
-function BookTable({ heads, rows, label }) {
+function PfTable({ heads, rows, label }) {
   return h('div', { className: 'fdesk-table-wrap' },
     h('table', { className: 'fdesk-table kd-book-table', 'aria-label': label },
       h('thead', null, h('tr', null, ...heads.map((name, index) => h('th', { key: `h-${index}`, scope: 'col' }, name)))),
       h('tbody', null, ...rows)))
 }
 
-function PositionsTab({ rows, view, store }) {
-  if (!rows.length) return null
-  return h(BookTable, {
+function markWords(position) {
+  if (position.mark_cents == null) return '—'
+  const where = position.mark_source === 'book' ? 'book' : 'listed'
+  return `${position.mark_cents}¢ ${where} bid${position.live ? '' : ' at the last read'}`
+}
+
+function changeWords(cents) {
+  if (cents == null) return 'not known yet'
+  if (cents === 0) return 'no change'
+  return `${cents > 0 ? '▲ +' : '▼ −'}${Math.abs(cents)}¢`
+}
+
+function PositionsTab({ positions, view, store, writable }) {
+  return h(PfTable, {
     label: 'Positions',
-    heads: ['Market', 'Side', 'Held', 'Average', 'Mark', 'Open P&L', ''],
-    rows: rows.map(row => {
-      const words = view.nameOf(row.ticker)
-      const quote = view.quoteOf(row.ticker)
-      const pnl = openPnl(row, quote)
-      return h('tr', { key: row.id, 'data-row': row.id, ...rowOpens(view, row.ticker) },
-        h(MarketCell, { words, ticker: row.ticker, row, onOpen: view.open }),
-        h('td', null, String(row.side).toUpperCase()),
-        h('td', { className: 'kd-num' }, `${row.filled}/${row.contracts}`),
-        h('td', { className: 'kd-num' }, averagePrice(row) || '—'),
-        h('td', { className: 'kd-num' }, markText(pnl, quote, row)),
-        h('td', { className: `kd-num ${tone(pnl.cents)}` }, signed(pnl.cents)),
-        h('td', null, h(CloseButton, { row, label: `Close ${String(row.side).toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper, wait: view.waitOf(row.ticker) })))
+    heads: ['Market', 'Side', 'Contracts', 'Average', 'Mark', 'Value', 'Unrealized', 'Today', ''],
+    rows: positions.map(position => {
+      const words = view.nameOf(position.ticker, position.title)
+      const SIDE = String(position.side).toUpperCase()
+      const what = `${SIDE} ${position.contracts} on ${words}`
+      return h('tr', { key: position.key, 'data-position': position.key, ...opensOnClick(view, position.ticker) },
+        h(MarketCell, { words, ticker: position.ticker, testData: position.test_data === true, onOpen: view.open }),
+        h('td', null, SIDE),
+        h('td', { className: 'kd-num' }, String(position.contracts)),
+        h('td', { className: 'kd-num' }, position.average_cents == null ? '—' : priceText(Math.round(Number(position.average_cents) * 100))),
+        h('td', { className: `kd-num${position.stale ? ' kd-stale-v' : ''}` }, markWords(position)),
+        h('td', { className: 'kd-num' }, dollars(position.value_cents)),
+        h('td', { className: `kd-num ${tone(position.unrealized_cents)}` }, position.unrealized_cents == null ? '—' : `${signed(position.unrealized_cents)}${position.unrealized_pct == null ? '' : ` (${pctWords(position.unrealized_cents, position.unrealized_pct)})`}`),
+        h('td', { className: `kd-num ${tone(position.change_cents)}` }, changeWords(position.change_cents)),
+        h('td', { className: 'kd-pf-acts' }, writable
+          ? [
+            h('button', { key: 'sell', type: 'button', className: 'fdesk-btn', 'aria-label': `Sell ${what}`, onClick: () => view.sell(position, words) }, 'Sell'),
+            h(CloseButton, { key: 'close', row: { id: position.key }, label: `Close ${what}`, onClose: () => store.closePosition(position.rows || []), wait: view.waitOf(position.ticker) }),
+          ]
+          : null))
     }),
   })
 }
 
-function OrdersTab({ rows, view }) {
-  if (!rows.length) return null
-  return h(BookTable, {
-    label: 'Resting orders',
-    heads: ['Placed', 'Market', 'Side', 'Limit', 'Filled', 'Cash held', 'Ends'],
-    rows: rows.map(row => h('tr', { key: row.id, 'data-row': row.id, ...rowOpens(view, row.ticker) },
-      h('td', { className: 'kd-num' }, secondsClock(row.opened_at, view.timeZone, view.now)),
-      h(MarketCell, { words: view.nameOf(row.ticker), ticker: row.ticker, row, onOpen: view.open }),
-      h('td', null, String(row.side).toUpperCase()),
-      h('td', { className: 'kd-num' }, `${row.limit_cents}¢`),
-      h('td', { className: 'kd-num' }, `${row.filled || 0}/${row.contracts}`),
-      h('td', { className: 'kd-num' }, dollars(row.reserved_cents || 0)),
-      h('td', null, row.market_close ? `at the ${shortClock(row.market_close, view.timeZone, view.now)} close` : 'at the close'))),
+function orderWords(order, words) {
+  return `${order.action === 'sell' ? 'Sell' : 'Buy'} ${String(order.side).toUpperCase()} ${order.contracts} at ${order.limit_cents}¢ on ${words}`
+}
+
+function expiryWords(expires, view) {
+  if (!expires || expires.kind === 'market_close') return untilCloseWords(expires && expires.at, view.timeZone, view.now)
+  if (expires.kind === 'time') return `until ${view.clock(expires.at)}`
+  return 'Good \'til canceled'
+}
+
+// One resting order. Contracts and Limit are fields: Save appears once either changed, Enter saves, Escape puts
+// them back. ✕ cancels the order at once (paper: nothing to lose but the order).
+function OrderRow({ order, words, view, store, writable }) {
+  const start = { contracts: String(order.contracts), limit: String(order.limit_cents) }
+  const [draft, setDraft] = useState(start)
+  const [write, setWrite] = useState({ busy: false, error: null })
+  const changed = draft.contracts !== start.contracts || draft.limit !== start.limit
+  const what = orderWords(order, words)
+  async function run(action) {
+    setWrite({ busy: true, error: null })
+    try {
+      await action()
+      setWrite({ busy: false, error: null })
+    } catch (error) {
+      setWrite({ busy: false, error: restReason(error) })
+    }
+  }
+  function save() {
+    const body = { id: order.id }
+    if (draft.contracts !== start.contracts) body.contracts = Number(draft.contracts)
+    if (draft.limit !== start.limit) body.limit_cents = Number(draft.limit)
+    return run(() => store.editPaper(body))
+  }
+  function keys(event) {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      if (changed && !write.busy) save()
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      setDraft(start)
+      setWrite({ busy: false, error: null })
+    }
+  }
+  const field = (name, label, extra) => (writable
+    ? h('input', { type: 'number', className: 'kd-edit kd-num', step: 1, inputMode: 'numeric', 'aria-label': `${label} for ${what}`, value: draft[name], disabled: write.busy, onChange: event => setDraft({ ...draft, [name]: event.target.value }), onKeyDown: keys, ...extra })
+    : String(name === 'contracts' ? order.contracts : `${order.limit_cents}¢`))
+  const current = order.current_cents == null ? '—' : `${order.current_cents}¢ ${order.current_kind === 'bid' ? 'bid' : 'ask'}${order.current_source === 'book' ? '' : ', listed'}`
+  return h('tr', { 'data-order': order.id, ...opensOnClick(view, order.ticker) },
+    h('td', { className: 'kd-order-what' },
+      h('b', null, `${order.action === 'sell' ? 'Sell' : 'Buy'} ${String(order.side).toUpperCase()}`),
+      order.test_data ? h('span', { className: 'kd-tdtag', 'data-test-data': 'true' }, 'test data') : null,
+      order.note ? h('span', { className: 'fdesk-fine kd-order-note' }, order.note) : null,
+      write.error ? h('span', { className: 'kalshi-null fdesk-null kd-row-error', role: 'alert' }, write.error) : null),
+    h('td', { className: 'kd-num' }, String(order.filled || 0)),
+    h('td', null, field('contracts', 'Contracts', { min: 1 })),
+    h('td', null, field('limit', 'Limit in cents', { min: 1, max: 99 })),
+    h('td', { className: 'kd-num' }, current),
+    h('td', { className: 'kd-num' }, dollars(order.cash_held_cents || 0)),
+    h('td', { className: 'kd-num' }, dollars(order.fees_cents || 0)),
+    h('td', { className: 'kd-num' }, secondsClock(order.placed_at, view.timeZone, view.now)),
+    h('td', null, expiryWords(order.expires, view)),
+    h('td', { className: 'kd-pf-acts' }, writable
+      ? [
+        changed ? h('button', { key: 'save', type: 'button', className: 'fdesk-btn primary kd-save', 'aria-label': `Save ${what}`, disabled: write.busy, onClick: save }, write.busy ? 'Saving…' : 'Save') : null,
+        h('button', { key: 'cancel', type: 'button', className: 'kd-wbtn kd-cancel', 'aria-label': `Cancel ${what}`, disabled: write.busy, onClick: () => run(() => store.cancelPaper({ id: order.id })) }, '✕'),
+      ]
+      : null))
+}
+
+// "Cancel all for <market>": asks first, in a line under the market's name, then cancels every order resting there.
+function CancelAll({ group, words, store }) {
+  const [asking, setAsking] = useState(false)
+  const [write, setWrite] = useState({ busy: false, error: null })
+  const count = group.orders.length
+  async function cancelAll() {
+    setWrite({ busy: true, error: null })
+    try {
+      await store.cancelPaper({ ticker: group.ticker })
+      setWrite({ busy: false, error: null })
+      setAsking(false)
+    } catch (error) {
+      setWrite({ busy: false, error: restReason(error) })
+    }
+  }
+  return h('span', { className: 'kd-cancel-all' },
+    asking
+      ? h('span', { className: 'kd-confirm', role: 'group', 'aria-label': `Confirm cancelling every order on ${words}` },
+        h('span', null, `Cancel all ${count} resting order${count === 1 ? '' : 's'} on ${words}?`),
+        h('button', { type: 'button', className: 'fdesk-btn', disabled: write.busy, onClick: cancelAll }, write.busy ? 'Cancelling…' : 'Yes, cancel all'),
+        h('button', { type: 'button', className: 'kd-ghost', disabled: write.busy, onClick: () => setAsking(false) }, 'Keep them'))
+      : h('button', { type: 'button', className: 'kd-ghost', 'aria-label': `Cancel all for ${words}`, onClick: () => setAsking(true) }, 'Cancel all'),
+    write.error ? h('span', { className: 'kalshi-null fdesk-null kd-row-error', role: 'alert' }, write.error) : null)
+}
+
+function OrdersTab({ orders, view, store, writable }) {
+  return h('div', { className: 'kd-order-groups' },
+    ...ordersByMarket(orders).map(group => {
+      const words = view.nameOf(group.ticker, group.title)
+      return h('section', { key: group.ticker, className: 'kd-order-group', 'data-ticker': group.ticker, 'aria-label': `Orders on ${words}` },
+        h('div', { className: 'kd-order-head' },
+          h('button', { type: 'button', className: 'kd-open-market', 'aria-label': `Open ${group.ticker}`, onClick: () => view.open(group.ticker) }, ...marketLabel(words, group.ticker)),
+          h('span', { className: 'kd-count' }, `${group.orders.length} resting`),
+          writable ? h(CancelAll, { group, words, store }) : null),
+        h(PfTable, {
+          label: `Resting orders on ${words}`,
+          heads: ['Order', 'Filled', 'Contracts', 'Limit', 'Current', 'Cash', 'Fees', 'Placed', 'Expiration', ''],
+          rows: group.orders.map(order => h(OrderRow, { key: `${order.id}:${order.contracts}:${order.limit_cents}:${order.edits || 0}`, order, words, view, store, writable })),
+        }))
+    }))
+}
+
+function editWords(edit) {
+  if (!edit) return ''
+  const parts = []
+  if (Array.isArray(edit.contracts) && edit.contracts[0] !== edit.contracts[1]) parts.push(`contracts ${edit.contracts[0]} → ${edit.contracts[1]}`)
+  if (Array.isArray(edit.limit_cents) && edit.limit_cents[0] !== edit.limit_cents[1]) parts.push(`limit ${edit.limit_cents[0]}¢ → ${edit.limit_cents[1]}¢`)
+  return parts.join(', ')
+}
+
+function HistoryTab({ lines, view }) {
+  return h(PfTable, {
+    label: 'History',
+    heads: ['Time', 'Market', 'What', 'Contracts', 'Price', 'Fee', 'P&L', 'Why'],
+    rows: lines.map(event => h('tr', { key: event.id, 'data-event': event.kind, ...opensOnClick(view, event.ticker) },
+      h('td', { className: 'kd-num' }, secondsClock(event.at, view.timeZone, view.now)),
+      h(MarketCell, { words: view.nameOf(event.ticker, event.title), ticker: event.ticker, testData: event.test_data === true, onOpen: view.open }),
+      h('td', null, eventWords(event)),
+      h('td', { className: 'kd-num' }, event.contracts == null ? '—' : String(event.contracts)),
+      h('td', { className: 'kd-num' }, event.price_cents == null ? '—' : `${event.price_cents}¢`),
+      h('td', { className: 'kd-num' }, event.fee_cents == null ? (['fill', 'sell', 'close'].includes(event.kind) ? 'booked before fees' : '—') : dollars(event.fee_cents)),
+      h('td', { className: `kd-num ${tone(event.pnl_cents)}` }, event.pnl_cents == null ? '—' : signed(event.pnl_cents)),
+      h('td', { className: 'why' }, event.reason || editWords(event.edit) || ''))),
   })
 }
 
-function FillsTab({ lines, view, facts }) {
-  if (!lines.length) return null
-  const contracts = lines.reduce((sum, line) => sum + line.contracts, 0)
-  const fees = lines.reduce((sum, line) => sum + (line.fee || 0), 0)
-  const pnls = lines.map(line => line.pnl)
-  const pnl = pnls.some(value => value == null) ? null : pnls.reduce((sum, value) => sum + value, 0)
-  return h('div', null,
-    h(BookTable, {
-      label: 'Fills history',
-      heads: ['Time', 'Market', 'Side', 'Contracts', 'Price', 'Fee', 'Result', 'P&L'],
-      rows: lines.map(line => h('tr', { key: line.row.id, 'data-row': line.row.id, ...rowOpens(view, line.row.ticker) },
-        h('td', { className: 'kd-num' }, secondsClock(line.at, view.timeZone, view.now)),
-        h(MarketCell, { words: view.nameOf(line.row.ticker), ticker: line.row.ticker, row: line.row, onOpen: view.open }),
-        h('td', null, String(line.row.side).toUpperCase()),
-        h('td', { className: 'kd-num' }, String(line.contracts)),
-        h('td', { className: 'kd-num' }, `${line.price || '—'}${line.fills > 1 ? ` over ${line.fills} fills` : ''}`),
-        h('td', { className: 'kd-num' }, `${line.fee == null ? '—' : dollars(line.fee)}${line.row.before_fees && !facts.beforeFees ? ', booked before fees' : ''}`),
-        h('td', { 'data-result': line.result }, line.result),
-        h('td', { className: `kd-num ${tone(line.pnl)}` }, signed(line.pnl)))),
-    }),
-    h('p', { className: 'kd-totals', 'data-totals': 'fills' },
-      `${lines.length} trade${lines.length === 1 ? '' : 's'} · ${contracts} contract${contracts === 1 ? '' : 's'} · fees ${dollars(fees)} · P&L `,
-      h('b', { className: `kd-num ${tone(pnl)}` }, signed(pnl)),
-      facts.beforeFees ? ' before fees' : ' after fees'),
-    h('p', { className: 'fdesk-fine' }, 'Open rows are marked to the order book\'s bid when the desk holds a fresh book, else to Kalshi\'s listed bid, and the Mark column says which. Closed early means sold at the book bid with Close. A row marked test data was written while the desk read from a stand-in, not the market.'),
-  )
+function tradeWords(event) {
+  const SIDE = String(event.side).toUpperCase()
+  if (event.kind === 'sell') return `Sell ${SIDE} at the book bid`
+  if (event.kind === 'close') return `Close ${SIDE} at the book bid`
+  return `Buy ${SIDE}`
 }
 
-function FeesTab({ trades, view, total }) {
-  if (!trades.length) return null
+function FeesTab({ lines, view, total }) {
   return h('div', null,
-    h(BookTable, {
+    h(PfTable, {
       label: 'Fees',
       heads: ['Time', 'Market', 'Trade', 'Contracts', 'Price', 'Fee a contract', 'Fee'],
-      rows: trades.map((trade, index) => h('tr', { key: `${trade.row.id}-${trade.kind}-${index}`, ...rowOpens(view, trade.row.ticker) },
-        h('td', { className: 'kd-num' }, secondsClock(trade.at, view.timeZone, view.now)),
-        h(MarketCell, { words: view.nameOf(trade.row.ticker), ticker: trade.row.ticker, row: trade.row, onOpen: view.open }),
-        h('td', null, trade.kind === 'close' ? `Close ${String(trade.row.side).toUpperCase()} at the book bid` : `Buy ${String(trade.row.side).toUpperCase()}`),
-        h('td', { className: 'kd-num' }, String(trade.contracts)),
-        h('td', { className: 'kd-num' }, Number.isFinite(trade.price) ? `${trade.price}¢` : '—'),
-        h('td', { className: 'kd-num' }, trade.centicents == null || !trade.contracts ? '—' : centicentsText(Number(trade.centicents) / trade.contracts)),
-        h('td', { className: 'kd-num' }, trade.centicents == null ? 'booked before fees' : centicentsText(trade.centicents)))),
+      rows: lines.map(event => h('tr', { key: event.id, ...opensOnClick(view, event.ticker) },
+        h('td', { className: 'kd-num' }, secondsClock(event.at, view.timeZone, view.now)),
+        h(MarketCell, { words: view.nameOf(event.ticker, event.title), ticker: event.ticker, testData: event.test_data === true, onOpen: view.open }),
+        h('td', null, tradeWords(event)),
+        h('td', { className: 'kd-num' }, event.contracts == null ? '—' : String(event.contracts)),
+        h('td', { className: 'kd-num' }, event.price_cents == null ? '—' : `${event.price_cents}¢`),
+        h('td', { className: 'kd-num' }, event.fee_centicents == null || !event.contracts ? '—' : centicentsText(Number(event.fee_centicents) / Number(event.contracts))),
+        h('td', { className: 'kd-num' }, event.fee_centicents == null ? 'booked before fees' : centicentsText(event.fee_centicents)))),
     }),
     h('p', { className: 'kd-totals', 'data-totals': 'fees' }, `Fees paid ${dollars(total)}`),
-    h('p', { className: 'fdesk-fine' }, 'Every paper fill takes the ask and every Close takes the bid, so each pays the taker fee. Each order\'s fee is rounded up to a whole cent once, on its total.'),
-  )
+    h('p', { className: 'fdesk-fine' }, 'Every paper fill takes the ask and every sale and Close takes the bid, so each pays the taker fee. Each order\'s fee is rounded up to a whole cent once, on its total.'))
 }
 
-const EMPTY = {
+const PF_EMPTY = {
   positions: 'No paper position held. Pick a market and press Add paper fill.',
-  orders: 'No resting paper limit. A limit under the ask waits here until the ask comes down to it, or the market closes.',
-  fills: 'No paper trades yet. Pick a market and press Add paper fill.',
-  fees: 'No paper fee paid yet. Each paper fill and each Close lands here with its fee.',
+  orders: 'No resting order. A buy under the ask, or a sell over the bid, waits here until the book reaches it or the market closes.',
+  history: 'Nothing has happened in this portfolio yet.',
+  fees: 'No fee paid yet. Each paper fill, sale and Close lands here with its fee.',
 }
 
-function PaperBookWidget({ state, store }) {
-  const [tab, setTab] = useState('positions')
-  const [onlyThis, setOnlyThis] = useState(false)
-  const uid = useId()
-  const shot = state.shot
-  const facts = paperFacts(shot)
-  const held = heldRows(facts.placements)
-  const watchKey = held.map(row => row.ticker).join(',')
-  useEffect(() => {
-    store.watch(`paperbook${uid}`, watchKey ? watchKey.split(',') : [])
-    return () => store.watch(`paperbook${uid}`, [])
-  }, [store, uid, watchKey])
-  if (!hasSnapshot(shot)) return readingLine()
-  const now = store.now()
-  const timeZone = shot.timezone
-  const name = namer(state, now)
-  const view = {
-    now,
-    timeZone,
-    quoteOf: ticker => marketQuote(state, knownMarket(state, ticker) || { ticker }),
-    waitOf: ticker => staleBookReason(state, ticker, now),
-    open: ticker => store.selectMarket(ticker),
-    nameOf: ticker => {
-      const row = knownMarket(state, ticker)
-      return row ? name(row) : ticker
-    },
-  }
-  const summary = facts.paper.summary || {}
-  let inPositions = 0
-  let openCents = 0
-  const marked = { live: 0, read: 0, none: 0 }
-  for (const row of held) {
-    const pnl = openPnl(row, view.quoteOf(row.ticker))
-    if (pnl.mark == null || pnl.cents == null) {
-      marked.none += 1
-      continue
-    }
-    marked[pnl.live ? 'live' : 'read'] += 1
-    inPositions += pnl.mark * Number(row.filled)
-    openCents += pnl.cents
-  }
-  const today = (facts.paper.days || {})[dayKey(now, timeZone)] || {}
-  const realizedToday = Number(today.pnl_cents || 0)
-  const realized = Number(summary.realized_cents || 0)
-  const feeWord = facts.beforeFees ? 'before fees' : 'after fees'
-  const picked = selectedTicker(state)
-  const mine = rows => (onlyThis ? rows.filter(row => row.ticker === picked) : rows)
-  const rows = {
-    positions: mine(held),
-    orders: mine(restingRows(facts.placements)),
-    fills: fillHistory(mine(facts.placements), view.quoteOf),
-    fees: feeTrades(mine(facts.placements)),
-  }
+// The lines only a paper book has: its fee rate, rows booked before fees, settlement trouble, and what it started on.
+function paperLines(shot, facts) {
   const activity = activityLines(shot.paper_activity)
-  const panelId = `kd-book-panel${uid}`
-  const tabId = id => `kd-book-tab-${id}${uid}`
-  const moveTab = (event, index) => {
-    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
-    if (!step) return
-    event.preventDefault()
-    const next = BOOK_TABS[(index + step + BOOK_TABS.length) % BOOK_TABS.length]
-    setTab(next.id)
-    const button = event.currentTarget.parentNode && event.currentTarget.parentNode.querySelector(`[data-tab="${next.id}"]`)
-    if (button) button.focus()
-  }
-  let body
-  if (!rows[tab].length) {
-    body = h('p', { className: 'fdesk-fine kd-book-empty' }, onlyThis && picked ? `Nothing on ${view.nameOf(picked)} in this tab.` : EMPTY[tab])
-  } else if (tab === 'positions') body = h(PositionsTab, { rows: rows.positions, view, store })
-  else if (tab === 'orders') body = h(OrdersTab, { rows: rows.orders, view })
-  else if (tab === 'fills') body = h(FillsTab, { lines: rows.fills, view, facts })
-  else body = h(FeesTab, { trades: rows.fees, view, total: mine(facts.placements).reduce((sum, row) => sum + Number(row.fee_cents || 0), 0) })
-  return h('section', { className: 'kd-paperbook kalshi-paper' },
-    h('div', { className: 'fdesk-kpis kd-kpis kalshi-paper-summary' },
-      bookTile('Cash', dollars(summary.cash_left_cents), '', Number(summary.reserved_cents || 0) > 0 ? `${dollars(summary.reserved_cents)} more held for resting limits` : `of ${dollars(summary.cash_cents)} paper`),
-      bookTile('In positions', dollars(inPositions), '', held.length ? markWords(marked) : 'Nothing held'),
-      bookTile('P&L today', signed(realizedToday + openCents), tone(realizedToday + openCents), `${signed(realizedToday)} closed today, ${signed(openCents)} open, ${feeWord}`),
-      bookTile('P&L all time', signed(realized + openCents), tone(realized + openCents), `${signed(realized)} closed, ${signed(openCents)} open, ${feeWord}`)),
+  return [
     facts.feeError
       ? red(`${facts.feeError} No paper fill is booked until it is fixed.`)
       : facts.beforeFees
@@ -3125,10 +3845,91 @@ function PaperBookWidget({ state, store }) {
       ? h('p', { className: 'fdesk-fine kalshi-before-fees-rows' }, `${facts.paper.before_fees_rows} ${facts.paper.before_fees_rows === 1 ? 'row was' : 'rows were'} booked before the desk charged fees, so no fee was taken on ${facts.paper.before_fees_rows === 1 ? 'its' : 'their'} fills. Each says so.`)
       : null,
     shot.paper_error && shot.paper_error !== facts.feeError ? red(`Paper book: ${shot.paper_error}`) : null,
-    ...activity.map((line, index) => h('p', { key: `activity-${index}`, className: line.kind === 'error' ? 'kalshi-null fdesk-null' : 'fdesk-fine' }, line.text)),
+    ...activity.map(line => h('p', { className: line.kind === 'error' ? 'kalshi-null fdesk-null' : 'fdesk-fine' }, line.text)),
+  ]
+}
+
+function PortfolioWidget({ state, store }) {
+  const [tab, setTab] = useState('positions')
+  const [onlyThis, setOnlyThis] = useState(false)
+  const [filter, setFilter] = useState('')
+  const [said, setSaid] = useState('')
+  const uid = useId()
+  const portfolio = livePortfolio(state)
+  const watchKey = portfolio ? [...new Set([...portfolio.positions, ...portfolio.orders].map(item => item.ticker))].join(',') : ''
+  useEffect(() => {
+    store.watch(`portfolio${uid}`, watchKey ? watchKey.split(',') : [])
+    return () => store.watch(`portfolio${uid}`, [])
+  }, [store, uid, watchKey])
+  const shot = state.shot
+  if (!hasSnapshot(shot)) return readingLine()
+  if (!portfolio) {
+    return h('section', { className: 'kd-portfolio' },
+      state.portfolioError ? red(`The portfolio could not be read: ${state.portfolioError}`) : h('p', { className: 'kalshi-reading fdesk-reading' }, 'Reading the portfolio…'))
+  }
+  const now = store.now()
+  const timeZone = shot.timezone
+  const name = namer(state, now)
+  const facts = paperFacts(shot)
+  const paper = portfolio.source !== 'live'
+  const view = {
+    now,
+    timeZone,
+    clock: value => clockLabel(value, timeZone),
+    waitOf: ticker => staleBookReason(state, ticker, now),
+    open: ticker => store.selectMarket(ticker, knownMarket(state, ticker)),
+    nameOf: (ticker, title = null) => {
+      const row = knownMarket(state, ticker)
+      return row ? name(row) : (title || ticker)
+    },
+    sell: (position, words) => {
+      store.sellFrom(position, knownMarket(state, position.ticker))
+      setSaid(`The ticket is set to sell ${position.contracts} ${String(position.side).toUpperCase()} on ${words}, the limit following the book's bid.`)
+    },
+  }
+  const picked = selectedTicker(state)
+  const mine = rows => (onlyThis && picked ? rows.filter(row => row.ticker === picked) : rows)
+  const history = mine(portfolio.history)
+  const rows = {
+    positions: mine(portfolio.positions),
+    orders: mine(portfolio.orders),
+    history: filterHistory(history, { text: filter, nameOf: ticker => view.nameOf(ticker) }),
+    fees: feeEvents(history),
+  }
+  const panelId = `kd-pf-panel${uid}`
+  const tabId = id => `kd-pf-tab-${id}${uid}`
+  const moveTab = (event, index) => {
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+    if (!step) return
+    event.preventDefault()
+    const next = PF_TABS[(index + step + PF_TABS.length) % PF_TABS.length]
+    setTab(next.id)
+    const button = event.currentTarget.parentNode && event.currentTarget.parentNode.querySelector(`[data-tab="${next.id}"]`)
+    if (button) button.focus()
+  }
+  let body
+  if (!rows[tab].length) {
+    let words = PF_EMPTY[tab]
+    if (!paper && tab === 'positions') words = 'No position held on the Kalshi account.'
+    if (tab === 'history' && filter.trim() && history.length) words = `No history line matches “${filter.trim()}”.`
+    else if (onlyThis && picked) words = `Nothing on ${view.nameOf(picked)} in this tab.`
+    body = h('p', { className: 'fdesk-fine kd-book-empty' }, words)
+  } else if (tab === 'positions') body = h(PositionsTab, { positions: rows.positions, view, store, writable: paper })
+  else if (tab === 'orders') body = h(OrdersTab, { orders: rows.orders, view, store, writable: paper })
+  else if (tab === 'history') body = h(HistoryTab, { lines: rows.history, view })
+  else body = h(FeesTab, { lines: rows.fees, view, total: portfolio.summary.fees_paid_cents })
+  return h('section', { className: 'kd-portfolio', 'data-source': portfolio.source },
+    h('p', { className: 'kd-pf-mode' },
+      h('b', { className: 'kd-pf-label' }, sourceLabel(portfolio)),
+      ` · read at ${secondsClock(portfolio.as_of_ms, timeZone, now)}`,
+      paper ? ' · nothing here is sent to Kalshi' : ' · read only on this desk: orders are changed on Kalshi'),
+    state.portfolioError ? red(`The last portfolio read failed: ${state.portfolioError}. Showing the one before it.`) : null,
+    h(Summary, { portfolio, view, facts }),
+    ...portfolio.notes.map((note, index) => h('p', { key: `note-${index}`, className: 'fdesk-fine kd-pf-note' }, note)),
+    ...(paper ? paperLines(shot, facts) : []),
     h('div', { className: 'kd-book-bar' },
-      h('div', { className: 'kd-book-tabs', role: 'tablist', 'aria-label': 'Paper book' },
-        ...BOOK_TABS.map((item, index) => h('button', {
+      h('div', { className: 'kd-book-tabs', role: 'tablist', 'aria-label': 'Portfolio' },
+        ...PF_TABS.map((item, index) => h('button', {
           key: item.id,
           id: tabId(item.id),
           type: 'button',
@@ -3141,17 +3942,25 @@ function PaperBookWidget({ state, store }) {
           onKeyDown: event => moveTab(event, index),
         }, item.label, ' ', h('span', { className: 'kd-count kd-num' }, String(rows[item.id].length))))),
       h('button', { type: 'button', className: 'kd-ghost kd-only', 'aria-pressed': onlyThis ? 'true' : 'false', disabled: !picked, onClick: () => setOnlyThis(!onlyThis) }, 'This market only')),
+    tab === 'history'
+      ? h('input', { className: 'fdesk-search kd-pf-filter', type: 'search', placeholder: 'Filter: a word, a market, a reason', 'aria-label': 'Filter history', value: filter, onChange: event => setFilter(event.target.value) })
+      : null,
     h('div', { id: panelId, role: 'tabpanel', 'aria-labelledby': tabId(tab), className: 'kd-book-panel' }, body),
-    h('p', { className: 'fdesk-fine' }, `Started at ${dollars(summary.cash_cents)} paper cash. Sends nothing. ${facts.beforeFees ? 'Before fees.' : 'After fees.'} The max per fill is kalshi.paper_max_contracts. Book ${facts.paper.book}.`),
-    h('details', { className: 'kd-about' },
-      h('summary', null, 'About paper trading'),
-      h('div', { className: 'fdesk-gates' },
-        gate('What an agent may do', 'Read markets, the quote, and this written-style status. Propose a paper fill, which this desk can refuse. No tool can place, size, or time a real trade. No tool can move money.'),
-        gate('What stays off', 'Live trading is not installed in this build. Both keys stay NULL. A later real order would need your confirm, with the dollar amount on the button. Not this build.', true))),
+    h('p', { className: 'kd-book-set kd-pf-said', role: 'status' }, said),
+    paper
+      ? h('p', { className: 'fdesk-fine' }, `Started at ${dollars(portfolio.summary.starting_cash_cents)} paper cash. Sends nothing. ${facts.beforeFees ? 'Before fees.' : 'After fees.'} The max per fill is kalshi.paper_max_contracts. Book ${facts.paper.book}.`)
+      : null,
+    paper
+      ? h('details', { className: 'kd-about' },
+        h('summary', null, 'About paper trading'),
+        h('div', { className: 'fdesk-gates' },
+          gate('What an agent may do', 'Read markets, the quote, and this written-style status. Propose a paper fill, which this desk can refuse. No tool can place, size, or time a real trade. No tool can move money.'),
+          gate('What stays off', 'Live trading is not installed in this build. Both keys stay NULL. A later real order would need your confirm, with the dollar amount on the button. Not this build.', true)))
+      : null,
   )
 }
 
-registerWidget({ id: 'paperbook', title: 'Paper book', defaultOn: true, span: 12, minSpan: 4, dock: null, render: PaperBookWidget })
+registerWidget({ id: 'portfolio', title: 'Portfolio', defaultOn: true, span: 9, minSpan: 4, dock: null, render: PortfolioWidget })
 
 // ---- widgets/research.mjs ----
 // Research: this window's one-minute yes bars, the last settled windows, and the written read (never a pick).

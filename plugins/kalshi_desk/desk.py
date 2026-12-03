@@ -13,6 +13,7 @@ from .markets import bars_from, clean_ticker, listed_quote, market_view, markets
 from .public import ENDPOINT_SETTINGS, REAL_ENDPOINTS, SERIES, PublicClient, endpoints_from
 from .research import write_read
 from .series import SERIES_SETTING, configured as configured_series
+from .watchlist import view as watchlist_view
 from .settings import (
     API_KEY_ID,
     DEFAULT_MODE,
@@ -295,6 +296,7 @@ def snapshot(cfg, client=None, now=None, secret_reader=None, run_opening=True, w
         "opening": opening.status(cfg, now=moment),
         "opening_tick": opening_result,
         "ticket": ticket(cfg, secret_reader),
+        "watchlist": watchlist_view(cfg),
     }
 
 

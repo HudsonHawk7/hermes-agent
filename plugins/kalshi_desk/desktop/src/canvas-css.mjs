@@ -254,6 +254,60 @@ export const CANVAS_CSS = `
 @container fdesk (max-width: 719px){
 .kd-asks .kd-lev:nth-child(n+6),.kd-bids .kd-lev:nth-child(n+6){display:none}
 }
+.kd-mtitle-row{display:flex;align-items:center;gap:6px}
+.kd-pinbox{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;vertical-align:middle}
+.kd-pin{border:1px solid transparent;background:transparent;border-radius:6px;min-width:30px;height:30px;padding:0 6px;font-size:16px;line-height:1;color:var(--ui-text-secondary)}
+.kd-pin:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
+.kd-pin.on{color:var(--kd-amber)}
+.kd-pin-error{font-size:13px}
+.kd-strike-wrap{display:flex;align-items:center;gap:4px;margin-bottom:2px}
+.kd-strike-wrap > .kd-strike{flex:1;min-width:0;margin-bottom:0}
+.kd-list-head{padding-right:44px}
+.kd-kalshi-search{margin:0 0 10px}
+.kd-search-say,.kd-search-note{margin:6px 0 0}
+.kd-search-error{margin:6px 0 0;font-size:14px}
+.kd-found-list{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:2px;max-height:360px;overflow:auto}
+.kd-found{display:flex;align-items:center;gap:4px}
+.kd-found-open{flex:1;min-width:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:2px 8px;border:0;background:transparent;border-radius:8px;padding:6px 8px;text-align:left;color:var(--ui-text-primary)}
+.kd-found-open:hover{background:var(--ui-row-hover-background)}
+.kd-found-open .title{display:block;font-size:14.5px;font-weight:600;overflow-wrap:anywhere}
+.kd-found-open .meta{display:block;font-size:13px;color:var(--ui-text-secondary);overflow-wrap:anywhere}
+.kd-found-px{font-size:14px;font-weight:650;white-space:nowrap}
+.kd-tk-actions{margin:0 0 10px}
+.kd-tk-action{display:inline-flex}
+.kd-sell-off,.kd-sell-room{margin:4px 0 0}
+.kd-oversold{font-size:14px}
+.kd-pf-mode{margin:0 0 8px;font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-pf-label{font-size:15px;font-weight:650;color:var(--ui-text-primary)}
+.kd .kd-pf-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+@container fdesk (min-width: 640px){
+.kd .kd-pf-summary{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+.kd-pf-note{margin:6px 0 0}
+.kd-pf-filter{margin:0 0 8px;width:100%}
+.kd-pf-acts{white-space:nowrap}
+.kd-pf-acts > *{margin-right:4px}
+.kd-order-groups{display:grid;gap:12px}
+.kd-order-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:0 0 4px}
+.kd-order-what b{display:block;font-size:14px}
+.kd-order-note{display:block;color:var(--kd-amber)}
+.kd-edit{width:5.5rem;font-size:14.5px;background:var(--ui-bg-elevated);border:1px solid var(--ui-stroke-secondary);border-radius:6px;padding:4px 6px;color:var(--ui-text-primary)}
+.kd-save{padding:4px 10px}
+.kd-cancel{color:var(--kd-down)}
+.kd-cancel-all{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}
+.kd-confirm{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:14px;color:var(--ui-text-primary)}
+.kd-rail-title{margin:0 0 6px;font-size:14px;font-weight:650;color:var(--ui-text-secondary)}
+.kd-rail-title:not(:first-child){margin-top:14px}
+.kd-rail-list{list-style:none;margin:0;padding:0;display:grid;gap:2px}
+.kd-rail-row{display:flex;align-items:center;gap:4px}
+.kd-rail-open{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:1px;border:0;background:transparent;border-radius:8px;padding:6px 8px;text-align:left;color:var(--ui-text-primary)}
+.kd-rail-open:hover{background:var(--ui-row-hover-background)}
+.kd-rail-name{font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.kd-rail-meta{font-size:13px;color:var(--ui-text-secondary)}
+.kd-rail-move{font-size:13px;font-weight:600;color:var(--ui-text-secondary)}
+.kd-rail-move.up{color:var(--kd-up)}
+.kd-rail-move.down{color:var(--kd-down)}
+.kd-rail-empty,.kd-rail-fine{margin:4px 0 0}
 @keyframes kd-up-0{from{background:color-mix(in srgb,var(--ui-green) 38%,transparent)}to{background:transparent}}
 @keyframes kd-up-1{from{background:color-mix(in srgb,var(--ui-green) 38%,transparent)}to{background:transparent}}
 @keyframes kd-down-0{from{background:color-mix(in srgb,var(--ui-red) 38%,transparent)}to{background:transparent}}

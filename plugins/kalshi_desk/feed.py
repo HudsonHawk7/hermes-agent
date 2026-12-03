@@ -189,8 +189,26 @@ class Feed:
         self._stream_unusable = None
         self._watch_note = None
         self._book_note = None
+        self._pinned = []
 
     # ---- watching -------------------------------------------------------------------------------------------
+
+    def set_pinned(self, tickers):
+        """The watchlist, newest pin first, as the desk last read or wrote it. Kept across idle: it is a setting, not
+        market data."""
+        with self._lock:
+            self._pinned = [name for name in dict.fromkeys(tickers or ()) if name]
+
+    def plan(self, ticker=None, tickers=(), books=()):
+        """``(tickers to quote, books to read)`` for one /live ask. The pane's own come first (its books are its held
+        positions, then the selected market); the pinned markets follow, newest pin first, quoted up to
+        ``MAX_WATCHED`` and booked while ``MAX_BOOKS`` has room. A pinned market left without a book shows the listed
+        quote, and its row says so (``quote_source: "list"``)."""
+        with self._lock:
+            pinned = list(self._pinned)
+        quoted = list(dict.fromkeys([*tickers, *(name for name in pinned if name != ticker)]))
+        booked = list(dict.fromkeys([*books, *pinned]))
+        return quoted[:MAX_WATCHED], booked[:MAX_BOOKS]
 
     def touch(self, ticker=None, tickers=(), books=()):
         """Watch these markets for ``IDLE_SECONDS``, read the books of ``ticker`` and ``books``, and start any loop

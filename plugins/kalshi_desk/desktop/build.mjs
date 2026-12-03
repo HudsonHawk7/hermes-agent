@@ -11,8 +11,8 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 // desk-theme.mjs is the shared desk stylesheet, carried here byte for byte from the bundle: the fork has no
 // plugins/desktop_shared, and a plugins/ folder without a plugin would sit in the plugin loader's scan.
 const ORDER = [
-  'desk-theme.mjs', 'pane.mjs', 'format.mjs', 'jsx.mjs', 'ui.mjs', 'paper-ui.mjs', 'registry.mjs', 'layout.mjs', 'store.mjs', 'canvas-css.mjs',
-  'widgets/market.mjs', 'widgets/orderbook.mjs', 'widgets/review.mjs', 'widgets/ticket.mjs', 'widgets/paperbook.mjs',
+  'desk-theme.mjs', 'pane.mjs', 'format.mjs', 'jsx.mjs', 'ui.mjs', 'paper-ui.mjs', 'registry.mjs', 'layout.mjs', 'store.mjs', 'portfolio-model.mjs', 'canvas-css.mjs',
+  'widgets/market.mjs', 'widgets/orderbook.mjs', 'widgets/review.mjs', 'widgets/watchlist.mjs', 'widgets/ticket.mjs', 'widgets/portfolio.mjs',
   'widgets/research.mjs', 'widgets/opening.mjs', 'widgets/realticket.mjs',
   'topbar.mjs', 'canvas.mjs', 'plugin.mjs',
 ]

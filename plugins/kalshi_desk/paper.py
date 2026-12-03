@@ -47,12 +47,14 @@ from .settings import (
 
 CT = ZoneInfo("America/Chicago")
 SIDES = ("yes", "no")
-# The paper book only buys. Selling a held row is close(), the desk's Close: a sell that opened the other side
-# would book cost as cash spent and pay the wrong side, so the desk never takes one.
-ACTIONS = ("buy",)
-CLOSED_STATES = ("settled", "closed")
+# A sell only ever sells contracts held on that side (a take-profit); it never opens the other side, so the paper
+# desk has no short. A buy row: open (resting, maybe partly filled) -> filled (held) -> closed or settled, or
+# cancelled with nothing filled. A sell row: open (resting) -> sold, cancelled or expired.
+ACTIONS = ("buy", "sell")
+CLOSED_STATES = ("settled", "closed", "cancelled", "sold")
 # A resting limit fills and marks; a filled position keeps marking to the live bid until it closes or settles.
 MARKED_STATES = ("open", "filled")
+TITLE_MAX_CHARS = 120
 # Only a market Kalshi still trades has a quote that can fill or mark a row; any other status keeps its last quote.
 TRADING_STATES = ("open", "active")
 LEDGER_LOCK_SECONDS = 2.0
@@ -146,13 +148,23 @@ def ledger_lock(path):
 
 
 @contextmanager
-def editing(path):
-    """The ledger, loaded under ``ledger_lock`` and written back only when something in it changed."""
+def editing(path, cash_cents=None, moment=None):
+    """The ledger, loaded under ``ledger_lock`` and written back only when something in it changed.
+
+    With ``cash_cents``, the first write of a CT day records the equity the ledger held before it under that day
+    (``start_equity_cents``, ``start_at``): what "change today" is measured from. Nothing is recorded on a pass that
+    writes nothing."""
     with ledger_lock(path):
         ledger = load_ledger(path)
         before = json.dumps(ledger, sort_keys=True)
+        start = None if cash_cents is None else summary(ledger, cash_cents)["equity_cents"]
         yield ledger
         if json.dumps(ledger, sort_keys=True) != before:
+            if start is not None:
+                when = _now(moment)
+                bucket = _day_bucket(ledger, when)
+                if "start_equity_cents" not in bucket:
+                    bucket.update(start_equity_cents=start, start_at=when.isoformat())
             save_ledger(path, ledger)
 
 
@@ -221,10 +233,44 @@ def mark_cents(placement, market):
     return _quote_cents(market, placement["side"], "bid")
 
 
+def is_sell(row):
+    return row.get("action") == "sell"
+
+
+def held_count(row):
+    """Contracts a buy row holds now: what filled, less what resting sells took from it."""
+    if is_sell(row) or row.get("status") in CLOSED_STATES:
+        return 0
+    return max(0, int(row.get("filled") or 0) - int(row.get("sold") or 0))
+
+
+def resting(row):
+    """An order still on the book: open, with contracts not filled yet."""
+    return row.get("status") == "open" and int(row.get("filled") or 0) < int(row.get("contracts") or 0)
+
+
+def pending(row):
+    """A row the desk still has to read a market for: a buy not closed, or a sell still resting."""
+    return row.get("status") == "open" if is_sell(row) else row.get("status") not in CLOSED_STATES
+
+
+def position(ledger, ticker, side):
+    """``(held, covered)`` on one market side: the contracts held, and how many of them resting sells cover."""
+    held = covered = 0
+    for row in ledger["placements"]:
+        if row.get("ticker") != ticker or row.get("side") != side:
+            continue
+        if is_sell(row):
+            covered += int(row["contracts"]) - int(row.get("filled") or 0) if resting(row) else 0
+        else:
+            held += held_count(row)
+    return held, covered
+
+
 def held_tickers(cfg):
     """Every ticker with a row still waiting on a fill, a close or a result, whatever its series."""
     rows = load_ledger(ledger_path(cfg))["placements"]
-    return sorted({row["ticker"] for row in rows if row.get("ticker") and row.get("status") not in CLOSED_STATES})
+    return sorted({row["ticker"] for row in rows if row.get("ticker") and pending(row)})
 
 
 def _reserve(limit_cents, contracts, rate):
@@ -271,22 +317,67 @@ def _trade(moment, contracts, price, fee, dollars, size):
             "quote_source": "book", "dollars": dollars, "level_size": size}
 
 
+def _title(value):
+    """The market's name as the pane sends it, kept on the row so a portfolio names it without a read."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value.strip()) > TITLE_MAX_CHARS:
+        raise KalshiError(400, f"title must be text of at most {TITLE_MAX_CHARS} characters", field="title")
+    return value.strip() or None
+
+
+def _new_row(ledger, ticker, side, action, limit_cents, contracts, source, moment, market_open, market_close, rate,
+             title, test_data):
+    row = {
+        "id": f"paper-{len(ledger['placements']) + 1}",
+        "ticker": ticker,
+        "side": side,
+        "action": action,
+        "limit_cents": int(limit_cents),
+        "contracts": int(contracts),
+        "filled": 0,
+        "reserved_cents": 0,
+        "cost_cents": 0,
+        "fee_centicents": 0,
+        "fee_cents": 0,
+        "fee_rate": None if rate is None else str(rate),
+        "before_fees": rate is None,
+        "status": "open",
+        "outcome": "open",
+        "source": source,
+        "opened_at": moment.isoformat(),
+        "market_open": market_open,
+        "market_close": market_close,
+        "fills": [],
+    }
+    if title:
+        row["title"] = title
+    if test_data:
+        row["test_data"] = True
+    return row
+
+
 def propose(cfg, ticker, side, action, limit_cents, contracts, source="propose", now=None, market_open=None,
-            market_close=None, book_reader=None, test_data=False):
-    """Place a paper buy. With ``book_reader`` (the desk's ticket) the market's book is read after the checks: at
-    or under the limit the buy fills whole at the book ask now, above it the limit rests. Without one (an agent's
-    proposal, an opening limit) it rests, and fills only from a book later."""
+            market_close=None, book_reader=None, test_data=False, title=None):
+    """Place a paper buy, or a resting sell of contracts held. With ``book_reader`` (the desk's ticket) the market's
+    book is read after the checks: a buy at or under the limit fills whole at the book ask now, above it the limit
+    rests; a sell at or under the book bid fills whole at that bid now when the top bid holds it, else it rests.
+    Without one (an agent's proposal, an opening limit) it rests, and fills only from a book later."""
     path, cash = require_paper(cfg)
     _check(ticker, side, action, limit_cents, contracts)
     ticker = clean_ticker(ticker)
     market_open = _market_time(market_open, "market_open")
     market_close = _market_time(market_close, "market_close")
+    title = _title(title)
     _check_max(cfg, contracts)
     rate = _rate(cfg)
     moment = _now(now)
+    if action == "sell":
+        return _propose_sell(path, cash, ticker, side, limit_cents, contracts, source, moment, market_open,
+                             market_close, rate, title, book_reader, test_data)
     # the book is read before the ledger is held: the lock is never kept across a network call
     take = _book_take(book_reader(ticker), side, limit_cents, contracts) if book_reader is not None else None
-    with editing(path) as ledger:
+    with editing(path, cash, moment) as ledger:
         free = summary(ledger, cash)["cash_left_cents"]
         if take is not None:
             fee = fees.fee_centicents(contracts, take[1], rate)
@@ -298,30 +389,9 @@ def propose(cfg, ticker, side, action, limit_cents, contracts, source="propose",
             hold = _reserve(limit_cents, contracts, rate)
             if hold > free:
                 raise KalshiError(409, f"paper cash free is {cents_to_dollars(free)}; this limit needs {cents_to_dollars(hold)}", field=setting_name(PAPER_CASH))
-        row = {
-            "id": f"paper-{len(ledger['placements']) + 1}",
-            "ticker": ticker,
-            "side": side,
-            "action": action,
-            "limit_cents": int(limit_cents),
-            "contracts": int(contracts),
-            "filled": 0,
-            "reserved_cents": hold,
-            "cost_cents": 0,
-            "fee_centicents": 0,
-            "fee_cents": 0,
-            "fee_rate": None if rate is None else str(rate),
-            "before_fees": rate is None,
-            "status": "open",
-            "outcome": "open",
-            "source": source,
-            "opened_at": moment.isoformat(),
-            "market_open": market_open,
-            "market_close": market_close,
-            "fills": [],
-        }
-        if test_data:
-            row["test_data"] = True
+        row = _new_row(ledger, ticker, side, action, limit_cents, contracts, source, moment, market_open, market_close,
+                       rate, title, test_data)
+        row["reserved_cents"] = hold
         if take is not None:
             dollars, price, size = take
             fee = fees.fee_centicents(contracts, price, rate)
@@ -350,25 +420,286 @@ def _check(ticker, side, action, limit_cents, contracts):
         raise KalshiError(400, "ticker is required", field="ticker")
     if side not in SIDES:
         raise KalshiError(400, "side must be yes or no", field="side")
-    if action == "sell":
-        raise KalshiError(400, "the paper desk does not open a sell; close a held row with Close (POST /paper/close)",
-                          field="action")
     if action not in ACTIONS:
-        raise KalshiError(400, "action must be buy", field="action")
+        raise KalshiError(400, "action must be buy or sell", field="action")
+    _check_limit(limit_cents)
+    _check_count(contracts)
+
+
+def _check_limit(limit_cents):
     if not isinstance(limit_cents, int) or isinstance(limit_cents, bool) or not 1 <= limit_cents <= 99:
         raise KalshiError(400, "limit_cents must be 1 to 99", field="limit_cents")
+
+
+def _check_count(contracts):
     if not isinstance(contracts, int) or isinstance(contracts, bool) or contracts < 1:
         raise KalshiError(400, "contracts must be a positive integer", field="contracts")
 
 
+# ---- resting sells (take-profit) -----------------------------------------------------------------------------------
+
+def _sell_reach(book_or_market, side, limit_cents, from_book):
+    """``(dollars, cents, size)`` of the bid a sell at ``limit_cents`` would take now, or None when the bid is below
+    the limit or there is none. ``from_book``: a book from the feed; else a market row priced from one."""
+    if from_book:
+        top = book_top(book_or_market, side, "bid")
+        if top is None:
+            return None
+        dollars, cents, size = top
+    else:
+        cents = _quote_cents(book_or_market, side, "bid")
+        if cents is None:
+            return None
+        dollars, size = book_or_market.get(f"{side}_bid_dollars"), book_or_market.get(f"{side}_bid_size")
+    if not 1 <= cents <= 99 or cents < int(limit_cents):
+        return None
+    return dollars, cents, size
+
+
+def _too_small_note(side, cents, size, count):
+    """A sell whose limit the bid reached, waiting because the top bid is smaller than the order (no partial fills)."""
+    return (f"The {side.upper()} bid reached {cents}¢ but the top level holds {size:g}; this sell fills whole when "
+            f"one bid level holds all {count}.")
+
+
+def _sell_or_wait(row, ledger, moment, reach, rate, test_data=False):
+    """Fill a resting sell whole at the bid it reached when that level holds it; else say on the row why it waits."""
+    left = int(row["contracts"]) - int(row.get("filled") or 0)
+    if reach is None:
+        row.pop("note", None)
+        return False
+    dollars, cents, size = reach
+    if position(ledger, row["ticker"], row["side"])[0] < left:
+        _cancel_row(row, moment, f"fewer {row['side'].upper()} contracts are held than this sell")
+        return False
+    if size is not None and float(size) < left:
+        row["note"] = _too_small_note(row["side"], cents, float(size), left)
+        return False
+    _sell_fill(row, ledger, moment, cents, dollars, size, rate, test_data)
+    return True
+
+
+def _propose_sell(path, cash, ticker, side, limit_cents, contracts, source, moment, market_open, market_close, rate,
+                  title, book_reader, test_data):
+    book = book_reader(ticker) if book_reader is not None else None
+    SIDE = side.upper()
+    with editing(path, cash, moment) as ledger:
+        held, covered = position(ledger, ticker, side)
+        if held <= 0:
+            raise KalshiError(409, f"No {SIDE} contracts are held on {ticker}, and the paper desk never sells short, "
+                                   "so nothing was placed.", field="action")
+        free = held - covered
+        if int(contracts) > free:
+            raise KalshiError(409, f"You hold {held} {SIDE} on {ticker} and resting sells already cover {covered}, so "
+                                   f"a new sell can be at most {free}; nothing was placed.", field="contracts")
+        row = _new_row(ledger, ticker, side, "sell", limit_cents, contracts, source, moment, market_open,
+                       market_close, rate, title, test_data)
+        ledger["placements"].append(row)
+        _day_bucket(ledger, moment)["placed"] = _day_bucket(ledger, moment).get("placed", 0) + 1
+        if book is not None:
+            _sell_or_wait(row, ledger, moment, _sell_reach(book, side, limit_cents, True), rate, test_data)
+    return row
+
+
+def _split(total, done_part, done, count, whole):
+    """The share of ``total`` that ``count`` more of ``whole`` take, after ``done`` of them took ``done_part``.
+    Floors on the running total, so the last ones out take exactly what is left: nothing is lost to rounding."""
+    return int(total) * (done + count) // whole - int(done_part) if whole else 0
+
+
+def _sell_fill(row, ledger, moment, price, dollars, size, rate, test_data=False):
+    """A resting sell fills whole at ``price`` (the bid, rounded down): it takes its contracts from the held buy
+    rows on that side, oldest first, with their share of cost and buy fee, pays the taker fee and realizes P&L."""
+    count = int(row["contracts"]) - int(row.get("filled") or 0)
+    fee = fees.fee_centicents(count, price, rate)
+    fee_cents = fees.cents_from_centicents(fee or 0)
+    basis = basis_fee = 0
+    left = count
+    for buy in ledger["placements"]:
+        if left <= 0:
+            break
+        if buy is row or is_sell(buy) or buy.get("ticker") != row["ticker"] or buy.get("side") != row["side"]:
+            continue
+        have = held_count(buy)
+        if have <= 0:
+            continue
+        take = min(have, left)
+        filled, sold = int(buy["filled"]), int(buy.get("sold") or 0)
+        cost = _split(buy.get("cost_cents") or 0, buy.get("sold_cost_cents") or 0, sold, take, filled)
+        paid = _split(buy.get("fee_cents") or 0, buy.get("sold_fee_cents") or 0, sold, take, filled)
+        buy["sold"] = sold + take
+        buy["sold_cost_cents"] = int(buy.get("sold_cost_cents") or 0) + cost
+        buy["sold_fee_cents"] = int(buy.get("sold_fee_cents") or 0) + paid
+        buy.setdefault("sales", []).append({"at": moment.isoformat(), "contracts": take, "price_cents": price,
+                                            "sell_id": row["id"]})
+        if held_count(buy) == 0 and buy.get("status") != "open":
+            buy.update(status="closed", outcome="sold", reserved_cents=0, payout_cents=0, pnl_cents=0,
+                       closed_at=moment.isoformat(), unrealized_cents=None)
+        else:
+            buy["unrealized_cents"] = _unrealized(buy)
+        basis += cost
+        basis_fee += paid
+        left -= take
+    row["fills"].append(_trade(moment, count, price, fee, dollars, size))
+    proceeds = price * count
+    row.update(filled=int(row.get("filled") or 0) + count, status="sold", outcome="sold", reserved_cents=0,
+               fee_centicents=fee or 0, fee_cents=fee_cents, proceeds_cents=proceeds, basis_cents=basis,
+               basis_fee_cents=basis_fee, pnl_cents=proceeds - fee_cents - basis - basis_fee,
+               sold_at=moment.isoformat(), quote_source="book", fill_dollars=dollars, fill_level_size=size)
+    row.pop("note", None)
+    row["before_fees"] = booked_before_fees(row)
+    if test_data:
+        row["test_data"] = True
+    bucket = _day_bucket(ledger, moment)
+    bucket["pnl_cents"] = bucket.get("pnl_cents", 0) + row["pnl_cents"]
+    bucket["fees_cents"] = bucket.get("fees_cents", 0) + fee_cents
+    bucket["sold"] = bucket.get("sold", 0) + 1
+
+
+def _trim_sells(ledger, ticker, side, moment, reason):
+    """Resting sells that now cover more than is held on that side are cancelled, newest first, with the reason."""
+    held, covered = position(ledger, ticker, side)
+    for row in reversed(ledger["placements"]):
+        if covered <= held:
+            break
+        if is_sell(row) and resting(row) and row.get("ticker") == ticker and row.get("side") == side:
+            covered -= int(row["contracts"]) - int(row.get("filled") or 0)
+            _cancel_row(row, moment, reason)
+
+
+# ---- cancel and edit -----------------------------------------------------------------------------------------------
+
+def _cancel_row(row, moment, reason):
+    """The unfilled part of a resting order stops resting. A buy that partly filled keeps what it holds."""
+    left = int(row["contracts"]) - int(row.get("filled") or 0)
+    row.update(cancelled_contracts=left, cancelled_at=moment.isoformat(), cancel_reason=reason, reserved_cents=0)
+    row.pop("note", None)
+    if int(row.get("filled") or 0) > 0 and not is_sell(row):
+        row.update(status="filled", outcome="partial")
+    else:
+        row.update(status="cancelled", outcome="cancelled")
+
+
+def _row_of(ledger, row_id):
+    row = next((item for item in ledger["placements"] if item.get("id") == row_id), None)
+    if row is None:
+        raise KalshiError(404, f"There is no paper order {str(row_id)[:40]!r}; nothing changed.", field="id")
+    if not resting(row):
+        raise KalshiError(409, f"{row_id} is not resting any more ({row.get('status')}); nothing changed.", field="id")
+    return row
+
+
+def cancel(cfg, row_id=None, ticker=None, now=None):
+    """Cancel one resting paper order (``row_id``), or every resting one on a market (``ticker``). Each is a
+    history line with its reason; the cash it held is free again."""
+    path, cash = require_paper(cfg)
+    moment = _now(now)
+    if (row_id is None) == (ticker is None):
+        raise KalshiError(400, "Send an order id, or a ticker to cancel every resting order on that market.", field="id")
+    with editing(path, cash, moment) as ledger:
+        if row_id is not None:
+            rows = [_row_of(ledger, row_id)]
+        else:
+            ticker = clean_ticker(ticker)
+            rows = [row for row in ledger["placements"] if row.get("ticker") == ticker and resting(row)]
+            if not rows:
+                raise KalshiError(409, f"No paper order is resting on {ticker}; nothing was cancelled.", field="ticker")
+        for row in rows:
+            _cancel_row(row, moment, "cancelled by you")
+    return {"cancelled": [row["id"] for row in rows], "placements": rows}
+
+
+def _marketable_ask(book, side, limit_cents):
+    """``(dollars, cents, size)`` of the book ask when a buy at ``limit_cents`` would take it now, else None."""
+    top = book_top(book, side, "ask")
+    if top is None or not 1 <= top[1] <= 99 or top[1] > int(limit_cents):
+        return None
+    return top
+
+
+def edit(cfg, row_id, contracts=None, limit_cents=None, now=None, book_reader=None):
+    """Change a resting order's contracts, limit or both. A buy edit re-holds its cash at the new size and limit and
+    is refused in words when the free cash does not cover it; one that reaches the book ask fills by the ticket's
+    rule (whole, from the top level). A sell edit stays within what is held; one that reaches the bid fills when the
+    top bid holds it. Every edit is a line in the row's history."""
+    path, cash = require_paper(cfg)
+    rate = _rate(cfg)
+    moment = _now(now)
+    if contracts is None and limit_cents is None:
+        raise KalshiError(400, "Send contracts, limit_cents or both.", field="contracts")
+    if contracts is not None:
+        _check_count(contracts)
+        _check_max(cfg, contracts)
+    if limit_cents is not None:
+        _check_limit(limit_cents)
+    first = _row_of(load_ledger(path), row_id)
+    # the book is read before the ledger is held: the lock is never kept across a network call
+    book = book_reader(first["ticker"]) if book_reader is not None else None
+    with editing(path, cash, moment) as ledger:
+        row = _row_of(ledger, row_id)
+        SIDE = row["side"].upper()
+        old_count, old_limit, filled = int(row["contracts"]), int(row["limit_cents"]), int(row.get("filled") or 0)
+        count = old_count if contracts is None else int(contracts)
+        limit = old_limit if limit_cents is None else int(limit_cents)
+        if (count, limit) == (old_count, old_limit):
+            raise KalshiError(400, f"{row_id} is already {count} at {limit}¢; nothing changed.", field="contracts")
+        if count <= filled:
+            raise KalshiError(409, f"{row_id} has {filled} filled already, so it needs more than {filled} contracts; "
+                                   "nothing changed.", field="contracts")
+        left = count - filled
+        change = {"at": moment.isoformat(), "contracts": [old_count, count], "limit_cents": [old_limit, limit]}
+        if is_sell(row):
+            held, covered = position(ledger, row["ticker"], row["side"])
+            others = covered - (old_count - filled)
+            if left > held - others:
+                raise KalshiError(409, f"You hold {held} {SIDE} on {row['ticker']} and other resting sells cover "
+                                       f"{others}, so this sell can be at most {held - others}; nothing changed.",
+                                  field="contracts")
+            row.setdefault("edits", []).append(change)
+            row.update(contracts=count, limit_cents=limit)
+            if book is not None:
+                _sell_or_wait(row, ledger, moment, _sell_reach(book, row["side"], limit, True), rate)
+            return row
+        take = _marketable_ask(book, row["side"], limit) if book is not None else None
+        free = summary(ledger, cash)["cash_left_cents"] + int(row.get("reserved_cents") or 0)
+        if take is not None:
+            dollars, price, size = take
+            if left > size:
+                raise KalshiError(409, f"The best {SIDE} offer is {size:g} contracts at {price}¢; this edit would buy "
+                                       f"{left} now. Paper fills only from the top of the book, so nothing changed.",
+                                  field="book")
+            fee = fees.fee_centicents(left, price, rate)
+            hold = price * left + (fees.cents_from_centicents(fee) or 0)
+            if hold > free:
+                raise KalshiError(409, f"Paper cash free is ${cents_to_dollars(free)}; this edit buys now for "
+                                       f"${cents_to_dollars(hold)} with its fee, so nothing changed.",
+                                  field=setting_name(PAPER_CASH))
+        else:
+            hold = _reserve(limit, left, rate)
+            if hold > free:
+                raise KalshiError(409, f"Paper cash free is ${cents_to_dollars(free)}; this order would hold "
+                                       f"${cents_to_dollars(hold)}, so nothing changed.", field=setting_name(PAPER_CASH))
+        row.setdefault("edits", []).append(change)
+        row.update(contracts=count, limit_cents=limit, reserved_cents=hold)
+        if take is not None:
+            row["fills"].append(_trade(moment, left, price, fee, dollars, size))
+            row.update(filled=count, cost_cents=int(row.get("cost_cents") or 0) + price * left,
+                       fee_centicents=int(row.get("fee_centicents") or 0) + (fee or 0), reserved_cents=0,
+                       status="filled", outcome="filled", quote_source="book", fill_dollars=dollars,
+                       fill_level_size=size)
+            row["fee_cents"] = fees.cents_from_centicents(row["fee_centicents"])
+            row["before_fees"] = booked_before_fees(row)
+    return row
+
+
 def apply_quote(cfg, market, now=None, test_data=False):
     """Fill what a book-priced market row has reached, at its ask. Mark the rest to the bid."""
-    path, _cash = require_paper(cfg)
+    path, cash = require_paper(cfg)
     rate = _rate(cfg)
     moment = _now(now)
     live = quotable(market, moment)
     changed = []
-    with editing(path) as ledger:
+    with editing(path, cash, moment) as ledger:
         for row in ledger["placements"]:
             if not live or row.get("ticker") != market.get("ticker") or row.get("status") not in MARKED_STATES:
                 continue
@@ -381,11 +712,11 @@ def apply_quotes(cfg, markets, now=None, test_data=False):
     """Every trading market with a resting or held row, not only the one the pane selected, in one locked pass
     and at most one write. A market Kalshi no longer trades (see ``quotable``) neither fills nor marks: its rows
     keep their last mark. Only a row priced from a book fills."""
-    path, _cash = require_paper(cfg)
+    path, cash = require_paper(cfg)
     rate = _rate(cfg)
     moment = _now(now)
     touched = []
-    with editing(path) as ledger:
+    with editing(path, cash, moment) as ledger:
         held = {}
         for row in ledger["placements"]:
             if row.get("status") in MARKED_STATES:
@@ -400,11 +731,30 @@ def apply_quotes(cfg, markets, now=None, test_data=False):
 
 
 def _quote_row(row, market, moment, ledger, rate, test_data=False):
-    if row.get("status") == "open" and market.get("quote_source") == "book" and price_reached(row, market):
+    """Fill what a book-priced quote reached, then remember the price: a buy marks to the bid of its side (the
+    first mark of a CT day is kept as that position's start of day), and a resting order keeps the price it would
+    trade at now (``quote_cents``: the ask for a buy, the bid for a sell)."""
+    source = market.get("quote_source") or "list"
+    if is_sell(row):
+        if row.get("status") != "open":
+            return
+        if source == "book":
+            _sell_or_wait(row, ledger, moment, _sell_reach(market, row["side"], row["limit_cents"], False), rate,
+                          test_data)
+        if row.get("status") == "open":
+            row["quote_cents"], row["quote_source"] = _quote_cents(market, row["side"], "bid"), source
+        return
+    if row.get("status") == "open" and source == "book" and price_reached(row, market):
         _fill(row, market, moment, ledger, rate, test_data)
+    before = row.get("mark_cents")
     row["mark_cents"] = mark_cents(row, market)
-    row["mark_source"] = market.get("quote_source") or "list"
+    row["mark_source"] = source
     row["unrealized_cents"] = _unrealized(row)
+    if resting(row):
+        row["quote_cents"], row["quote_source"] = _quote_cents(market, row["side"], "ask"), source
+    if held_count(row) > 0 and row["mark_cents"] is not None:
+        marks = _day_bucket(ledger, moment).setdefault("start_marks", {})
+        marks.setdefault(f"{row['ticker']}:{row['side']}", before if before is not None else row["mark_cents"])
 
 
 def _fill(row, market, moment, ledger, rate, test_data=False):
@@ -459,12 +809,17 @@ def booked_before_fees(row):
     return any(not isinstance(trade, dict) or trade.get("fee_centicents") is None for trade in trades)
 
 
+def held_cost(row):
+    """What the contracts a buy row still holds cost: its cost, less the share sells took out."""
+    return int(row.get("cost_cents") or 0) - int(row.get("sold_cost_cents") or 0)
+
+
 def _unrealized(row):
-    filled = int(row.get("filled") or 0)
+    held = held_count(row)
     mark = row.get("mark_cents")
-    if filled <= 0 or mark is None:
+    if held <= 0 or mark is None:
         return None
-    return int(mark) * filled - int(row.get("cost_cents") or 0)
+    return int(mark) * held - held_cost(row)
 
 
 def settle(cfg, market, now=None):
@@ -475,16 +830,20 @@ def settle(cfg, market, now=None):
     path, cash = require_paper(cfg)
     moment = _now(now)
     closed = []
-    with editing(path) as ledger:
+    with editing(path, cash, moment) as ledger:
         for row in ledger["placements"]:
-            if row.get("ticker") != market.get("ticker") or row.get("status") in CLOSED_STATES:
+            if row.get("ticker") != market.get("ticker") or not pending(row):
+                continue
+            if is_sell(row):
+                _cancel_row(row, moment, f"the market settled {result.upper()}")
                 continue
             payout = _payout(row, result)
             fee_cents = int(row.get("fee_cents") or 0)
             row["status"] = "settled"
             row["result"] = result
             row["payout_cents"] = payout
-            row["pnl_cents"] = payout - int(row.get("cost_cents") or 0) - fee_cents
+            # what sells already took out of this row was realized on those sells
+            row["pnl_cents"] = payout - held_cost(row) - (fee_cents - int(row.get("sold_fee_cents") or 0))
             row["before_fees"] = booked_before_fees(row)
             if int(row.get("filled") or 0) <= 0:
                 row["outcome"] = "not_filled"
@@ -494,6 +853,7 @@ def settle(cfg, market, now=None):
                 row["outcome"] = "filled"
             row["reserved_cents"] = 0
             row["settled_at"] = moment.isoformat()
+            row.pop("note", None)
             bucket = _day_bucket(ledger, moment)
             bucket["pnl_cents"] = bucket.get("pnl_cents", 0) + row["pnl_cents"]
             bucket["fees_cents"] = bucket.get("fees_cents", 0) + fee_cents
@@ -508,7 +868,7 @@ def close(cfg, row_id, client, now=None, book_reader=None, test_data=False):
     the cash. The one Sell the desk offers, so pressing it never opens the other side. Nothing is sent to Kalshi.
     The market is read for its status; the price comes from its book (``book_reader``, else one read through
     ``client``). A bid smaller than the position is refused: Close sells all of it, from the top level only."""
-    path, _cash = require_paper(cfg)
+    path, cash = require_paper(cfg)
     rate = _rate(cfg)
     moment = _now(now)
     row = _closable(load_ledger(path), row_id)
@@ -534,10 +894,10 @@ def close(cfg, row_id, client, now=None, book_reader=None, test_data=False):
     if top is None or not 1 <= top[1] <= 99:
         raise KalshiError(409, f"No {SIDE} buy offers in the book right now; nothing was sold.", field="bid")
     dollars, price, shown = top
-    with editing(path) as ledger:
+    with editing(path, cash, moment) as ledger:
         # the row as it is now: a close, settle or fill that landed during the read wins over the first look
         row = _closable(ledger, row_id)
-        held = int(row["filled"])
+        held = held_count(row)
         if shown < held:
             raise KalshiError(409, f"The best {SIDE} bid is {shown:g} contracts at {price}¢; this position holds {held}, and "
                                    "Close sells all of it from the top of the book, so nothing was sold.", field="bid")
@@ -553,7 +913,7 @@ def close(cfg, row_id, client, now=None, book_reader=None, test_data=False):
         row["outcome"] = "closed"
         row["reserved_cents"] = 0
         row["payout_cents"] = proceeds
-        row["pnl_cents"] = proceeds - int(row.get("cost_cents") or 0) - int(row["fee_cents"])
+        row["pnl_cents"] = proceeds - held_cost(row) - (int(row["fee_cents"]) - int(row.get("sold_fee_cents") or 0))
         row["mark_cents"], row["mark_source"] = price, "book"
         row["unrealized_cents"] = None
         row["closed_at"] = moment.isoformat()
@@ -561,6 +921,7 @@ def close(cfg, row_id, client, now=None, book_reader=None, test_data=False):
         bucket["pnl_cents"] = bucket.get("pnl_cents", 0) + row["pnl_cents"]
         bucket["fees_cents"] = bucket.get("fees_cents", 0) + int(row["fee_cents"])
         bucket["closed"] = bucket.get("closed", 0) + 1
+        _trim_sells(ledger, row["ticker"], row["side"], moment, f"the {SIDE} position it would sell was closed")
     return row
 
 
@@ -574,6 +935,8 @@ def _closable(ledger, row_id):
         raise KalshiError(409, f"{row_id} is a sell; only a bought position closes here", field="id")
     if int(row.get("filled") or 0) <= 0:
         raise KalshiError(409, f"{row_id} holds nothing to close; its limit is still resting", field="id")
+    if held_count(row) <= 0:
+        raise KalshiError(409, f"{row_id} holds nothing to close; sells took all of it", field="id")
     return row
 
 
@@ -589,7 +952,7 @@ def settle_due(cfg, client, known=(), now=None):
     listed = {market.get("ticker"): market for market in known or [] if market.get("ticker")}
     due = []
     for row in ledger["placements"]:
-        if row.get("status") in CLOSED_STATES or row.get("ticker") in due:
+        if not pending(row) or row.get("ticker") in due:
             continue
         closed = _parse_close(row.get("market_close"))
         if closed is not None and moment < closed and row["ticker"] not in listed:
@@ -633,13 +996,12 @@ def settle_due(cfg, client, known=(), now=None):
 def _remember_close(path, ticker, close_iso):
     with editing(path) as ledger:
         for row in ledger["placements"]:
-            if row.get("ticker") == ticker and row.get("status") not in CLOSED_STATES and not row.get("market_close"):
+            if row.get("ticker") == ticker and pending(row) and not row.get("market_close"):
                 row["market_close"] = close_iso
 
 
 def _payout(row, result):
-    filled = int(row.get("filled") or 0)
-    return filled * 100 if row["side"] == result else 0
+    return held_count(row) * 100 if row["side"] == result else 0
 
 
 def _day_bucket(ledger, moment):
@@ -656,18 +1018,23 @@ def summary(ledger, cash_cents):
     rests. Equity adds back what rests and the held contracts at their mark (the live bid)."""
     spent = fees_paid = payouts = reserved = open_value = realized = open_pnl = before_rows = 0
     for row in ledger.get("placements") or []:
-        spent += int(row.get("cost_cents") or 0)
         fees_paid += int(row.get("fee_cents") or 0)
         before_rows += 1 if booked_before_fees(row) else 0
+        if is_sell(row):
+            # a sell's proceeds come in as cash; its P&L against the cost it took out is realized
+            payouts += int(row.get("proceeds_cents") or 0)
+            realized += int(row.get("pnl_cents") or 0)
+            continue
+        spent += int(row.get("cost_cents") or 0)
         if row.get("status") in CLOSED_STATES:
             payouts += int(row.get("payout_cents") or 0)
             realized += int(row.get("pnl_cents") or 0)
             continue
         reserved += int(row.get("reserved_cents") or 0)
-        filled = int(row.get("filled") or 0)
+        held = held_count(row)
         mark = row.get("mark_cents")
-        if filled > 0 and mark is not None and row.get("action") == "buy":
-            open_value += filled * int(mark)
+        if held > 0 and mark is not None:
+            open_value += held * int(mark)
             open_pnl += int(row.get("unrealized_cents") or 0)
     cash_left = int(cash_cents) - spent - fees_paid + payouts - reserved
     return {
@@ -765,7 +1132,7 @@ def day_report(ledger, day):
 
 def expire_at_close(cfg, markets, now=None):
     """Unfilled size dies at that market's close. Nothing rolls to the next window."""
-    path = ledger_path(cfg)
+    path, cash = require_paper(cfg)
     moment = _now(now)
     closes = {}
     for market in markets or []:
@@ -774,7 +1141,7 @@ def expire_at_close(cfg, markets, now=None):
         if ticker and closed is not None:
             closes[ticker] = closed
     died = []
-    with editing(path) as ledger:
+    with editing(path, cash, moment) as ledger:
         for row in ledger["placements"]:
             if row.get("status") != "open":
                 continue
@@ -786,7 +1153,8 @@ def expire_at_close(cfg, markets, now=None):
             row["status"] = "expired"
             row["reserved_cents"] = 0
             row["expired_at"] = moment.isoformat()
-            row["note"] = "unfilled size died at close"
+            row["note"] = ("the market closed before the bid reached this sell" if is_sell(row)
+                           else "unfilled size died at close")
             died.append(row["ticker"])
     return died
 

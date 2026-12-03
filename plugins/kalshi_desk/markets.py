@@ -57,6 +57,9 @@ def market_view(row):
         "no_bid_dollars": _text(row, "no_bid_dollars"),
         "no_ask_dollars": _text(row, "no_ask_dollars"),
         "last_price_dollars": _text(row, "last_price_dollars"),
+        # Kalshi's own values a day earlier: the only "change" a market the desk holds nothing in can honestly show
+        "previous_yes_bid_dollars": _text(row, "previous_yes_bid_dollars"),
+        "previous_price_dollars": _text(row, "previous_price_dollars"),
         "volume_fp": _text(row, "volume_fp"),
         "yes_ask_size": contracts_from_fp(row.get("yes_ask_size_fp")),
         "yes_bid_size": contracts_from_fp(row.get("yes_bid_size_fp")),

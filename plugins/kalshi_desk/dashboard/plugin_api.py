@@ -74,6 +74,7 @@ def snapshot():
         writer, _unsetter = settings_writers()
         cfg = config_reader()
         feed = shared_feed()
+        feed.set_pinned(_part("watchlist").read(cfg)[0])
         # a resting paper limit fills only from a book the feed read in the last 2 s, never the listed quote
         return _part("desk").snapshot(cfg, client=public_client(), writable=writer is not None,
                                       books=feed.fresh_book, endpoints=feed.endpoints)
@@ -124,6 +125,7 @@ def paper(body: dict):
             market_close=body.get("market_close"),
             book_reader=_fill_book_reader(public_client()),
             test_data=bool(feed.endpoints.get("test_data")),
+            title=body.get("title"),
         )
     except Exception as exc:
         status = getattr(exc, "status", 400)
@@ -131,9 +133,68 @@ def paper(body: dict):
     return {"placement": row}
 
 
+@router.post("/paper/cancel")
+def paper_cancel(body: dict):
+    """Cancel one resting paper order (``{id}``) or every one resting on a market (``{ticker}``)."""
+    _refuse_secrets(body)
+    try:
+        return _part("paper").cancel(config_reader(), row_id=body.get("id"), ticker=body.get("ticker"))
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
+
+
+@router.post("/paper/edit")
+def paper_edit(body: dict):
+    """Change a resting paper order's contracts and/or limit. An edit that reaches the book fills by the ticket's rule,
+    priced from the same book a fill is."""
+    _refuse_secrets(body)
+    try:
+        row = _part("paper").edit(config_reader(), body.get("id"), contracts=body.get("contracts"),
+                                  limit_cents=body.get("limit_cents"), book_reader=_fill_book_reader(public_client()))
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
+    return {"placement": row}
+
+
+@router.get("/portfolio")
+def portfolio():
+    """The portfolio in the one shape every account answers with (README-widgets.md). Reads the ledger and the
+    feed's memory; never the network."""
+    try:
+        cfg = config_reader()
+        feed = shared_feed()
+        mode, _note = _part("desk").mode_view(cfg)
+        return _part("portfolio").build(cfg, books=lambda ticker: feed.fresh_book(ticker, max_age=3.0), mode=mode)
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 502), detail=str(exc)) from None
+
+
+@router.post("/watchlist")
+def watchlist(body: dict):
+    """Pin or unpin a market: ``{ticker, pinned}``, written to kalshi.watchlist through Hermes's writer."""
+    _refuse_secrets(body)
+    writer, _unsetter = settings_writers()
+    try:
+        answer = _part("watchlist").change(config_reader(), body, writer)
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
+    shared_feed().set_pinned(answer["tickers"])
+    return answer
+
+
+@router.get("/markets/search")
+def markets_search(q: str | None = None):
+    """Every open Kalshi market whose words hold the query's, at most 25 (search.py says how and its limits)."""
+    try:
+        return _part("search").shared().search(public_client(), q)
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 502), detail=str(exc)) from None
+
+
 @router.post("/paper/close")
 def paper_close(body: dict):
-    """Close a held paper position at the book bid, now. The one Sell the desk offers."""
+    """Close a held paper position at the book bid, now, or refuse; a sell that may rest is POST /paper with
+    ``action: sell``."""
     _refuse_secrets(body)
     try:
         client = public_client()
@@ -195,6 +256,7 @@ def live(ticker: str | None = None, tickers: str | None = None, since_seq: int |
     except Exception as exc:
         raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
     shared = shared_feed()
+    others, booked = shared.plan(selected, others, booked)
     shared.touch(selected, others, books=booked)
     return shared.live(selected, others, since_seq=since_seq, owner=owner(), books=booked)
 

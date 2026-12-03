@@ -24,8 +24,9 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 | `market` | Market | 6 | 3 | on | |
 | `orderbook` | Order book | 3 | 2 | on | |
 | `review` | Market review | 3 | 2 | on | |
+| `watchlist` | Positions and watchlist | 3 | 2 | on | |
 | `ticket` | Paper ticket | 4 | | on | right |
-| `paperbook` | Paper book | 12 | 4 | on | |
+| `portfolio` | Portfolio | 9 | 4 | on | |
 | `research` | Research | 12 | 3 | | |
 | `opening` | Opening limits | 12 | 4 | | |
 | `realticket` | Real ticket | 6 | 3 | | |
@@ -33,6 +34,57 @@ A bad entry throws at load, naming the field. The shipped widgets, in `ORDER`:
 `realticket` has no controls: it says "Live trading is not installed in this build." (`LIVE_NOT_INSTALLED` in ui.mjs)
 and what a live ticket would need. Opening limits keeps the paper rule only (the "Paper rule" switch); its live box
 says the same sentence and has no button.
+
+`portfolio` replaced `paperbook`. `RENAMED_WIDGETS` in layout.mjs maps the old id in a saved layout (its place,
+`expanded` and `sizes`) to `portfolio`, and puts `watchlist` just before it when that layout never held the rail.
+
+## The portfolio shape: `GET /portfolio`
+
+One shape for any account, so the Portfolio and the rail draw a paper book today and a Kalshi account when a live
+adapter answers the same keys. The paper answer is `portfolio.build(cfg)` (plugins/kalshi_desk/portfolio.py).
+Cents are integers; times are ISO strings unless named `_ms`.
+
+```
+{ mode: "paper"|"live", source: "paper"|"live", as_of_ms,
+  summary: { value_cents, cash_cents, positions_value_cents, reserved_cents,
+             change_today_cents, change_today_pct, change_today_since, day_start_value_cents,
+             unrealized_cents, unrealized_pct, realized_cents, fees_paid_cents, starting_cash_cents, before_fees },
+  positions: [{ key: "<ticker>:<side>", ticker, side, title, contracts, cost_cents, average_cents,
+                mark_cents, mark_source: "book"|"list"|null, value_cents, unrealized_cents, unrealized_pct,
+                day_start_mark_cents, change_cents, opened_at, test_data, rows: [paper row ids] }],
+  orders:    [{ id, ticker, title, action: "buy"|"sell", side, filled, contracts, limit_cents,
+                current_cents, current_kind: "ask"|"bid", current_source, cash_held_cents, fees_cents,
+                placed_at, expires: { kind: "market_close"|"time"|"gtc", at }, note, edits, test_data }],
+  history:   [{ id, order_id, at, kind: "fill"|"sell"|"close"|"settle"|"cancel"|"expire"|"edit", action, side,
+                ticker, title, contracts, price_cents, fee_cents, fee_centicents, pnl_cents, result, reason,
+                edit?: { contracts: [old, new], limit_cents: [old, new] }, test_data }],   newest first
+  notes: [sentences] }
+```
+
+- `value_cents` = cash + positions at their bid + cash held for resting buys. "Change today" is the value against
+  `day_start_value_cents`, the equity the ledger held before the day's first write (`change_today_since`); the widget
+  says "since you started today at <time>". With no day start, the change is `null` and said so.
+- `positions` are grouped by market and side. A position's mark is the fresh order book's bid, else the last read's
+  listed bid, and says which; `null` when nothing bids (it counts as $0.00 and `notes` says so).
+- Between reads, `livePortfolio(state)` (portfolio-model.mjs) re-marks positions and reprices orders from /live, so
+  the numbers move every second; the summary is re-added from the day-start value.
+- `source: "live"` draws "Kalshi account" instead of "Paper portfolio", read only: no Sell, Close, edit or cancel,
+  and no paper lines.
+
+Paper orders and sells (paper.py): a buy fills at the book's ask when the limit reaches it, else rests; a sell
+(`action: "sell"`) fills at the book's bid when the bid reaches the limit, else rests as a take-profit; it never sells
+more than is held less what other resting sells cover (no shorting). Every resting order expires when its market
+closes. `POST /paper/cancel {id}` or `{ticker}` cancels one or every order resting there; `POST /paper/edit
+{id, contracts?, limit_cents?}` changes one (an edit that reaches the book fills by the same rule). `POST /paper/close
+{id}` sells a held row at the bid now or refuses.
+
+Watchlist: `kalshi.watchlist` holds at most 30 tickers, newest pin first (`snapshot.watchlist`: `{ tickers, max,
+setting, error }`); `POST /watchlist {ticker, pinned}` answers the same object. The feed quotes the pinned markets in
+/live; books go to positions first, then the selected market, then pins, 8 at most.
+
+Search: `GET /markets/search?q=` (2-80 characters) answers `{ query, results, total, shown, events_indexed,
+index_age_s, notes }`, at most 25 open markets, soonest close first, one row per market (each outcome of a
+multi-outcome event is its own row), priced from Kalshi's listed quote. search.py says how the index is read.
 
 ## Resize
 
@@ -57,9 +109,14 @@ mode: the handle is always there. A docked widget has no handle. The frame carri
 - `markets`, `marketsError`: the last /markets/list (`null` while a list is loading).
 - `history`: `{ ticker, minutes, market, bars, error, rows, rowsError }` from /market/history, or `null`. `rows` are
   this owner's paper rows on that market; the chart marks their fills.
-- `selection`: `{ series, event, ticker, range }`; `range` is one of `RANGES`: `live`, `5m`, `15m`, `1h`.
-- `ticket`: the shared paper draft `{ side: 'yes'|'no', count, limit, auto }`. While `auto`, `limit` is the selected
-  market's ask on `side`, rounded up to a whole cent; it is blank when there is no ask to follow.
+- `selection`: `{ series, event, ticker, range, outside }`; `range` is one of `RANGES`: `live`, `5m`, `15m`, `1h`.
+  `outside` is the row of a market opened from outside the list on screen (a search result, a pin or a position in
+  another series), so the desk keeps it selected through the list's re-reads.
+- `ticket`: the shared paper draft `{ action: 'buy'|'sell', side: 'yes'|'no', count, limit, auto }`. While `auto`,
+  `limit` is the selected market's ask on `side` (a buy, rounded up to a whole cent) or its bid (a sell, rounded
+  down); it is blank when there is nothing to follow.
+- `portfolio`, `portfolioError`: the last `GET /portfolio` (read after every good snapshot) and why the last read
+  failed; a failed read keeps the one before it.
 - `layout`: `{ v, order, expanded }`; `layoutKept` is false when the host gave no storage or a write failed.
 - `switching`: the owner whose desk is being read after a bot switch, else `null`.
 
@@ -67,8 +124,12 @@ Selectors in store.mjs: `selectedTicker`, `selectedMarket` (the row with its /li
 `marketQuote(state, row)`, `namer(state, now)` (returns `row => words`), `knownMarket(state, ticker)`,
 `tickerName(state, now, ticker)`, `spotPrice`, `liveStatus(state, now, timeZone)`, `flashClass(state, key)`,
 `quoteAgeMs`, `bookFor(state, ticker)`, `staleBookReason(state, ticker, now)` (the sentence under a Buy or Close that
-is off because that market's book is old; `null` when it is fresh), `booksAsked(state)` (the books /live is asked
-for: the selected market, then held markets newest first, `MAX_BOOKS` 8 at most) and `readingTestData(state)`.
+is off because that market's book is old; `null` when it is fresh), `booksAsked(state, ticker)` (the books /live is
+asked for: held markets newest first, then the selected market, `MAX_BOOKS` 8 at most; the feed adds pins after
+them), `heldPositions(state)`, `watchlistTickers(state)` and `readingTestData(state)`.
+portfolio-model.mjs: `livePortfolio(state)` (the portfolio with /live laid over it, or `null`), `sourceLabel`,
+`ordersByMarket`, `sellRoom(portfolio, ticker, side)` (`{ held, covered, free }`), `eventWords`, `filterHistory`,
+`feeEvents`.
 Flash keys: `spot`, `<ticker>:<field>` for the `*_dollars` quote fields, `book:<yes_bids|no_bids>:<dollars>`.
 
 Name a market with `namer(state, store.now())(row)` ("BTC above $53,056.10 at 9:30 AM (15 min)") and show its ticker
@@ -77,15 +138,22 @@ as its ticker once. Format prices with `deciCents` / `quoteWord` / `quotePrice` 
 the `*_dollars` strings and keep Kalshi's tenth of a cent; the whole-cent `*_cents` fields are only a fallback.
 
 Shared view pieces: ui.mjs (`useDesk`, `nullLine`, `readingLine`, `hasSnapshot`, `red`, `tone`, `kpi`, `fact`,
-`setrow`, `gate`, `marketLabel`) and paper-ui.mjs (`PaperSetup`, the settings door; `CloseButton`; `paperFacts(shot)`).
+`setrow`, `gate`, `marketLabel`, `PinButton`: the ☆/★ named "Add <market> to the watchlist" / "Remove <market>
+from the watchlist", its refusal said beside it) and paper-ui.mjs (`PaperSetup`, the settings door; `CloseButton`;
+`paperFacts(shot)`).
 
 ## Act: `store`
 
-`selectMarket(ticker)`, `setSeries(series)`, `setEvent(event)`, `setRange(range)`, `setTicket(patch | fn)`,
-`setLayout(layout)`, `refreshNow()`, `watch(widgetId, tickers)`, `setMode(mode)` (POST /mode; the backend refuses
-`live` with its reason), and the paper writes `saveRule(form)`, `setupPaper(form)`, `addPaperFill(body)`,
-`closePaper(id)`. A write POSTs through `ctx.rest`, then re-reads the
-snapshot. While the desk is switching owners a write is refused before any POST ("Switching to X's desk; reading it
+`selectMarket(ticker, row?)` (a `row` from outside the list becomes `selection.outside`), `setSeries(series)`,
+`setEvent(event)`, `setRange(range)`, `setTicket(patch | fn)`, `setLayout(layout)`, `refreshNow()`,
+`loadPortfolio()`, `watch(widgetId, tickers)`, `setMode(mode)` (POST /mode; the backend refuses `live` with its
+reason), `pin(ticker, pinned)` (POST /watchlist), `searchKalshi(q)` (GET /markets/search), `sellFrom(position, row)`
+(opens the market and sets the ticket to sell what is held at the bid), and the paper writes `saveRule(form)`,
+`setupPaper(form)`, `addPaperFill(body)` (a buy or, with `action: 'sell'`, a sell), `closePaper(id)`,
+`closePosition(ids)`, `cancelPaper({id} | {ticker})`, `editPaper({id, contracts?, limit_cents?})`. A write POSTs
+through `ctx.rest`, then re-reads the snapshot and the portfolio. `later(fn, ms)` / `cancel(id)` are the store's
+timers (the search waits `SEARCH_WAIT_MS` 400 ms after the typing stops).
+While the desk is switching owners a write is refused before any POST ("Switching to X's desk; reading it
 now. Nothing was sent."). Paper only: no action sends an order. `watch` names the tickers a widget shows so /live
 quotes them with the selected one (60 at most); set it in an effect under an id made with `useId()` (the pane and the
 page can both be mounted) and clear it (`[]`) on unmount.
@@ -118,7 +186,8 @@ said it) at once. When the host unloads the plugin, the desk lets go of the host
 - `endpoints` that are not Kalshi's put "TEST DATA (not the market)" in the top bar; paper rows filled on them carry
   `test_data: true` and say so in the history.
 - A 99.5¢ ask is said in one sentence: paper buys in whole cents up to 99¢.
-- Rows in the paper history and orders have an "Open <ticker>" button (and a row click) that selects that market.
+- Rows in the Portfolio's tabs have an "Open <ticker>" button (and a row click) that selects that market; so do the
+  rail's rows and a search result.
 
 ## The page
 
@@ -148,9 +217,9 @@ Bump `LAYOUT_VERSION` in layout.mjs only when an old saved layout can no longer 
 
 ## Deliberately not in this build
 
-- Cancel for a resting paper limit: the backend has no cancel route. A limit rests until it fills or its market
-  closes.
-- A Buy/Sell switch and expiry chips: paper sells only through Close, at the bid.
+- Expiry choices other than the market's close: every paper order expires when its market closes. The shape carries
+  `expires.kind` `time` and `gtc` for a live account; the Portfolio reads them.
+- Short sells: a sell needs contracts held on that side.
 - Workspace tabs, the Auto-trader, Post only and 1-tap: nothing behind them yet.
 - A bottom-sheet ticket under 720 px: the ticket is the first widget there instead.
 - Fill marks on the LIVE spot chart: fills are marked on the 5m, 15m and 1H bars, where the scale is the contract's
