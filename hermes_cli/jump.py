@@ -745,6 +745,8 @@ def plan_adopt(io, layout: Layout) -> JumpOutcome:
         f"git -C {slot} worktree repair (agent worktrees then name {slot} by its real path)",
         "verify from the new layout: " + ", ".join(CHECK_NAMES) + "; any failure undoes every step above",
         "write state.json (active A), ACTIVE_SLOT, publish.log; the gateway stays stopped for the operator to start",
+        "if the helper is ever killed between the rename and the junction (no hermes-agent folder exists): "
+        + adopt_recovery(layout),
         "re-run with --apply to do it",
     ]
     return _plan(lines, "jump adopt plan")
@@ -833,10 +835,23 @@ def _adopt_locked(io, layout: Layout) -> JumpOutcome:
             with contextlib.suppress(OSError):
                 leftover.unlink()
         append_publish_log(layout, io, {"step": "adopt", "outcome": "undone", "error": reason})
-        return JumpOutcome(EXIT_ROLLED_BACK, f"jump adopt FAILED and undone: {reason}", notes, rolled_back=True, to_sha=sha)
+        return JumpOutcome(
+            EXIT_ROLLED_BACK, f"jump adopt FAILED and undone: {reason}. If hermes-agent is missing anyway: "
+            + adopt_recovery(layout), notes, rolled_back=True, to_sha=sha,
+        )
     return JumpOutcome(
-        EXIT_OK, f"jump adopt ok: slot {ADOPT_SLOT} sha={sha}; the gateway is still stopped (start it with restart-gateway.vbs)",
+        EXIT_OK,
+        f"jump adopt ok: slot {ADOPT_SLOT} sha={sha}; the gateway is still stopped "
+        "(start it with `hermes gateway restart --yes --detach`)",
         notes, to_sha=sha,
+    )
+
+
+def adopt_recovery(layout: Layout) -> str:
+    return (
+        f"Manual recovery: `ren {layout.slot_path(ADOPT_SLOT)} {layout.junction.name}` (from {layout.home}; "
+        "remove the `hermes-agent` junction first if one exists), then delete a stale lock "
+        f"({layout.slots_root / '.hermes-update.lock'} and the update marker) if one is left."
     )
 
 

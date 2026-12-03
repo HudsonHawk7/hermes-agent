@@ -731,3 +731,18 @@ def test_adopt_plan_changes_nothing(live, capsys):
 
 def test_flu_helpers_are_reused_not_copied():
     assert jump.flu is flu
+
+
+def test_the_adopt_plan_prints_the_manual_recovery_for_a_killed_helper(live, capsys):
+    assert jump.main(parse("adopt"), layout=live, io=adopt_io(live), spawn=pytest.fail) == 0
+    out = capsys.readouterr().out
+    assert "if the helper is ever killed" in out
+    assert f"ren {live.slot_path('A')} hermes-agent" in out and "stale lock" in out
+
+
+def test_a_failed_adopt_names_the_manual_recovery(live):
+    io = adopt_io(live)
+    io.fail["repair_worktrees"] = flu.StepResult(False, "forced")
+    outcome = jump.run_adopt(io, live)
+    assert outcome.exit_code == jump.EXIT_ROLLED_BACK
+    assert "Manual recovery" in outcome.summary and f"ren {live.slot_path('A')} hermes-agent" in outcome.summary
