@@ -280,7 +280,7 @@ describe('the jump door', () => {
   })
 
   describe('prepare', () => {
-    it('spawns detached and hidden from the helper outside the slots, with the contract argv', async () => {
+    it('spawns hidden, NOT detached on Windows, from outside the slots, with the contract argv', async () => {
       const h = harness()
       const result = await createJumpDoor(h.deps)({ action: 'prepare', to: 'ccc3333' })
 
@@ -293,10 +293,10 @@ describe('the jump door', () => {
       expect(launch.args).toEqual(['/d', '/s', '/c', cmdLine('jump prepare --to ccc3333 --apply')])
       expect(launch.options).toMatchObject({
         cwd: HOME,
-        detached: true,
         stdio: ['ignore', 7, 7],
         windowsHide: true
       })
+      expect(launch.options).not.toHaveProperty('detached')
       expect(launch.options.cwd.startsWith(path.join(HOME, 'slots'))).toBe(false)
       expect(h.unref).toHaveBeenCalled()
       expect(h.quit).not.toHaveBeenCalled()
@@ -339,7 +339,7 @@ describe('the jump door', () => {
       await createJumpDoor(h.deps)({ action })
 
       expect(h.launches[0].args[3]).toBe(cmdLine(`jump ${action} --apply --relaunch-desktop --desktop-pid 4321`))
-      expect(h.launches[0].options).toMatchObject({ detached: true, windowsHide: true })
+      expect(h.launches[0].options).toMatchObject({ windowsHide: true })
     })
 
     it.each(['switch', 'back'] as const)('%s quits Desktop on ACCEPTED', async action => {

@@ -1,5 +1,5 @@
 // The Desktop door for Hyperdrive Jump (`hermes jump`). Desktop never edits a slot: it reads status,
-// starts `prepare`, and hands `switch` / `back` to a detached helper that outlives this process.
+// starts `prepare`, and hands `switch` / `back` to a hidden helper that outlives this process.
 // Every side effect sits behind `JumpDeps`, so vitest drives the real decisions with fakes.
 
 import path from 'node:path'
@@ -62,7 +62,8 @@ export interface JumpChild {
 
 export interface JumpSpawnOptions {
   cwd: string
-  detached: true
+  /** Off Windows only: a process group to kill. On Windows `detached` is DETACHED_PROCESS, see `spawnHelper`. */
+  detached?: true
   stdio: ['ignore', number, number]
   windowsHide: true
   windowsVerbatimArguments?: true
@@ -338,9 +339,13 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
 
     const options: JumpSpawnOptions = {
       cwd: deps.hermesHome,
-      detached: true,
       stdio: ['ignore', fd, fd],
       windowsHide: true,
+      // Never `detached` on Windows: libuv maps it to DETACHED_PROCESS, so the console programs cmd.exe starts
+      // open a new visible console (or die at console init). A plain child is enough to outlive Electron: libuv's
+      // job has SILENT_BREAKAWAY_OK, so only cmd.exe is killed with us, not the helper it started. See
+      // hyperdrive-jump-spawn.test.ts and updater-process.ts (wrapHandoffForDetachedConsole).
+      ...(deps.isWindows ? {} : { detached: true as const }),
       ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
     }
 
