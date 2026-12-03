@@ -1,7 +1,8 @@
-"""Named Kalshi settings. NULL means off, and the name is what the pane shows.
+"""Named Kalshi settings. The name is what the pane shows.
 
-Nothing here invents a cash balance, a key, or an on-switch. The one way a setting is written from the desk is
-``write_setting``, through Hermes's own config writer.
+A NULL paper setting reads as its starting value (``starting_value``); a NULL mode reads as paper; a NULL read
+address is the real one. Nothing here invents a key or a live switch. The one way a setting is written from the
+desk is ``write_setting``, through Hermes's own config writer.
 """
 from __future__ import annotations
 
@@ -34,6 +35,17 @@ LIVE_ORDER_CAP = "live_order_cap_usd"
 LIVE_DAILY_CAP = "live_daily_cap_usd"
 LIVE_ENVIRONMENT = "live_environment"
 ENVIRONMENTS = ("production", "demo")  # Kalshi's two hosts (openapi.yaml ``servers``); NULL is production
+MODE = "mode"
+PUBLIC_BASE_URL = "public_base_url"
+SPOT_REST_URL = "spot_rest_url"
+SPOT_STREAM_URL = "spot_stream_url"
+
+MODES = ("paper", "live")
+DEFAULT_MODE = "paper"
+# What a NULL paper setting reads as: the desk works out of the box on these, and saving the three fields replaces
+# them. The fee rate is the published schedule's (fees.SCHEDULE_TAKER_RATE); it is looked up there, not copied.
+STARTING_CASH_USD = 100
+STARTING_MAX_CONTRACTS = 50
 
 # API_KEY_ID / PRIVATE_KEY stay named only so the desk can refuse to write them to config.yaml and can say a
 # leftover value there is ignored. The key itself lives in the encrypted key store (keystore.py), nowhere else.
@@ -60,7 +72,31 @@ NAMED = {
     LIVE_ORDER_CAP: f"{SECTION}.{LIVE_ORDER_CAP}",
     LIVE_DAILY_CAP: f"{SECTION}.{LIVE_DAILY_CAP}",
     LIVE_ENVIRONMENT: f"{SECTION}.{LIVE_ENVIRONMENT}",
+    MODE: f"{SECTION}.{MODE}",
+    PUBLIC_BASE_URL: f"{SECTION}.{PUBLIC_BASE_URL}",
+    SPOT_REST_URL: f"{SECTION}.{SPOT_REST_URL}",
+    SPOT_STREAM_URL: f"{SECTION}.{SPOT_STREAM_URL}",
 }
+
+
+def starting_value(key):
+    """The value a NULL paper setting reads as."""
+    if key == FEE_RATE:
+        from .fees import SCHEDULE_TAKER_RATE
+        return SCHEDULE_TAKER_RATE
+    return {PAPER_CASH: STARTING_CASH_USD, PAPER_MAX: STARTING_MAX_CONTRACTS}[key]
+
+
+def paper_value(cfg, key):
+    """The stored paper setting, or its starting value when NULL."""
+    value = raw(cfg, key)
+    return starting_value(key) if value is None else value
+
+
+def saved_endpoints(cfg):
+    """The three read addresses as saved (None when NULL), keyed the way ``public.endpoints_from`` takes them."""
+    return {"public_base": raw(cfg, PUBLIC_BASE_URL), "spot_rest": raw(cfg, SPOT_REST_URL),
+            "spot_stream": raw(cfg, SPOT_STREAM_URL)}
 
 
 def setting_name(key):
@@ -97,8 +133,8 @@ def is_null(cfg, key):
 
 
 def paper_cash_cents(cfg):
-    """NULL stays NULL. A set number becomes integer cents. No default."""
-    return _dollars_setting_cents(cfg, PAPER_CASH)
+    """The paper bankroll in integer cents: the set number, or the starting cash when NULL."""
+    return _dollars_cents(paper_value(cfg, PAPER_CASH), PAPER_CASH)
 
 
 def live_orders_on(cfg):
@@ -169,8 +205,7 @@ def live_cap_cents(cfg, key):
     return int(cents)
 
 
-def _dollars_setting_cents(cfg, key):
-    value = raw(cfg, key)
+def _dollars_cents(value, key):
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):

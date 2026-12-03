@@ -1,23 +1,32 @@
-"""Local paper ledger. Marked to the public quote. Its own book, its own file.
+"""Local paper ledger. Its own book, its own file. Paper never fills at Kalshi's listed quote: it trails the order
+book by seconds in a fast market, so every fill and Close is priced from a book.
 
-A buy fills only when the public ask is at or through the limit, and books at that ask.
-A sell fills only when the public bid is at or through the limit, and books at that bid.
-Every fill pays Kalshi's taker fee at the named rate kalshi.fee_rate; a NULL rate is "before fees", named,
-never a silent zero. P&L is after fees. Cash left counts what was spent, what was paid in fees and what rests.
-NULL paper cash refuses the desk and names the setting. Paper trading is switched on through the desk's own
-settings door (``setup``), with Hermes's config writer, never a hand edit.
+A buy placed from the desk reads that market's book (``book_reader``): at or under the limit it fills whole at the
+book ask, rounded up, if the top level holds it; otherwise it is refused in words or rests. A resting limit fills
+later only from a market row priced from a fresh book (``quote_source: "book"``), at that ask. A Close sells at the
+book bid rounded down. Open rows are marked to the book bid when the row has one, else the listed bid, and say which.
+Every fill pays Kalshi's taker fee at kalshi.fee_rate. P&L is after fees. Cash left counts what was spent, what was
+paid in fees and what rests. Paper works out of the box: a NULL setting reads as its starting value
+(``settings.starting_value``), and the ledger file is made on the first write. The three values are changed through
+the desk's own settings door (``setup``), with Hermes's config writer, never a hand edit.
 """
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import os
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from pm.filesystem import durable_write_bytes, lock_path, unlock_fd
+
 from . import fees
-from .errors import KalshiError
-from .money import cents_to_dollars
+from .errors import KalshiError, UpstreamAnswer
+from .markets import book_top, clean_ticker
+from .money import cents_to_dollars, dollars_to_cents_down, dollars_to_cents_up
 from .settings import (
     API_KEY_ID,
     FEE_RATE,
@@ -28,8 +37,10 @@ from .settings import (
     PAPER_MAX,
     PRIVATE_KEY,
     paper_cash_cents,
+    paper_value,
     raw,
     setting_name,
+    starting_value,
     unset_setting,
     write_setting,
 )
@@ -40,9 +51,14 @@ SIDES = ("yes", "no")
 # would book cost as cash spent and pay the wrong side, so the desk never takes one.
 ACTIONS = ("buy",)
 CLOSED_STATES = ("settled", "closed")
-# What the settings door proposes. The GM sees and changes these before anything is written; the fee rate is
-# Kalshi's published taker rate (fees.SOURCE), not a guess.
-SETUP_DEFAULTS = {"cash_usd": 100, "max_contracts": 50, "fee_rate": float(fees.SCHEDULE_TAKER_RATE)}
+# A resting limit fills and marks; a filled position keeps marking to the live bid until it closes or settles.
+MARKED_STATES = ("open", "filled")
+# Only a market Kalshi still trades has a quote that can fill or mark a row; any other status keeps its last quote.
+TRADING_STATES = ("open", "active")
+LEDGER_LOCK_SECONDS = 2.0
+# A ticker Kalshi answered 404 for is not asked again on every snapshot.
+NOT_FOUND_RETRY = timedelta(minutes=10)
+_NOT_FOUND = {}
 SETUP_SETTINGS = (LEDGER_PATH, PAPER_CASH, PAPER_MAX, FEE_RATE)
 DOOR_BODY_KEYS = ("cash_usd", "max_contracts", "fee_rate")
 NEVER_FROM_THE_DOOR = (API_KEY_ID, PRIVATE_KEY, LIVE_ORDERS, OPENING_LIVE)
@@ -82,43 +98,110 @@ def load_ledger(path):
 
 
 def save_ledger(path, ledger):
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+    """Replace the ledger whole: a temp file beside it, fsynced, swapped in with ``os.replace`` (retried while
+    Windows holds the file), so a crash or a reader never sees half a ledger. Same JSON as before: two-space
+    indent, UTF-8, the folder made when missing. Callers hold ``ledger_lock``."""
+    durable_write_bytes(Path(path), json.dumps(ledger, indent=2).encode("utf-8"))
+
+
+class LedgerBusy(KalshiError):
+    """The paper ledger's lock was not free in time. Nothing was read or written; the caller says so."""
+
+
+_HELD = threading.local()
+
+
+@contextmanager
+def ledger_lock(path):
+    """Hold the paper ledger for one read-modify-write. One ``<ledger>.lock`` file lock covers this process's
+    threads and every other process on the file (each profile's plugin host is its own). Re-entrant on a thread,
+    so a held pass can still call ``propose`` or ``settle``. Not had within ``LEDGER_LOCK_SECONDS``: ``LedgerBusy``."""
+    key = os.path.abspath(str(path).strip())
+    held = getattr(_HELD, "paths", None)
+    if held is None:
+        held = _HELD.paths = {}
+    if key in held:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
+    lock_file = Path(f"{key}.lock")
+    try:
+        fd = lock_path(lock_file, timeout=LEDGER_LOCK_SECONDS, create_dir=True)
+    except OSError as exc:
+        raise KalshiError(500, f"the paper ledger lock {lock_file.name} could not be opened: {exc}",
+                          field=setting_name(LEDGER_PATH)) from None
+    if fd is None:
+        raise LedgerBusy(503, f"the paper ledger is busy: {lock_file.name} was not free within "
+                              f"{LEDGER_LOCK_SECONDS:g} s; nothing was written", field=setting_name(LEDGER_PATH))
+    held[key] = 1
+    try:
+        yield
+    finally:
+        del held[key]
+        unlock_fd(fd)
+        os.close(fd)
+
+
+@contextmanager
+def editing(path):
+    """The ledger, loaded under ``ledger_lock`` and written back only when something in it changed."""
+    with ledger_lock(path):
+        ledger = load_ledger(path)
+        before = json.dumps(ledger, sort_keys=True)
+        yield ledger
+        if json.dumps(ledger, sort_keys=True) != before:
+            save_ledger(path, ledger)
+
+
+def ledger_path(cfg):
+    """The paper ledger: kalshi.ledger_path when set, else ``kalshi/paper-ledger.json`` under this profile's home."""
+    path = raw(cfg, LEDGER_PATH)
+    if isinstance(path, str) and path.strip():
+        return path.strip()
+    from hermes_constants import get_hermes_home
+    return Path(get_hermes_home(), *LEDGER_FILE).as_posix()
 
 
 def require_paper(cfg):
-    """Paper is off when cash is NULL. A missing ledger path is named, not invented."""
-    if paper_cash_cents(cfg) is None:
-        raise KalshiError(
-            409,
-            f"{setting_name(PAPER_CASH)} is NULL. Paper desk is off.",
-            field=setting_name(PAPER_CASH),
-        )
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip():
-        raise KalshiError(
-            409,
-            f"{setting_name(LEDGER_PATH)} is NULL. Paper desk has nowhere to write.",
-            field=setting_name(LEDGER_PATH),
-        )
-    return path.strip(), paper_cash_cents(cfg)
-
-
-def _on(cfg):
-    path = raw(cfg, LEDGER_PATH)
-    return paper_cash_cents(cfg) is not None and isinstance(path, str) and bool(path.strip())
+    """``(ledger path, cash in cents)``. Paper is always on; a set cash that is not a number is named."""
+    try:
+        cash = paper_cash_cents(cfg)
+    except ValueError as exc:
+        raise KalshiError(400, str(exc), field=setting_name(PAPER_CASH)) from None
+    return ledger_path(cfg), cash
 
 
 def _rate(cfg):
-    """The named fee rate as stored (None when NULL); a value that is not a rate is named."""
-    value = raw(cfg, FEE_RATE)
+    """The fee rate in use: the stored one, or the schedule's when NULL. A value that is not a rate is named."""
+    value = paper_value(cfg, FEE_RATE)
     fees.rate_or_none(value)
     return value
 
 
 def _quote_cents(market, side, kind):
-    return market.get(f"{side}_{kind}_cents")
+    """The quote in whole cents, never better than the real one: Kalshi's exact dollars string, when the market
+    carries it, with an ask rounded up and a bid rounded down ('0.0420' asks 5, '0.9290' bids 92), the same as the
+    row's cents. An empty side ('0.0000', '1.0000' or none) is None: nothing to fill against or mark to."""
+    exact = market.get(f"{side}_{kind}_dollars")
+    if exact is not None and str(exact).strip():
+        cents = dollars_to_cents_up(exact) if kind == "ask" else dollars_to_cents_down(exact)
+    else:
+        cents = market.get(f"{side}_{kind}_cents")
+    return int(cents) if cents is not None and 1 <= int(cents) <= 99 else None
+
+
+def quotable(market, moment):
+    """True when the market's quote can fill or mark a paper row: Kalshi still trades it (open or active), it has
+    no result and its close has not passed. A closed market's last quote is frozen, not a price."""
+    if str(market.get("status") or "").strip().lower() not in TRADING_STATES:
+        return False
+    if (market.get("result") or "").strip():
+        return False
+    closes = _parse_close(market.get("close_time"))
+    return closes is None or moment < closes
 
 
 def _size(market, side, kind):
@@ -136,6 +219,12 @@ def price_reached(placement, market):
 def mark_cents(placement, market):
     """Open paper is marked to the live bid of the held side, not the ask."""
     return _quote_cents(market, placement["side"], "bid")
+
+
+def held_tickers(cfg):
+    """Every ticker with a row still waiting on a fill, a close or a result, whatever its series."""
+    rows = load_ledger(ledger_path(cfg))["placements"]
+    return sorted({row["ticker"] for row in rows if row.get("ticker") and row.get("status") not in CLOSED_STATES})
 
 
 def _reserve(limit_cents, contracts, rate):
@@ -156,51 +245,98 @@ def _market_time(value, name):
     return value
 
 
-def propose(cfg, ticker, side, action, limit_cents, contracts, source="propose", now=None, market_open=None, market_close=None):
+def _book_take(book, side, limit_cents, contracts):
+    """What a buy at ``limit_cents`` takes from this book now: ``(dollars, cents, size)`` of the top ask when it is
+    at or under the limit and holds the whole order, None when the ask is above the limit (the order rests). An
+    empty side, an ask paper cannot buy, or a top level smaller than the order is refused in words: v1 has no
+    partial fills and never walks the book."""
+    SIDE = side.upper()
+    top = book_top(book, side, "ask")
+    if top is None:
+        raise KalshiError(409, f"No {SIDE} sell offers in the book right now; nothing filled.", field="book")
+    dollars, cents, size = top
+    if not 1 <= cents <= 99:
+        raise KalshiError(409, f"The {SIDE} ask in the book is ${dollars}; paper buys in whole cents from 1¢ to 99¢, "
+                               "so nothing filled.", field="book")
+    if cents > int(limit_cents):
+        return None
+    if int(contracts) > size:
+        raise KalshiError(409, f"The best {SIDE} offer is {size:g} contracts at {cents}¢; this order is for {contracts}. "
+                               "Paper fills only from the top of the book, so nothing filled.", field="book")
+    return dollars, cents, size
+
+
+def _trade(moment, contracts, price, fee, dollars, size):
+    return {"at": moment.isoformat(), "contracts": contracts, "price_cents": price, "fee_centicents": fee,
+            "quote_source": "book", "dollars": dollars, "level_size": size}
+
+
+def propose(cfg, ticker, side, action, limit_cents, contracts, source="propose", now=None, market_open=None,
+            market_close=None, book_reader=None, test_data=False):
+    """Place a paper buy. With ``book_reader`` (the desk's ticket) the market's book is read after the checks: at
+    or under the limit the buy fills whole at the book ask now, above it the limit rests. Without one (an agent's
+    proposal, an opening limit) it rests, and fills only from a book later."""
     path, cash = require_paper(cfg)
     _check(ticker, side, action, limit_cents, contracts)
+    ticker = clean_ticker(ticker)
     market_open = _market_time(market_open, "market_open")
     market_close = _market_time(market_close, "market_close")
     _check_max(cfg, contracts)
     rate = _rate(cfg)
     moment = _now(now)
-    ledger = load_ledger(path)
-    hold = _reserve(limit_cents, contracts, rate)
-    free = summary(ledger, cash)["cash_left_cents"]
-    if hold > free:
-        raise KalshiError(409, f"paper cash free is {cents_to_dollars(free)}; this limit needs {cents_to_dollars(hold)}", field=setting_name(PAPER_CASH))
-    row = {
-        "id": f"paper-{len(ledger['placements']) + 1}",
-        "ticker": ticker,
-        "side": side,
-        "action": action,
-        "limit_cents": int(limit_cents),
-        "contracts": int(contracts),
-        "filled": 0,
-        "reserved_cents": hold,
-        "cost_cents": 0,
-        "fee_centicents": 0,
-        "fee_cents": 0,
-        "fee_rate": None if rate is None else str(rate),
-        "before_fees": rate is None,
-        "status": "open",
-        "outcome": "open",
-        "source": source,
-        "opened_at": moment.isoformat(),
-        "market_open": market_open,
-        "market_close": market_close,
-        "fills": [],
-    }
-    ledger["placements"].append(row)
-    _day_bucket(ledger, moment)["placed"] = _day_bucket(ledger, moment).get("placed", 0) + 1
-    save_ledger(path, ledger)
+    # the book is read before the ledger is held: the lock is never kept across a network call
+    take = _book_take(book_reader(ticker), side, limit_cents, contracts) if book_reader is not None else None
+    with editing(path) as ledger:
+        free = summary(ledger, cash)["cash_left_cents"]
+        if take is not None:
+            fee = fees.fee_centicents(contracts, take[1], rate)
+            hold = take[1] * int(contracts) + (fees.cents_from_centicents(fee) or 0)
+            if hold > free:
+                raise KalshiError(409, f"paper cash free is {cents_to_dollars(free)}; this buy costs {cents_to_dollars(hold)} "
+                                       "with its fee, so nothing filled", field=setting_name(PAPER_CASH))
+        else:
+            hold = _reserve(limit_cents, contracts, rate)
+            if hold > free:
+                raise KalshiError(409, f"paper cash free is {cents_to_dollars(free)}; this limit needs {cents_to_dollars(hold)}", field=setting_name(PAPER_CASH))
+        row = {
+            "id": f"paper-{len(ledger['placements']) + 1}",
+            "ticker": ticker,
+            "side": side,
+            "action": action,
+            "limit_cents": int(limit_cents),
+            "contracts": int(contracts),
+            "filled": 0,
+            "reserved_cents": hold,
+            "cost_cents": 0,
+            "fee_centicents": 0,
+            "fee_cents": 0,
+            "fee_rate": None if rate is None else str(rate),
+            "before_fees": rate is None,
+            "status": "open",
+            "outcome": "open",
+            "source": source,
+            "opened_at": moment.isoformat(),
+            "market_open": market_open,
+            "market_close": market_close,
+            "fills": [],
+        }
+        if test_data:
+            row["test_data"] = True
+        if take is not None:
+            dollars, price, size = take
+            fee = fees.fee_centicents(contracts, price, rate)
+            row["fills"].append(_trade(moment, int(contracts), price, fee, dollars, size))
+            row.update(filled=int(contracts), cost_cents=price * int(contracts), fee_centicents=fee or 0,
+                       fee_cents=fees.cents_from_centicents(fee or 0), reserved_cents=0, status="filled",
+                       outcome="filled", quote_source="book", fill_dollars=dollars, fill_level_size=size)
+            row["before_fees"] = booked_before_fees(row)
+        ledger["placements"].append(row)
+        _day_bucket(ledger, moment)["placed"] = _day_bucket(ledger, moment).get("placed", 0) + 1
     return row
 
 
 def _check_max(cfg, contracts):
-    cap = raw(cfg, PAPER_MAX)
-    if cap is None:
-        return
+    cap = paper_value(cfg, PAPER_MAX)
     try:
         limit = int(str(cap))
     except (TypeError, ValueError) as exc:
@@ -225,50 +361,77 @@ def _check(ticker, side, action, limit_cents, contracts):
         raise KalshiError(400, "contracts must be a positive integer", field="contracts")
 
 
-def apply_quote(cfg, market, now=None):
-    """Fill what the public quote has reached, at the quote. Mark the rest to the bid."""
+def apply_quote(cfg, market, now=None, test_data=False):
+    """Fill what a book-priced market row has reached, at its ask. Mark the rest to the bid."""
     path, _cash = require_paper(cfg)
     rate = _rate(cfg)
-    ledger = load_ledger(path)
     moment = _now(now)
+    live = quotable(market, moment)
     changed = []
-    for row in ledger["placements"]:
-        if row.get("ticker") != market.get("ticker") or row.get("status") not in ("open",):
-            continue
-        if price_reached(row, market):
-            _fill(row, market, moment, ledger, rate)
-        row["mark_cents"] = mark_cents(row, market)
-        row["unrealized_cents"] = _unrealized(row)
-        changed.append(row["id"])
-    save_ledger(path, ledger)
+    with editing(path) as ledger:
+        for row in ledger["placements"]:
+            if not live or row.get("ticker") != market.get("ticker") or row.get("status") not in MARKED_STATES:
+                continue
+            _quote_row(row, market, moment, ledger, rate, test_data)
+            changed.append(row["id"])
     return {"updated": changed, "placements": [row for row in ledger["placements"] if row.get("ticker") == market.get("ticker")]}
 
 
-def apply_quotes(cfg, markets, now=None):
-    """Every open market with a resting row, not only the one the pane selected."""
-    if not _on(cfg):
-        return []
-    resting = {row.get("ticker") for row in load_ledger(raw(cfg, LEDGER_PATH).strip())["placements"] if row.get("status") == "open"}
+def apply_quotes(cfg, markets, now=None, test_data=False):
+    """Every trading market with a resting or held row, not only the one the pane selected, in one locked pass
+    and at most one write. A market Kalshi no longer trades (see ``quotable``) neither fills nor marks: its rows
+    keep their last mark. Only a row priced from a book fills."""
+    path, _cash = require_paper(cfg)
+    rate = _rate(cfg)
+    moment = _now(now)
     touched = []
-    for market in markets or []:
-        if market.get("ticker") in resting:
-            apply_quote(cfg, market, now=now)
-            touched.append(market["ticker"])
+    with editing(path) as ledger:
+        held = {}
+        for row in ledger["placements"]:
+            if row.get("status") in MARKED_STATES:
+                held.setdefault(row.get("ticker"), []).append(row)
+        for market in markets or []:
+            rows = held.get(market.get("ticker"))
+            if rows and quotable(market, moment):
+                for row in rows:
+                    _quote_row(row, market, moment, ledger, rate, test_data)
+                touched.append(market["ticker"])
     return touched
 
 
-def _fill(row, market, moment, ledger, rate):
+def _quote_row(row, market, moment, ledger, rate, test_data=False):
+    if row.get("status") == "open" and market.get("quote_source") == "book" and price_reached(row, market):
+        _fill(row, market, moment, ledger, rate, test_data)
+    row["mark_cents"] = mark_cents(row, market)
+    row["mark_source"] = market.get("quote_source") or "list"
+    row["unrealized_cents"] = _unrealized(row)
+
+
+def _fill(row, market, moment, ledger, rate, test_data=False):
     remaining = int(row["contracts"]) - int(row["filled"])
     if remaining <= 0:
         return
     kind = "ask"
     shown = _size(market, row["side"], kind)
-    take = remaining if shown is None else min(remaining, shown)
+    price = int(_quote_cents(market, row["side"], kind))
+    seen = row.get("fill_quote")
+    # The same ask at the same size is liquidity this row already took on an earlier read: only size added at that
+    # price since then is new. The quote is remembered as last seen, so size others took is not counted as new.
+    offered = shown
+    if shown is not None and isinstance(seen, dict) and seen.get("price_cents") == price:
+        offered = max(0, shown - int(seen.get("size") or 0))
+        seen["size"] = shown
+    take = remaining if offered is None else min(remaining, offered)
     if take <= 0:
         return
-    price = int(_quote_cents(market, row["side"], kind))
+    if shown is not None:
+        row["fill_quote"] = {"price_cents": price, "size": shown}
     fee = fees.fee_centicents(take, price, rate)
-    row["fills"].append({"at": moment.isoformat(), "contracts": take, "price_cents": price, "fee_centicents": fee})
+    dollars = market.get(f"{row['side']}_{kind}_dollars")
+    row["fills"].append(_trade(moment, take, price, fee, dollars, shown))
+    row.update(quote_source="book", fill_dollars=dollars, fill_level_size=shown)
+    if test_data:
+        row["test_data"] = True
     row["filled"] = int(row["filled"]) + take
     row["cost_cents"] = int(row.get("cost_cents") or 0) + price * take
     row["fee_centicents"] = int(row.get("fee_centicents") or 0) + (fee or 0)
@@ -301,8 +464,7 @@ def _unrealized(row):
     mark = row.get("mark_cents")
     if filled <= 0 or mark is None:
         return None
-    avg = int(row["cost_cents"]) // filled
-    return (int(mark) - avg) * filled
+    return int(mark) * filled - int(row.get("cost_cents") or 0)
 
 
 def settle(cfg, market, now=None):
@@ -311,54 +473,46 @@ def settle(cfg, market, now=None):
     if result not in SIDES:
         raise KalshiError(400, "market result is not yes or no", field="result")
     path, cash = require_paper(cfg)
-    ledger = load_ledger(path)
     moment = _now(now)
     closed = []
-    for row in ledger["placements"]:
-        if row.get("ticker") != market.get("ticker") or row.get("status") in CLOSED_STATES:
-            continue
-        payout = _payout(row, result)
-        fee_cents = int(row.get("fee_cents") or 0)
-        row["status"] = "settled"
-        row["result"] = result
-        row["payout_cents"] = payout
-        row["pnl_cents"] = payout - int(row.get("cost_cents") or 0) - fee_cents
-        row["before_fees"] = booked_before_fees(row)
-        if int(row.get("filled") or 0) <= 0:
-            row["outcome"] = "not_filled"
-        elif int(row["filled"]) < int(row["contracts"]):
-            row["outcome"] = "partial"
-        else:
-            row["outcome"] = "filled"
-        row["reserved_cents"] = 0
-        row["settled_at"] = moment.isoformat()
-        bucket = _day_bucket(ledger, moment)
-        bucket["pnl_cents"] = bucket.get("pnl_cents", 0) + row["pnl_cents"]
-        bucket["fees_cents"] = bucket.get("fees_cents", 0) + fee_cents
-        bucket[row["outcome"]] = bucket.get(row["outcome"], 0) + 1
-        closed.append(row["id"])
-    save_ledger(path, ledger)
+    with editing(path) as ledger:
+        for row in ledger["placements"]:
+            if row.get("ticker") != market.get("ticker") or row.get("status") in CLOSED_STATES:
+                continue
+            payout = _payout(row, result)
+            fee_cents = int(row.get("fee_cents") or 0)
+            row["status"] = "settled"
+            row["result"] = result
+            row["payout_cents"] = payout
+            row["pnl_cents"] = payout - int(row.get("cost_cents") or 0) - fee_cents
+            row["before_fees"] = booked_before_fees(row)
+            if int(row.get("filled") or 0) <= 0:
+                row["outcome"] = "not_filled"
+            elif int(row["filled"]) < int(row["contracts"]):
+                row["outcome"] = "partial"
+            else:
+                row["outcome"] = "filled"
+            row["reserved_cents"] = 0
+            row["settled_at"] = moment.isoformat()
+            bucket = _day_bucket(ledger, moment)
+            bucket["pnl_cents"] = bucket.get("pnl_cents", 0) + row["pnl_cents"]
+            bucket["fees_cents"] = bucket.get("fees_cents", 0) + fee_cents
+            bucket[row["outcome"]] = bucket.get(row["outcome"], 0) + 1
+            closed.append(row["id"])
     return {"settled": closed, "cash_cents": cash, "note": "cash setting is the opening bankroll; pnl is in the day bucket"}
 
 
 
-def close(cfg, row_id, client, now=None):
-    """Sell a held paper position at the live bid, now: a taker sell that pays the fee, realizes the P&L and frees
-    the cash. The one Sell the desk offers, so pressing it never opens the other side. Nothing is sent to Kalshi."""
+def close(cfg, row_id, client, now=None, book_reader=None, test_data=False):
+    """Sell a held paper position at the book bid, now: a taker sell that pays the fee, realizes the P&L and frees
+    the cash. The one Sell the desk offers, so pressing it never opens the other side. Nothing is sent to Kalshi.
+    The market is read for its status; the price comes from its book (``book_reader``, else one read through
+    ``client``). A bid smaller than the position is refused: Close sells all of it, from the top level only."""
     path, _cash = require_paper(cfg)
     rate = _rate(cfg)
-    ledger = load_ledger(path)
     moment = _now(now)
-    row = next((item for item in ledger["placements"] if item.get("id") == row_id), None)
-    if row is None:
-        raise KalshiError(404, f"no paper row {row_id!r}", field="id")
-    if row.get("status") in CLOSED_STATES:
-        raise KalshiError(409, f"{row_id} is already {row['status']}", field="id")
-    if row.get("action") != "buy":
-        raise KalshiError(409, f"{row_id} is a sell; only a bought position closes here", field="id")
-    held = int(row.get("filled") or 0)
-    if held <= 0:
-        raise KalshiError(409, f"{row_id} holds nothing to close; its limit is still resting", field="id")
+    row = _closable(load_ledger(path), row_id)
+    # the market and its book are read before the ledger is held: the lock is never kept across a network call
     body = client.get_json(f"/markets/{row['ticker']}")
     if not isinstance(body, dict):
         raise KalshiError(502, f"the public read of {row['ticker']} was not an object", field="market")
@@ -370,33 +524,56 @@ def close(cfg, row_id, client, now=None):
     closes = _parse_close(market.get("close_time"))
     if closes is not None and moment >= closes:
         raise KalshiError(409, f"{row['ticker']} closed at {closes.isoformat()}; the desk books it from the result", field="close_time")
-    bid = _quote_cents(market, row["side"], "bid")
-    if bid is None or int(bid) <= 0:
-        raise KalshiError(409, f"{row['ticker']} has no {row['side']} bid to close into right now", field="bid")
-    shown = _size(market, row["side"], "bid")
-    if shown is not None and int(shown) < held:
-        raise KalshiError(409, f"the {row['side']} bid shows {int(shown)}; this position holds {held}, and Close sells all of it",
-                          field="bid")
-    price = int(bid)
-    fee = fees.fee_centicents(held, price, rate)
-    proceeds = price * held
-    row["close"] = {"at": moment.isoformat(), "contracts": held, "price_cents": price, "fee_centicents": fee}
-    row["fee_centicents"] = int(row.get("fee_centicents") or 0) + (fee or 0)
-    row["fee_cents"] = fees.cents_from_centicents(row["fee_centicents"])
-    row["before_fees"] = booked_before_fees(row)
-    row["status"] = "closed"
-    row["outcome"] = "closed"
-    row["reserved_cents"] = 0
-    row["payout_cents"] = proceeds
-    row["pnl_cents"] = proceeds - int(row.get("cost_cents") or 0) - int(row["fee_cents"])
-    row["mark_cents"] = price
-    row["unrealized_cents"] = None
-    row["closed_at"] = moment.isoformat()
-    bucket = _day_bucket(ledger, moment)
-    bucket["pnl_cents"] = bucket.get("pnl_cents", 0) + row["pnl_cents"]
-    bucket["fees_cents"] = bucket.get("fees_cents", 0) + int(row["fee_cents"])
-    bucket["closed"] = bucket.get("closed", 0) + 1
-    save_ledger(path, ledger)
+    if book_reader is None:
+        from .feed import read_book
+        book = read_book(client, row["ticker"])
+    else:
+        book = book_reader(row["ticker"])
+    top = book_top(book, row["side"], "bid")
+    SIDE = row["side"].upper()
+    if top is None or not 1 <= top[1] <= 99:
+        raise KalshiError(409, f"No {SIDE} buy offers in the book right now; nothing was sold.", field="bid")
+    dollars, price, shown = top
+    with editing(path) as ledger:
+        # the row as it is now: a close, settle or fill that landed during the read wins over the first look
+        row = _closable(ledger, row_id)
+        held = int(row["filled"])
+        if shown < held:
+            raise KalshiError(409, f"The best {SIDE} bid is {shown:g} contracts at {price}¢; this position holds {held}, and "
+                                   "Close sells all of it from the top of the book, so nothing was sold.", field="bid")
+        fee = fees.fee_centicents(held, price, rate)
+        proceeds = price * held
+        row["close"] = _trade(moment, held, price, fee, dollars, shown)
+        if test_data:
+            row["test_data"] = True
+        row["fee_centicents"] = int(row.get("fee_centicents") or 0) + (fee or 0)
+        row["fee_cents"] = fees.cents_from_centicents(row["fee_centicents"])
+        row["before_fees"] = booked_before_fees(row)
+        row["status"] = "closed"
+        row["outcome"] = "closed"
+        row["reserved_cents"] = 0
+        row["payout_cents"] = proceeds
+        row["pnl_cents"] = proceeds - int(row.get("cost_cents") or 0) - int(row["fee_cents"])
+        row["mark_cents"], row["mark_source"] = price, "book"
+        row["unrealized_cents"] = None
+        row["closed_at"] = moment.isoformat()
+        bucket = _day_bucket(ledger, moment)
+        bucket["pnl_cents"] = bucket.get("pnl_cents", 0) + row["pnl_cents"]
+        bucket["fees_cents"] = bucket.get("fees_cents", 0) + int(row["fee_cents"])
+        bucket["closed"] = bucket.get("closed", 0) + 1
+    return row
+
+
+def _closable(ledger, row_id):
+    row = next((item for item in ledger["placements"] if item.get("id") == row_id), None)
+    if row is None:
+        raise KalshiError(404, f"no paper row {row_id!r}", field="id")
+    if row.get("status") in CLOSED_STATES:
+        raise KalshiError(409, f"{row_id} is already {row['status']}", field="id")
+    if row.get("action") != "buy":
+        raise KalshiError(409, f"{row_id} is a sell; only a bought position closes here", field="id")
+    if int(row.get("filled") or 0) <= 0:
+        raise KalshiError(409, f"{row_id} holds nothing to close; its limit is still resting", field="id")
     return row
 
 
@@ -406,8 +583,6 @@ def settle_due(cfg, client, known=(), now=None):
     A market still in the desk's own lists (``known``) is read from there; any other is asked for by ticker on
     the public API, once its close has passed (a row that never learned its close is asked at once and told).
     A market past its close with no result yet waits for the next read. Nothing here sends."""
-    if not _on(cfg):
-        return {"settled": [], "waiting": [], "errors": []}
     path, _cash = require_paper(cfg)
     moment = _now(now)
     ledger = load_ledger(path)
@@ -423,6 +598,11 @@ def settle_due(cfg, client, known=(), now=None):
     settled, waiting, errors = [], [], []
     for ticker in due:
         market = listed.get(ticker)
+        missing = _NOT_FOUND.get(ticker)
+        if market is None and missing is not None and moment < missing[0] + NOT_FOUND_RETRY:
+            errors.append({"ticker": ticker, "error": f"{missing[1]}; asked again after "
+                                                      f"{(missing[0] + NOT_FOUND_RETRY).isoformat()}"})
+            continue
         if market is None:
             try:
                 body = client.get_json(f"/markets/{ticker}")
@@ -431,8 +611,11 @@ def settle_due(cfg, client, known=(), now=None):
                 from .markets import market_view
                 market = market_view(body.get("market") or body)
             except (KalshiError, ValueError) as exc:
+                if isinstance(exc, UpstreamAnswer) and exc.answered == 404:
+                    _NOT_FOUND[ticker] = (moment, f"Kalshi has no market {ticker} (404)")
                 errors.append({"ticker": ticker, "error": str(exc)})
                 continue
+            _NOT_FOUND.pop(ticker, None)
         result = (market.get("result") or "").strip().lower()
         if result in SIDES:
             settle(cfg, market, now=moment)
@@ -448,14 +631,10 @@ def settle_due(cfg, client, known=(), now=None):
 
 
 def _remember_close(path, ticker, close_iso):
-    ledger = load_ledger(path)
-    changed = False
-    for row in ledger["placements"]:
-        if row.get("ticker") == ticker and row.get("status") not in CLOSED_STATES and not row.get("market_close"):
-            row["market_close"] = close_iso
-            changed = True
-    if changed:
-        save_ledger(path, ledger)
+    with editing(path) as ledger:
+        for row in ledger["placements"]:
+            if row.get("ticker") == ticker and row.get("status") not in CLOSED_STATES and not row.get("market_close"):
+                row["market_close"] = close_iso
 
 
 def _payout(row, result):
@@ -506,31 +685,11 @@ def summary(ledger, cash_cents):
 
 
 def book(cfg):
-    """The local book, or the named off state. Never another desk's file."""
-    if paper_cash_cents(cfg) is None:
-        return {
-            "on": False,
-            "setting": setting_name(PAPER_CASH),
-            "state": "NULL",
-            "message": f"{setting_name(PAPER_CASH)} is NULL. Paper desk is off.",
-            "placements": [],
-            "opening_skips": [],
-            "days": {},
-        }
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip():
-        return {
-            "on": False,
-            "setting": setting_name(LEDGER_PATH),
-            "state": "NULL",
-            "message": f"{setting_name(LEDGER_PATH)} is NULL. Paper desk is off.",
-            "placements": [],
-            "opening_skips": [],
-            "days": {},
-        }
-    ledger = load_ledger(path.strip())
+    """The local book and the values it runs on (``in_use``: each setting, or its starting value when NULL). Never
+    another desk's file. A ledger not written yet is an empty book."""
+    ledger = load_ledger(ledger_path(cfg))
     cash = paper_cash_cents(cfg)
-    rate = raw(cfg, FEE_RATE)
+    rate = paper_value(cfg, FEE_RATE)
     fee_error = None
     try:
         fees.rate_or_none(rate)
@@ -541,11 +700,17 @@ def book(cfg):
         "on": True,
         "setting": setting_name(PAPER_CASH),
         "cash_cents": cash,
-        "ledger_path_set": True,
+        "in_use": {
+            "cash_usd": cents_to_dollars(cash),
+            "max_contracts": paper_value(cfg, PAPER_MAX),
+            "fee_rate": str(rate),
+            "starting": [setting_name(key) for key in (PAPER_CASH, PAPER_MAX, FEE_RATE) if raw(cfg, key) is None],
+        },
+        "ledger_path_set": raw(cfg, LEDGER_PATH) is not None,
         "fee_setting": setting_name(FEE_RATE),
-        "fee_rate": None if rate is None else str(rate),
+        "fee_rate": str(rate),
         "fee_error": fee_error,
-        "before_fees": rate is None,
+        "before_fees": False,
         "before_fees_rows": totals["before_fees_rows"],
         "summary": totals,
         "placements": [dict(row, before_fees=booked_before_fees(row)) for row in ledger["placements"]],
@@ -600,11 +765,7 @@ def day_report(ledger, day):
 
 def expire_at_close(cfg, markets, now=None):
     """Unfilled size dies at that market's close. Nothing rolls to the next window."""
-    if paper_cash_cents(cfg) is None:
-        return []
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip():
-        return []
+    path = ledger_path(cfg)
     moment = _now(now)
     closes = {}
     for market in markets or []:
@@ -612,23 +773,21 @@ def expire_at_close(cfg, markets, now=None):
         closed = _parse_close(market.get("close_time"))
         if ticker and closed is not None:
             closes[ticker] = closed
-    ledger = load_ledger(path.strip())
     died = []
-    for row in ledger["placements"]:
-        if row.get("status") != "open":
-            continue
-        closed = closes.get(row.get("ticker")) or _parse_close(row.get("market_close"))
-        if closed is None or moment < closed:
-            continue
-        filled = int(row.get("filled") or 0)
-        row["outcome"] = "not_filled" if filled == 0 else "partial"
-        row["status"] = "expired"
-        row["reserved_cents"] = 0
-        row["expired_at"] = moment.isoformat()
-        row["note"] = "unfilled size died at close"
-        died.append(row["ticker"])
-    if died:
-        save_ledger(path.strip(), ledger)
+    with editing(path) as ledger:
+        for row in ledger["placements"]:
+            if row.get("status") != "open":
+                continue
+            closed = closes.get(row.get("ticker")) or _parse_close(row.get("market_close"))
+            if closed is None or moment < closed:
+                continue
+            filled = int(row.get("filled") or 0)
+            row["outcome"] = "not_filled" if filled == 0 else "partial"
+            row["status"] = "expired"
+            row["reserved_cents"] = 0
+            row["expired_at"] = moment.isoformat()
+            row["note"] = "unfilled size died at close"
+            died.append(row["ticker"])
     return died
 
 
@@ -672,13 +831,13 @@ def _rate_number(value):
 
 
 def setup_view(cfg, writable):
-    """What the pane needs to offer "Turn on paper trading": whether this host can write, the proposed values
-    (a valid value that is already set is shown as it is, never replaced by a proposal), the settings it would
+    """What the ticket's "Change" control needs: whether this host can write, the values to start the three fields
+    from (a valid value that is set is shown as it is, a NULL one as its starting value), the settings a save would
     write, which of them are NULL now and which are set."""
     defaults = {
-        "cash_usd": _stored_or(raw(cfg, PAPER_CASH), lambda value: _json_number(_money_text(value, PAPER_CASH)), SETUP_DEFAULTS["cash_usd"]),
-        "max_contracts": _stored_or(raw(cfg, PAPER_MAX), lambda value: int(_count_text(_json_number(str(value)), PAPER_MAX)), SETUP_DEFAULTS["max_contracts"]),
-        "fee_rate": _stored_or(raw(cfg, FEE_RATE), _rate_number, SETUP_DEFAULTS["fee_rate"]),
+        "cash_usd": _stored_or(raw(cfg, PAPER_CASH), lambda value: _json_number(_money_text(value, PAPER_CASH)), starting_value(PAPER_CASH)),
+        "max_contracts": _stored_or(raw(cfg, PAPER_MAX), lambda value: int(_count_text(_json_number(str(value)), PAPER_MAX)), starting_value(PAPER_MAX)),
+        "fee_rate": _stored_or(raw(cfg, FEE_RATE), _rate_number, float(starting_value(FEE_RATE))),
     }
     return {
         "writable": bool(writable),
@@ -728,7 +887,7 @@ def _count_text(value, key):
 
 
 def setup(cfg, body, writer, home, unsetter=None):
-    """Turn paper trading on: write the ledger path under this profile's home, the starting cash, the max
+    """Save the paper values the ticket's "Change" opened: the ledger path under this profile's home, the cash, the max
     contracts per fill and the fee rate, through Hermes's own writer. Checks every value first; a write that
     fails half-way is put back through the same writers. Keys and live switches are never set from here."""
     if not isinstance(body, dict):

@@ -162,7 +162,11 @@ def snapshot():
     try:
         writer, _unsetter = settings_writers()
         cfg = _settled_config()
-        return _part("desk").snapshot(cfg, writable=writer is not None, key_presence=_owner_key_presence())
+        feed = shared_feed()
+        # a resting paper limit fills only from a book the feed read in the last 2 s, never the listed quote
+        return _part("desk").snapshot(cfg, client=public_client(), writable=writer is not None,
+                                      key_presence=_owner_key_presence(), books=feed.fresh_book,
+                                      endpoints=feed.endpoints)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
 
@@ -185,13 +189,22 @@ def ticket():
     return _part("desk").ticket(config_reader())
 
 
+def _fill_book_reader(client):
+    """A paper fill's book: the feed's own when at most 2 s old, else one depth-5 read through this request's
+    client (the same addresses the feed reads from)."""
+    feed = shared_feed()
+    return lambda ticker: feed.book_for_fill(ticker, client)
+
+
 @router.post("/paper")
 def paper(body: dict):
     _refuse_secrets(body)
     try:
+        cfg = config_reader()
+        feed = shared_feed()
         # the pane sends the market's own open and close so the desk knows when to ask for the result
         row = _part("paper").propose(
-            config_reader(),
+            cfg,
             str(body.get("ticker") or ""),
             body.get("side"),
             body.get("action"),
@@ -199,6 +212,8 @@ def paper(body: dict):
             body.get("contracts"),
             market_open=body.get("market_open"),
             market_close=body.get("market_close"),
+            book_reader=_fill_book_reader(public_client()),
+            test_data=bool(feed.endpoints.get("test_data")),
         )
     except Exception as exc:
         status = getattr(exc, "status", 400)
@@ -208,14 +223,27 @@ def paper(body: dict):
 
 @router.post("/paper/close")
 def paper_close(body: dict):
-    """Close a held paper position at the live bid, now. The one Sell the desk offers."""
+    """Close a held paper position at the book bid, now. The one Sell the desk offers."""
     _refuse_secrets(body)
     try:
-        row = _part("paper").close(config_reader(), body.get("id"), _part("public").PublicClient())
+        client = public_client()
+        row = _part("paper").close(config_reader(), body.get("id"), client, book_reader=_fill_book_reader(client),
+                                   test_data=bool(shared_feed().endpoints.get("test_data")))
     except Exception as exc:
         status = getattr(exc, "status", 400)
         raise HTTPException(status_code=status, detail=str(exc)) from None
     return {"placement": row}
+
+
+@router.post("/mode")
+def mode(body: dict):
+    """The desk's one mode, paper or live. Live is refused in words while this build has no live trading."""
+    _refuse_secrets(body)
+    writer, _unsetter = settings_writers()
+    try:
+        return _part("desk").set_mode(config_reader(), body, writer)
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
 
 
 @router.post("/opening/rule")
@@ -355,3 +383,52 @@ async def desk_settings_write(request: Request):
     body = await _live_body(request, ("setting", "value"))
     writer, unsetter = settings_writers()
     return await _owner_work(lambda home: _desk().settings_write(home, config_reader, writer, unsetter, body))
+
+
+# ---- the canvas: real-time feed, market picker, one market's history -------------------------------------------
+
+def shared_feed():
+    """The process's feed. Its read addresses come from the config the first time it is made, and only then."""
+    return _part("feed").shared(lambda: _part("settings").saved_endpoints(config_reader()))
+
+
+def public_client():
+    endpoints = shared_feed().endpoints
+    return _part("public").PublicClient(base=endpoints["public_base"], spot_url=endpoints["spot_rest"])
+
+
+def owner():
+    return _part("desk").owner_name(profile_home())
+
+
+@router.get("/live")
+def live(ticker: str | None = None, tickers: str | None = None, since_seq: int | None = None,
+         books: str | None = None):
+    """The feed's memory, now. Watches the asked-for markets for 30 s, reads the asked-for books, and starts the feed
+    if it is idle; never a network call, a config read or a ledger read inside the request (the config is read once,
+    when the process's feed is first made)."""
+    feed = _part("feed")
+    try:
+        selected, others = feed.parse_watch(ticker, tickers)
+        booked = feed.parse_books(books)
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
+    shared = shared_feed()
+    shared.touch(selected, others, books=booked)
+    return shared.live(selected, others, since_seq=since_seq, owner=owner(), books=booked)
+
+
+@router.get("/markets/list")
+def markets_list(series: str | None = None, event: str | None = None):
+    try:
+        return _part("desk").markets_list(config_reader(), public_client(), series=series, event=event)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@router.get("/market/history")
+def market_history(ticker: str, minutes: int | None = None):
+    try:
+        return _part("desk").market_history(config_reader(), ticker, minutes=minutes, client=public_client())
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 502), detail=str(exc)) from None
