@@ -252,6 +252,13 @@ export function ruleGroups(rules) {
   ]
 }
 
+// `{ rule id: short label }` from /cup/rules, for the one-line player rows; empty before the rules are read.
+export function shortLabels(rules) {
+  const out = {}
+  for (const rule of rules && Array.isArray(rules.rules) ? rules.rules : []) if (rule && rule.short) out[rule.id] = rule.short
+  return out
+}
+
 // A player's plain name from its rule id: the owner's own prefix dropped, words spaced, a lone letter capitalised.
 export function playerName(id, owner) {
   const words = String(id || '').split('-').filter(Boolean)

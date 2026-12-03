@@ -125,8 +125,18 @@ const SAYS = {
   'luck-dice': 'Bets 1 contract on a side picked at random, doubling after a loss.',
 }
 
+// 14: the short label each player carries as data (cup/rules_short.json in the shipped cup)
+const SHORT = {
+  [PRIMARY]: 'Leaning side at 5 min, double after a loss',
+  'alpha-double-down-safe': 'Double down, capped at 4',
+  'house-trend': 'YES above the line, 3 min left',
+  'house-fade': 'NO when YES is over 80¢',
+  'luck-coin': 'Coin toss, 1 contract',
+  'luck-dice': 'Random side, double after a loss',
+}
+
 function rulesBody() {
-  const rule = (id, owner, control) => ({ id, owner, control, family: 'both', says: SAYS[id], rule: { id } })
+  const rule = (id, owner, control) => ({ id, owner, control, family: 'both', says: SAYS[id], short: SHORT[id], rule: { id } })
   return {
     frozen: false,
     primary: PRIMARY,
@@ -371,7 +381,7 @@ function noteButtons() {
   for (const node of buttons()) {
     const name = nameOf(node)
     assert.ok(name, `a Contest button has no name: ${node.outerHTML}`)
-    SEEN.add(kindOf(name))
+    SEEN.add(node.classList.contains('kd-cup-row') ? '<player row>' : kindOf(name))
   }
 }
 
@@ -403,7 +413,61 @@ test('the clock under test is Chicago time', () => {
   assert.equal(new Date(START_MS).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }), '2:06 PM')
 })
 
-test('not started: one paragraph explains the contest, every rule is listed in its group with its sentence, and Start asks first', async () => {
+const rowNames = () => texts('.kd-cup-group .kd-cup-row')
+const openRows = () => [...widget().querySelectorAll('.kd-cup-row[aria-expanded="true"]')]
+
+test('14: before a start the summary and Start lead, each player is one row of name and short label, and a press opens its whole rule in place, one at a time', async () => {
+  const desk = await openDesk({
+    '/cup': () => notStartedBoard(),
+    '/cup/now': () => NOT_STARTED_NOW,
+    '/cup/rules': rulesBody(),
+  })
+  try {
+    const all = [...widget().querySelectorAll('*')]
+    const start = named('Start contest')
+    const firstGroup = widget().querySelector('.kd-cup-group')
+    assert.ok(all.indexOf(widget().querySelector('.kd-cup-summary')) < all.indexOf(start), 'the summary comes first')
+    assert.ok(all.indexOf(start) < all.indexOf(firstGroup), 'Start comes before the list in DOM order')
+    assert.deepEqual(texts('.kd-cup-group h3'), ['Your double-down strategy (2)', 'Other strategies (2)', 'Luck (controls) (2)'])
+    assert.deepEqual(rowNames(), [
+      `Double downYour strategy${SHORT[PRIMARY]}`,
+      `Double down safe${SHORT['alpha-double-down-safe']}`,
+      `Trend${SHORT['house-trend']}`,
+      `Fade${SHORT['house-fade']}`,
+      `Coin${SHORT['luck-coin']}`,
+      `Dice${SHORT['luck-dice']}`,
+    ], 'his own first and marked as his, then other strategies, then the luck controls')
+    const shown = widget().textContent
+    for (const sentence of Object.values(SAYS)) assert.ok(!shown.includes(sentence), `no full sentence by default: ${sentence}`)
+    assert.equal(widget().querySelector('.kd-cup-says'), null)
+    assert.deepEqual(openRows(), [])
+    for (const row of widget().querySelectorAll('.kd-cup-row')) {
+      assert.equal(row.tagName, 'BUTTON', 'a row is a button, so Enter opens it too')
+      assert.equal(row.getAttribute('aria-expanded'), 'false')
+    }
+
+    const trend = widget().querySelector('[data-rule="house-trend"] .kd-cup-row')
+    PRESSED.add('<player row>')
+    await within(() => { trend.click() })
+    assert.deepEqual(texts('.kd-cup-says'), [SAYS['house-trend']], 'opening one shows exactly one sentence')
+    assert.deepEqual(openRows(), [trend])
+    assert.equal(document.getElementById(trend.getAttribute('aria-controls')).textContent, SAYS['house-trend'])
+
+    const coin = widget().querySelector('[data-rule="luck-coin"] .kd-cup-row')
+    await within(() => { coin.click() })
+    assert.deepEqual(texts('.kd-cup-says'), [SAYS['luck-coin']], 'opening another closes the first')
+    assert.deepEqual(openRows(), [coin])
+    assert.equal(trend.getAttribute('aria-expanded'), 'false')
+
+    await within(() => { coin.click() })
+    assert.equal(widget().querySelector('.kd-cup-says'), null, 'a second press closes it')
+    assert.equal(coin.getAttribute('aria-controls'), null)
+  } finally {
+    await desk.close()
+  }
+})
+
+test('not started: one summary line, the runner and the judging in fine print, and Start asks first', async () => {
   let started = false
   const desk = await openDesk({
     '/cup': () => notStartedBoard(),
@@ -417,19 +481,14 @@ test('not started: one paragraph explains the contest, every rule is listed in i
   })
   try {
     assert.deepEqual(desk.cupReads(), ['/cup/now', '/cup', '/cup/rules'], 'mounted and on screen: the three cup reads at once')
-    assert.equal(paragraphs()[0], 'The Kalshi Cup plays 6 strategies, luck controls included, against the same Bitcoin markets, side by side, on paper, for 100 windows (15-minute and hourly), about 20 hours. Each strategy bets by its own written rule. The luck controls show what chance alone makes, so a strategy only counts as better when it beats the best of them by more than luck could explain. Money is paper money; Kalshi is only read for prices.')
-    assert.ok(has('No contest runner is running on this machine right now.'))
+    assert.deepEqual(paragraphs(), [
+      '6 strategies, luck controls included, play the same Bitcoin markets side by side on paper for 100 windows (15-minute and hourly), about 20 hours.',
+      'No contest runner is running on this machine right now.',
+      'Each strategy bets by its own written rule. The luck controls show what chance alone makes, so a strategy only counts as better when it beats the best of them by more than luck could explain. Money is paper money; Kalshi is only read for prices. Press a player to read its rule.',
+      'Paper money only. Nothing is sent to Kalshi.',
+    ])
     assert.equal(widget().querySelector('.kd-cup-red'), null, '11: not started is a normal state, not a red line')
     assert.ok(!has('The cup runner has not written what it is doing yet.'))
-    assert.deepEqual(texts('.kd-cup-group h3'), ['Your double-down strategy (2)', 'Other strategies (2)', 'Luck (controls) (2)'])
-    assert.deepEqual(texts('.kd-cup-group li'), [
-      `Double downYour strategy: ${SAYS[PRIMARY]}`,
-      `Double down safe: ${SAYS['alpha-double-down-safe']}`,
-      `Trend: ${SAYS['house-trend']}`,
-      `Fade: ${SAYS['house-fade']}`,
-      `Coin: ${SAYS['luck-coin']}`,
-      `Dice: ${SAYS['luck-dice']}`,
-    ])
     assert.equal(widget().querySelector('.kd-cup-confirm'), null)
     await press('Start contest')
     assert.equal(textOf('.kd-cup-confirm p'), 'Starts now and runs about 20 hours. Paper money only. Nothing is sent to Kalshi.')
@@ -629,10 +688,10 @@ test('leaderboard: net first, your strategy pinned and marked, the best luck con
     assert.deepEqual(leaderIds(), [PRIMARY, 'house-trend', 'house-fade', 'house-p01', 'house-p02', 'house-p03', 'house-p04', 'house-p05', 'house-p06', 'house-p07', 'house-p08', 'luck-coin'])
     assert.equal(widget().querySelector(`tr[data-player="${PRIMARY}"]`).className, 'mine')
     assert.equal(widget().querySelector('tr[data-player="luck-coin"]').className, 'comparison')
-    assert.deepEqual(leaderCells(PRIMARY), ['2', 'Double downYour strategy', '+$1.20', '20', '12–8', '$1.68', '8 ($3.28)', '3', 'ahead but not proven yet (needs 30 traded windows)',
+    assert.deepEqual(leaderCells(PRIMARY), ['2', `Double downYour strategy${SHORT[PRIMARY]}`, '+$1.20', '20', '12–8', '$1.68', '8 ($3.28)', '3', 'ahead but not proven yet (needs 30 traded windows)',
       '15 min: holding 4 YES at 41¢ (+$0.20); hour: waiting: decides at 2:50 PM (bet 1)'])
-    assert.deepEqual(leaderCells('house-trend'), ['1', 'TrendOther', '+$3.00', '35', '22–13', '$0.00', '1 ($0.41)', '2', 'leading', 'waiting: decides at 2:13 PM (bet 2)'])
-    assert.deepEqual(leaderCells('luck-coin'), ['12', 'CoinLuck, shown for comparison', '+$0.20', '20', '10–10', '$0.00', '1 ($0.41)', '2', 'best luck control', 'traded and flat (−$0.03)'])
+    assert.deepEqual(leaderCells('house-trend'), ['1', `TrendOther${SHORT['house-trend']}`, '+$3.00', '35', '22–13', '$0.00', '1 ($0.41)', '2', 'leading', 'waiting: decides at 2:13 PM (bet 2)'])
+    assert.deepEqual(leaderCells('luck-coin'), ['12', `CoinLuck, shown for comparison${SHORT['luck-coin']}`, '+$0.20', '20', '10–10', '$0.00', '1 ($0.41)', '2', 'best luck control', 'traded and flat (−$0.03)'])
     const live = id => leaderCells(id).at(-1)
     assert.equal(live('house-fade'), 'holding 10 NO at 55¢ (no bid to mark it)')
     assert.equal(live('house-p01'), 'skipped: thin book')
@@ -651,7 +710,7 @@ test('leaderboard: net first, your strategy pinned and marked, the best luck con
     assert.equal(leaderIds().length, 16, 'all players, the luck control in its own place')
     assert.deepEqual(leaderIds().slice(-5), ['luck-coin', 'house-p09', 'house-p10', 'alpha-double-down-safe', 'luck-dice'])
     assert.equal(widget().querySelector('tr.comparison'), null)
-    assert.deepEqual(leaderCells('alpha-double-down-safe').slice(0, 2), ['15', 'Double down safeYour double-down'])
+    assert.deepEqual(leaderCells('alpha-double-down-safe').slice(0, 2), ['15', `Double down safeYour double-down${SHORT['alpha-double-down-safe']}`])
     await press('Show the top 10')
     assert.equal(leaderIds().length, 12)
     assert.equal(textOf('.kd-cup-board > .kd-cup-fine'), 'Ranked by net per contract per window, after fees. Your strategy is pinned first; the best luck control is always shown.')
@@ -928,6 +987,7 @@ test('failed reads: a first failure is one red sentence with Try again; a later 
 // The Contest's buttons by accessible name, for Playwright. Names in <> stand for a player or a window.
 const CONTROLS = [
   'Back to <player>',
+  '<player row>',
   'Back to leaderboard',
   'Cancel',
   'Leaderboard',

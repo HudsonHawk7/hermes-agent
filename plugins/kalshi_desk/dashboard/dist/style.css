@@ -195,6 +195,9 @@
 .kd-phone .kd-cup-name{font-size:14px}
 .kd-phone .kd-cup-live{font-size:14px}
 .kd-phone .kd-cup-facts dt{font-size:14px}
+.kd-phone .kd-cup-short{font-size:14px}
+.kd-phone .kd-cup-row{font-size:14px}
+.kd-phone .kd-cup-says{font-size:14px}
 .kd-phone .kd-cup-events{font-size:14px}
 @container (max-width:640px){
 .kd-phone .kd-cup-table tbody td[data-label]::before{font-size:14px}

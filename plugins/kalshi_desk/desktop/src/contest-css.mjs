@@ -30,8 +30,15 @@ export const CONTEST_CSS = `
 .kd-cup-facts div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--ui-stroke-secondary);padding:3px 0}
 .kd-cup-facts dt{font-size:13px;color:var(--ui-text-secondary)}
 .kd-cup-facts dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
-.kd-cup-group ul{margin:4px 0 10px;padding-left:18px}
-.kd-cup-group li{margin:3px 0}
+.kd-cup-summary{font-weight:550}
+.kd-cup-short{display:inline-block;margin-left:8px;font-size:13px;color:var(--ui-text-secondary)}
+.kd-cup-group ul{margin:4px 0 10px;padding:0;list-style:none}
+.kd-cup-group li{margin:0;border-bottom:1px solid var(--ui-stroke-secondary)}
+.kd-cup-row{display:block;width:100%;border:0;background:transparent;padding:5px 2px;font-size:14px;color:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kd-cup-row::before{content:"\\25B8";display:inline-block;width:1em;color:var(--ui-text-secondary)}
+.kd-cup-row[aria-expanded=true]::before{content:"\\25BE"}
+.kd-cup-row .kd-cup-pname{font-weight:600}
+.kd-cup-says{margin:0 0 6px 1em;font-size:13px;color:var(--ui-text-secondary)}
 .kd-cup-confirm{margin:8px 0;padding:10px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-card)}
 .kd-cup-events{max-height:260px;overflow:auto;margin:4px 0;padding-left:18px;font-size:13px}
 @container (max-width:640px){

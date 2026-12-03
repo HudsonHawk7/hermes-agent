@@ -328,11 +328,14 @@ def test_an_unreadable_now_json_is_a_sentence_not_a_trace(api, tmp_path):
 
 # ---- GET /cup/rules ---------------------------------------------------------------------------------------------------
 
+SHORT = rules_mod.short_labels()
+
+
 def test_cup_rules_lists_the_defaults_before_start_and_the_frozen_rules_after(api, tmp_path):
     _module, client, folder, clock = api
     before = client.get(PREFIX + "/cup/rules").json()
     expected = [{"id": rule["id"], "owner": rule["owner"], "control": rule["control"], "family": rule["family"],
-                 "says": rules_mod.says(rule), "rule": rule} for rule in DEFAULTS]
+                 "says": rules_mod.says(rule), "short": SHORT[rule["id"]], "rule": rule} for rule in DEFAULTS]
     assert before == {"frozen": False, "primary": "gm-blackjack-a-early", "primary_group": PRIMARY_GROUP,
                       "rules": expected}
 

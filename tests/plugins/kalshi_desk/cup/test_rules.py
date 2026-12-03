@@ -670,3 +670,17 @@ def test_load_default_refuses_a_bad_or_repeated_rule(tmp_path, monkeypatch):
     path.write_text(json.dumps([dict(BY_ID["control-always-yes"], family="weekly")]), encoding="utf-8")
     with pytest.raises(ValueError, match="family 'weekly'"):
         rules.load_default()
+
+
+def test_14_every_default_player_has_a_short_label_of_a_few_words_written_as_data():
+    """The Contest widget draws each player on one line by its short label; the label is written by hand in
+    rules_short.json, never cut from the sentence."""
+    labels = rules.short_labels()
+    ids = [rule["id"] for rule in rules.load_default()]
+    assert sorted(labels) == sorted(ids), "one label for every default player and none for a player that is gone"
+    for name in ids:
+        label = labels[name]
+        assert 0 < len(label) <= rules.SHORT_MAX, (name, label)
+        assert len(label.split()) <= 9, (name, label)
+        assert not rules.says(next(rule for rule in DEFAULTS if rule["id"] == name)).startswith(label), (
+            f"{name}: the label is its own words, not the start of the sentence")

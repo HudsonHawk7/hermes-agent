@@ -2870,8 +2870,15 @@ const CONTEST_CSS = `
 .kd-cup-facts div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--ui-stroke-secondary);padding:3px 0}
 .kd-cup-facts dt{font-size:13px;color:var(--ui-text-secondary)}
 .kd-cup-facts dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
-.kd-cup-group ul{margin:4px 0 10px;padding-left:18px}
-.kd-cup-group li{margin:3px 0}
+.kd-cup-summary{font-weight:550}
+.kd-cup-short{display:inline-block;margin-left:8px;font-size:13px;color:var(--ui-text-secondary)}
+.kd-cup-group ul{margin:4px 0 10px;padding:0;list-style:none}
+.kd-cup-group li{margin:0;border-bottom:1px solid var(--ui-stroke-secondary)}
+.kd-cup-row{display:block;width:100%;border:0;background:transparent;padding:5px 2px;font-size:14px;color:inherit;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kd-cup-row::before{content:"\\25B8";display:inline-block;width:1em;color:var(--ui-text-secondary)}
+.kd-cup-row[aria-expanded=true]::before{content:"\\25BE"}
+.kd-cup-row .kd-cup-pname{font-weight:600}
+.kd-cup-says{margin:0 0 6px 1em;font-size:13px;color:var(--ui-text-secondary)}
 .kd-cup-confirm{margin:8px 0;padding:10px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;background:var(--ui-bg-card)}
 .kd-cup-events{max-height:260px;overflow:auto;margin:4px 0;padding-left:18px;font-size:13px}
 @container (max-width:640px){
@@ -3136,6 +3143,13 @@ function ruleGroups(rules) {
     { id: 'others', title: 'Other strategies', rules: rules.rules.filter(rule => !rule.control && !mine.includes(rule)) },
     { id: 'luck', title: 'Luck (controls)', rules: rules.rules.filter(rule => rule.control && !mine.includes(rule)) },
   ]
+}
+
+// `{ rule id: short label }` from /cup/rules, for the one-line player rows; empty before the rules are read.
+function shortLabels(rules) {
+  const out = {}
+  for (const rule of rules && Array.isArray(rules.rules) ? rules.rules : []) if (rule && rule.short) out[rule.id] = rule.short
+  return out
 }
 
 // A player's plain name from its rule id: the owner's own prefix dropped, words spaced, a lone letter capitalised.
@@ -4985,8 +4999,9 @@ function RealTicketWidget({ state, store }) {
 registerWidget({ id: 'realticket', title: 'Real ticket', defaultOn: false, span: 6, minSpan: 3, dock: null, render: RealTicketWidget })
 
 // ---- widgets/contest.mjs ----
-// Contest: the Kalshi Cup on paper. Before a start it explains the contest and lists every player by group, with a
-// Start button behind a confirm step; while it runs it counts the open window down, says how the runner is, and
+// Contest: the Kalshi Cup on paper. Before a start it says what the contest is in one line with the Start button (behind
+// a confirm step) under it, then lists every player by group, one row each with its short label, its full rule opened
+// in place on a press; while it runs it counts the open window down, says how the runner is, and
 // keeps a sortable leaderboard with each player's live move this window; a player or a window opens in place.
 // Every number comes from the files the contest runner writes; nothing here sends anything to Kalshi.
 
@@ -5050,9 +5065,30 @@ function ReadErrors({ cupState }) {
 
 // ---- not started ----------------------------------------------------------------------------------------------------
 
+// A player's one-line words: its name, "Your strategy" on the owner's own, and its short label (rules_short.json).
+// The same in the list before a start and in the standings after.
+function playerWords(name, mine, short) {
+  return [
+    h('b', { key: 'name', className: 'kd-cup-pname' }, name),
+    mine ? h('span', { key: 'mine', className: 'kd-cup-tag mine' }, 'Your strategy') : null,
+    short ? h('span', { key: 'short', className: 'kd-cup-short' }, short) : null,
+  ]
+}
+
+// One player, one row; pressing it (or Enter on it) opens its full sentence in place, and closes the one open before.
+function PlayerRow({ rule, mine, open, onToggle, uid }) {
+  const saysId = `kd-cup-says-${rule.id}${uid}`
+  return h('li', { 'data-rule': rule.id, className: open ? 'open' : undefined },
+    h('button', { type: 'button', className: 'kd-cup-row', 'aria-expanded': open ? 'true' : 'false', 'aria-controls': open ? saysId : undefined, onClick: onToggle },
+      ...playerWords(playerName(rule.id, rule.owner), mine, rule.short)),
+    open ? h('p', { id: saysId, className: 'kd-cup-says' }, rule.says) : null)
+}
+
 function NotStarted({ cup, cupState }) {
   const [confirm, setConfirm] = useState(false)
-  const whyId = `kd-cup-start-why${useId()}`
+  const [openId, setOpenId] = useState(null)
+  const uid = useId()
+  const whyId = `kd-cup-start-why${uid}`
   const { board, rules, rulesError, post } = cupState
   const about = board.cup.about_hours
   const target = board.cup.target
@@ -5060,18 +5096,7 @@ function NotStarted({ cup, cupState }) {
   const groups = ruleGroups(rules)
   const count = rules && Array.isArray(rules.rules) ? rules.rules.length : null
   return h('div', { className: 'kd-cup-start' },
-    h('p', null, `The Kalshi Cup plays ${count == null ? 'every strategy' : `${count} strategies`}, luck controls included, against the same Bitcoin markets, side by side, on paper, for ${target} windows (15-minute and hourly), about ${about} hours. Each strategy bets by its own written rule. The luck controls show what chance alone makes, so a strategy only counts as better when it beats the best of them by more than luck could explain. Money is paper money; Kalshi is only read for prices.`),
-    board.runner && board.runner.state === 'no runner' ? line('No contest runner is running on this machine right now.', 'kd-cup-amber') : null,
-    rulesError && !rules ? line(`Could not read the strategies: ${rulesError}`, 'kd-cup-red') : null,
-    !rules && !rulesError ? line('Reading the strategies…', 'kd-cup-fine') : null,
-    ...groups.map(group => h('section', { key: group.id, className: 'kd-cup-group', 'data-group': group.id },
-      h('h3', null, `${group.title} (${group.rules.length})`),
-      group.rules.length
-        ? h('ul', null, ...group.rules.map(rule => h('li', { key: rule.id, 'data-rule': rule.id },
-          h('b', null, playerName(rule.id, rule.owner)),
-          rule.id === rules.primary ? h('span', { className: 'kd-cup-tag mine' }, 'Your strategy') : null,
-          `: ${rule.says}`)))
-        : line('None in this contest.', 'kd-cup-fine'))),
+    h('p', { className: 'kd-cup-summary' }, `${count == null ? 'Every strategy' : `${count} strategies`}, luck controls included, play the same Bitcoin markets side by side on paper for ${target} windows (15-minute and hourly), about ${about} hours.`),
     confirm
       ? h('div', { className: 'kd-cup-confirm', role: 'group', 'aria-label': 'Confirm the start' },
         h('p', null, `Starts now and runs about ${about} hours. Paper money only. Nothing is sent to Kalshi.`),
@@ -5082,6 +5107,22 @@ function NotStarted({ cup, cupState }) {
         h('button', { type: 'button', className: 'kd-ghost', disabled: busy, 'aria-describedby': busy ? whyId : undefined, onClick: () => setConfirm(true) }, 'Start contest'),
         busy ? h('span', { id: whyId, className: 'kd-cup-fine' }, 'Sending the start…') : null),
     h(SentLine, { post, commands: ['start'] }),
+    board.runner && board.runner.state === 'no runner' ? line('No contest runner is running on this machine right now.', 'kd-cup-amber') : null,
+    h('p', { className: 'kd-cup-fine' }, 'Each strategy bets by its own written rule. The luck controls show what chance alone makes, so a strategy only counts as better when it beats the best of them by more than luck could explain. Money is paper money; Kalshi is only read for prices. Press a player to read its rule.'),
+    rulesError && !rules ? line(`Could not read the strategies: ${rulesError}`, 'kd-cup-red') : null,
+    !rules && !rulesError ? line('Reading the strategies…', 'kd-cup-fine') : null,
+    ...groups.map(group => h('section', { key: group.id, className: 'kd-cup-group', 'data-group': group.id },
+      h('h3', null, `${group.title} (${group.rules.length})`),
+      group.rules.length
+        ? h('ul', null, ...group.rules.map(rule => h(PlayerRow, {
+          key: rule.id,
+          rule,
+          uid,
+          mine: rule.id === rules.primary,
+          open: openId === rule.id,
+          onToggle: () => setOpenId(openId === rule.id ? null : rule.id),
+        })))
+        : line('None in this contest.', 'kd-cup-fine'))),
   )
 }
 
@@ -5150,7 +5191,8 @@ function Leaderboard({ cupState, live, showLive, onOpen, dim, look, setLook }) {
   const { sort, all } = look
   const setSort = next => setLook({ ...look, sort: next })
   const setAll = next => setLook({ ...look, all: next })
-  const { board } = cupState
+  const { board, rules } = cupState
+  const shorts = shortLabels(rules)
   const rows = board.tables.combined || []
   if (!rows.length) return line(board.standings_note || 'No standings yet.', 'kd-cup-fine')
   const columns = CUP_COLUMNS.filter(column => showLive || column.key !== 'live')
@@ -5173,7 +5215,8 @@ function Leaderboard({ cupState, live, showLive, onOpen, dim, look, setLook }) {
           if (column.key === 'player') {
             return h('td', { key: 'player', className: 'wide' },
               h('button', { type: 'button', className: 'kd-cup-name', 'aria-label': `Open ${row.name}`, onClick: () => onOpen(row.id) }, row.name),
-              h('span', { className: `kd-cup-tag${row.tag === 'Your strategy' ? ' mine' : ''}` }, row.comparison ? `${row.tag}, shown for comparison` : row.tag))
+              h('span', { className: `kd-cup-tag${row.tag === 'Your strategy' ? ' mine' : ''}` }, row.comparison ? `${row.tag}, shown for comparison` : row.tag),
+              shorts[row.id] ? h('span', { className: 'kd-cup-short' }, shorts[row.id]) : null)
           }
           if (column.key === 'live') return h('td', { key: 'live', className: 'kd-cup-live wide', 'data-label': column.label }, row.live)
           const cls = column.key === 'net' ? cupTone(row.net_cc) : undefined

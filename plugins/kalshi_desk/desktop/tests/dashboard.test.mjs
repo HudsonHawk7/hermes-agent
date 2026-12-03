@@ -663,7 +663,7 @@ test('the 14 px floor restates every font-size rule the Portfolio added, raised 
 // The Contest branch's font-size rules (contest-css.mjs), the same way; the last sits in its narrow-container query.
 const CONTEST_FONT_RULES = [
   ['.kd-cup', 14], ['.kd-cup h3', 14], ['.kd-cup .kd-cup-fine', 14], ['.kd-cup-clock', 16], ['.kd-cup-tabs button', 14],
-  ['.kd-cup-table', 14], ['.kd-cup-table th', 14], ['.kd-cup-table th button', 14], ['.kd-cup-tag', 14], ['.kd-cup-name', 14],
+  ['.kd-cup-table', 14], ['.kd-cup-table th', 14], ['.kd-cup-table th button', 14], ['.kd-cup-tag', 14], ['.kd-cup-name', 14], ['.kd-cup-row', 14], ['.kd-cup-short', 14], ['.kd-cup-says', 14],
   ['.kd-cup-live', 14], ['.kd-cup-facts dt', 14], ['.kd-cup-events', 14], ['.kd-cup-table tbody td[data-label]::before', 14, '@container (max-width:640px)'],
 ]
 

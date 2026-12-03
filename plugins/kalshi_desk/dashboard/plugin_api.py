@@ -743,11 +743,13 @@ def cup_rules():
     frozen = cup is not None
     listed = cup["rules"] if frozen else rules_mod.load_default()
     runner_mod = _part("cup.runner")
+    short = rules_mod.short_labels()
     return {"frozen": frozen,
             "primary": cup.get("primary") if frozen else runner_mod.PRIMARY,
             "primary_group": cup.get("primary_group", []) if frozen else list(runner_mod.PRIMARY_GROUP),
             "rules": [{"id": rule["id"], "owner": rule["owner"], "control": rule["control"],
-                       "family": rule["family"], "says": rules_mod.says(rule), "rule": rule}
+                       "family": rule["family"], "says": rules_mod.says(rule), "short": short.get(rule["id"]),
+                       "rule": rule}
                       for rule in listed]}
 
 

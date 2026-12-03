@@ -9,6 +9,10 @@ from decimal import Decimal
 from pathlib import Path
 
 DEFAULT_PATH = Path(__file__).with_name("rules_default.json")
+# Each player's short label (a few words, at most SHORT_MAX characters), written by hand next to its sentence; the
+# widget's one-line row shows it, never a sentence cut short.
+SHORT_PATH = Path(__file__).with_name("rules_short.json")
+SHORT_MAX = 60
 
 M15_S = 900
 HOURLY_S = 3600
@@ -454,6 +458,19 @@ def load_default() -> list[dict]:
     if problems:
         raise ValueError(f"{DEFAULT_PATH.name} is not valid: " + "; ".join(problems))
     return rules
+
+
+def short_labels() -> dict[str, str]:
+    """``{rule id: short label}`` from ``rules_short.json``. A label that is not text or is longer than ``SHORT_MAX``
+    stops the load with every problem named."""
+    labels = json.loads(SHORT_PATH.read_text(encoding="utf-8"))
+    if not isinstance(labels, dict):
+        raise ValueError(f"{SHORT_PATH.name} must hold an object of rule id to label")
+    problems = [f"{name}: the label must be text of 1 to {SHORT_MAX} characters" for name, label in labels.items()
+                if not isinstance(label, str) or not 0 < len(label.strip()) <= SHORT_MAX]
+    if problems:
+        raise ValueError(f"{SHORT_PATH.name} is not valid: " + "; ".join(problems))
+    return {name: label.strip() for name, label in labels.items()}
 
 
 def rules_sha256(rules) -> str:
