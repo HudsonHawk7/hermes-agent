@@ -261,7 +261,19 @@ worktrees:
   install_state_retention_days: 14  # dependency state of a missing checkout outside .worktrees/ and
                                # the data root, unused this long, is reclaimed; 0 keeps it forever.
                                # Read from the root profile's config: its profiles share installs/
+  install_state_keep_hours: 24  # a worktree's environment used inside this window is kept, however
+                               # many there are, so its next run reuses it instead of rebuilding.
+                               # 0 = keep none by use; live installs and Jump slots are always kept
+  install_state_max_gb: 12      # disk budget across the kept non-live environments: over it the
+                               # oldest-used go first. 0 = no budget. Live installs and Jump slots
+                               # are never counted or removed
 ```
+
+Each environment lives at `<data root>/installs/<key>` and is stamped
+`last-used` by every launch (a `-w` worktree run, a test-env build), so
+retention tells a warm environment from a dead one. A removed environment is
+rebuilt on its next use, so the log line names the state, its size and why it
+went: unused past the window, or over the disk budget.
 
 There is no limit on how many trees may exist: hundreds of parallel subagents
 each keep their tree for as long as they work in it. `max_total_gb` only ever

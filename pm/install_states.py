@@ -1,12 +1,18 @@
-"""Reclaim per-checkout dependency state whose checkout is gone.
+"""Reclaim per-checkout dependency state: keep what was used recently, inside a disk budget.
 
-After a successful install, a second path bounds ``installs/`` to the checkout the running gateway uses plus the newest other state dir. Worktrees rebuild on next use. A held lock or a live lease still fails closed, and an undetected live install skips that bound so mtime alone cannot delete it.
+After a successful install, a second path bounds ``installs/`` to the checkouts that are live (the
+running gateway's checkout, a Jump slot) plus every other state used inside
+``worktrees.install_state_keep_hours`` (default 24 h), trimmed oldest-used first to
+``worktrees.install_state_max_gb`` (default 12 GB). A counted "keep the newest one" policy deleted
+the environment of the bot that ran five minutes ago, so each run rebuilt a multi-GB environment;
+one host also carried 402 orphans (80 GB) after a fortnight. A held lock or a live lease still
+fails closed, and an undetected live install skips that bound so a clock alone cannot delete it.
+Every removal logs the state, its size and why it went.
 
 Dependency state lives under ``<home>/installs/<install_key>`` where the key hashes the
 checkout path (:func:`pm.environments.install_key`). Every ``hermes -w`` worktree, review tree
 or scratch clone that boots the agent therefore commits a full environment (venv, test venv,
-PM runtime, ~200 MB each), and nothing removed it when the tree was deleted: one developer
-host carried 402 such orphans (80 GB) after a fortnight of worktree campaigns.
+PM runtime, ~200 MB each).
 
 The state dir records the checkout it belongs to in ``inputs/.project-root`` (written by
 :func:`pm.environments.record_activation_inputs`). A missing path alone does not prove the
@@ -20,9 +26,10 @@ lock, or a dependency / PM runtime generation lease.
 A checkout elsewhere (``~/.cache/review-1/head``, a scratch clone outside the data root) can never
 be proved deleted, so its missing checkout alone would keep the state forever. It is reclaimed
 once the state has also gone unused for ``worktrees.install_state_retention_days``: every sync
-recreates ``inputs/`` and every launch takes a generation lease (moving its
-dir under ``leases/``), so a checkout that still exists behind a mount boundary and is used at all
-keeps its state. One unused for longer is rebuilt by ``hermes pm repair`` / the next activation.
+recreates ``inputs/`` and every launch stamps ``last-used`` (see
+:func:`pm.environments.mark_install_state_used`, called from the lease path) and takes a generation
+lease, so a checkout that still exists behind a mount boundary and is used at all keeps its state.
+One unused for longer is rebuilt by ``hermes pm repair`` / the next activation.
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ import logging
 import os
 import shutil
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from pm.filesystem import is_junction, long_root
@@ -110,11 +118,14 @@ def _provably_deleted(root: Path, data_root: Path) -> bool:
 
 
 def _last_used(state: Path) -> float:
-    """Newest mtime among what a sync (``inputs/`` is recreated, ``facts.json`` rewritten) or a
-    launch (a generation's lease dir, under ``leases/`` or an earlier release's ``.leases``)
-    moves. Not the state dir itself: a part-way removal moves it, and that must not restart the
-    clock for the retry."""
-    paths = [state / "inputs", state / "facts.json", *state.glob("leases/*/*")]
+    """When ``state`` was last used: the ``last-used`` stamp a launch writes, else the newest
+    mtime among what a sync (``inputs/`` is recreated, ``facts.json`` rewritten) or a launch
+    (a generation's lease dir, under ``leases/`` or an earlier release's ``.leases``) moves.
+    Not the state dir itself: a part-way removal moves it, and that must not restart the clock
+    for the retry."""
+    from pm.environments import LAST_USED_MARKER
+
+    paths = [state / LAST_USED_MARKER, state / "inputs", state / "facts.json", *state.glob("leases/*/*")]
     for generations in (state / "environments", state / "pm-runtime" / "generations"):
         if generations.is_dir():
             paths += [generation / ".leases" for generation in generations.iterdir()]
@@ -125,8 +136,9 @@ def _last_used(state: Path) -> float:
     return max(mtimes)
 
 
-def _retention_seconds(data_root: Path) -> float | None:
-    """The store-wide retention, from the config of the data root that owns ``installs/``.
+def _worktrees_setting(data_root: Path, key: str, default: int):
+    """A ``worktrees`` setting, read from the config of the data root that owns ``installs/``.
+
     Every profile of that root shares the store, so the active profile's config must not decide
     for the others: a named profile without the key would apply the default to a state the root
     opted out of reclaiming."""
@@ -135,10 +147,64 @@ def _retention_seconds(data_root: Path) -> float | None:
 
     token = set_hermes_home_override(data_root)
     try:
-        days = cfg_get(load_config_readonly(), "worktrees", "install_state_retention_days", default=14)
+        return cfg_get(load_config_readonly(), "worktrees", key, default=default)
     finally:
         reset_hermes_home_override(token)
+
+
+def _retention_seconds(data_root: Path) -> float | None:
+    """How long a state whose checkout is missing but not provably deleted is left alone."""
+    days = _worktrees_setting(data_root, "install_state_retention_days", 14)
     return days * 86400 if isinstance(days, (int, float)) and days > 0 else None
+
+
+def _keep_seconds(data_root: Path) -> float:
+    """The keep window: a non-live state used inside it is kept, however many there are."""
+    hours = _worktrees_setting(data_root, "install_state_keep_hours", DEFAULT_KEEP_HOURS)
+    if not isinstance(hours, (int, float)) or hours < 0:
+        logger.warning(
+            "worktrees.install_state_keep_hours=%r is not a number of hours; using %s",
+            hours,
+            DEFAULT_KEEP_HOURS,
+        )
+        hours = DEFAULT_KEEP_HOURS
+    return float(hours) * 3600
+
+
+def _max_bytes(data_root: Path) -> int:
+    """The disk budget across kept non-live states; 0 turns it off."""
+    gigabytes = _worktrees_setting(data_root, "install_state_max_gb", DEFAULT_MAX_GB)
+    if not isinstance(gigabytes, (int, float)) or gigabytes < 0:
+        logger.warning(
+            "worktrees.install_state_max_gb=%r is not a size in GB; using %s",
+            gigabytes,
+            DEFAULT_MAX_GB,
+        )
+        gigabytes = DEFAULT_MAX_GB
+    return int(float(gigabytes) * 1024**3)
+
+
+def _state_bytes(state: Path) -> int:
+    """Bytes a state occupies, never following a link or a junction out of it."""
+    total = 0
+    pending = [state]
+    while pending:
+        current = pending.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            path = Path(entry.path)
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if not is_junction(path):
+                        pending.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    return total
 
 
 def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
@@ -265,7 +331,8 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
     return removed
 
 
-DEFAULT_KEEP_NEWEST = 1
+DEFAULT_KEEP_HOURS = 24
+DEFAULT_MAX_GB = 12
 
 
 def _checkout_root_from_entry(entry: Path) -> Path | None:
@@ -340,33 +407,115 @@ def _state_mtime(state: Path) -> float:
         return 0.0
 
 
-def retain_install_state_names(
+@dataclass(frozen=True)
+class RetentionPlan:
+    """One retention pass, decided once: what stays, what goes, and why it went."""
+
+    kept: set[str]
+    evicted: dict[str, str]  # name -> "age" | "limit" | "count"
+    sizes: dict[str, int]  # measured bytes for the states the budget looked at
+    window_hours: float | None = None
+    budget_bytes: int = 0
+
+
+def plan_install_state_retention(
     installs: Path,
     *,
-    keep_newest: int = DEFAULT_KEEP_NEWEST,
+    keep_newest: int | None = None,
+    keep_hours: float | None = None,
+    max_bytes: int | None = None,
     live_names: set[str] | None = None,
-) -> set[str]:
-    """Names to keep: every detected live install, plus the newest *keep_newest* others.
+    now: float | None = None,
+) -> RetentionPlan:
+    """Decide which state dirs stay.
 
-    When *live_names* is empty, keep every non-orphan dir. Mtime keep-newest
-    alone must not delete a live install detection missed.
+    Live installs and Jump slots always stay. Every other state used inside *keep_hours* stays,
+    then the oldest-used go until what stays fits *max_bytes*. ``keep_newest`` is the explicit
+    count override (the old policy, kept for pinning exact retention in tests): when given, the
+    window and the budget are not consulted.
+
+    When *live_names* is empty, keep every non-orphan dir: a keep clock alone must not delete a
+    live install detection missed.
     """
     if not installs.is_dir():
-        return set()
+        return RetentionPlan(set(), {}, {})
     dirs = [p for p in installs.iterdir() if p.is_dir()]
     if live_names is None:
         live_names = live_install_state_names(installs)
     if not live_names:
-        return {p.name for p in dirs}
+        return RetentionPlan({p.name for p in dirs}, {}, {})
     others = [p for p in dirs if p.name not in live_names]
-    others.sort(key=_state_mtime, reverse=True)
     kept = set(live_names)
-    kept.update(p.name for p in others[: max(0, keep_newest)])
-    for name in list(kept):  # a kept junction keeps the state dir behind it too
+    evicted: dict[str, str] = {}
+    sizes: dict[str, int] = {}
+    if keep_newest is not None:
+        others.sort(key=_state_mtime, reverse=True)
+        kept.update(p.name for p in others[: max(0, keep_newest)])
+        evicted.update({p.name: "count" for p in others[max(0, keep_newest):]})
+    else:
+        now = time.time() if now is None else now
+        data_root = installs.resolve().parent
+        seconds = float(keep_hours) * 3600 if keep_hours is not None else _keep_seconds(data_root)
+        budget = int(max_bytes) if max_bytes is not None else _max_bytes(data_root)
+        used: list[tuple[float, Path]] = []
+        for state in others:
+            last = _last_used(state)
+            if seconds > 0 and now - last <= seconds:
+                used.append((last, state))
+            else:
+                evicted[state.name] = "age"
+        if budget > 0:
+            for _last, state in used:
+                sizes[state.name] = _state_bytes(state)
+            total = sum(sizes.values())
+            for _last, state in sorted(used, key=lambda item: (item[0], item[1].name)):
+                if total <= budget:
+                    break
+                evicted[state.name] = "limit"
+                total -= sizes[state.name]
+            used = [item for item in used if item[1].name not in evicted]
+        kept.update(state.name for _last, state in used)
+        kept = _with_junction_targets(installs, kept, evicted)
+        return RetentionPlan(
+            kept,
+            {name: why for name, why in evicted.items() if name not in kept},
+            sizes,
+            window_hours=seconds / 3600,
+            budget_bytes=budget,
+        )
+    kept = _with_junction_targets(installs, kept, evicted)
+    return RetentionPlan(kept, evicted, sizes)
+
+
+def _with_junction_targets(installs: Path, kept: set[str], evicted: dict[str, str]) -> set[str]:
+    """A kept junction keeps the state dir behind it; a target is never evicted by name."""
+    for name in list(kept):
         target_name = _junction_target_name(installs / name)
         if target_name is not None:
             kept.add(target_name)
+            evicted.pop(target_name, None)
     return kept
+
+
+def retain_install_state_names(
+    installs: Path,
+    *,
+    keep_newest: int | None = None,
+    keep_hours: float | None = None,
+    max_bytes: int | None = None,
+    live_names: set[str] | None = None,
+    now: float | None = None,
+) -> set[str]:
+    """Names to keep: every live install, plus every state used inside the keep window, trimmed
+    oldest-used first to the disk budget. See :func:`plan_install_state_retention`."""
+    return plan_install_state_retention(
+        installs,
+        keep_newest=keep_newest,
+        keep_hours=keep_hours,
+        max_bytes=max_bytes,
+        live_names=live_names,
+        now=now,
+    ).kept
 
 
 def _remove_unheld(state: Path) -> bool:
@@ -394,12 +543,16 @@ def _remove_unheld(state: Path) -> bool:
 def prune_install_states(
     installs: Path,
     *,
-    keep_newest: int = DEFAULT_KEEP_NEWEST,
+    keep_newest: int | None = None,
+    keep_hours: float | None = None,
+    max_bytes: int | None = None,
+    now: float | None = None,
 ) -> list[Path]:
-    """Reclaim orphans, then drop unheld state dirs outside live + newest.
+    """Reclaim orphans, then drop unheld state dirs outside live + recently used + budget.
 
-    Never deletes a held or leased dir. Never runs mtime retention when live
-    cannot be detected. A worktree rebuilds its state on next use.
+    Never deletes a held or leased dir. Never runs retention when live cannot be
+    detected. A worktree rebuilds its state on next use, so the point is to not
+    make it do that for an environment it used minutes ago.
     """
     removed = collect_orphan_install_states(installs)
     if not installs.is_dir():
@@ -410,9 +563,20 @@ def prune_install_states(
             "install retention skipped: live install not detected under %s", installs
         )
         return removed
-    keep = retain_install_state_names(installs, keep_newest=keep_newest, live_names=live)
+    now = time.time() if now is None else now
+    plan = plan_install_state_retention(
+        installs,
+        keep_newest=keep_newest,
+        keep_hours=keep_hours,
+        max_bytes=max_bytes,
+        live_names=live,
+        now=now,
+    )
     for state in sorted(installs.iterdir(), key=lambda path: path.name):
-        if state.name in keep:
+        if state.name in plan.kept:
+            continue
+        if state.name not in plan.evicted:
+            logger.debug("install state %s appeared during retention; left alone", state.name)
             continue
         if is_junction(state) or state.is_symlink():
             # Never empty a state dir through the link: remove the entry, leave the target whole.
@@ -422,14 +586,30 @@ def prune_install_states(
             continue
         if not state.is_dir():
             continue
+        size = plan.sizes.get(state.name) or _state_bytes(state)
+        why = _eviction_note(plan, state, now)
         if _remove_unheld(state):
             removed.append(state)
-            logger.info("reclaimed non-retained install state %s", state.name)
+            logger.info("install state %s removed: %.1f MB, %s", state.name, size / 1_000_000, why)
     return removed
 
 
+def _eviction_note(plan: RetentionPlan, state: Path, now: float) -> str:
+    """Why a state went, in words a person reading the log can act on."""
+    reason = plan.evicted.get(state.name, "count")
+    if reason == "limit":
+        return f"over the {plan.budget_bytes / 1024**3:.1f} GB kept-state limit, oldest used first"
+    if reason == "count":
+        return "outside the explicit newest-N keep set"
+    unused_hours = (now - _last_used(state)) / 3600
+    return f"unused for {unused_hours:.1f} h, past the {plan.window_hours or 0:.0f} h keep window"
+
+
 def reclaim_install_states(installs: Path | None = None) -> list[Path]:
-    """Orphan reclaim plus live+newest retention. Startup passes call the orphan path only."""
+    """Orphan reclaim plus live + recently-used retention inside the disk budget.
+
+    Startup passes call the orphan path only: rebuilding a kept environment is the point, deleting
+    one that another bot used minutes ago is what this replaces."""
     if installs is None:
         from pm.environments import installs_root
 

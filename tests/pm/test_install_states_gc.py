@@ -11,7 +11,7 @@ import time
 import pm.environments
 import pytest
 from hermes_cli.worktree_ops import _prune_stale_worktrees
-from pm.filesystem import lock_fd
+from pm.filesystem import lock_fd, native
 from pathlib import Path
 
 import pm.install_states
@@ -352,7 +352,8 @@ def test_state_used_while_another_orphan_is_removed_is_kept(tmp_path, monkeypatc
     rmtree = pm.install_states.shutil.rmtree
 
     def remove_then_launch(path, *args, **kwargs):
-        if path == deleted / "environments":
+        # The removal spells paths with long_root() on Windows, so compare the native spelling.
+        if Path(native(path)) == deleted / "environments":
             release = lease_directory(used / "environments" / "gen")
             release()
         return rmtree(path, *args, **kwargs)
