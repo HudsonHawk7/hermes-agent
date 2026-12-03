@@ -94,6 +94,10 @@ class Layout:
         return self.slots_root / "restart-pending.json"
 
     @property
+    def pending_switch_path(self) -> Path:
+        return self.slots_root / "pending-switch.json"
+
+    @property
     def switch_log_path(self) -> Path:
         return self.slots_root / "switch.log"
 
@@ -246,9 +250,13 @@ def atomic_write_json(path: Path, data: dict) -> None:
         raise
 
 
+#: Keys a run may hang on the in-memory state for its own reporting; never written to state.json.
+TRANSIENT_STATE_KEYS = ("recovery_notes",)
+
+
 def save_state(layout: Layout, state: dict) -> None:
     state["history"] = list(state.get("history", []))[-HISTORY_LIMIT:]
-    atomic_write_json(layout.state_path, state)
+    atomic_write_json(layout.state_path, {k: v for k, v in state.items() if k not in TRANSIENT_STATE_KEYS})
 
 
 def stamp(io) -> str:
@@ -270,6 +278,85 @@ def write_active_file(layout: Layout, slot: str) -> None:
     os.replace(tmp, layout.active_slot_file)
 
 
+def write_pending_switch(layout: Layout, record: dict) -> None:
+    """Journal a switch's intent before the junction moves, so a kill mid-swap can be finished (or undone)
+    by the next run instead of leaving ``state.json`` and the link disagreeing forever."""
+    atomic_write_json(layout.pending_switch_path, record)
+
+
+def read_pending_switch(layout: Layout) -> dict | None:
+    path = layout.pending_switch_path
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise JumpRefused(f"cannot read {path}: {exc}") from exc
+    try:
+        record = json.loads(raw)
+    except ValueError as exc:
+        raise JumpRefused(
+            f"{path} is not valid JSON ({exc}); check {layout.junction} by hand, then delete it") from exc
+    if (not isinstance(record, dict) or record.get("active") not in SLOT_NAMES
+            or record.get("target") not in SLOT_NAMES):
+        raise JumpRefused(
+            f"{path} is malformed (need a switch from A|B to A|B); check {layout.junction} by hand, then delete it")
+    return record
+
+
+def clear_pending_switch(layout: Layout) -> None:
+    with contextlib.suppress(OSError):
+        layout.pending_switch_path.unlink()
+
+
+def commit_active(layout: Layout, state: dict, slot: str) -> None:
+    """Point the record at ``slot``: ``state.json`` first (temp + rename), then its ``ACTIVE_SLOT`` mirror.
+    Called only once the junction has already moved, so the record never claims a slot the link is not on."""
+    state["active"] = slot
+    save_state(layout, state)
+    write_active_file(layout, slot)
+
+
+def reconcile(io, layout: Layout, state: dict, *, repair: bool = True) -> list[str]:
+    """Make the record agree with the junction, and the ``ACTIVE_SLOT`` mirror agree with the record.
+
+    A switch moves the link and only then commits ``state.json``, so a kill (or a locked file) in that
+    window leaves the link on the new slot and the record on the old one. The junction is the truth: it
+    is a single directory entry, so it cannot be left half written. The journal says which slot a
+    half-finished switch was moving to, so a link found on neither end refuses instead of guessing.
+    Returns the notes for a repair; with ``repair=False`` (plans, dry runs) it only refuses.
+    """
+    linked = io.junction_target()
+    live = next((name for name in SLOT_NAMES if linked is not None and same_path(linked, layout.slot_path(name))), None)
+    if live is None:
+        return []  # require_agreement names the junction problem
+    pending = read_pending_switch(layout)
+    if pending is not None and live not in (pending["active"], pending["target"]):
+        raise JumpRefused(
+            f"{layout.pending_switch_path} records a switch {pending['active']} -> {pending['target']}, but "
+            f"{layout.junction} points at {linked}; refusing to guess")
+    if not repair:
+        return []
+    notes: list[str] = []
+    was = state["active"]
+    if live != was:
+        state["active"] = live
+        if pending is not None and live == pending["target"] and pending.get("from_sha"):
+            state["slots"][pending["active"]]["last_ran_sha"] = pending["from_sha"]
+        state["last_recovery"] = {"at": stamp(io), "slot": live, "was": was, "junction": str(linked)}
+        save_state(layout, state)
+        notes.append(f"recovered: state.json said {was}, {layout.junction.name} points at slot {live}; recorded {live}")
+        append_publish_log(layout, io, {"step": "recover", "slot": live, "previous": was,
+                                        "junction": str(linked), "outcome": "recovered"})
+    recorded = read_active_file(layout)
+    if recorded != state["active"]:
+        write_active_file(layout, state["active"])
+        notes.append(f"repaired ACTIVE_SLOT: it said {recorded}, state.json says {state['active']}")
+    if pending is not None:
+        clear_pending_switch(layout)
+    return notes
+
+
 def append_publish_log(layout: Layout, io, entry: dict) -> None:
     """One JSON line per prepare, switch, back, adopt and refusal worth remembering. Never raises."""
     line = json.dumps({"at_utc": io.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z"), **entry}, sort_keys=True)
@@ -279,9 +366,11 @@ def append_publish_log(layout: Layout, io, entry: dict) -> None:
             handle.write(line + "\n")
 
 
-def require_agreement(io, layout: Layout, state: dict) -> str:
-    """The live slot is the junction's target. ``state.json`` and ``ACTIVE_SLOT`` must name the same
-    slot or every step refuses (as Publish-Comms does): a disagreement means a hand edit or a half move."""
+def require_agreement(io, layout: Layout, state: dict, *, repair: bool = True) -> str:
+    """The live slot is the junction's target, and ``state.json``/``ACTIVE_SLOT`` must agree with it.
+    A disagreement is a half move (a kill between the link swap and the state commit, or a hand edit):
+    :func:`reconcile` records what the junction says, and only when it cannot (no slot, or a journal
+    that matches neither end) does every step refuse, as Publish-Comms does."""
     active = state["active"]
     linked = io.junction_target()
     if linked is None:
@@ -289,6 +378,8 @@ def require_agreement(io, layout: Layout, state: dict) -> str:
     live = next((name for name in SLOT_NAMES if same_path(linked, layout.slot_path(name))), None)
     if live is None:
         raise JumpRefused(f"{layout.junction} points at {linked}, which is not one of the slots; refusing")
+    state["recovery_notes"] = reconcile(io, layout, state, repair=repair)
+    active = state["active"]
     recorded = read_active_file(layout)
     if live != active or recorded != active:
         raise JumpRefused(
@@ -479,8 +570,8 @@ def run_auto(io, layout: Layout) -> JumpOutcome:
 # --- switch / back -------------------------------------------------------------------------
 
 
-def _check_switchable(io, layout: Layout, state: dict, kind: str) -> tuple[str, str]:
-    active = require_agreement(io, layout, state)
+def _check_switchable(io, layout: Layout, state: dict, kind: str, *, repair: bool = True) -> tuple[str, str]:
+    active = require_agreement(io, layout, state, repair=repair)
     target = other(active)
     record = state["slots"][target]
     sha = record.get("sha")
@@ -618,7 +709,16 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
         notes.append(f"Desktop (pid {desktop_pid}) closed")
 
     old_pid = io.gateway_pid()
+    prior_ran = {name: state["slots"][name].get("last_ran_sha") for name in SLOT_NAMES}
+    # Journal the intent before the one step that a rename cannot undo. If the process dies after this and
+    # before the record is committed, the next run finishes (or undoes) the move from the junction, which is
+    # the only thing a crash cannot leave half written.
+    write_pending_switch(layout, {
+        "schemaVersion": STATE_VERSION, "kind": kind, "by": by or "unknown", "active": active, "target": target,
+        "from_sha": from_sha, "to_sha": to_sha, "at": stamp(io),
+    })
     stopped = repointed = swapped = False
+
     try:
         stopped = True
         step = io.stop_gateway(interrupt=now)
@@ -629,6 +729,7 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
                 reason = f"the gateway would not stop, nothing was changed: {step.line}"
                 append_publish_log(layout, io, {"step": kind, "slot": target, "outcome": "stop-refused",
                                                 "error": step.line})
+                clear_pending_switch(layout)
                 with contextlib.suppress(Exception):
                     refused = load_state(layout)
                     refused["last_failure"] = {"at": stamp(io), "kind": kind, "error": reason}
@@ -639,6 +740,12 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
         io.repoint(layout.slot_path(target))
         repointed = True
         notes.append(f"hermes-agent -> slot {target}")
+        # The link has moved: commit the record now, before anything that can fail, so state.json never
+        # says the old slot while hermes-agent runs the new one.
+        state["slots"][active]["last_ran_sha"] = from_sha
+        state.pop("last_failure", None)
+        commit_active(layout, state, target)
+        notes.append(f"state.json + ACTIVE_SLOT -> slot {target}")
         swapped = io.swap_desktop_plugins(kind)
         notes.append("desktop-plugins swapped" if swapped else "desktop-plugins unchanged")
         step = io.start_gateway()
@@ -650,15 +757,12 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
         if not proof.ok:
             raise RuntimeError(proof.line)
         state = load_state(layout)
-        state["slots"][active]["last_ran_sha"] = from_sha
-        state["active"] = target
-        state.pop("last_failure", None)
         state["history"].append({
             "at": stamp(io), "kind": kind, "by": by or "unknown",
             "from_slot": active, "to_slot": target, "from_sha": from_sha, "to_sha": to_sha, "outcome": "ok",
         })
         save_state(layout, state)
-        write_active_file(layout, target)
+        clear_pending_switch(layout)
         append_publish_log(layout, io, {
             "step": kind, "slot": target, "sha": to_sha, "previous": active, "previous_sha": from_sha,
             "by": by or "unknown", "outcome": "switched",
@@ -675,6 +779,16 @@ def _switch_paused(io, layout: Layout, state: dict, active: str, target: str, *,
             io, layout, active, from_sha, old_pid, stopped=stopped, repointed=repointed, swapped=swapped)
         notes.extend(rollback_notes)
         outcome_name = "rollback_failed" if broken else "rolled_back"
+        if not broken:
+            # The record was committed as soon as the link moved; put it back with the link.
+            with contextlib.suppress(Exception):
+                back = load_state(layout)
+                back["active"] = active
+                for name in SLOT_NAMES:
+                    back["slots"][name]["last_ran_sha"] = prior_ran[name]
+                save_state(layout, back)
+                write_active_file(layout, active)
+                clear_pending_switch(layout)
         with contextlib.suppress(Exception):
             failed = load_state(layout)
             failed["last_failure"] = {"at": stamp(io), "kind": kind, "error": reason}
@@ -756,7 +870,7 @@ def _plan(lines: list[str], summary: str) -> JumpOutcome:
 def plan_prepare(io, layout: Layout, *, to: str | None, skip_desktop: bool) -> JumpOutcome:
     try:
         state = load_state(layout)
-        active = require_agreement(io, layout, state)
+        active = require_agreement(io, layout, state, repair=False)
     except JumpRefused as exc:
         return JumpOutcome(EXIT_REFUSED, f"jump prepare refused: {exc}")
     slot = other(active)
@@ -778,7 +892,7 @@ def plan_prepare(io, layout: Layout, *, to: str | None, skip_desktop: bool) -> J
 def plan_switch(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: bool) -> JumpOutcome:
     try:
         state = load_state(layout)
-        active, target = _check_switchable(io, layout, state, kind)
+        active, target = _check_switchable(io, layout, state, kind, repair=False)
     except JumpRefused as exc:
         return JumpOutcome(EXIT_REFUSED, f"jump {kind} refused: {exc}")
     cards = io.running_cards()
@@ -788,12 +902,13 @@ def plan_switch(io, layout: Layout, *, kind: str, now: bool, relaunch_desktop: b
         "hermes pause (quiet window); " + (
             f"{len(cards)} card(s) running: --now would override" if cards and not now else
             "board clear" if not cards else f"{len(cards)} card(s) running, overridden by --now"),
+        "journal the intent at slots/pending-switch.json (a kill mid-swap is then recoverable)",
         "stop the gateway",
         f"build {layout.junction}.next, swap it in (the live junction is restored if anything fails)",
         "swap desktop-plugins from desktop-plugins.next (or .prev on back)",
         "start the gateway; prove a new pid, /health 200 and the new sha",
         "on any failure after the junction moved: put it back and restart the old gateway",
-        "hermes resume; write state.json, ACTIVE_SLOT, publish.log, restart-pending.json (Desktop is not touched)",
+        "commit state.json + ACTIVE_SLOT as soon as the link has moved (a kill after that is finished by the next run); then publish.log, hermes resume, restart-pending.json (Desktop is not touched)",
     ]
     if relaunch_desktop:
         lines.append("wait for Desktop to exit, then launch the new slot's Hermes.exe")
@@ -967,13 +1082,28 @@ def adopt_recovery(layout: Layout) -> str:
 # --- status --------------------------------------------------------------------------------
 
 
+def _recover_quietly(io, layout: Layout, state: dict) -> list[str]:
+    """``hermes jump status`` is also the repair surface: if a previous run was killed between the link swap
+    and the record, it records what the junction says. It refuses to touch anything while a jump holds the
+    lock, and a journal it cannot interpret is reported, never guessed at."""
+    if io.lock_holder() is not None:
+        return []
+    try:
+        return reconcile(io, layout, state)
+    except JumpRefused as exc:
+        return [f"not repaired: {exc}"]
+
+
 def status_report(layout: Layout, io) -> dict:
     state = load_state(layout)
+    notes = _recover_quietly(io, layout, state)
     active = state["active"]
     inactive = other(active)
     linked = io.junction_target()
     report = {
         "active": active,
+        "recovery_notes": notes,
+        "last_recovery": state.get("last_recovery"),
         "active_sha": state["slots"][active].get("sha"),
         "junction_ok": linked is not None and same_path(linked, layout.slot_path(active)),
         "junction_target": str(linked) if linked else None,
@@ -1007,7 +1137,7 @@ def status_contract(layout: Layout, io, *, fetch: bool = False) -> tuple[dict, l
     """The machine-readable status Desktop parses (``hermes jump status --json``), plus warnings for stderr.
     Without ``fetch`` it never uses the network."""
     state = load_state(layout)
-    warnings: list[str] = []
+    warnings = _recover_quietly(io, layout, state)
     if fetch:
         problem = io.fetch_upstream(state["remote"], state["branch"], FETCH_TIMEOUT_SECONDS)
         if problem:
@@ -1040,6 +1170,11 @@ def format_status(report: dict) -> str:
         f"active slot : {report['active']}  sha {report['active_sha']}",
         f"hermes-agent: {'ok' if report['junction_ok'] else 'MISMATCH'} -> {report['junction_target']}",
     ]
+    recovered = report.get("last_recovery")
+    if isinstance(recovered, dict):
+        lines.append(f"recovered   : state.json said {recovered.get('was')}, "
+                     f"{Path(str(recovered.get('junction'))).name} pointed at slot {recovered.get('slot')} "
+                     f"({recovered.get('at')})")
     sha = other_state.get("sha")
     if sha:
         state = "ready" if other_state.get("ready") else "NOT READY"
