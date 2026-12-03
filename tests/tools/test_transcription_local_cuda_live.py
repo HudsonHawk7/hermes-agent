@@ -26,7 +26,7 @@ MODEL = "base"
 
 def _loaded_model_device() -> str:
     """The device ctranslate2 is actually running the cached model on ("cuda" / "cpu")."""
-    from tools import transcription_tools
+    from speech.transcription import transcriber as transcription_tools
     return str(getattr(getattr(transcription_tools._local_model, "model", None), "device", ""))
 
 
@@ -37,9 +37,9 @@ def test_cuda_device_transcribes_on_the_gpu(caplog):
         pytest.skip("no CUDA device on this host")
     assert FIXTURE.is_file(), f"missing committed fixture {FIXTURE}"
 
-    from tools import transcription_tools
+    from speech.transcription import transcriber as transcription_tools
 
-    caplog.set_level(logging.WARNING, logger="tools.transcription_tools")
+    caplog.set_level(logging.WARNING, logger="speech.transcription.transcriber")
     with patch.object(transcription_tools, "_local_model", None), \
             patch.object(transcription_tools, "_local_model_name", None), \
             patch.object(transcription_tools, "_load_stt_config",
