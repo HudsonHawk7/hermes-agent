@@ -427,3 +427,28 @@ def test_desktop_handshake_streams_accepted_before_the_wait_then_switches_once_t
             proc.kill()
     assert proc.returncode == 0, out + err
     assert world.state()["active"] == "B" and world.target() == world.layout.slot_path("B").resolve()
+
+
+def test_prepare_auto_fetches_builds_the_tip_in_the_spare_and_leaves_everything_running(world):
+    """The real CLI, no flags but --auto: fetch, build slot B at the tip, nothing else moves; a second run has nothing to do."""
+    adopt(world)
+    gateway = world.start_gateway()
+    slot_a = world.layout.slot_path("A").resolve()
+    digest_a = tree_digest(slot_a)
+    tip = world.commit("two")
+
+    built = world.jump("prepare", "--auto")
+    assert built.returncode == 0, built.stdout + built.stderr
+    assert f"prepared slot B sha={tip}" in built.stdout
+    state = world.state()
+    assert state["active"] == "A" and state["slots"]["B"]["sha"] == tip and state["slots"]["B"]["ready"]
+    assert world.target() == slot_a and world.health()["pid"] == gateway["pid"]
+    assert tree_digest(slot_a) == digest_a, "the active slot was not touched"
+    last = json.loads(world.layout.publish_log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["by"] == "auto" and last["outcome"] == "prepared"
+
+    again = world.jump("prepare", "--auto")
+    assert again.returncode == 0 and "nothing to do" in again.stdout and "slot B already holds" in again.stdout
+
+    mixed = world.jump("prepare", "--auto", "--skip-desktop")
+    assert mixed.returncode == 2 and "REFUSED: --auto takes no other arguments" in mixed.stderr

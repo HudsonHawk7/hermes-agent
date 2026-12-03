@@ -909,3 +909,168 @@ def test_adopt_records_an_adopt_entry_in_the_history_with_who_did_it(live):
     assert jump.run_adopt(io, live, by="gm").exit_code == jump.EXIT_OK
     [entry] = jump.load_state(live)["history"]
     assert (entry["kind"], entry["by"], entry["outcome"], entry["to_slot"]) == ("adopt", "gm", "ok", "A")
+
+
+# --- prepare --auto ---------------------------------------------------------------------------
+
+FORBIDDEN_FOR_AUTO = {"pause", "resume", "stop_gateway", "start_gateway", "repoint", "swap_desktop_plugins",
+                      "write_restart_pending", "restore_desktop_plugins", "relaunch_desktop"}
+
+
+def auto_log(layout):
+    return [json.loads(x) for x in layout.publish_log_path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_auto_fetches_the_recorded_tracking_ref_and_prepares_exactly_that_tip(layout, io):
+    io.resolved = SHA_C
+    outcome = jump.run_auto(io, layout)
+    assert outcome.exit_code == jump.EXIT_OK, outcome.summary
+    assert ("fetch", "B", "origin", "force/carry") in io.calls and io.fetch_timeouts[0] == 60
+    assert ("resolve_sha", "B", None) in io.calls and ("resolve_sha", "B", SHA_C) in io.calls, (
+        "the fetched tip is resolved once, then that exact sha is what gets built")
+    state = jump.load_state(layout)
+    assert state["slots"]["B"]["sha"] == SHA_C and state["slots"]["B"]["ready"] is True
+    assert state["active"] == "A"
+    assert "prepared slot B" in outcome.summary
+
+
+def test_auto_uses_the_remote_and_branch_adopt_recorded(layout, io):
+    state = jump.load_state(layout)
+    state["remote"], state["branch"] = "nous", "main"
+    jump.save_state(layout, state)
+    jump.run_auto(io, layout)
+    assert ("fetch", "B", "nous", "main") in io.calls
+
+
+def test_auto_never_switches_and_never_touches_the_active_slot_or_the_gateway(layout, io):
+    jump.run_auto(io, layout)
+    assert not FORBIDDEN_FOR_AUTO & set(io.names())
+    assert not {"fetch_upstream", "upstream"} & set(io.names()), "no write into the active checkout's repository"
+    assert io.slots_touched() == {"B"}
+    assert io.gateway_up and jump.read_active_file(layout) == "A"
+
+
+def test_auto_lowers_the_process_priority_before_it_does_anything_else(layout, io):
+    jump.run_auto(io, layout)
+    assert io.names()[0] == "lower_priority"
+
+
+def test_auto_says_nothing_to_do_and_exits_0_when_the_spare_already_holds_the_tip_with_checks_ok(layout, io):
+    io.resolved = SHA_B
+    prepared(layout, io, sha=SHA_B)
+    io.calls.clear()
+    outcome = jump.run_auto(io, layout)
+    assert outcome.exit_code == jump.EXIT_OK and outcome.summary.startswith("jump prepare --auto: nothing to do")
+    assert "slot B already holds" in outcome.summary
+    assert not {"checkout", "install_python", "complete_source", "install_desktop"} & set(io.names())
+    assert auto_log(layout)[-1]["outcome"] == "nothing-to-do" and auto_log(layout)[-1]["by"] == "auto"
+
+
+def test_auto_has_nothing_to_do_when_the_active_slot_already_runs_the_tip(layout, io):
+    io.resolved = SHA_A
+    outcome = jump.run_auto(io, layout)
+    assert outcome.exit_code == jump.EXIT_OK and "nothing to do" in outcome.summary and "active slot" in outcome.summary
+    assert "checkout" not in io.names()
+
+
+def test_auto_retries_a_spare_that_holds_the_tip_but_never_passed_its_checks(layout, io):
+    io.resolved = SHA_B
+    state = jump.load_state(layout)
+    state["slots"]["B"].update({"sha": SHA_B, "ready": False, "checks": {"version": {"ok": False, "detail": "x"}}})
+    jump.save_state(layout, state)
+    assert jump.run_auto(io, layout).exit_code == jump.EXIT_OK
+    assert "checkout" in io.names()
+
+
+def refuse_not_slotted(tmp_path):
+    bare = jump.Layout(tmp_path / "home")
+    return bare, FakeIO(bare)
+
+
+def refuse_lock_held(layout, io):
+    io.busy = True
+    return layout, io
+
+
+def refuse_restart_pending(layout, io):
+    jump.atomic_write_json(layout.restart_pending_path, {"slot": "B"})
+    io.desktop_up = True
+    return layout, io
+
+
+def refuse_low_disk(layout, io):
+    io.free_gb = 3.0
+    return layout, io
+
+
+def refuse_fetch_failed(layout, io):
+    io.fail["fetch"] = jump.JumpRefused("git fetch origin force/carry failed: offline")
+    return layout, io
+
+
+def refuse_no_tracking_ref(layout, io):
+    io.fail["resolve_sha"] = jump.JumpRefused("cannot resolve origin/force/carry in slot B")
+    return layout, io
+
+
+@pytest.mark.parametrize("make, reason", [
+    (refuse_lock_held, "another update holds the lock"),
+    (refuse_restart_pending, "Desktop is still running"),
+    (refuse_low_disk, "free disk"),
+    (refuse_fetch_failed, "offline"),
+    (refuse_no_tracking_ref, "cannot resolve origin/force/carry"),
+])
+def test_each_auto_refusal_is_exit_2_with_a_reason_and_changes_nothing(layout, io, make, reason):
+    layout, io = make(layout, io)
+    outcome = jump.run_auto(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED and reason in outcome.summary, outcome.summary
+    assert not FORBIDDEN_FOR_AUTO & set(io.names()) and "checkout" not in io.names()
+    assert jump.load_state(layout)["slots"]["B"]["sha"] is None
+    assert auto_log(layout)[-1]["by"] == "auto" and auto_log(layout)[-1]["outcome"] == "refused"
+
+
+def test_auto_on_an_install_that_is_not_slotted_is_exit_2(tmp_path, capsys):
+    bare, fake = refuse_not_slotted(tmp_path)
+    assert jump.main(parse("prepare", "--auto"), layout=bare, io=fake) == jump.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "REFUSED:" in err and "no slots yet" in err
+
+
+def test_the_low_disk_threshold_is_configurable_and_the_default_is_15_gb(layout, io):
+    assert jump.AUTO_MIN_FREE_GB == 15
+    io.free_gb, io.min_free_gb = 20.0, 25.0
+    outcome = jump.run_auto(io, layout)
+    assert outcome.exit_code == jump.EXIT_REFUSED and "25" in outcome.summary and "20" in outcome.summary
+
+
+def test_a_failed_auto_build_is_exit_1_and_sets_last_failure_for_status(layout, io, capsys):
+    io.fail["install_python"] = flu.StepResult(False, "uv sync exploded")
+    outcome = jump.run_auto(io, layout)
+    assert outcome.exit_code == jump.EXIT_FAILED and "uv sync exploded" in outcome.summary
+    state = jump.load_state(layout)
+    assert "uv sync exploded" in state["last_failure"]["error"] and state["last_failure"]["kind"] == "prepare"
+    assert auto_log(layout)[-1]["outcome"] == "failed" and auto_log(layout)[-1]["by"] == "auto"
+    capsys.readouterr()
+    jump.main(parse("status", "--json"), layout=layout, io=io)
+    assert "uv sync exploded" in json.loads(capsys.readouterr().out)["last_failure"]
+
+
+def test_a_successful_prepare_clears_an_earlier_prepare_failure(layout, io):
+    io.fail["install_python"] = [flu.StepResult(False, "boom")]
+    assert jump.run_auto(io, layout).exit_code == jump.EXIT_FAILED
+    assert jump.run_auto(io, layout).exit_code == jump.EXIT_OK
+    assert "last_failure" not in jump.load_state(layout)
+
+
+def test_auto_takes_no_other_arguments_and_implies_apply(layout, io, capsys):
+    for extra in (("--to", SHA_B), ("--skip-desktop",), ("--dry-run",)):
+        assert jump.main(parse("prepare", "--auto", *extra), layout=layout, io=io) == jump.EXIT_REFUSED
+        assert "--auto takes no other arguments" in capsys.readouterr().err
+    assert not io.calls
+    assert jump.main(parse("prepare", "--auto"), layout=layout, io=io) == jump.EXIT_OK
+    assert jump.load_state(layout)["slots"]["B"]["ready"] is True
+
+
+def test_the_auto_exit_code_is_the_only_contract_the_summary_line_says_which_case_it_was(layout, io, capsys):
+    assert jump.main(parse("prepare", "--auto"), layout=layout, io=io) == 0
+    assert "prepared slot B" in capsys.readouterr().out

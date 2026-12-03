@@ -71,6 +71,9 @@ class FakeIO:
         self.desktop_exits = True
         self.upstream_info: dict | None = {"sha": SHA_C, "subject": "upstream tip", "behind_count": 3}
         self.fetch_error: str | None = None
+        self.fetch_timeouts: list = []
+        self.free_gb = 100.0
+        self.min_free_gb = 15.0
         self.subjects: dict[str, str] = {}
         self.tracked: tuple[str, str] | None = ("origin", "force/carry")
         self.resolved = SHA_B
@@ -124,6 +127,15 @@ class FakeIO:
         self.calls.append(("fetch_upstream", remote, branch, timeout))
         return self.fetch_error
 
+    def lower_priority(self):
+        return self._do("lower_priority", result=flu.StepResult(True, "below normal priority"))
+
+    def free_space_gb(self):
+        return self.free_gb
+
+    def auto_min_free_gb(self):
+        return self.min_free_gb
+
     def lock_holder(self):
         return {"pid": 4242} if self.busy else None
 
@@ -137,7 +149,8 @@ class FakeIO:
     def ensure_slot(self, slot):
         self._do("ensure_slot", slot)
 
-    def fetch(self, slot, remote, branch):
+    def fetch(self, slot, remote, branch, timeout=None):
+        self.fetch_timeouts.append(timeout)
         self._do("fetch", slot, remote, branch)
 
     def resolve_sha(self, slot, to, remote, branch):

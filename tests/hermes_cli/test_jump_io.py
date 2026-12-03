@@ -205,7 +205,7 @@ def test_the_config_file_is_read_from_the_slots_folder(home):
 
 
 def make_home_launcher(home):
-    launcher = home.home / "bin" / ("hermes.cmd" if os.name == "nt" else "hermes")
+    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_text("rem launcher", encoding="utf-8")
     return launcher
@@ -218,7 +218,7 @@ def make_home_launcher(home):
 ])
 def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_every_slot(home, io, name, tail):
     argv = io.commands(name)[0][0]
-    launcher = home.home / "bin" / ("hermes.cmd" if os.name == "nt" else "hermes")
+    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
     assert argv[0] == str(launcher), "the launcher that reaches the code through the junction, not a slot's own"
     assert argv[-len(tail):] == tail
     assert not any(slot_path in Path(argv[0]).parents for slot_path in (home.slot_path("A"), home.slot_path("B"), home.junction))
@@ -237,7 +237,8 @@ def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slo
     low = text.lower()
     assert "localappdata" not in low and "venv" not in low and "hermes-agent" not in low
     assert "ScriptFullName" in text, "the home comes from where the script sits"
-    assert "bin" in text and "hermes.cmd" in text and "gateway restart --yes --detach" in text
+    assert "bin" in text and "hermes.exe" in text and "hermes.cmd" in text and "gateway restart --yes --detach" in text
+    assert "hermes.exe" in text.split("If Not fso.FileExists")[0], "the exe is tried first; the cmd is the fallback"
     assert str(home.home) not in text, "no home path baked in: the script is the same for any home"
 
 
@@ -252,6 +253,48 @@ def test_the_default_gateway_start_refuses_loudly_when_the_home_launcher_is_miss
     assert not result.ok and "bin" in result.line and "hermes" in result.line and "missing" in result.line
 
 
+def test_the_home_launcher_prefers_the_exe_over_a_stale_cmd(home, io):
+    """A fresh home publishes ``bin\\hermes.exe``; an old ``hermes.cmd`` can name a tool folder that is gone."""
+    bin_dir = home.home / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "hermes.cmd").write_text("rem python-3.14.7 that no longer exists", encoding="utf-8")
+    assert io.home_launcher() == bin_dir / "hermes.cmd", "with no exe the cmd is still the only launcher there is"
+    (bin_dir / "hermes.exe").write_text("stub", encoding="utf-8")
+    assert io.home_launcher() == bin_dir / "hermes.exe"
+    assert io.commands("gateway_stop")[0][0][0] == str(bin_dir / "hermes.exe")
+
+
+def test_slot_python_comes_from_the_pm_environment_when_the_checkout_has_no_venv(home, io, tmp_path):
+    """Modern homes keep the environment under ``installs/<key>``; the helper cannot import ``pm`` to find it."""
+    environment = tmp_path / "env"
+    (environment / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.write_text("", encoding="utf-8")
+    install = home.home / "installs" / install_key(home.slot_path("B"))
+    install.mkdir(parents=True)
+    (install / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(environment)}}}), encoding="utf-8"
+    )
+    assert io.slot_python("B") == python
+    assert io.commands("check_gateway_import", "B")[0][0][0] == str(python)
+
+
+def test_slot_python_without_any_environment_names_the_legacy_path_so_the_check_fails_loudly(home, io):
+    """Never a different Python than the slot's own: no environment means the check must fail, not drift."""
+    legacy = home.slot_path("B") / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert not legacy.exists()
+    assert io.slot_python("B") == legacy
+    io.run_check("B", "gateway_import")
+    assert io.run.calls[-1][0][0] == str(legacy)
+
+
+def test_the_default_run_decodes_a_childs_utf8_output_instead_of_losing_it():
+    from hermes_cli.jump_io import _default_run
+
+    proc = _default_run([sys.executable, "-c", "import sys; sys.stdout.buffer.write('ok \u00e9'.encode('utf-8') + bytes([10]))"])
+    assert proc.returncode == 0 and "ok \u00e9" in proc.stdout
+
+
 def test_a_failing_command_names_the_step_and_the_tail_of_its_error(home, io):
     io.run.codes["check_unused"] = 0
     io.run.codes["--version"] = 3
@@ -261,7 +304,7 @@ def test_a_failing_command_names_the_step_and_the_tail_of_its_error(home, io):
 
 def test_pause_and_resume_report_in_the_words_the_protocol_uses(home, io):
     assert io.pause() == flu.StepResult(True, "hermes paused")
-    io.run.codes["hermes.cmd pause"] = 1
+    io.run.codes["hermes.exe pause"] = 1
     assert io.pause().line.startswith("hermes pause failed")
     assert io.resume().ok
 
@@ -555,3 +598,55 @@ def test_commit_subject_reads_the_slots_own_history(repo_world):
     layout, io, _origin, _seed = repo_world
     assert io.commit_subject("A", git(layout.slot_path("A"), "rev-parse", "HEAD")) == "one"
     assert io.commit_subject("A", "0" * 40) is None
+
+
+# --- prepare --auto: priority, window, disk --------------------------------------------------
+
+PRIORITY_PROBE = "\n".join([
+    "import ctypes, subprocess, sys",
+    "from pathlib import Path",
+    "from hermes_cli import jump",
+    "from hermes_cli.jump_io import RealJumpIO",
+    "k = ctypes.windll.kernel32",
+    "k.GetCurrentProcess.restype = ctypes.c_void_p",
+    "k.GetPriorityClass.argtypes = [ctypes.c_void_p]",
+    "io = RealJumpIO(jump.Layout(Path(sys.argv[1])))",
+    "assert io.lower_priority().ok",
+    "print(hex(k.GetPriorityClass(k.GetCurrentProcess())))",
+    "child = subprocess.run([sys.executable, '-c', 'import ctypes; k = ctypes.windll.kernel32; "
+    "k.GetCurrentProcess.restype = ctypes.c_void_p; k.GetPriorityClass.argtypes = [ctypes.c_void_p]; "
+    "print(hex(k.GetPriorityClass(k.GetCurrentProcess())))'], capture_output=True, text=True)",
+    "print(child.stdout.strip())",
+])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="priority classes are Windows only")
+def test_lower_priority_sets_below_normal_and_children_inherit_it(tmp_path):
+    repo = Path(__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-c", PRIORITY_PROBE, str(tmp_path)], capture_output=True, text=True,
+                          cwd=str(repo), env={**os.environ, "PYTHONPATH": str(repo)}, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.split() == ["0x4000", "0x4000"], done.stdout
+
+
+def test_every_child_runs_without_a_window(monkeypatch):
+    from hermes_cli import jump_io, update_custody
+
+    seen = {}
+
+    def capture(argv, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(update_custody, "run", capture)
+    jump_io._default_run(["git", "--version"])
+    if os.name == "nt":
+        assert seen["creationflags"] & flu.CREATE_NO_WINDOW
+
+
+def test_free_space_is_read_from_the_slots_volume_and_the_floor_is_configurable(home):
+    io = RealJumpIO(home, run=Runner(), popen=lambda *a, **k: None, sleep=lambda s: None, config={})
+    assert io.free_space_gb() > 0
+    assert io.auto_min_free_gb() == 15
+    configured = RealJumpIO(home, run=Runner(), sleep=lambda s: None, config={"budgets": {"auto_min_free_gb": 40}})
+    assert configured.auto_min_free_gb() == 40.0

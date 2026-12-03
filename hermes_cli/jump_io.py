@@ -25,6 +25,7 @@ from pathlib import Path
 
 from hermes_cli import force_live_update as flu
 from hermes_cli.jump import (
+    AUTO_MIN_FREE_GB,
     SLOT_NAMES,
     JumpRefused,
     Layout,
@@ -63,6 +64,10 @@ def install_key(project_root: Path) -> str:
 def _default_run(argv, **kwargs):
     kwargs.setdefault("capture_output", True)
     kwargs.setdefault("text", True)
+    # A child prints UTF-8; decoding it as the console code page raised UnicodeDecodeError inside the
+    # reader thread and silently lost the child's output (rehearsal, adopt helper).
+    kwargs.setdefault("encoding", "utf-8")
+    kwargs.setdefault("errors", "replace")
     if os.name == "nt":
         kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | flu.CREATE_NO_WINDOW
     try:
@@ -73,6 +78,7 @@ def _default_run(argv, **kwargs):
 
 
 _SYNCHRONIZE = 0x00100000
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 _ERROR_INVALID_PARAMETER = 87  # OpenProcess says this for a pid that no longer exists
 
 # Generated into slots\.jump\ and run through explorer.exe, which puts the gateway in the signed-in user's
@@ -85,7 +91,8 @@ home = fso.GetParentFolderName(fso.GetParentFolderName(fso.GetParentFolderName(W
 logDir = home & "\logs"
 If Not fso.FolderExists(logDir) Then fso.CreateFolder logDir
 logPath = logDir & "\gateway-restart.log"
-launcher = home & "\bin\hermes.cmd"
+launcher = home & "\bin\hermes.exe"
+If Not fso.FileExists(launcher) Then launcher = home & "\bin\hermes.cmd"
 q = Chr(34)
 Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start requested": f.Close
 rc = sh.Run("cmd /c " & q & q & launcher & q & " gateway restart --yes --detach >> " & q & logPath & q & " 2>&1" & q, 0, True)
@@ -145,22 +152,53 @@ class RealJumpIO:
         return text.format(**values)
 
     def home_launcher(self) -> Path:
-        """The launcher that sits outside the slots and reaches the code through the junction."""
-        return self.layout.home / "bin" / ("hermes.cmd" if os.name == "nt" else "hermes")
+        """The launcher that sits outside the slots and reaches the code through the junction.
+
+        A fresh home publishes ``bin\\hermes.exe`` (what ``hermes`` resolves to); an older home may also
+        carry a ``hermes.cmd`` that names a tool folder which no longer exists, so the exe wins whenever
+        it is there. Nothing found: the exe path is returned so the caller names it plainly.
+        """
+        if os.name != "nt":
+            return self.layout.home / "bin" / "hermes"
+        exe = self.layout.home / "bin" / "hermes.exe"
+        if exe.is_file():
+            return exe
+        cmd = self.layout.home / "bin" / "hermes.cmd"
+        return cmd if cmd.is_file() else exe
 
     def launcher(self, root: Path) -> Path:
         name = "hermes.exe" if os.name == "nt" else "hermes"
         return Path(root) / ".hermes" / "bin" / name
 
     def slot_python(self, slot: str) -> Path:
+        """The interpreter that runs this slot's code.
+
+        A modern home keeps its environment under ``installs/<install key>/`` and records it in that
+        folder's ``facts.json`` (which the env seed points at the environment the live folder already
+        had). The switch/adopt helper cannot import ``pm`` — it is a copy beside a stub package — so
+        the facts file is read directly. An old install with an in-tree ``venv`` still works, and when
+        nothing is found the legacy path is returned so the check fails loudly instead of running some
+        other Python.
+        """
         root = self.layout.slot_path(slot)
+        sub = Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
+        legacy = root / "venv" / sub
+        if legacy.is_file():
+            return legacy
+        facts = self.layout.home / "installs" / install_key(root) / "facts.json"
+        with contextlib.suppress(OSError, ValueError):
+            packages = json.loads(facts.read_text(encoding="utf-8-sig")).get("packages") or {}
+            environment = (packages.get("venv") or {}).get("environment")
+            if environment:
+                candidate = Path(environment) / sub
+                if candidate.is_file():
+                    return candidate
         try:
             from pm.environments import project_python
 
             return Path(project_python(root))
         except ImportError:
-            sub = "Scripts/python.exe" if os.name == "nt" else "bin/python"
-            return root / "venv" / sub
+            return legacy
 
     def _default_commands(self, name: str, slot: str | None) -> list:
         root = self.layout.slot_path(slot) if slot else self.layout.junction
@@ -320,8 +358,12 @@ class RealJumpIO:
         if url.returncode == 0 and url.stdout.strip():
             self._git(path, "remote", "set-url", "origin", url.stdout.strip())
 
-    def fetch(self, slot: str, remote: str, branch: str) -> None:
-        proc = self._git(self.layout.slot_path(slot), "fetch", remote, branch)
+    def fetch(self, slot: str, remote: str, branch: str, timeout: float | None = None) -> None:
+        argv = ["git", *GIT_NO_DETACH, "-C", str(self.layout.slot_path(slot)), "fetch", "--quiet", remote, branch]
+        try:
+            proc = self.run(argv, env=self._env(), **({"timeout": timeout} if timeout else {}))
+        except subprocess.TimeoutExpired as exc:
+            raise JumpRefused(f"git fetch {remote} {branch} timed out after {timeout:g} s") from exc
         if proc.returncode != 0:
             raise JumpRefused(f"git fetch {remote} {branch} failed: {(proc.stderr or proc.stdout or '').strip()[-300:]}")
 
@@ -358,6 +400,30 @@ class RealJumpIO:
         except ValueError:
             return None
         return {"sha": sha, "subject": (subject.stdout or "").strip(), "behind_count": count}
+
+    def lower_priority(self) -> StepResult:
+        """Below-normal priority for this process; on Windows every child inherits it."""
+        if os.name == "nt":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS):
+                return StepResult(False, f"SetPriorityClass failed (error {ctypes.GetLastError()})")
+            return StepResult(True, "below-normal priority")
+        try:
+            os.nice(10)
+        except OSError as exc:
+            return StepResult(False, f"os.nice failed: {exc}")
+        return StepResult(True, "niceness +10")
+
+    def free_space_gb(self) -> float:
+        probe = self.layout.slots_root if self.layout.slots_root.exists() else self.layout.home
+        return shutil.disk_usage(probe).free / (1024 ** 3)
+
+    def auto_min_free_gb(self) -> float:
+        return self._budget("auto_min_free_gb", AUTO_MIN_FREE_GB)
 
     def lock_holder(self) -> dict | None:
         """The live update marker (a prepare, switch, adopt or ``hermes update`` is running), else None."""

@@ -49,6 +49,8 @@ DEFAULT_DESKTOP_WAIT = 600.0
 EXIT_ROLLED_BACK = 4
 EXIT_RESUME_FAILED = 5
 EXIT_ROLLBACK_FAILED = 6
+#: ``prepare --auto`` refuses to build when the slots volume has less free space than this (GB).
+AUTO_MIN_FREE_GB = 15
 
 
 class JumpRefused(Exception):
@@ -297,31 +299,38 @@ def require_agreement(io, layout: Layout, state: dict) -> str:
 # --- prepare -------------------------------------------------------------------------------
 
 
-def run_prepare(io, layout: Layout, *, to: str | None = None, skip_desktop: bool = False) -> JumpOutcome:
+def run_prepare(io, layout: Layout, *, to: str | None = None, skip_desktop: bool = False,
+                by: str = "") -> JumpOutcome:
     """Build the next version in the inactive slot. Never writes the active slot; never stops
     the gateway or Desktop. Holds the update lock throughout."""
     try:
         lock = io.lock()
         with lock:
-            return _prepare_locked(io, layout, to=to, skip_desktop=skip_desktop)
+            return _prepare_locked(io, layout, to=to, skip_desktop=skip_desktop, by=by)
     except JumpRefused as exc:
         return JumpOutcome(EXIT_REFUSED, f"jump prepare refused: {exc}")
 
 
-def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool) -> JumpOutcome:
+def _restart_guard(io, layout: Layout, slot: str, notes: list[str]) -> None:
+    """Refuse while Desktop still runs the slot a prepare would rebuild; clear a marker no Desktop backs."""
+    if not layout.restart_pending_path.is_file():
+        return
+    if io.desktop_running():
+        raise JumpRefused(
+            f"Desktop is still running from slot {slot}, the slot this would rebuild "
+            "(a switch finished without restarting it); restart Desktop, then prepare"
+        )
+    io.clear_restart_pending()
+    notes.append("cleared a stale restart marker (no Desktop is running)")
+
+
+def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool, by: str = "") -> JumpOutcome:
     state = load_state(layout)
     active = require_agreement(io, layout, state)
     slot = other(active)
 
     notes: list[str] = []
-    if layout.restart_pending_path.is_file():
-        if io.desktop_running():
-            raise JumpRefused(
-                f"Desktop is still running from slot {slot}, the slot this would rebuild "
-                "(a switch finished without restarting it); restart Desktop, then prepare"
-            )
-        io.clear_restart_pending()
-        notes.append("cleared a stale restart marker (no Desktop is running)")
+    _restart_guard(io, layout, slot, notes)
     prior = state["slots"][slot]
     record = _empty_slot()
     record["last_ran_sha"] = prior.get("last_ran_sha")
@@ -396,14 +405,73 @@ def _prepare_locked(io, layout: Layout, *, to: str | None, skip_desktop: bool) -
         "last_ran_sha": prior.get("last_ran_sha"),
         **({"error": failure} if failure else {}),
     }
+    if not ready:
+        state["last_failure"] = {"at": stamp(io), "kind": "prepare", "error": failure}
+    elif (state.get("last_failure") or {}).get("kind") == "prepare":
+        state.pop("last_failure")
     save_state(layout, state)
     append_publish_log(layout, io, {
         "step": "prepare", "slot": slot, "sha": sha or None, "skip_desktop": bool(skip_desktop),
         "outcome": "ready" if ready else "failed", **({"error": failure} if failure else {}),
+        **({"by": by} if by else {}),
     })
     if not ready:
         return JumpOutcome(EXIT_FAILED, f"jump prepare FAILED slot {slot}: {failure}", notes, to_sha=sha)
     return JumpOutcome(EXIT_OK, f"jump prepare ok slot {slot} sha={sha}", notes, to_sha=sha)
+
+
+# --- prepare --auto ------------------------------------------------------------------------
+
+
+def run_auto(io, layout: Layout) -> JumpOutcome:
+    """Build the spare slot from the freshly fetched tip of the tracked branch, for a caller with no human in
+    the loop (the carry-sync workflow). Never switches, never touches the active slot or the gateway (the
+    fetch goes into the spare's own repository), and runs at below-normal priority."""
+    priority = io.lower_priority()
+    if not priority.ok:
+        print(f"warning: could not lower the process priority: {priority.line}", file=sys.stderr)
+    sha = ""
+
+    def finish(outcome: JumpOutcome, name: str) -> JumpOutcome:
+        append_publish_log(layout, io, {
+            "step": "auto", "by": "auto", "outcome": name, "sha": sha or None, "summary": outcome.summary,
+        })
+        return outcome
+
+    def refused(reason: str) -> JumpOutcome:
+        return finish(JumpOutcome(EXIT_REFUSED, f"jump prepare --auto refused: {reason}"), "refused")
+
+    try:
+        state = load_state(layout)
+        active = require_agreement(io, layout, state)
+        spare = other(active)
+        free, floor = io.free_space_gb(), io.auto_min_free_gb()
+        if free < floor:
+            raise JumpRefused(f"free disk on the slots volume is {free:.1f} GB, under the {floor:g} GB floor")
+        remote, branch = state["remote"], state["branch"]
+        with io.lock():
+            _restart_guard(io, layout, spare, [])
+            io.ensure_slot(spare)
+            io.fetch(spare, remote, branch, timeout=FETCH_TIMEOUT_SECONDS)
+            sha = io.resolve_sha(spare, None, remote, branch)
+            record = state["slots"][spare]
+            checks = record.get("checks") or {}
+            if sha == state["slots"][active].get("sha"):
+                return finish(JumpOutcome(
+                    EXIT_OK, f"jump prepare --auto: nothing to do, the active slot already runs {sha[:12]}",
+                    to_sha=sha), "nothing-to-do")
+            if (record.get("sha") == sha and record.get("ready") and checks
+                    and all(c.get("ok") for c in checks.values()) and io.slot_head(spare) == sha):
+                return finish(JumpOutcome(
+                    EXIT_OK, f"jump prepare --auto: nothing to do, slot {spare} already holds {sha[:12]} with checks ok",
+                    to_sha=sha), "nothing-to-do")
+            outcome = _prepare_locked(io, layout, to=sha, skip_desktop=False, by="auto")
+    except JumpRefused as exc:
+        return refused(str(exc))
+    if outcome.exit_code == EXIT_OK:
+        return finish(JumpOutcome(
+            EXIT_OK, f"jump prepare --auto: prepared slot {spare} sha={sha}", outcome.notes, to_sha=sha), "prepared")
+    return finish(outcome, "failed")
 
 
 # --- switch / back -------------------------------------------------------------------------
@@ -1084,6 +1152,16 @@ def main(args, *, layout: Layout | None = None, io=None, spawn=None) -> int:
             print(warning, file=sys.stderr)
         print(json.dumps(contract, indent=2) if report is None else format_status(report))
         return EXIT_OK
+    if action == "prepare" and getattr(args, "auto", False):
+        if getattr(args, "to", None) or getattr(args, "skip_desktop", False) or getattr(args, "dry_run", False):
+            print("REFUSED: --auto takes no other arguments (it picks the fetched tip itself and implies --apply)",
+                  file=sys.stderr)
+            return EXIT_REFUSED
+        outcome = run_auto(io, layout)
+        _print_outcome(outcome)
+        if outcome.exit_code == EXIT_REFUSED:
+            print(f"REFUSED: {refusal_reason(outcome.summary)}", file=sys.stderr)
+        return outcome.exit_code
     if action == "prepare":
         to, skip = getattr(args, "to", None), bool(getattr(args, "skip_desktop", False))
         outcome = run_prepare(io, layout, to=to, skip_desktop=skip) if apply else plan_prepare(

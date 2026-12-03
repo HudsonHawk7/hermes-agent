@@ -30,6 +30,9 @@ def build_jump_parser(subparsers, *, cmd_jump, **_ignored):
     prepare = actions.add_parser("prepare", help="Build the next version in the inactive slot")
     prepare.add_argument("--to", default=None, help="Commit to build (default: the tracked branch's tip)")
     prepare.add_argument("--skip-desktop", action="store_true", help="Skip the Desktop build and pack")
+    prepare.add_argument("--auto", action="store_true",
+                         help="For automation: fetch the tracked branch, build its tip in the spare slot at below-normal "
+                              "priority, never switch. Takes no other arguments; implies --apply")
     common(prepare, by=False)
 
     for name, text in (("switch", "Point hermes-agent at the prepared slot"), ("back", "Return to the slot that last ran")):
