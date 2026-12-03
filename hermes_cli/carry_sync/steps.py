@@ -52,6 +52,8 @@ class Run:
     stamp: str
     # The head an earlier run merged with nobody's help and could not publish (a failed check or push).
     clean_head: str | None = None
+    # The last head an earlier run pushed for review.
+    review_head: str | None = None
     facts: dict[str, Any] = field(default_factory=dict)
     prepared: bool = False
     merged: bool = False
@@ -194,6 +196,8 @@ def prepare(run: Run) -> StepResult:
     if head == run.clean_head:
         run.clean = True
         return StepResult(f"{wf.sync_branch} holds an earlier merge that needed nobody and was not published")
+    if _under_review(run, head):
+        return StepResult(f"{wf.sync_branch} holds a merge someone resolved, still open for review")
     # Carry already in the branch means someone merged it on purpose (a resolution under review), so
     # an equal tree is their call to make; carry missing from it is the squash-merged case.
     if not git.is_ancestor(tree, carry, head) and _adds_nothing(run, head, carry):
@@ -202,6 +206,20 @@ def prepare(run: Run) -> StepResult:
         run.clean = True
         return StepResult(f"{wf.sync_branch} holds history {wf.carry.name} lacks but no change it lacks")
     return StepResult(f"{wf.sync_branch} holds work that is not on {wf.carry.name} yet")
+
+
+def _under_review(run: Run, head: str) -> bool:
+    """The branch holds a head the sync pushed for review, and that review branch still exists.
+
+    Merging or closing a review deletes its branch; until then no resolution counts as approved,
+    however carry has moved since.
+    """
+    wf, git = run.wf, run.git
+    if not run.review_head or not git.is_ancestor(wf.worktree, run.review_head, head):
+        return False
+    listed = git.out(wf.repo, "ls-remote", "--heads", wf.carry.remote, f"refs/heads/{wf.sync_branch}",
+                     timeout=NETWORK_TIMEOUT, network=True)
+    return bool(listed)
 
 
 def _adds_nothing(run: Run, head: str, carry: str) -> bool:
@@ -391,6 +409,7 @@ def _push_carry(run: Run, head: str) -> StepResult:
 
 def _push_branch(run: Run, head: str) -> StepResult:
     where = _push(run, head, run.wf.sync_branch)
+    run.facts["review_head"] = head
     return StepResult(f"pushed {head[:12]} to {where} for review", final="awaiting_review")
 
 

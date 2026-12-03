@@ -272,10 +272,24 @@ def test_after_a_squash_merged_review_the_next_clean_merge_reaches_carry(world):
     reviewed = _git(world.origin, "rev-parse", "refs/heads/sync/upstream^{tree}")
     squash = _git(world.origin, "commit-tree", reviewed, "-p", world.origin_sha("force/carry"), "-m", "squash")
     _git(world.origin, "update-ref", "refs/heads/force/carry", squash)
+    _git(world.origin, "update-ref", "-d", "refs/heads/sync/upstream")  # merging the review deletes its branch
     later = world.land_upstream({"theirs.py": "value = 3\n"})
     status = run_sync(wf)
     assert status["state"] == "published", status
     assert world.origin_has("force/carry", later)
+
+
+def test_resolution_keeping_carry_unchanged_waits_for_review_while_carry_moves(world):
+    world.conflicting_upstream_change()
+    wf = world.workflow()
+    assert run_sync(wf)["state"] == "conflicts"
+    _git(world.tree, "checkout", "--ours", "--", "shared.txt")
+    _git(world.tree, "add", "shared.txt")
+    assert run_sync(wf)["state"] == "awaiting_review"
+    moved = world.land_carry({"carried.txt": "ours, again\n"})
+    status = run_sync(wf)
+    assert status["state"] == "awaiting_review", status
+    assert world.origin_sha("force/carry") == moved
 
 
 def test_resolution_that_keeps_carry_unchanged_still_waits_for_review(world):

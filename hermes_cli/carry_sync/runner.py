@@ -138,6 +138,7 @@ def _status(wf: Workflow, run: Run, previous: dict[str, Any], state: str, detail
         "rerere_resolved": facts.get("rerere_resolved", []),
         "published_ref": facts.get("published_ref"),
         "clean_head": facts.get("clean_head", previous.get("clean_head")),
+        "review_head": facts.get("review_head", previous.get("review_head")),
         "card": facts.get("card") or (previous.get("card") if state == "conflicts" else None),
         "failing_since": (previous.get("failing_since") or _iso(run.now)) if state == "failed" else None,
         "steps": steps,
@@ -169,7 +170,7 @@ def _run_steps(wf: Workflow, say: Callable[[str], None]) -> dict[str, Any]:
     now = time.time()
     previous = read_status(wf.state_dir) or {}
     run = Run(wf=wf, git=Git(wf.repo), now=now, stamp=time.strftime(_STAMP, time.gmtime(now)),
-              clean_head=previous.get("clean_head"))
+              clean_head=previous.get("clean_head"), review_head=previous.get("review_head"))
     steps: list[dict[str, Any]] = []
     refusal = _running_install(wf)
     state, detail = ("failed", refusal) if refusal else ("", "")
