@@ -22,6 +22,7 @@
  * of them never dialed before the click, is what makes the mint window real.
  */
 
+import { spawn } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
@@ -54,12 +55,61 @@ const nonce = Math.random()
 
 const U = (n: number) => `U${n}-${nonce}`
 
+/** How long a load unit is allowed to live, hard, no matter what happens to
+ *  this test process. A race proof wants the box busy while the click lands,
+ *  and nothing more: a burner that outlives its own spec pins the machine that
+ *  runs the GM's live Desktop (16:26 CT, 12/2 — four of them held four cores
+ *  for 45 minutes after their playwright run had already exited). So each unit
+ *  is bounded twice over: the test kills it in `finally`, and the unit exits on
+ *  its own clock even if the test process is killed outright. */
+const LOAD_UNIT_MS = 120_000
+
+/** Start `units` CPU pressure units for this test only. Returns the stopper.
+ *  Off unless `HERMES_E2E_LOAD` asks for it (`HERMES_E2E_LOAD=4`), so a normal
+ *  run costs nothing. */
+function startCpuLoad(units: number): () => void {
+  if (!Number.isFinite(units) || units <= 0) {
+    return () => {}
+  }
+
+  const unit = [
+    `const end = Date.now() + ${LOAD_UNIT_MS};`,
+    'const burn = () => {',
+    '  if (Date.now() > end) process.exit(0);',
+    '  let x = 0;',
+    '  for (let i = 0; i < 1e6; i += 1) x += i;',
+    '  setImmediate(burn);',
+    '};',
+    'burn();'
+  ].join('\n')
+
+  const children = Array.from({ length: Math.min(units, 16) }, () =>
+    spawn(process.execPath, ['-e', unit], { stdio: 'ignore', windowsHide: true })
+  )
+
+  const stop = () => {
+    for (const child of children) {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // already gone
+      }
+    }
+  }
+
+  // Belt and braces: if the worker dies without unwinding, still take them out.
+  process.once('exit', stop)
+
+  return stop
+}
+
 /** Front the Bots pane the way a person does and wait for its roster rows. */
 async function openBots(page: Page) {
   const tab = page
     .getByRole('button', { name: 'Bots', exact: true })
     .or(page.getByRole('tab', { name: 'Bots', exact: true }))
     .first()
+
   await tab.click()
   await expect(page.locator('[data-roster-key]').first()).toBeVisible({ timeout: 60_000 })
 }
@@ -83,6 +133,11 @@ test('a send typed straight after a roster click reaches the clicked bot', async
   const { app, page } = await launchCoreApp(coreAppEnv(sandbox))
   const ws = recordWebSockets(page)
 
+  // Optional CPU pressure, held only for this test (`HERMES_E2E_LOAD=4`). The
+  // race is real without it; pressure is what makes it likely, which is how it
+  // was found (a parallel vitest run on the GM's box).
+  const stopLoad = startCpuLoad(Number(process.env.HERMES_E2E_LOAD ?? '0'))
+
   try {
     await waitForInteractive(app, page)
     await openBots(page)
@@ -95,6 +150,7 @@ test('a send typed straight after a roster click reaches the clicked bot', async
     // chat it thought it was on, without a poll to skew the timing.
     await page.evaluate(() => {
       const trace: Array<[string, number]> = []
+
       ;(window as unknown as { __routeTrace: Array<[string, number]> }).__routeTrace = trace
       trace.push([location.hash, Date.now()])
       window.addEventListener('hashchange', () => trace.push([location.hash, Date.now()]))
@@ -119,6 +175,7 @@ test('a send typed straight after a roster click reaches the clicked bot', async
     const trace = await page.evaluate(
       () => (window as unknown as { __routeTrace: Array<[string, number]> }).__routeTrace
     )
+
     const landed = {
       companion: storedSessionForMarker(sandbox, COMPANION, marker),
       launch: storedSessionForMarker(sandbox, 'default', marker),
@@ -139,6 +196,7 @@ test('a send typed straight after a roster click reaches the clicked bot', async
       .toBe(landed.companion)
     await expect(page.getByText(`typed reply ${marker}`).first()).toBeVisible({ timeout: 120_000 })
   } finally {
+    stopLoad()
     await app.close()
     await provider.close()
   }
