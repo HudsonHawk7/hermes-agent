@@ -4,7 +4,9 @@
 //    from the dashboard theme's own --midground-base / --background-base, so the desk follows the dashboard's theme.
 // 2. The phone layout (`.kd-phone`, set under PHONE_MAX_PX): the top bar in two rows (mode switch and the LIVE chip
 //    first), 44 px touch targets, wide tables scrolling in their own box with the first column pinned, 16 px inputs
-//    (a phone browser zooms the page into a smaller field), and, from phoneTextFloor, no text under 14 px.
+//    (a phone browser zooms the page into a smaller field), and, from phoneTextFloor, no text under 14 px. The
+//    Portfolio's summary is two tiles a row and its tabs scroll sideways; a grid of order tables gets a 0 minimum
+//    so a wide table scrolls in its box instead of widening the page.
 
 export const PHONE_TEXT_PX = 14
 export const TOUCH_PX = 44
@@ -43,6 +45,12 @@ export const DASHBOARD_CSS = `
 .kd-phone .fdesk-table th:first-child,.kd-phone .fdesk-table td:first-child{position:sticky;left:0;z-index:1;background:var(--ui-bg-card)}
 .kd-phone svg text{font-size:${PHONE_TEXT_PX}px}
 .kd-phone [title]:not(button):not(input):not(select){text-decoration:underline dotted;text-underline-offset:3px}
+.kd-phone .kd .kd-pf-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+.kd-phone .kd-book-tabs{flex:1 1 100%;min-width:0;flex-wrap:nowrap;overflow-x:auto}
+.kd-phone .kd-book-tabs button{flex:0 0 auto;white-space:nowrap}
+.kd-phone .kd-order-groups{grid-template-columns:minmax(0,1fr)}
+.kd-phone .kd-order-group{min-width:0}
+.kd-phone .kd-rail-row{min-height:${TOUCH_PX}px}
 .kd-tip{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:6px 6px 6px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-card)}
 .kd-tip p{flex:1;min-width:0;font-size:${PHONE_TEXT_PX}px;overflow-wrap:anywhere}
 `

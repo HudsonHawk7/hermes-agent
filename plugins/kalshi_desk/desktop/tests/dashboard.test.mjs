@@ -6,7 +6,8 @@
 // Any console warning or error, or a rejection nobody read, fails the test that caused it.
 import test, { afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { PHONE_TEXT_PX, TOUCH_PX, styleRules } from '../src/dashboard-css.mjs'
@@ -195,6 +196,39 @@ function world() {
     },
     opening: { rule: { on: false, setting: 'kalshi.opening_limits_enabled', state: 'off', message: 'kalshi.opening_limits_enabled is off. The next open is skipped.', place_within_seconds: 5, live_armed: { message: 'kalshi.opening_live_armed is NULL. Paper only.' }, sends: false }, log: [], day: null },
     ticket: { api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
+    watchlist: { tickers: [M2], max: 30, setting: 'kalshi.watchlist', error: null },
+  }
+  // the /portfolio shape (README-widgets.md): the YES 2 held on M1, a NO buy resting under the ask on M2, one fill
+  const portfolio = {
+    mode: 'paper', source: 'paper', as_of_ms: SERVER_MS,
+    summary: {
+      value_cents: 9992, cash_cents: 9812, positions_value_cents: 120, reserved_cents: 60, change_today_cents: -8, change_today_pct: -0.08,
+      change_today_since: iso(OPEN_MS - 3600000), day_start_value_cents: 10000, unrealized_cents: -4, unrealized_pct: -3.23, realized_cents: 0,
+      fees_paid_cents: 4, starting_cash_cents: 10000, before_fees: false,
+    },
+    positions: [{
+      key: `${M1}:yes`, ticker: M1, side: 'yes', contracts: 2, cost_cents: 124, test_data: false, opened_at: iso(OPEN_MS), title: null,
+      average_cents: 62, mark_cents: 60, mark_source: 'list', value_cents: 120, unrealized_cents: -4, unrealized_pct: -3.23,
+      day_start_mark_cents: null, change_cents: null, rows: ['paper-7'],
+    }],
+    orders: [{
+      id: 'paper-9', ticker: M2, title: null, action: 'buy', side: 'no', filled: 0, contracts: 2, limit_cents: 30, current_cents: 61,
+      current_kind: 'ask', current_source: 'list', cash_held_cents: 60, fees_cents: 0, placed_at: iso(OPEN_MS),
+      expires: { kind: 'market_close', at: iso(CLOSE_MS) }, note: null, edits: 0, test_data: false,
+    }],
+    history: [{
+      id: 'paper-7:fill:0', order_id: 'paper-7', at: iso(OPEN_MS + 60000), kind: 'fill', action: 'buy', side: 'yes', ticker: M1, title: null,
+      contracts: 2, price_cents: 62, fee_cents: 4, fee_centicents: 330, pnl_cents: null, result: null, reason: null, test_data: false,
+    }],
+    notes: [],
+  }
+  const search = {
+    query: 'fed', total: 1, shown: 1, events_indexed: 412, index_age_s: 3, notes: [],
+    results: [{
+      ticker: 'KXFED-26DEC-T4.50', event_ticker: 'KXFED-26DEC', title: 'Fed rate', yes_sub_title: 'Above 4.50%', event_title: 'Fed rate in December',
+      status: 'active', result: '', close_time: iso(CLOSE_MS + 86400000), yes_bid_dollars: '0.3900', yes_ask_dollars: '0.4100',
+      no_bid_dollars: '0.5900', no_ask_dollars: '0.6100', quote_source: 'list',
+    }],
   }
   const live = {
     seq: 1,
@@ -218,7 +252,7 @@ function world() {
     series: [{ ticker: 'KXBTC15M', label: 'BTC 15 min' }, { ticker: 'KXETH15M', label: 'ETH 15 min' }],
     selected_series: 'KXBTC15M',
   }
-  return { shot, live, list, history: { bars: [], rows: [] } }
+  return { shot, live, list, portfolio, search, history: { bars: [], rows: [] } }
 }
 
 // The dashboard's fetchJSON for this plugin: every call is logged; each answer goes back as a fresh copy, the way a
@@ -237,7 +271,15 @@ function deskHost(answers = world()) {
     else if (method === 'GET' && path === '/market/history') answer = answers.history
     else if (method === 'POST' && path === '/paper') answer = { placement: { id: 'paper-8', status: 'filled', fills: [{ price_cents: 62, contracts: 1 }] } }
     else if (method === 'POST' && path === '/paper/close') answer = { placement: { id: 'paper-7', status: 'closed' } }
-    else throw new Error(`unexpected ${method} ${url}`)
+    else if (method === 'GET' && path === '/portfolio') answer = answers.portfolio
+    else if (method === 'GET' && path === '/markets/search') answer = answers.search
+    else if (method === 'POST' && path === '/paper/cancel') answer = { cancelled: [JSON.parse(init.body).id], placements: [] }
+    else if (method === 'POST' && path === '/paper/edit') answer = { placement: { ...answers.portfolio.orders[0], ...JSON.parse(init.body), status: 'open' } }
+    else if (method === 'POST' && path === '/watchlist') {
+      const { ticker, pinned } = JSON.parse(init.body)
+      const rest = answers.shot.watchlist.tickers.filter(item => item !== ticker)
+      answer = { tickers: pinned ? [ticker, ...rest] : rest, written: ['kalshi.watchlist'] }
+    } else throw new Error(`unexpected ${method} ${url}`)
     const text = JSON.stringify(answer)
     ANSWERED.push({ url, text })
     return JSON.parse(text)
@@ -372,6 +414,92 @@ async function openEveryWidget() {
   }
 }
 
+// Each node whose box is under TOUCH_PX tall, or a button under TOUCH_PX wide, said with its size.
+function smallTargets(nodes) {
+  const small = []
+  for (const node of nodes) {
+    const look = getComputedStyle(node)
+    if (!(Math.max(px(look.getPropertyValue('min-height')) ?? 0, px(look.getPropertyValue('height')) ?? 0) >= TOUCH_PX)) small.push(`${describe(node)} min-height ${look.getPropertyValue('min-height')}`)
+    if (node.tagName === 'BUTTON' && !(Math.max(px(look.getPropertyValue('min-width')) ?? 0, px(look.getPropertyValue('width')) ?? 0) >= TOUCH_PX) && look.getPropertyValue('width') !== '100%') {
+      small.push(`${describe(node)} min-width ${look.getPropertyValue('min-width')}`)
+    }
+  }
+  return small
+}
+
+// A wide table on the phone scrolls in its own box, its first column pinned (the phone branch's table rule).
+function assertPhoneTable(table) {
+  assert.ok(table, 'the table is on the page')
+  const wrap = table.parentElement
+  assert.equal(wrap.classList.contains('fdesk-table-wrap'), true, 'the table sits in the scrolling box')
+  assert.equal(getComputedStyle(wrap).getPropertyValue('overflow-x'), 'auto')
+  for (const cell of [table.querySelector('th:first-child'), table.querySelector('tbody td:first-child')]) {
+    assert.equal(getComputedStyle(cell).getPropertyValue('position'), 'sticky', describe(cell))
+  }
+}
+
+async function typeInto(input, value) {
+  await within(() => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new window.Event('input', { bubbles: true }))
+  })
+}
+
+const canvasIds = () => all('.kd-canvas [data-widget]').map(node => node.dataset.widget)
+
+// The registry as a page shows it once every widget is open: id, title, span and whether it is docked.
+function registryOnScreen(root) {
+  return all('[data-widget]', root)
+    .map(node => ({ id: node.dataset.widget, title: node.querySelector('h2').textContent, span: node.style.getPropertyValue('--kd-span'), docked: Boolean(node.closest('.kd-dock')) }))
+    .sort((a, b) => a.id.localeCompare(b.id))
+}
+
+// The Desktop bundle (desktop/plugin.js) loaded as Desktop loads it, against a stand-in SDK whose pane is hidden, so it
+// arms no timer; its pane is drawn with every widget open and read back. Reads go to the same fake backend.
+async function desktopRegistry() {
+  const folder = mkdtempSync(join(tmpdir(), 'kalshi-dash-desktop-'))
+  const disposers = []
+  try {
+    const sdk = join(folder, 'sdk.mjs')
+    writeFileSync(sdk, [
+      'export const PANES_AREA = "panes"',
+      'export const ROUTES_AREA = "routes"',
+      'export const SIDEBAR_NAV_AREA = "sidebar.nav"',
+      'export const host = { paneVisibility: () => ({ get: () => false, subscribe: () => () => {} }) }',
+      '',
+    ].join('\n'))
+    const file = join(folder, 'plugin.mjs')
+    writeFileSync(file, readFileSync(DESKTOP_BUNDLE, 'utf8')
+      .replace("'@hermes/plugin-sdk'", `'${pathToFileURL(sdk).href}'`)
+      .replace("'react/jsx-runtime'", `'${pathToFileURL(join(REACT_DIR, 'jsx-runtime.js')).href}'`)
+      .replace(/from 'react'/g, `from '${pathToFileURL(join(REACT_DIR, 'index.js')).href}'`))
+    const plugin = (await import(pathToFileURL(file).href)).default
+    const host = deskHost()
+    const contributions = []
+    plugin.register({
+      registerMany: items => { contributions.push(...items); return () => {} },
+      onDispose: fn => disposers.push(fn),
+      rest: (path, opts) => host.fetchJSON(`${PREFIX}${path}`, opts && { method: opts.method, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) }),
+    })
+    const pane = contributions.find(item => item.area === 'panes')
+    const node = window.document.createElement('div')
+    window.document.body.appendChild(node)
+    const root = createRoot(node)
+    await within(() => { root.render(pane.render()) })
+    try {
+      await openEveryWidget()
+      return registryOnScreen(node)
+    } finally {
+      dropDeskSheets(node)
+      await React.act(async () => { root.unmount() })
+      node.remove()
+    }
+  } finally {
+    for (const fn of disposers) fn()
+    rmSync(folder, { recursive: true, force: true })
+  }
+}
+
 // ---- the bundle and the manifest -----------------------------------------------------------------------------------
 
 function sections(bundle) {
@@ -393,6 +521,40 @@ test('one source, two bundles: every Desktop file but plugin.mjs is in the dashb
   assert.doesNotMatch(body, /@hermes\/plugin-sdk/, 'the Desktop SDK is not on the dashboard')
   assert.match(body, /^\(function \(\) \{$/m)
   assert.match(body, /^\}\)\(\)\n$/m)
+})
+
+test('every widget the Desktop bundle registers is in the dashboard bundle, with the same title, span and dock', async () => {
+  resetWindow()
+  const desktop = await desktopRegistry()
+  setViewport(1280, 800)
+  const view = await openPage()
+  let dashboard
+  try {
+    await openEveryWidget()
+    dashboard = registryOnScreen(view.node)
+  } finally {
+    await view.unmount()
+  }
+  assert.ok(desktop.length >= 9 && ['portfolio', 'watchlist', 'ticket'].every(id => desktop.some(item => item.id === id)), 'the check reads the real Desktop registry')
+  assert.deepEqual(dashboard, desktop)
+})
+
+// The font-size rules the Portfolio branch added to canvas-css.mjs, each with the size the phone must draw it at.
+const PORTFOLIO_FONT_RULES = [
+  ['.kd-pin', 16], ['.kd-pin-error', 14], ['.kd-search-error', 14], ['.kd-found-open .title', 14.5], ['.kd-found-open .meta', 14],
+  ['.kd-found-px', 14], ['.kd-oversold', 14], ['.kd-pf-mode', 14], ['.kd-pf-label', 15], ['.kd-order-what b', 14], ['.kd-edit', 14.5],
+  ['.kd-confirm', 14], ['.kd-rail-title', 14], ['.kd-rail-name', 14], ['.kd-rail-meta', 14], ['.kd-rail-move', 14],
+]
+
+test('the 14 px floor restates every font-size rule the Portfolio added, raised to 14 px where it was smaller', () => {
+  const rules = styleRules(readFileSync(DASHBOARD_STYLE, 'utf8'))
+  const missing = []
+  for (const [selector, size] of PORTFOLIO_FONT_RULES) {
+    const found = rules.find(rule => rule.selectors.includes(`.kd-phone ${selector}`) && rule.decls['font-size'] !== undefined)
+    if (!found) missing.push(`${selector}: not restated`)
+    else if (found.decls['font-size'] !== `${size}px`) missing.push(`${selector}: ${found.decls['font-size']}, wanted ${size}px`)
+  }
+  assert.deepEqual(missing, [])
 })
 
 test('the manifest shows the tab at /kalshi and names files and an icon the dashboard has', () => {
@@ -606,6 +768,142 @@ test('what the desk shows on hover is shown on tap too, and Hide puts it away', 
   }
 })
 
+// ---- the Portfolio, the rail, the search and the ticket's Buy | Sell on the phone ----------------------------------
+
+test('the Portfolio on the phone: two summary tiles a row, tabs that scroll sideways, order tables that scroll with the first column pinned, 16 px edit fields, 44 px Cancel, Save, Sell and Close', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    const pf = window.document.querySelector('.kd-canvas [data-widget="portfolio"]')
+    assert.ok(pf, 'the Portfolio is on the phone\'s default canvas')
+    const summary = pf.querySelector('.kd-pf-summary')
+    assert.equal(summary.querySelectorAll('.fdesk-kpi').length, 6)
+    assert.equal(getComputedStyle(summary).getPropertyValue('grid-template-columns').replace(/\s/g, ''), 'repeat(2,minmax(0,1fr))')
+    const tabs = pf.querySelector('.kd-book-tabs')
+    assert.equal(getComputedStyle(tabs).getPropertyValue('overflow-x'), 'auto')
+    assert.equal(getComputedStyle(tabs).getPropertyValue('flex-wrap'), 'nowrap')
+    for (const tab of tabs.querySelectorAll('button')) assert.equal(getComputedStyle(tab).getPropertyValue('white-space'), 'nowrap', describe(tab))
+
+    assertPhoneTable(pf.querySelector('table[aria-label="Positions"]'))
+    const sell = pf.querySelector(`button[aria-label="Sell YES 2 on ${m1Words()}"]`)
+    const close = pf.querySelector(`button[aria-label="Close YES 2 on ${m1Words()}"]`)
+    assert.ok(sell && close, 'the held position offers Sell and Close')
+    assert.deepEqual(smallTargets([...tabs.querySelectorAll('button'), sell, close]), [])
+
+    await press(pf.querySelector('[data-tab="orders"]'))
+    assertPhoneTable(pf.querySelector('table[aria-label^="Resting orders on"]'))
+    assert.equal(getComputedStyle(pf.querySelector('.kd-order-groups')).getPropertyValue('grid-template-columns').replace(/\s/g, ''), 'minmax(0,1fr)')
+    const fields = [...pf.querySelectorAll('input.kd-edit')]
+    assert.deepEqual(fields.map(node => node.getAttribute('aria-label').split(' for ')[0]), ['Contracts', 'Limit in cents'])
+    const restore = longhandFontInherit()
+    let sizes
+    try {
+      sizes = fields.map(textPx)
+    } finally {
+      restore()
+    }
+    assert.deepEqual(sizes, [16, 16], 'a phone browser zooms into a field under 16 px')
+    await typeInto(fields[0], '3')
+    const save = pf.querySelector('.kd-save')
+    const cancel = pf.querySelector('.kd-cancel')
+    const cancelAll = pf.querySelector('button[aria-label^="Cancel all for "]')
+    assert.ok(save && cancel && cancelAll, 'Save shows once a field changed; Cancel and Cancel all are there')
+    assert.deepEqual(smallTargets([save, cancel, cancelAll, ...fields]), [])
+    await press(save)
+    const edit = view.host.calls.filter(call => call.method === 'POST').at(-1)
+    assert.equal(edit.url, `${PREFIX}/paper/edit`)
+    assert.deepEqual(edit.headers, { 'Content-Type': 'application/json' })
+    assert.deepEqual(JSON.parse(edit.body), { id: 'paper-9', contracts: 3 })
+    await press(pf.querySelector('.kd-cancel'))
+    const cancelled = view.host.calls.filter(call => call.method === 'POST').at(-1)
+    assert.equal(cancelled.url, `${PREFIX}/paper/cancel`)
+    assert.deepEqual(JSON.parse(cancelled.body), { id: 'paper-9' })
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('on the phone the Positions and watchlist rail is full width with 44 px rows; Search all of Kalshi and the ticket\'s Buy | Sell are 44 px targets', async () => {
+  resetWindow()
+  const host = deskHost()
+  const view = await openPage(host)
+  try {
+    const rail = window.document.querySelector('.kd-canvas > [data-widget="watchlist"]')
+    assert.ok(rail, 'the rail is a canvas widget of its own on the phone')
+    assert.equal(rail.style.getPropertyValue('--kd-span'), '', 'no grid span: it is as wide as the one column')
+    const rows = all('.kd-rail-row', rail)
+    assert.deepEqual(rows.map(row => row.dataset.ticker), [M1, M2], 'the held market, then the pinned one')
+    assert.deepEqual(rows.map(row => px(getComputedStyle(row).getPropertyValue('min-height'))), [TOUCH_PX, TOUCH_PX])
+    assert.deepEqual(smallTargets(all('button', rail)), [])
+    await press(rail.querySelector(`button[aria-label^="Remove "][aria-label$=" from the watchlist"]`))
+    const unpin = host.calls.filter(call => call.method === 'POST').at(-1)
+    assert.equal(unpin.url, `${PREFIX}/watchlist`)
+    assert.deepEqual(JSON.parse(unpin.body), { ticker: M2, pinned: false })
+
+    const search = window.document.querySelector('input[aria-label="Search all of Kalshi"]')
+    assert.ok(search, 'Search all of Kalshi is on the phone')
+    await typeInto(search, 'fed')
+    await advance(400)
+    assert.equal(host.calls.filter(call => call.url.startsWith(`${PREFIX}/markets/search`)).map(call => call.url).join(), `${PREFIX}/markets/search?q=fed`)
+    const found = all('.kd-found-list .kd-found button')
+    assert.equal(found.length, 2, 'the row that opens the market and its watchlist star')
+    assert.deepEqual(smallTargets([search, ...found]), [])
+
+    const action = all('.kd-ticket [role="radiogroup"][aria-label="Buy or sell"] button')
+    assert.deepEqual(action.map(node => node.textContent), ['Buy', 'Sell'])
+    assert.deepEqual(smallTargets(action), [])
+    await press(action[1])
+    assert.equal(action[1].getAttribute('aria-checked'), 'true', 'Sell is on: YES 2 is held on this market')
+  } finally {
+    await view.unmount()
+  }
+})
+
+// ---- saved layouts: the phone's and the wide one --------------------------------------------------------------------
+
+for (const [where, key, other, size] of [
+  ['phone', 'phone.layout.v1', 'layout.v1', PHONE],
+  ['wide', 'layout.v1', 'phone.layout.v1', { width: 1280, height: 800 }],
+]) {
+  test(`${where} layout: an old Paper book opens as the Portfolio; a new default widget joins once; one the user closed stays closed`, async () => {
+    const saved = `hermes.plugin.kalshi_desk.${key}`
+    const open = async () => {
+      setViewport(size.width, size.height)
+      return openPage()
+    }
+    resetWindow()
+    window.localStorage.setItem(saved, JSON.stringify({ v: 1, order: ['market', 'paperbook'], expanded: null }))
+    let view = await open()
+    try {
+      assert.equal(window.document.querySelector('.kd-dash').dataset.layout, where)
+      assert.deepEqual(canvasIds(), ['market', 'watchlist', 'portfolio'], 'the Paper book is the Portfolio, the rail just before it')
+    } finally {
+      await view.unmount()
+    }
+
+    resetWindow()
+    window.localStorage.setItem(saved, JSON.stringify({ v: 1, order: ['review', 'market'], expanded: null }))
+    view = await open()
+    try {
+      assert.deepEqual(canvasIds(), ['review', 'market', 'watchlist'], 'a layout from before the rail gains it at the end; the Paper book it closed stays closed as the Portfolio')
+      await press(byLabel('Close Positions and watchlist widget'))
+      assert.deepEqual(canvasIds(), ['review', 'market'])
+      const kept = JSON.parse(window.localStorage.getItem(saved))
+      assert.deepEqual(kept.order, ['review', 'market'])
+      assert.ok(kept.known.includes('watchlist') && kept.known.includes('portfolio'), 'the saved layout records what it has seen')
+    } finally {
+      await view.unmount()
+    }
+    view = await open()
+    try {
+      assert.deepEqual(canvasIds(), ['review', 'market'], 'reopened, the closed rail stays closed')
+      assert.equal(window.localStorage.getItem(`hermes.plugin.kalshi_desk.${other}`), null, 'the other layout is untouched')
+    } finally {
+      await view.unmount()
+    }
+  })
+}
+
 // ---- the backend, the feed, the writes -----------------------------------------------------------------------------
 
 test('a paper buy and a close by tap post JSON through fetchJSON to the desk\'s own routes', async () => {
@@ -621,6 +919,7 @@ test('a paper buy and a close by tap post JSON through fetchJSON to the desk\'s 
     assert.deepEqual(buy[0].headers, { 'Content-Type': 'application/json' })
     assert.deepEqual(JSON.parse(buy[0].body), {
       ticker: M1, side: 'yes', action: 'buy', limit_cents: 62, contracts: 1, market_open: iso(OPEN_MS), market_close: iso(CLOSE_MS),
+      title: 'BTC price up in next 15 mins?',
     })
     assert.match(window.document.querySelector('.kd-write-done').textContent, /^Paper buy filled: 1 YES on .+ at 62¢, the order book's ask\. Nothing was sent to Kalshi\.$/)
     await press(window.document.querySelector(`.kd-ticket button[aria-label="Close YES 2 on ${m1Words()}"]`))
@@ -633,14 +932,15 @@ test('a paper buy and a close by tap post JSON through fetchJSON to the desk\'s 
   }
 })
 
-test('the page polls /live every second only while it is on screen and the tab is visible', async t => {
+test('the page polls /live every second, and /snapshot with /portfolio, only while it is on screen and the tab is visible', async t => {
   resetWindow()
   const host = deskHost()
   const view = await openPage(host)
   try {
     // /live twice: once at arm, and once more the moment the market list picks the strike to quote (store.mjs, the
-    // selection-change re-ask Desktop makes too)
-    assert.deepEqual([host.count('/snapshot'), host.count('/live'), host.count('/markets/list')], [1, 2, 1], 'the reads when the page opens')
+    // selection-change re-ask Desktop makes too); /portfolio rides each snapshot read; the watchlist comes in the
+    // snapshot and its quotes in /live, so /watchlist is only ever a pin's POST
+    assert.deepEqual([host.count('/snapshot'), host.count('/portfolio'), host.count('/live'), host.count('/markets/list')], [1, 1, 2, 1], 'the reads when the page opens')
     assert.match(host.calls.filter(call => call.url.startsWith(`${PREFIX}/live`)).at(-1).url, new RegExp(M1), 'the second /live quotes the picked strike')
     assert.deepEqual(intervals(), [1000, 10000, 30000], '/live 1 s, /snapshot the backend\'s 10 s default, /markets/list 30 s')
     const live = host.count('/live')
@@ -659,13 +959,16 @@ test('the page polls /live every second only while it is on screen and the tab i
 
     await setTab('visible')
     assert.deepEqual(intervals(), [1000, 10000, 30000])
-    assert.equal(host.calls.length - hiddenFrom, 3, 'back on screen: one snapshot, one /live and one list read at once')
+    assert.equal(host.calls.length - hiddenFrom, 4, 'back on screen: one snapshot with its portfolio, one /live and one list read at once')
     const minuteFrom = host.calls.length
     const liveFrom = host.count('/live')
+    const portfolioFrom = host.count('/portfolio')
     await advance(60_000)
     t.diagnostic(`visible: ${host.count('/live') - liveFrom} /live and ${host.calls.length - minuteFrom} reads in all in 60 s`)
     assert.equal(host.count('/live') - liveFrom, 60)
-    assert.equal(host.calls.length - minuteFrom, 68, 'a visible minute: 60 /live, 6 /snapshot, 2 /markets/list')
+    assert.equal(host.count('/portfolio') - portfolioFrom, 6, 'the portfolio with each snapshot')
+    assert.equal(host.calls.length - minuteFrom, 74, 'a visible minute: 60 /live, 6 /snapshot, 6 /portfolio, 2 /markets/list')
+    assert.deepEqual([host.count('/watchlist'), host.count('/markets/search')], [0, 0], 'neither is polled')
   } finally {
     await view.unmount()
   }
@@ -717,7 +1020,9 @@ test('a storage that refuses writes is said on the phone, and the layout still m
 test('no answer any route gave the page carries a private key or a password', () => {
   assert.ok(ANSWERED.length >= 50, 'the scan reads the real answers')
   const routes = new Set(ANSWERED.map(item => item.url.slice(PREFIX.length).split('?')[0]))
-  assert.deepEqual([...routes].sort(), ['/live', '/market/history', '/markets/list', '/paper', '/paper/close', '/snapshot'].filter(route => routes.has(route)))
+  const known = ['/live', '/market/history', '/markets/list', '/markets/search', '/paper', '/paper/cancel', '/paper/close', '/paper/edit', '/portfolio', '/snapshot', '/watchlist']
+  assert.deepEqual([...routes].sort(), known.filter(route => routes.has(route)))
+  for (const route of ['/portfolio', '/paper/cancel', '/paper/edit', '/watchlist', '/markets/search']) assert.ok(routes.has(route), `${route} was answered and is scanned`)
   for (const { url, text } of ANSWERED) {
     assert.doesNotMatch(text, PEM_PRIVATE, url)
     assert.doesNotMatch(text, /"(password|password_hash|secret|basic_auth)"\s*:/i, url)

@@ -85,6 +85,11 @@ class Http:
             body = {"candlesticks": []}
         elif path.startswith("/markets/"):
             body = {"market": market_row(path.split("/")[2])}
+        elif path == "/events" and query.get("with_nested_markets") == "true":
+            # the search index's read (search.py): one open event holding the BTC window
+            body = {"events": [{"event_ticker": WINDOW.rsplit("-", 1)[0], "series_ticker": "KXBTC15M",
+                                "title": "Bitcoin price in 15 minutes", "sub_title": "",
+                                "markets": [market_row(WINDOW)]}], "cursor": ""}
         elif path == "/events":
             body = {"events": []}
         else:
@@ -142,6 +147,8 @@ def desk(monkeypatch, tmp_path):
     feed = feed_mod.Feed(http_get=http, ws_connect=no_socket, sleeper=lambda seconds: False,
                          thread_factory=lambda target, name: Loop())
     monkeypatch.setattr(feed_mod, "_SHARED", feed)
+    # a fresh search index, so it is built from this test's fake Kalshi and not one another test left behind
+    monkeypatch.setattr(module._part("search"), "_SHARED", None)
     app = FastAPI()
     app.include_router(module.router, prefix=PREFIX)
     return TestClient(app), feed, http, writes
@@ -187,7 +194,23 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
         "market_open": iso(OPEN), "market_close": iso(CLOSE),
     })["placement"]
     assert bought["status"] == "filled", bought
+    held = call("GET", "/portfolio", 200)
+    assert [(item["ticker"], item["contracts"]) for item in held["positions"]] == [(WINDOW, 1)], held
     assert call("POST", "/paper/close", 200, json={"id": bought["id"]})["placement"]["id"] == bought["id"]
+
+    # the Portfolio's writes: a buy under the ask rests, then is edited and cancelled; a pin; a search
+    resting = call("POST", "/paper", 200, json={
+        "ticker": WINDOW, "side": "yes", "action": "buy", "limit_cents": 50, "contracts": 1,
+        "market_open": iso(OPEN), "market_close": iso(CLOSE),
+    })["placement"]
+    assert resting["status"] == "open", resting
+    assert call("POST", "/paper/edit", 200, json={"id": resting["id"], "limit_cents": 51})["placement"]["limit_cents"] == 51
+    assert call("GET", "/portfolio", 200)["orders"][0]["id"] == resting["id"]
+    assert call("POST", "/paper/cancel", 200, json={"id": resting["id"]})["cancelled"] == [resting["id"]]
+    assert call("POST", "/watchlist", 200, json={"ticker": WINDOW, "pinned": True})["tickers"] == [WINDOW]
+    assert ("kalshi.watchlist", json.dumps([WINDOW])) in writes
+    found = call("GET", "/markets/search", 200, params={"q": "bitcoin"})
+    assert [row["ticker"] for row in found["results"]] == [WINDOW], found
     call("GET", "/snapshot", 200)
     call("POST", "/paper/setup", 200, json={"cash_usd": "150", "max_contracts": 20})
     assert writes and all("key" not in name for name, _value in writes)
@@ -199,12 +222,19 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
     })
 
     # the refusals: a key in a body is turned away without echoing it
-    for path in ("/paper", "/paper/close", "/paper/setup", "/mode", "/opening/rule"):
+    for path in ("/paper", "/paper/close", "/paper/setup", "/mode", "/opening/rule", "/paper/cancel", "/paper/edit",
+                 "/watchlist"):
         call("POST", path, 400, json={"private_key": PLANTED_PEM, "api_key_id": PLANTED["KALSHI_API_KEY_ID"]})
     call("GET", "/live", 400, params={"ticker": "../portfolio/balance"})
     call("POST", "/paper/close", 404, json={"id": "paper-none"})
+    call("POST", "/paper/cancel", 404, json={"id": "paper-none"})
+    call("POST", "/paper/edit", 404, json={"id": "paper-none", "limit_cents": 40})
+    call("POST", "/watchlist", 400, json={"ticker": WINDOW, "pinned": "yes"})
+    call("GET", "/markets/search", 400, params={"q": "b"})
 
-    assert len(answers) == 19, "every call above was answered and scanned"
+    assert len(answers) == 33, "every call above was answered and scanned"
+    routes = {label.split(" ")[1] for label, _text in answers}
+    assert {"/portfolio", "/paper/cancel", "/paper/edit", "/watchlist", "/markets/search"} <= routes
     assert all(not url.startswith("wss:") for url in http.urls)
     assert scan(answers) == []
 

@@ -10,12 +10,18 @@ function canvasIds(widgets) {
   return widgets.filter(widget => !widget.dock).map(widget => widget.id)
 }
 
+// The default canvas before layouts recorded `known`: a layout saved then had seen exactly these and its own widgets.
+export const FIRST_DEFAULTS = Object.freeze(['market', 'orderbook', 'review', 'paperbook'])
+
+// `known` is every canvas widget id the layout has seen. A default-on widget it has not seen is new in this build:
+// it is added once at the end. One it has seen and is not in `order` was closed, and stays closed.
 export function defaultLayout(widgets) {
-  return { v: LAYOUT_VERSION, order: widgets.filter(widget => widget.defaultOn && !widget.dock).map(widget => widget.id), expanded: null }
+  return { v: LAYOUT_VERSION, order: widgets.filter(widget => widget.defaultOn && !widget.dock).map(widget => widget.id), expanded: null, known: canvasIds(widgets) }
 }
 
-// Widget ids a saved layout may still hold, and the widget each one became. A layout saved with the Paper book
-// predates the Portfolio and the Positions and watchlist rail: the rail joins it, just before the Portfolio.
+// Widget ids a saved layout may still hold, and the widget each one became, in `order`, `known`, `expanded` and
+// `sizes` alike. A layout saved with the Paper book predates the Portfolio and the Positions and watchlist rail: the
+// rail joins it just before the Portfolio, unless the layout already knew the rail.
 export const RENAMED_WIDGETS = { paperbook: 'portfolio' }
 const JOINS_RENAMED = { paperbook: 'watchlist' }
 
@@ -25,16 +31,25 @@ function renamed(id) {
 
 export function cleanLayout(saved, widgets) {
   if (!saved || typeof saved !== 'object' || saved.v !== LAYOUT_VERSION || !Array.isArray(saved.order)) return null
-  const known = new Set(canvasIds(widgets))
+  const ids = new Set(canvasIds(widgets))
+  const recorded = Array.isArray(saved.known) ? saved.known.filter(id => typeof id === 'string').map(renamed) : null
   const order = []
   for (const old of saved.order) {
     const id = renamed(old)
     const joins = JOINS_RENAMED[old]
-    if (joins && known.has(joins) && !order.includes(joins) && !saved.order.includes(joins)) order.push(joins)
-    if (known.has(id) && !order.includes(id)) order.push(id)
+    const hadJoin = recorded ? recorded.includes(joins) : saved.order.includes(joins)
+    if (joins && ids.has(joins) && !order.includes(joins) && !hadJoin) order.push(joins)
+    if (ids.has(id) && !order.includes(id)) order.push(id)
+  }
+  const seen = recorded || [...order, ...FIRST_DEFAULTS.map(renamed)]
+  const known = [...new Set(seen)]
+  for (const widget of widgets) {
+    if (widget.dock || known.includes(widget.id)) continue
+    known.push(widget.id)
+    if (widget.defaultOn && !order.includes(widget.id)) order.push(widget.id)
   }
   const expanded = renamed(saved.expanded)
-  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(expanded) ? expanded : null }
+  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(expanded) ? expanded : null, known }
   const sizes = cleanSizes(saved.sizes && typeof saved.sizes === 'object' && !Array.isArray(saved.sizes)
     ? Object.fromEntries(Object.entries(saved.sizes).map(([id, size]) => [renamed(id), size]))
     : saved.sizes, widgets)

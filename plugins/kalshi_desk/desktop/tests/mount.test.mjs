@@ -2110,6 +2110,8 @@ const GRIP = title => `button[aria-label="Move ${title}. Drag it, or use the arr
 const SPANS = [['market', '6', false], ['orderbook', '3', false], ['review', '3', false], ['watchlist', '3', false], ['portfolio', '9', false], ['ticket', '4', true]]
 const DEFAULT_TITLES = ['Market', 'Order book', 'Market review', 'Positions and watchlist', 'Portfolio']
 const DEFAULT_ORDER = ['market', 'orderbook', 'review', 'watchlist', 'portfolio']
+// every canvas widget of the bundle in load order: what a layout this build writes knows (layout.mjs `known`)
+const ALL_KNOWN = ['market', 'orderbook', 'review', 'watchlist', 'portfolio', 'research', 'opening', 'realticket']
 
 test('the canvas opens on Market, Order book, Market review, the positions rail and Portfolio with the ticket docked; + Widget offers the other three; every control has a name', async () => {
   const loaded = await loadBundle()
@@ -2192,7 +2194,7 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     assert.equal(said(), 'Portfolio back to its size')
     assert.equal(expand().getAttribute('aria-pressed'), 'false')
     await press(expand())
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio' })
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio', known: ALL_KNOWN })
     await view.unmount()
     view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
     assert.deepEqual(widgetTitles(), ['Market', 'Research', 'Market review', 'Positions and watchlist', 'Portfolio'], 'the reloaded pane reads the saved order')
@@ -2201,7 +2203,7 @@ test('drag, arrow keys and expand save the layout through ctx.storage, each move
     await press(button('Reset layout'))
     assert.equal(said(), 'Layout reset to the default')
     assert.deepEqual(widgetTitles(), DEFAULT_TITLES)
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: DEFAULT_ORDER, expanded: null })
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: DEFAULT_ORDER, expanded: null, known: ALL_KNOWN })
   } finally {
     if (view) await view.unmount()
     window.localStorage.clear()
@@ -2223,7 +2225,7 @@ test('a layout saved with the old Paper book opens with the Portfolio in its pla
     assert.equal(document.querySelector('[data-widget="paperbook"]'), null)
     assert.equal(text('.kd-pf-label'), 'Paper portfolio')
     await press(document.querySelector('[data-widget="portfolio"] .kd-expand'))
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'watchlist', 'portfolio'], expanded: null, sizes: { portfolio: { w: 8, h: 4 } } },
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'research', 'review', 'watchlist', 'portfolio'], expanded: null, known: ['market', 'research', 'review', 'watchlist', 'portfolio', 'orderbook', 'opening', 'realticket'], sizes: { portfolio: { w: 8, h: 4 } } },
       'the next save writes the new ids')
   } finally {
     if (view) await view.unmount()
@@ -2490,7 +2492,7 @@ test('K: a widget resizes by dragging its corner or by the arrow keys on it, cla
     await press(button('Reset layout'))
     assert.equal(frame().dataset.size, '6xauto')
     assert.equal(frame().classList.contains('sized'), false)
-    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: DEFAULT_ORDER, expanded: null })
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: DEFAULT_ORDER, expanded: null, known: ALL_KNOWN })
   } finally {
     if (view) await view.unmount()
     window.localStorage.clear()

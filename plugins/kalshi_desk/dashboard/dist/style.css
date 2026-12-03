@@ -155,6 +155,22 @@
 .kd-phone .kd-lev{font-size:14.5px}
 .kd-phone .kd-spread{font-size:14px}
 .kd-phone .kd-spread b{font-size:14px}
+.kd-phone .kd-pin{font-size:16px}
+.kd-phone .kd-pin-error{font-size:14px}
+.kd-phone .kd-search-error{font-size:14px}
+.kd-phone .kd-found-open .title{font-size:14.5px}
+.kd-phone .kd-found-open .meta{font-size:14px}
+.kd-phone .kd-found-px{font-size:14px}
+.kd-phone .kd-oversold{font-size:14px}
+.kd-phone .kd-pf-mode{font-size:14px}
+.kd-phone .kd-pf-label{font-size:15px}
+.kd-phone .kd-order-what b{font-size:14px}
+.kd-phone .kd-edit{font-size:14.5px}
+.kd-phone .kd-confirm{font-size:14px}
+.kd-phone .kd-rail-title{font-size:14px}
+.kd-phone .kd-rail-name{font-size:14px}
+.kd-phone .kd-rail-meta{font-size:14px}
+.kd-phone .kd-rail-move{font-size:14px}
 
 .kd-dash{--ui-text-primary:var(--midground-base,#ffe6cb);--ui-text-secondary:color-mix(in srgb,var(--midground-base,#ffe6cb) 80%,var(--background-base,#041c1c));--ui-text-tertiary:color-mix(in srgb,var(--midground-base,#ffe6cb) 70%,var(--background-base,#041c1c));--ui-text-quaternary:color-mix(in srgb,var(--midground-base,#ffe6cb) 62%,var(--background-base,#041c1c));--ui-bg-card:color-mix(in srgb,var(--midground-base,#ffe6cb) 4%,var(--background-base,#041c1c));--ui-bg-elevated:color-mix(in srgb,var(--midground-base,#ffe6cb) 8%,var(--background-base,#041c1c));--ui-bg-tertiary:color-mix(in srgb,var(--midground-base,#ffe6cb) 12%,var(--background-base,#041c1c));--ui-stroke-secondary:color-mix(in srgb,var(--midground-base,#ffe6cb) 18%,transparent);--ui-control-hover-background:color-mix(in srgb,var(--midground-base,#ffe6cb) 10%,transparent);--ui-row-hover-background:color-mix(in srgb,var(--midground-base,#ffe6cb) 6%,transparent);--ui-cyan:#22d3ee;--ui-green:#4ade80;--ui-red:#fb2c36;--ui-yellow:#ffbd38;color:var(--ui-text-primary)}
 .kd-dash .fdesk{height:auto;overflow:visible;scrollbar-gutter:auto}
@@ -185,5 +201,11 @@
 .kd-phone .fdesk-table th:first-child,.kd-phone .fdesk-table td:first-child{position:sticky;left:0;z-index:1;background:var(--ui-bg-card)}
 .kd-phone svg text{font-size:14px}
 .kd-phone [title]:not(button):not(input):not(select){text-decoration:underline dotted;text-underline-offset:3px}
+.kd-phone .kd .kd-pf-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+.kd-phone .kd-book-tabs{flex:1 1 100%;min-width:0;flex-wrap:nowrap;overflow-x:auto}
+.kd-phone .kd-book-tabs button{flex:0 0 auto;white-space:nowrap}
+.kd-phone .kd-order-groups{grid-template-columns:minmax(0,1fr)}
+.kd-phone .kd-order-group{min-width:0}
+.kd-phone .kd-rail-row{min-height:44px}
 .kd-tip{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:6px 6px 6px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-card)}
 .kd-tip p{flex:1;min-width:0;font-size:14px;overflow-wrap:anywhere}

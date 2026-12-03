@@ -36,7 +36,7 @@ and what a live ticket would need. Opening limits keeps the paper rule only (the
 says the same sentence and has no button.
 
 `portfolio` replaced `paperbook`. `RENAMED_WIDGETS` in layout.mjs maps the old id in a saved layout (its place,
-`expanded` and `sizes`) to `portfolio`, and puts `watchlist` just before it when that layout never held the rail.
+`expanded`, `sizes` and `known`) to `portfolio`, and puts `watchlist` just before it when that layout never knew the rail.
 
 ## The portfolio shape: `GET /portfolio`
 
@@ -117,7 +117,7 @@ mode: the handle is always there. A docked widget has no handle. The frame carri
   down); it is blank when there is nothing to follow.
 - `portfolio`, `portfolioError`: the last `GET /portfolio` (read after every good snapshot) and why the last read
   failed; a failed read keeps the one before it.
-- `layout`: `{ v, order, expanded }`; `layoutKept` is false when the host gave no storage or a write failed.
+- `layout`: `{ v, order, expanded, known, sizes? }`; `layoutKept` is false when the host gave no storage or a write failed.
 - `switching`: the owner whose desk is being read after a bot switch, else `null`.
 
 Selectors in store.mjs: `selectedTicker`, `selectedMarket` (the row with its /live quote laid over it),
@@ -212,8 +212,11 @@ runs as a classic script, and takes React and `fetchJSON` from `window.__HERMES_
   tables scroll in their own box with the first column pinned; controls are 44 px; no text under 14 px (style.css
   re-states every desk font size under `.kd-phone`, raised to 14 where smaller); a `title` note shows on tap or focus.
 - The phone layout is its own: `phone.layout.v1` (localStorage `hermes.plugin.kalshi_desk.phone.layout.v1`), apart
-  from the wide one.
+  from the wide one. Both are read by the same `cleanLayout` (the `paperbook` rename and `known` below apply to each).
 - style.css maps the desk's `--ui-*` tokens onto the dashboard theme (dashboard-css.mjs); the bundle carries none.
+- On the phone the Portfolio's summary is two tiles a row, its tabs scroll sideways, its order tables follow the table
+  rule above, and its edit fields are 16 px; the Positions and watchlist rail's rows are 44 px. `/portfolio` is read
+  with each snapshot and the watchlist comes in the snapshot, so neither is read while the page is off screen.
 
 ## Add a widget
 
@@ -236,6 +239,9 @@ runs as a classic script, and takes React and `fetchJSON` from `window.__HERMES_
 
 The layout is kept through `ctx.storage` under `layout.v1` (localStorage `hermes.plugin.kalshi_desk.layout.v1`).
 Bump `LAYOUT_VERSION` in layout.mjs only when an old saved layout can no longer be read; a new widget does not need it.
+A saved layout records `known`, every canvas widget id it has seen: a default-on widget not in it joins the canvas
+once, at the end; one in it but not in `order` was closed and stays closed. A layout saved before `known` existed
+knows its own widgets plus `FIRST_DEFAULTS` (market, orderbook, review, paperbook, which is the Portfolio now).
 
 ## Deliberately not in this build
 

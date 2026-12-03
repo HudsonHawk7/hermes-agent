@@ -104,14 +104,17 @@ test('K: a widget may declare the span it can be resized between; none declared 
 
 // ---- layout ------------------------------------------------------------------------------------------------
 
+// Every canvas widget of DESK in load order: what a layout written by this build knows.
+const KNOWN = ['market', 'orderbook', 'review', 'watchlist', 'portfolio', 'research', 'opening', 'realticket']
+
 test('the default layout is the default-on canvas widgets in load order; the docked ticket is never in it', () => {
-  assert.deepEqual(defaultLayout(DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null })
+  assert.deepEqual(defaultLayout(DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null, known: KNOWN })
   const split = arrange(DESK, defaultLayout(DESK))
   assert.deepEqual(split.canvas.map(item => item.id), ['market', 'orderbook', 'review', 'watchlist', 'portfolio'])
   assert.deepEqual(split.dock.map(item => item.id), ['ticket'])
   assert.deepEqual(split.closed.map(item => item.id), ['research', 'opening', 'realticket'])
   assert.deepEqual(arrange(DESK, { v: 1, order: [], expanded: null }).dock.map(item => item.id), ['ticket'], 'closing every canvas widget leaves the ticket')
-  assert.deepEqual(cleanLayout({ v: 1, order: ['ticket', 'market'], expanded: 'ticket' }, DESK), { v: 1, order: ['market'], expanded: null }, 'a saved layout cannot put the ticket on the canvas')
+  assert.deepEqual(cleanLayout({ v: 1, order: ['ticket', 'market'], expanded: 'ticket', known: KNOWN }, DESK), { v: 1, order: ['market'], expanded: null, known: KNOWN }, 'a saved layout cannot put the ticket on the canvas')
 })
 
 test('a layout is saved under its versioned key and the same layout comes back on the next read', () => {
@@ -125,8 +128,8 @@ test('a layout is saved under its versioned key and the same layout comes back o
   layout = toggleExpand(layout, 'portfolio')
   writeLayout(storage, layout)
   assert.deepEqual([...storage.data.keys()], ['layout.v1'])
-  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['research', 'market', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio' })
-  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['research', 'market', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio' })
+  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['research', 'market', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio', known: KNOWN })
+  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['research', 'market', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio', known: KNOWN })
   assert.deepEqual(readLayout(null, DESK), defaultLayout(DESK), 'no storage: the default every time')
 })
 
@@ -135,29 +138,50 @@ test('a saved layout from another version, or naming widgets this build lacks, i
   assert.deepEqual(readLayout(memoryStorage({ 'layout.v1': 'garbage' }), DESK), defaultLayout(DESK))
   assert.deepEqual(readLayout(memoryStorage({ 'layout.v1': { v: 1, order: 'market', expanded: null } }), DESK), defaultLayout(DESK))
   assert.deepEqual(
-    cleanLayout({ v: 1, order: ['gone', 'opening', 'market', 'opening'], expanded: 'gone' }, DESK),
-    { v: 1, order: ['opening', 'market'], expanded: null },
+    cleanLayout({ v: 1, order: ['gone', 'opening', 'market', 'opening'], expanded: 'gone', known: [...KNOWN, 'gone'] }, DESK),
+    { v: 1, order: ['opening', 'market'], expanded: null, known: [...KNOWN, 'gone'] },
+    'an id this build lacks leaves the order but stays known',
   )
-  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null }, DESK), { v: 1, order: [], expanded: null }, 'every widget closed is a real layout')
+  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null, known: KNOWN }, DESK), { v: 1, order: [], expanded: null, known: KNOWN }, 'every widget closed is a real layout')
 })
 
 test('a layout saved with the old paperbook id opens the Portfolio in its place, the rail joined just before it', () => {
   assert.deepEqual(
     cleanLayout({ v: 1, order: ['market', 'paperbook', 'research'], expanded: 'paperbook', sizes: { paperbook: { w: 8, h: 4 } } }, DESK),
-    { v: 1, order: ['market', 'watchlist', 'portfolio', 'research'], expanded: 'portfolio', sizes: { portfolio: { w: 8, h: 4 } } },
+    { v: 1, order: ['market', 'watchlist', 'portfolio', 'research'], expanded: 'portfolio', sizes: { portfolio: { w: 8, h: 4 } }, known: ['market', 'watchlist', 'portfolio', 'research', 'orderbook', 'review', 'opening', 'realticket'] },
   )
   assert.deepEqual(
     cleanLayout({ v: 1, order: ['watchlist', 'paperbook'], expanded: null }, DESK),
-    { v: 1, order: ['watchlist', 'portfolio'], expanded: null },
+    { v: 1, order: ['watchlist', 'portfolio'], expanded: null, known: ['watchlist', 'portfolio', 'market', 'orderbook', 'review', 'research', 'opening', 'realticket'] },
     'a layout that already holds the rail keeps it where it was',
   )
   assert.deepEqual(
     cleanLayout({ v: 1, order: ['paperbook', 'portfolio'], expanded: null }, DESK),
-    { v: 1, order: ['watchlist', 'portfolio'], expanded: null },
+    { v: 1, order: ['watchlist', 'portfolio'], expanded: null, known: ['watchlist', 'portfolio', 'market', 'orderbook', 'review', 'research', 'opening', 'realticket'] },
     'the old and new ids together are one Portfolio',
   )
-  assert.deepEqual(cleanLayout({ v: 1, order: ['market'], expanded: null }, DESK), { v: 1, order: ['market'], expanded: null },
-    'a saved layout that closed the rail keeps it closed: only a renamed Paper book brings it in')
+})
+
+test('known: a default-on widget a saved layout has not seen joins it once at the end; one it has seen and lacks stays closed', () => {
+  assert.deepEqual(
+    cleanLayout({ v: 1, order: ['review', 'market'], expanded: null }, DESK),
+    { v: 1, order: ['review', 'market', 'watchlist'], expanded: null, known: ['review', 'market', 'orderbook', 'portfolio', 'watchlist', 'research', 'opening', 'realticket'] },
+    'an old layout with no record has seen its own widgets and the first four defaults: the Paper book it closed is the Portfolio, still closed; the rail is new',
+  )
+  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null }, DESK).order, ['watchlist'], 'an old layout with every widget closed gains only what is new')
+  const once = cleanLayout({ v: 1, order: ['market'], expanded: null }, DESK)
+  assert.deepEqual(once.order, ['market', 'watchlist'])
+  assert.deepEqual(cleanLayout(once, DESK), once, 'read again, nothing more joins')
+  const closed = closeWidget(once, 'watchlist')
+  assert.deepEqual(cleanLayout(closed, DESK), { v: 1, order: ['market'], expanded: null, known: once.known }, 'closed after it joined, it stays closed')
+  const newer = [...DESK, widget('scanner', { defaultOn: true, span: 4 }), widget('notes', { span: 4 })]
+  assert.deepEqual(
+    cleanLayout(closed, newer),
+    { v: 1, order: ['market', 'scanner'], expanded: null, known: [...once.known, 'scanner', 'notes'] },
+    'a later build\'s default-on widget joins; its default-off one only becomes known',
+  )
+  assert.deepEqual(cleanLayout({ v: 1, order: ['market'], expanded: null, known: ['market', 'paperbook'] }, DESK).order, ['market', 'orderbook', 'review', 'watchlist'],
+    'a recorded known list is read as written, its old ids renamed: a known Paper book is a known Portfolio')
 })
 
 test('reset, move, nudge, close, add and expand each change exactly what they name', () => {
@@ -179,7 +203,7 @@ test('reset, move, nudge, close, add and expand each change exactly what they na
   const storage = memoryStorage()
   writeLayout(storage, start)
   writeLayout(storage, defaultLayout(DESK))
-  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null })
+  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null, known: KNOWN })
 })
 
 const MARKET = { ...DESK[0], minSpan: 3, maxSpan: 12 }
@@ -220,14 +244,14 @@ test('K: sizes are saved with the positions, cleaned on read, and Reset layout c
   const storage = memoryStorage()
   let layout = resizeWidget(moveWidget(defaultLayout(DESK), 'review', 'market'), DESK[0], { w: 8, h: 2 })
   writeLayout(storage, layout)
-  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['review', 'market', 'orderbook', 'watchlist', 'portfolio'], expanded: null, sizes: { market: { w: 8, h: 2 } } })
+  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['review', 'market', 'orderbook', 'watchlist', 'portfolio'], expanded: null, known: KNOWN, sizes: { market: { w: 8, h: 2 } } })
   assert.deepEqual(readLayout(storage, DESK), layout)
-  const dirty = { v: 1, order: ['market'], expanded: null, sizes: { market: { w: 30, h: 2 }, ticket: { w: 4, h: 2 }, gone: { w: 2, h: 2 }, review: { w: 'x' }, orderbook: { w: 3, h: 1.5 } } }
+  const dirty = { v: 1, order: ['market'], expanded: null, known: KNOWN, sizes: { market: { w: 30, h: 2 }, ticket: { w: 4, h: 2 }, gone: { w: 2, h: 2 }, review: { w: 'x' }, orderbook: { w: 3, h: 1.5 } } }
   assert.deepEqual(cleanLayout(dirty, DESK).sizes, { market: { w: 12, h: 2 } }, 'a docked, unknown or malformed size is dropped; a too-wide one is clamped')
-  assert.deepEqual(cleanLayout({ ...dirty, sizes: 'nope' }, DESK), { v: 1, order: ['market'], expanded: null })
+  assert.deepEqual(cleanLayout({ ...dirty, sizes: 'nope' }, DESK), { v: 1, order: ['market'], expanded: null, known: KNOWN })
   layout = defaultLayout(DESK)
   writeLayout(storage, layout)
-  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null }, 'the default has no sizes')
+  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null, known: KNOWN }, 'the default has no sizes')
 })
 
 // ---- the store's timers --------------------------------------------------------------------------------------
