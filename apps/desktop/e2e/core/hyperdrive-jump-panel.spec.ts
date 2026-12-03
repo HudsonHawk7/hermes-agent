@@ -98,6 +98,9 @@ test('Hermes updates panel: Get update ready, progress, then a refused and an ac
     const panel = page.getByTestId('hyperdrive-jump-panel')
 
     await expect(panel.getByTestId('jump-running')).toContainText('running subject')
+    // A slotted install must not offer the in-place updater beside Hermes updates.
+    await expect(page.getByText('Updates go through Hermes updates below.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Update now' })).toHaveCount(0)
     await expect(panel.getByTestId('jump-spare')).toHaveText('Empty')
     await expect(panel.getByRole('button', { name: 'Get update ready' })).toBeEnabled()
     await expect(panel.getByRole('button', { name: 'Switch now' })).toBeDisabled()
