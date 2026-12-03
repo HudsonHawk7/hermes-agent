@@ -1010,10 +1010,10 @@ export const PluginsTab = memo(function PluginsTab({
       const { agent, desktop } = pkg
 
       // An agent half enabled by config leaves the desktop half off and its pane nowhere, with
-      // no load error to explain it. Say so on the card, with the one tap that fixes it.
-      const desktopHidden = Boolean(
-        !perAgent && desktop && desktop.status === 'disabled' && agent?.status === 'enabled'
-      )
+      // no load error to explain it. An agent's own Plugins column switches only the agent half,
+      // so there the switch reads on while the pane is hidden. Say so on the card, with the one
+      // tap that fixes it.
+      const desktopHidden = Boolean(desktop && desktop.status === 'disabled' && agent?.status === 'enabled')
 
       const setEnabled = (enable: boolean) => {
         if (agent?.key) {
