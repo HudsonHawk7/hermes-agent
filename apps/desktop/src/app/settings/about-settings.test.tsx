@@ -211,3 +211,93 @@ describe('AboutSettings', (): void => {
     expect(checkUpdates).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('AboutSettings on a Hyperdrive Jump install', (): void => {
+  type Jump = NonNullable<Window['hermesDesktop']['jump']>
+
+  const slottedLine = en.settings.about.jump.updatesViaJump
+
+  function installJump(jump: Jump): void {
+    ;(window as unknown as { hermesDesktop: { jump: Jump } }).hermesDesktop = { jump }
+  }
+
+  beforeEach((): void => {
+    vi.clearAllMocks()
+    $connection.set(connection('local'))
+    $desktopVersion.set({
+      appVersion: '1.2.3',
+      electronVersion: '40',
+      nodeVersion: '26',
+      platform: 'linux',
+      hermesRoot: '/test/hermes',
+      installId: 'test-install'
+    })
+    $updateStatus.set({ supported: true, behind: 2 })
+  })
+
+  afterEach((): void => {
+    cleanup()
+    delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+  })
+
+  it('replaces the in-place Update card with a pointer to Hermes updates when slots exist', async (): Promise<void> => {
+    installJump(
+      vi.fn<Jump>().mockImplementation(async request =>
+        request.action === 'layout' ? { kind: 'layout', slotted: true } : { kind: 'no-slots' }
+      )
+    )
+    render(<AboutSettings />)
+
+    expect(await screen.findByText(slottedLine)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: en.updates.updateNow })).toBeNull()
+    expect(screen.queryByRole('button', { name: en.updates.checkNow })).toBeNull()
+    expect(screen.queryByText(en.updates.latestBody)).toBeNull()
+  })
+
+  it('keeps the old card on a flat install', async (): Promise<void> => {
+    const jump = vi.fn<Jump>().mockImplementation(async request =>
+      request.action === 'layout' ? { kind: 'layout', slotted: false } : { kind: 'no-slots' }
+    )
+
+    installJump(jump)
+    render(<AboutSettings />)
+
+    await waitFor((): void => expect(jump).toHaveBeenCalledWith({ action: 'layout' }))
+    await waitFor((): void => expect(screen.getByRole('button', { name: en.updates.updateNow })).toBeTruthy())
+    expect(screen.queryByText(slottedLine)).toBeNull()
+  })
+
+  it('offers no Update until the layout is known, and fails closed if it cannot be read', async (): Promise<void> => {
+    let answer!: (value: never) => void
+
+    installJump(
+      vi.fn<Jump>().mockImplementation(request =>
+        request.action === 'layout'
+          ? new Promise(resolve => {
+              answer = resolve as never
+            })
+          : Promise.resolve({ kind: 'no-slots' })
+      )
+    )
+    render(<AboutSettings />)
+
+    expect(screen.queryByRole('button', { name: en.updates.updateNow })).toBeNull()
+    expect(screen.queryByRole('button', { name: en.updates.checkNow })).toBeNull()
+
+    cleanup()
+    installJump(
+      vi.fn<Jump>().mockImplementation(async request => {
+        if (request.action === 'layout') {
+          throw new Error('door gone')
+        }
+
+        return { kind: 'no-slots' }
+      })
+    )
+    render(<AboutSettings />)
+
+    expect(await screen.findByText(slottedLine)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: en.updates.updateNow })).toBeNull()
+    expect(answer).toBeTypeOf('function')
+  })
+})
