@@ -136,3 +136,43 @@ def opening_rule(body: dict):
     except Exception as exc:
         status = getattr(exc, "status", 400)
         raise HTTPException(status_code=status, detail=str(exc)) from None
+
+
+# ---- the canvas: real-time feed, market picker, one market's history -------------------------------------------
+
+def public_client():
+    return _part("public").PublicClient()
+
+
+def owner():
+    return _part("desk").owner_name(profile_home())
+
+
+@router.get("/live")
+def live(ticker: str | None = None, tickers: str | None = None, since_seq: int | None = None):
+    """The feed's memory, now. Watches the asked-for markets for 30 s and starts the feed if it is idle; never a
+    network call, a config read or a ledger read inside the request."""
+    feed = _part("feed")
+    try:
+        selected, others = feed.parse_watch(ticker, tickers)
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 400), detail=str(exc)) from None
+    shared = feed.shared()
+    shared.touch(selected, others)
+    return shared.live(selected, others, since_seq=since_seq, owner=owner())
+
+
+@router.get("/markets/list")
+def markets_list(series: str | None = None, event: str | None = None):
+    try:
+        return _part("desk").markets_list(config_reader(), public_client(), series=series, event=event)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@router.get("/market/history")
+def market_history(ticker: str, minutes: int | None = None):
+    try:
+        return _part("desk").market_history(config_reader(), ticker, minutes=minutes, client=public_client())
+    except Exception as exc:
+        raise HTTPException(status_code=getattr(exc, "status", 502), detail=str(exc)) from None
