@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { setApiRequestConnection, setApiRequestProfile } from './client'
-import { PluginNotServedError, pluginRest, pluginServedFromLabel, pluginSocket, setPluginRestOwner, setPluginServingMap } from './plugins'
+import { notePluginServingScan, PluginNotServedError, pluginRest, pluginServedFromLabel, pluginSocket, setPluginRestOwner, setPluginServingMap } from './plugins'
 
 // The 2026-12-01 Kalshi desk 404. The chat on screen belonged to solara, which
 // does not enable kalshi_desk. Desktop still showed the pane (the desktop half
@@ -19,7 +19,10 @@ describe('plugin REST falls back to a profile that serves the plugin', () => {
     })
 
   afterEach(() => {
-    api.mockClear()
+    api.mockReset()
+    api.mockImplementation(async () => ({ markets: [] }))
+    // A scan left unsettled by a test would make every later call wait on it.
+    notePluginServingScan(Promise.resolve())
     setPluginRestOwner(null)
     setPluginServingMap(null)
     setApiRequestConnection(null)
@@ -94,6 +97,83 @@ describe('plugin REST falls back to a profile that serves the plugin', () => {
       path: '/api/plugins/scene-builder/styles',
       profile: 'solara'
     }))
+  })
+
+  // 2026-12-03, the fix's own first app run: the pane mounted before the reconcile had
+  // reported, so its very first read went to the chat's profile and the backend refused
+  // with "Plugin not found". The desk stops polling after a failed read, so that one
+  // guess left it on the error the GM photographed. These two hold the door shut.
+  it('(e) waits for the serving scan in flight, then reads from the profile it names', async () => {
+    useDesktop()
+    setApiRequestConnection('local')
+    setApiRequestProfile('sabe')
+    setPluginRestOwner({ connectionId: 'local', profile: 'sabe' })
+
+    let land!: () => void
+
+    notePluginServingScan(new Promise<void>(resolve => { land = resolve }))
+
+    const pending = pluginRest('kalshi_desk', '/snapshot')
+
+    await Promise.resolve()
+    expect(api, 'nothing is sent while the scan is still out').not.toHaveBeenCalled()
+
+    setPluginServingMap({ served: { kalshi_desk: ['default'] }, launch: 'default' })
+    land()
+    await pending
+
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api).toHaveBeenCalledWith(expect.objectContaining({ profile: 'default' }))
+  })
+
+  it('(f) retries once on the serving profile when the refusal arrives before the scan lands', async () => {
+    useDesktop()
+    setApiRequestConnection('local')
+    setApiRequestProfile('sabe')
+    setPluginRestOwner({ connectionId: 'local', profile: 'sabe' })
+    api.mockRejectedValueOnce(new Error('404: {"detail":"Plugin not found"}'))
+
+    const pending = pluginRest('kalshi_desk', '/snapshot')
+
+    await Promise.resolve()
+    setPluginServingMap({ served: { kalshi_desk: ['default'] }, launch: 'default' })
+    await expect(pending).resolves.toEqual({ markets: [] })
+
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(api.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ profile: 'sabe' }))
+    expect(api.mock.calls[1]?.[0]).toEqual(expect.objectContaining({ profile: 'default' }))
+  })
+
+  it('(g) a scan that never finishes does not hold the call past its deadline', async () => {
+    vi.useFakeTimers()
+
+    try {
+      useDesktop()
+      setApiRequestConnection('local')
+      setApiRequestProfile('sabe')
+      setPluginRestOwner({ connectionId: 'local', profile: 'sabe' })
+      notePluginServingScan(new Promise<void>(() => undefined))
+
+      const pending = pluginRest('kalshi_desk', '/snapshot')
+
+      await vi.advanceTimersByTimeAsync(20_001)
+      await expect(pending).resolves.toEqual({ markets: [] })
+      expect(api).toHaveBeenCalledWith(expect.objectContaining({ profile: 'sabe' }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('(h) a refusal that the scan did not explain is still the plugin\'s own error', async () => {
+    useDesktop()
+    setApiRequestConnection('local')
+    setApiRequestProfile('default')
+    setPluginRestOwner({ connectionId: 'local', profile: 'default' })
+    setPluginServingMap({ served: { kalshi_desk: ['default'] }, launch: 'default' })
+    api.mockRejectedValueOnce(new Error('404: {"detail":"Plugin not found"}'))
+
+    await expect(pluginRest('kalshi_desk', '/snapshot')).rejects.toThrow('Plugin not found')
+    expect(api, 'no retry when the serving profile is the one that answered').toHaveBeenCalledTimes(1)
   })
 })
 

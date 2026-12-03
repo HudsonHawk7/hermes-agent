@@ -284,14 +284,31 @@ test('a saved layout with the pane stacked behind the chat is repaired on load a
       // "Fixture dock pane" page row, and cmdk puts the highlight on whichever row it
       // ranked first — Enter there opens the plugin page instead of toggling the tab.
       const row = page.getByRole('option', { name: /Toggle Fixture desk tab/ })
+      const highlighted = async () => (await row.getAttribute('aria-selected')) === 'true'
 
       await page.keyboard.press('Control+K')
       await page.keyboard.type('Fixture desk')
       await expect(row).toBeVisible()
-      await row.click()
+
+      // Walk the highlight onto it, the way a person does, then Enter.
+      for (let press = 0; press < 3 && !(await highlighted()); press += 1) {
+        await page.keyboard.press('ArrowDown')
+      }
+
+      await expect.poll(highlighted, { message: 'the toggle row carries the highlight' }).toBe(true)
+      await page.keyboard.press('Enter')
       await expect.poll(async () => (await zoneFacts(page)).deskBox, { message: 'desk hidden by its toggle' }).toBeNull()
+
+      // The toggle keeps the palette open (`keepOpen`), so the same row is still there, now
+      // reading "off": the next Enter reveals the pane again.
       await expect(row).toBeVisible()
-      await row.click()
+
+      for (let press = 0; press < 3 && !(await highlighted()); press += 1) {
+        await page.keyboard.press('ArrowDown')
+      }
+
+      await expect.poll(highlighted, { message: 'the toggle row carries the highlight again' }).toBe(true)
+      await page.keyboard.press('Enter')
       await expectDeskDockedRight(page, 'after toggling it back')
       await desktop.shot('3-palette-toggle')
       await page.keyboard.press('Escape')

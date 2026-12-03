@@ -57,6 +57,47 @@ export function getPluginServingMap(): PluginServingMap | null {
   return pluginServingMap
 }
 
+/** The reconcile's serving scan while one is in flight. Plugin REST waits for it
+ *  before it picks a target: the scan reports a moment after the panes mount, and a
+ *  first call that guessed the chat's profile 404s exactly like 2026-12-01 — the pane
+ *  then sits on that error until something else refreshes it (the Kalshi desk stops
+ *  polling after a failed read). Null between scans, so later calls cost nothing. */
+let pluginServingScan: null | Promise<unknown> = null
+
+export function notePluginServingScan(scan: Promise<unknown>): void {
+  const settled = scan.then(
+    () => undefined,
+    () => undefined
+  )
+
+  pluginServingScan = settled
+  void settled.then(() => {
+    if (pluginServingScan === settled) {
+      pluginServingScan = null
+    }
+  })
+}
+
+/** A scan that cannot finish does not hold a pane hostage: past the deadline the call
+ *  goes out as it would have without the map. */
+const PLUGIN_SERVING_SCAN_WAIT_MS = 20_000
+
+async function awaitPluginServingScan(): Promise<void> {
+  const scan = pluginServingScan
+
+  if (!scan) {
+    return
+  }
+
+  await withTimeout(scan, PLUGIN_SERVING_SCAN_WAIT_MS, 'plugin serving scan').catch(() => undefined)
+}
+
+/** The backend's own refusal for a plugin that this profile does not enable — the
+ *  shape `_plugin_api_request_refused` answers with (#46435 / GHSA-mcfc-hp25-cjv7). */
+function pluginNotServedByProfile(error: unknown): boolean {
+  return /Plugin not found/.test(String((error as Error | undefined)?.message ?? error))
+}
+
 /** Thrown when no profile serves a plugin's backend. The pane shows this in words;
  *  no request is sent, so nothing answers with a stale or blank result. */
 export class PluginNotServedError extends Error {
@@ -192,14 +233,36 @@ export async function pluginRest<T>(pluginId: string, path: string, opts: Plugin
 
   const suffix = pluginPathSuffix('pluginRest', path)
 
-  return hermesApi<T>({
-    path: `/api/plugins/${pluginId}${suffix}`,
-    method: opts.method,
-    body: opts.body,
-    upload: opts.upload,
-    timeoutMs: opts.timeoutMs,
-    ...pluginRestScope(pluginId)
-  })
+  const send = (scope: { connectionId?: string; profile?: string }) =>
+    hermesApi<T>({
+      path: `/api/plugins/${pluginId}${suffix}`,
+      method: opts.method,
+      body: opts.body,
+      upload: opts.upload,
+      timeoutMs: opts.timeoutMs,
+      ...scope
+    })
+
+  await awaitPluginServingScan()
+
+  let scope = pluginRestScope(pluginId)
+
+  try {
+    return await send(scope)
+  } catch (error) {
+    // A scan can also land while this call is in flight, and the profile it names can
+    // change the answer. Retry once against the profile that serves the plugin, and
+    // only for the backend's "not enabled here" refusal: anything else is the plugin's.
+    const retry = pluginRestScope(pluginId)
+
+    if (!pluginNotServedByProfile(error) || (retry.profile ?? '') === (scope.profile ?? '') || !retry.profile) {
+      throw error
+    }
+
+    scope = retry
+
+    return await send(scope)
+  }
 }
 
 /** Refusals in a row that do not clear by themselves before the socket stops for its current

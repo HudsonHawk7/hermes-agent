@@ -13,6 +13,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { type CSSProperties, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
+import { notePluginServingScan } from '@/api/plugins'
 import { reconcileAgentEnabledDesktopHalves, refreshServingMap } from '@/app/capabilities/plugins/reconcile-desktop-halves'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { StartupOverlay } from '@/components/boot-failure-overlay'
@@ -937,8 +938,10 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
     const reconcile = () => void reconcileAgentEnabledDesktopHalves(requestGateway)
     // The serving map feeds the plugin REST fallback; it is built per distinct
-    // inventory (its own signature check), so a repeat publish costs nothing.
-    const servingMap = () => void refreshServingMap(requestGateway).catch(() => undefined)
+    // inventory (its own signature check), so a repeat publish costs nothing. Plugin
+    // REST waits on the scan while it is in flight, so a pane that mounts before the
+    // first sweep still reads from the profile that serves it.
+    const servingMap = () => notePluginServingScan(refreshServingMap(requestGateway))
 
     reconcile()
     servingMap()
