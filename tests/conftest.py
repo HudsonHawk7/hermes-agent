@@ -448,6 +448,23 @@ def _isolate_hermes_home(_hermetic_environment):
     return
 
 
+# The path memo outlives a test on purpose (one gateway, one process), and every test gets its
+# own tmp HERMES_HOME, so an entry read against the previous test's tree must never answer here.
+@pytest.fixture(autouse=True)
+def _clear_hermes_home_key_memo():
+    """Clear the home-path memo around every test.
+
+    ``hermes_constants.hermes_home_key`` remembers a folder's canonical path for the life of the
+    process, checked against ``os.stat``. Tests move, delete and recreate homes constantly, so a
+    leftover entry would be answering about a tree that no longer exists.
+    """
+    from hermes_constants import reset_hermes_home_key_cache
+
+    reset_hermes_home_key_cache()
+    yield
+    reset_hermes_home_key_cache()
+
+
 @pytest.fixture(autouse=True)
 def _reset_foreground_exit_fence():
     """A test that drives a hard-exit path raises the one-way foreground-spawn fence; lower it after."""

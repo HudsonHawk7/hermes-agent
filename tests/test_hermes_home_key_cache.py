@@ -11,6 +11,7 @@ against the plain uncached calculation.
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -71,7 +72,8 @@ class TestWhatGetsRemembered:
         later.mkdir()
         after = hc.hermes_home_key(str(later))
         assert after == _uncached(str(later))
-        assert hc._HOME_KEY_CACHE == {str(later): after}
+        assert set(hc._HOME_KEY_CACHE) == {str(later)}
+        assert hc._HOME_KEY_CACHE[str(later)][0] == str(later.resolve())
         # On a plain directory both answers agree anyway. The point is that
         # the first one was never stored.
         assert before == after
@@ -138,6 +140,94 @@ class TestRegistryLookupsDoNotHitTheDisk:
             f"current_scope_key resolved the path on the filesystem "
             f"{calls['n'] - after_first} extra times across 50 calls"
         )
+
+
+class TestAMovedPathIsCheckedAgain:
+    """A remembered answer is served only while ``os.stat`` says the same folder is still there.
+
+    Nothing tells the gateway when a profile link is repointed or a profile folder is deleted and
+    recreated by another process, so a TTL or an invalidate() would be a guess. The stat is not.
+    """
+
+    def test_canonical_cache_follows_repointed_symlink(self, tmp_path):
+        home_a = tmp_path / "home_a"
+        home_b = tmp_path / "home_b"
+        home_a.mkdir()
+        home_b.mkdir()
+        link = tmp_path / "link"
+        try:
+            link.symlink_to(home_a, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("this platform or account cannot create symlinks")
+
+        assert hc.hermes_home_key(link) == _uncached(link)
+
+        link.unlink()
+        link.symlink_to(home_b, target_is_directory=True)
+
+        # Asked again on the same string, with no invalidate() in between.
+        assert hc.hermes_home_key(link) == _uncached(link)
+        assert hc.hermes_home_key(link) == hc.hermes_home_key(home_b)
+
+    def test_deleted_then_recreated_profile_home_is_not_served_stale(self, tmp_path):
+        root = tmp_path / ".hermes"
+        home = root / "profiles" / "alpha"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("{}")
+        assert hc.hermes_home_key(home) == _uncached(home)
+
+        shutil.rmtree(home)
+        assert hc.named_profile_has_identity(home) is False
+
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        home.symlink_to(elsewhere, target_is_directory=True)
+
+        assert hc.hermes_home_key(home) == _uncached(home)
+        assert hc.hermes_home_key(home) == hc.hermes_home_key(elsewhere)
+
+
+class TestExistenceAnswersAreNeverRemembered:
+    """Which profiles are deleted, ghosts or servable is read from the disk every time."""
+
+    def test_a_ghost_home_does_not_become_servable_by_being_asked_about(self, tmp_path):
+        home = tmp_path / ".hermes" / "profiles" / "alpha"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("")
+        assert hc.named_profile_has_servable_identity(home) is True
+
+        (home / "config.yaml").unlink()
+        assert hc.named_profile_has_servable_identity(home) is False
+        assert hc.named_profile_has_identity(home) is False
+
+    def test_a_deleted_profile_answers_for_the_tombstone_right_now(self, tmp_path):
+        profiles = tmp_path / ".hermes" / "profiles"
+        home = profiles / "alpha"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("{}")
+        assert hc.named_profile_is_deleted(home) is False
+
+        (profiles / ".deleted" / "alpha").mkdir(parents=True)
+        assert hc.named_profile_is_deleted(home) is True
+
+        shutil.rmtree(profiles / ".deleted" / "alpha")
+        assert hc.named_profile_is_deleted(home) is False
+
+    def test_the_checks_never_write_to_the_path_memo(self, tmp_path):
+        home = tmp_path / ".hermes" / "profiles" / "alpha"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("{}")
+        before = dict(hc._HOME_KEY_CACHE)
+
+        hc.named_profile_has_identity(home)
+        hc.named_profile_has_servable_identity(home)
+        hc.named_profile_is_deleted(home)
+
+        # A boolean ("is it deleted", "does it have identity") is never an entry.
+        assert hc._HOME_KEY_CACHE == before
+        # And what is remembered is a canonical path, never a profile name.
+        for key, value in before.items():
+            assert isinstance(key, str) and isinstance(value, tuple) and isinstance(value[0], str)
 
 
 if __name__ == "__main__":
