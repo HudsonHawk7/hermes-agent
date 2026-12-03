@@ -5,27 +5,29 @@ the "sending" line is on disk before a byte goes to Kalshi, and any id already i
 also what the per-day dollar cap counts. It never holds key material.
 
 ``locked()`` serializes the check-then-send window across threads and processes (the dashboard and a plugin
-host can both serve the desk), with the same byte-range lock ``agent/vault_store.py`` uses.
+host can both serve the desk). ``append`` takes its own short lock, separate from ``locked()``: two appenders
+(a send's row and a cancel's) never share or tear a line, and a cancel never waits on a send's window.
 """
 from __future__ import annotations
 
 import json
 import os
 import threading
-from contextlib import contextmanager, suppress
 
 from .errors import KalshiError
-
-msvcrt = None
-try:
-    import fcntl
-except ImportError:  # Windows
-    fcntl = None
-    with suppress(ImportError):
-        import msvcrt
+from .filelock import exclusive
 
 STATES_THAT_SPEND = frozenset({"sending", "accepted", "unknown"})
 _THREAD_LOCK = threading.Lock()
+_APPEND_THREAD_LOCK = threading.Lock()
+_BUSY = ("JOURNAL BUSY: another live order from this desk is still being sent (the journal lock did not free in "
+         "time). Nothing was sent; try again in a moment.")
+_APPEND_BUSY = ("JOURNAL BUSY: the order journal could not be written in time (its append lock did not free). "
+                "Nothing more was sent.")
+
+
+def _write_line(fd, data):
+    fd.write(data)
 
 
 def damaged_message(path, number, whole_rows):
@@ -43,37 +45,15 @@ class Journal:
         self._dir = directory
         self._path = directory / "orders.jsonl"
         self._lock_path = directory / ".orders.lock"
+        self._append_lock_path = directory / ".append.lock"
 
     def _ensure_dir(self):
         from hermes_dir_acl import make_user_dir
         make_user_dir(self._dir, mode=0o700, parents=True, exist_ok=True)
 
-    @contextmanager
     def locked(self):
-        with _THREAD_LOCK:
-            self._ensure_dir()
-            if msvcrt and (not self._lock_path.exists() or self._lock_path.stat().st_size == 0):
-                self._lock_path.write_text(" ", encoding="utf-8")  # msvcrt locks a byte range: it must exist
-            with open(self._lock_path, "r+" if msvcrt else "a+", encoding="utf-8") as fd:
-                try:
-                    if fcntl:
-                        fcntl.flock(fd, fcntl.LOCK_EX)
-                    elif msvcrt:
-                        fd.seek(0)
-                        msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)  # retries for about 10 s, then OSError
-                except OSError:
-                    raise KalshiError(503, "JOURNAL BUSY: another live order from this desk is still being sent "
-                                           "(the journal lock did not free in time). Nothing was sent; try again "
-                                           "in a moment.", field="journal") from None
-                try:
-                    yield
-                finally:
-                    with suppress(OSError):
-                        if fcntl:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        elif msvcrt:
-                            fd.seek(0)
-                            msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+        """The send window: check, write "sending", send, record. Held for up to one request timeout."""
+        return exclusive(self._lock_path, _THREAD_LOCK, _BUSY, "journal")
 
     def rows(self):
         try:
@@ -102,13 +82,14 @@ class Journal:
         so removing the damaged line, the repair ``damaged_message`` names, never deletes it too."""
         self._ensure_dir()
         line = (json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
-        with open(self._path, "a+b") as fd:
+        with exclusive(self._append_lock_path, _APPEND_THREAD_LOCK, _APPEND_BUSY, "journal"), \
+                open(self._path, "a+b") as fd:
             end = fd.seek(0, os.SEEK_END)
             if end:
                 fd.seek(end - 1)
                 if fd.read(1) != b"\n":
                     line = b"\n" + line
-            fd.write(line)  # append mode: always lands at the end, whatever was read
+            _write_line(fd, line)  # append mode: always lands at the end, whatever was read
             fd.flush()
             os.fsync(fd.fileno())
 

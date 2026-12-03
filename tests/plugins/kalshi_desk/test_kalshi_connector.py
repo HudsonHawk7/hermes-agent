@@ -623,15 +623,83 @@ def test_a_cancel_after_a_torn_line_survives_the_named_repair(desk):
     assert [r["client_order_id"] for r in rows if r["kind"] == "create"] == ["whole", "whole"]
 
 
-def test_a_journal_lock_that_never_frees_is_a_named_refusal(desk, monkeypatch):
+def _slow_split_writes(monkeypatch):
+    """Each append's bytes go out in two OS writes with a pause between, the way a C runtime append can when two
+    handles write at once. Without the append lock, two appenders interleave inside a line."""
+    import time
+
     from plugins.kalshi_desk import journal
+
+    def split(fd, data):
+        half = len(data) // 2
+        fd.write(data[:half])
+        fd.flush()
+        time.sleep(0.002)
+        fd.write(data[half:])
+    monkeypatch.setattr(journal, "_write_line", split)
+
+
+@pytest.mark.parametrize("thread_lock", ["real", "file-lock-only"])
+def test_appends_from_two_writers_never_share_or_tear_a_line(desk, monkeypatch, thread_lock):
+    """A cancel appends without the send lock, so its row can land while a send's row is being written. The append
+    lock keeps every row whole, across threads and (the file lock alone) across processes."""
+    import threading
+    from contextlib import nullcontext
+
+    from plugins.kalshi_desk import journal
+
+    _slow_split_writes(monkeypatch)
+    if thread_lock == "file-lock-only":
+        monkeypatch.setattr(journal, "_APPEND_THREAD_LOCK", nullcontext())
+    directory = desk.root / "kalshi_desk" / "live"
+    pad = "x" * 300
+
+    def write(name):
+        writer = journal.Journal(directory)
+        for number in range(15):
+            writer.append({"kind": "cancel", "order_id": f"{name}-{number}", "state": "sending", "pad": pad})
+    threads = [threading.Thread(target=write, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    rows = journal.Journal(directory).rows()
+    assert sorted(row["order_id"] for row in rows) == sorted(f"{n}-{i}" for n in "ab" for i in range(15))
+
+
+def test_a_cancel_never_waits_on_a_send_holding_the_journal(desk):
+    """The append lock is not the send lock: a cancel goes out while a send holds ``locked()``."""
+    import threading
+    import time
+
+    conn, _transport = desk((200, {"order_id": "ord-1", "reduced_by": "1.00", "ts_ms": 1}))
+    holding, release = threading.Event(), threading.Event()
+
+    def send_window():
+        with conn._journal.locked():
+            holding.set()
+            release.wait(10)
+    holder = threading.Thread(target=send_window)
+    holder.start()
+    try:
+        assert holding.wait(5)
+        started = time.monotonic()
+        assert conn.cancel_order("ord-1", TICKER)["state"] == "canceled"
+        assert time.monotonic() - started < 2
+    finally:
+        release.set()
+        holder.join(10)
+
+
+def test_a_journal_lock_that_never_frees_is_a_named_refusal(desk, monkeypatch):
+    from plugins.kalshi_desk import filelock
 
     def busy(*_args, **_kwargs):
         raise OSError(36, "Resource deadlock avoided")  # what msvcrt.locking LK_LOCK raises after ~10 s
-    if journal.fcntl:
-        monkeypatch.setattr(journal.fcntl, "flock", busy)
+    if filelock.fcntl:
+        monkeypatch.setattr(filelock.fcntl, "flock", busy)
     else:
-        monkeypatch.setattr(journal.msvcrt, "locking", busy)
+        monkeypatch.setattr(filelock.msvcrt, "locking", busy)
     conn, transport = desk()
     with pytest.raises(KalshiError) as exc:
         _order(conn)
