@@ -473,11 +473,13 @@ def profile_matches_home(name: str, home: Path | None = None) -> bool:
     self-referential (safe on the bare route) or names a different profile, which must fail
     closed rather than silently resolve the owner's config. Invalid names return False."""
     try:
+        from hermes_constants import get_hermes_home, hermes_home_key
         target = get_profile_dir(name)
         if home is None:
-            from hermes_constants import get_hermes_home
             home = get_hermes_home()
-        return Path(target).expanduser().resolve(strict=False) == Path(home).expanduser().resolve(strict=False)
+        # Compared on every call, never remembered: only each side's canonical path is memoized
+        # (one stat each), and a profile home can be repointed under this process by the CLI.
+        return hermes_home_key(target) == hermes_home_key(home)
     except Exception:
         return False
 

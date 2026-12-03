@@ -13,6 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Callable, TypeVar
 
+from hermes_constants import canonical_home_path
 from persistence import PermanentStoreError, StoreContention
 from persistence.gateway.hosted_rooms import HostedPlacement
 from session_rules.hosted_rooms import _JOURNAL_MODE_LOCK_RETRIES
@@ -48,11 +49,11 @@ def file_identity(path: Path) -> tuple[str, int, int] | None:
         info = path.stat()
     except OSError:
         return None
-    return str(path.resolve()), info.st_dev, info.st_ino
+    return str(canonical_home_path(path)), info.st_dev, info.st_ino
 
 
 def _file_lock(path: Path) -> threading.Lock:
-    key = str(path.resolve())
+    key = str(canonical_home_path(path))
     with _file_locks_guard:
         return _file_locks.setdefault(key, threading.Lock())
 

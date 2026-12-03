@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Set, Tuple
 
 from storage_errors import is_sqlite_lock_error
+from hermes_constants import canonical_home_path
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
     import psutil
@@ -27,7 +28,7 @@ except ImportError:  # pragma: no cover - stripped/scaffold installs only
 def read_only_db_uri(db_path) -> str:
     """``file:`` URI for a ``mode=ro`` open. ``as_uri()`` percent-encodes ``?``/``#`` in the home
     path; a raw ``f"file:{path}?mode=ro"`` truncates there and opens the wrong (empty) database."""
-    return Path(db_path).resolve().as_uri() + "?mode=ro"
+    return canonical_home_path(db_path).as_uri() + "?mode=ro"
 
 
 logger = logging.getLogger("hermes_state_holders")
