@@ -140,6 +140,28 @@ async function deleteTheNamedProfile() {
 }
 
 describe('ProfilesView', () => {
+  it('opens a bot on its Routines tab, with SOUL beside it and the header unchanged', async () => {
+    vi.mocked(refreshProfiles).mockResolvedValue([makeProfile('default', true)])
+
+    await renderProfilesView()
+
+    const routines = await screen.findByRole('tab', { name: 'Routines' })
+
+    expect(routines.getAttribute('aria-selected')).toBe('true')
+    expect(screen.getByRole('tab', { name: 'SOUL' }).getAttribute('aria-selected')).toBe('false')
+    expect(screen.getByText('No routines on this bot yet')).toBeTruthy()
+  })
+
+  it('lands on the bot the sidebar switcher asked for, then clears the request', async () => {
+    vi.mocked(refreshProfiles).mockResolvedValue([makeProfile('default', true), makeProfile(NAMED_PROFILE)])
+    $profilesFocusProfile.set(NAMED_PROFILE)
+
+    await renderProfilesView()
+
+    expect(await screen.findByRole('heading', { name: NAMED_PROFILE })).toBeTruthy()
+    expect($profilesFocusProfile.get()).toBeNull()
+  })
+
   it('shows live routine counts per profile and no count for a profile with none', async () => {
     const job = (id: string, enabled: boolean) => ({ id, enabled }) as CronJob
     vi.mocked(refreshProfiles).mockResolvedValue([makeProfile('default', true), makeProfile(NAMED_PROFILE)])
@@ -162,6 +184,7 @@ describe('ProfilesView', () => {
     vi.mocked(updateProfileSoul).mockRejectedValueOnce(new Error('Read-only profile'))
 
     await renderProfilesView()
+
     // Routines is the default tab (BOT-ROUTINES AC 2), so the SOUL editor is
     // reached by its tab; selecting another profile remounts the detail and
     // lands back on Routines.

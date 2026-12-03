@@ -35,6 +35,7 @@ import {
 import { CreateProfileDialog } from './create-profile-dialog'
 import { DeleteProfileDialog } from './delete-profile-dialog'
 import { RenameProfileDialog } from './rename-profile-dialog'
+import { routineState } from './routines/routine-model'
 import { RoutinesTab } from './routines/routines-tab'
 import { routineJobsKey } from './routines/use-routines'
 
@@ -242,7 +243,7 @@ function ProfileRow({
   })
 
   const jobs = routines.data ?? []
-  const pausedCount = jobs.filter(job => !job.enabled).length
+  const pausedCount = jobs.filter(job => routineState(job) === 'paused').length
 
   return (
     <PanelListRow
