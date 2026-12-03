@@ -1,0 +1,725 @@
+// The desk's web dashboard page (dashboard/dist/index.js + dist/style.css), loaded the way the dashboard loads a plugin:
+// a classic script that takes React and fetchJSON from window.__HERMES_PLUGIN_SDK__ and registers its page through
+// window.__HERMES_PLUGINS__.register (web/src/plugins/registry.ts, usePlugins.ts). Driven in jsdom at a 390 x 844
+// phone window against Desktop's React 19 (the dashboard ships the same React 19.3), with the stylesheet in <head>
+// where the dashboard links it. The intervals the page arms are fake, so the poll rate is counted, not slept for.
+// Any console warning or error, or a rejection nobody read, fails the test that caused it.
+import test, { afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { PHONE_TEXT_PX, TOUCH_PX, styleRules } from '../src/dashboard-css.mjs'
+import { shortClock } from '../src/format.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const PLUGIN = join(HERE, '..', '..')
+const DASHBOARD_BUNDLE = join(PLUGIN, 'dashboard', 'dist', 'index.js')
+const DASHBOARD_STYLE = join(PLUGIN, 'dashboard', 'dist', 'style.css')
+const DESKTOP_BUNDLE = join(PLUGIN, 'desktop', 'plugin.js')
+const MANIFEST = join(PLUGIN, 'dashboard', 'manifest.json')
+const APP_TSX = join(PLUGIN, '..', '..', 'web', 'src', 'App.tsx')
+const PREFIX = '/api/plugins/kalshi_desk'
+const PHONE = { width: 390, height: 844 }
+const PEM_PRIVATE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/
+
+const NOISE = []
+for (const level of ['error', 'warn']) {
+  console[level] = (...args) => {
+    NOISE.push(`console.${level}: ${args.map(arg => (arg && arg.stack) || String(arg)).join(' ')}`)
+  }
+}
+process.on('unhandledRejection', reason => {
+  NOISE.push(`unhandled rejection: ${(reason && reason.stack) || String(reason)}`)
+})
+afterEach(() => {
+  assert.deepEqual(NOISE.splice(0), [], 'the test logged an error or a React warning, or left a rejection unread')
+})
+
+function desktopReactDir() {
+  const root = process.env.LOCALAPPDATA
+  assert.ok(root, 'LOCALAPPDATA is unset; the page must load against Desktop React, not a stub')
+  const pkgPath = join(root, 'hermes', 'hermes-agent', 'apps', 'desktop', 'node_modules', 'react', 'package.json')
+  assert.equal(existsSync(pkgPath), true, `Desktop React is not at ${pkgPath}`)
+  const meta = JSON.parse(readFileSync(pkgPath, 'utf8'))
+  assert.equal(String(meta.version).startsWith('19.'), true, `Desktop React ${meta.version} is not 19`)
+  return dirname(pkgPath)
+}
+
+const REACT_DIR = desktopReactDir()
+const { JSDOM } = await import(pathToFileURL(join(REACT_DIR, '..', 'jsdom', 'lib', 'api.js')).href)
+
+// The DOM exists before react-dom loads (see mount.test.mjs): loaded first, react-dom routes onChange through a polyfill.
+const dom = new JSDOM('<!DOCTYPE html><html><head></head><body></body></html>', { url: 'http://127.0.0.1:9119/kalshi', pretendToBeVisual: true })
+const { window } = dom
+globalThis.window = window
+globalThis.document = window.document
+globalThis.HTMLElement = window.HTMLElement
+globalThis.Element = window.Element
+globalThis.Node = window.Node
+globalThis.DocumentFragment = window.DocumentFragment
+globalThis.getComputedStyle = window.getComputedStyle.bind(window)
+globalThis.MutationObserver = window.MutationObserver
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const React = await import(pathToFileURL(join(REACT_DIR, 'index.js')).href)
+const { createRoot } = await import(pathToFileURL(join(REACT_DIR, '..', 'react-dom', 'client.js')).href)
+
+// ---- the phone window: its size, its media queries, its tab visibility, its intervals ------------------------------
+
+const mediaLists = []
+function setViewport(width, height) {
+  Object.defineProperty(window, 'innerWidth', { value: width, configurable: true, writable: true })
+  Object.defineProperty(window, 'innerHeight', { value: height, configurable: true, writable: true })
+  for (const list of mediaLists) list.update()
+}
+window.matchMedia = query => {
+  const found = /^\(max-width:\s*([\d.]+)px\)$/.exec(query)
+  assert.ok(found, `the page asked an unexpected media query: ${query}`)
+  const limit = Number(found[1])
+  const listeners = new Set()
+  const list = {
+    media: query,
+    matches: window.innerWidth <= limit,
+    addEventListener: (type, fn) => { if (type === 'change') listeners.add(fn) },
+    removeEventListener: (type, fn) => { listeners.delete(fn) },
+    update() {
+      const next = window.innerWidth <= limit
+      if (next === list.matches) return
+      list.matches = next
+      for (const fn of listeners) fn({ matches: next, media: query })
+    },
+  }
+  mediaLists.push(list)
+  return list
+}
+
+let tabState = 'visible'
+Object.defineProperty(window.document, 'visibilityState', { configurable: true, get: () => tabState })
+async function setTab(state) {
+  tabState = state
+  await within(() => { window.document.dispatchEvent(new window.Event('visibilitychange')) })
+}
+
+const clock = { now: 0, nextId: 1, timers: new Map() }
+window.setInterval = (fn, ms) => { const id = clock.nextId++; clock.timers.set(id, { fn, ms, at: clock.now + ms, repeat: true }); return id }
+window.clearInterval = id => { clock.timers.delete(id) }
+window.setTimeout = (fn, ms = 0) => { const id = clock.nextId++; clock.timers.set(id, { fn, ms, at: clock.now + ms, repeat: false }); return id }
+window.clearTimeout = id => { clock.timers.delete(id) }
+const intervals = () => [...clock.timers.values()].filter(timer => timer.repeat).map(timer => timer.ms).sort((a, b) => a - b)
+
+async function advance(ms) {
+  const end = clock.now + ms
+  for (;;) {
+    const due = [...clock.timers.entries()].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0]
+    if (!due) break
+    const [id, timer] = due
+    clock.now = timer.at
+    if (timer.repeat) timer.at += timer.ms
+    else clock.timers.delete(id)
+    await within(() => { timer.fn() })
+  }
+  clock.now = end
+}
+
+// The page reaches its backend through fetchJSON only; a bare fetch would skip the dashboard's auth.
+const bareFetch = async url => { throw new Error(`bare fetch of ${url}: the page must use the SDK's fetchJSON`) }
+window.fetch = bareFetch
+globalThis.fetch = bareFetch
+
+const style = window.document.createElement('style')
+style.setAttribute('data-from', 'dashboard/dist/style.css')
+style.textContent = readFileSync(DASHBOARD_STYLE, 'utf8')
+window.document.head.appendChild(style)
+setViewport(PHONE.width, PHONE.height)
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+async function settle(rounds = 8) {
+  for (let round = 0; round < rounds; round += 1) await tick()
+}
+async function within(fn) {
+  await React.act(async () => {
+    await fn()
+    await settle()
+  })
+}
+
+// ---- the backend's answers -----------------------------------------------------------------------------------------
+
+const CT = 'America/Chicago'
+const QUARTER = 15 * 60000
+const CLOSE_MS = Math.floor(Date.now() / QUARTER) * QUARTER + 2 * QUARTER
+const OPEN_MS = CLOSE_MS - QUARTER
+const iso = ms => new Date(ms).toISOString()
+const atClose = () => shortClock(CLOSE_MS, CT, Date.now())
+const M1 = 'KXBTC15M-M1'
+const M2 = 'KXBTC15M-M2'
+const m1Words = () => `BTC above $93,250 at ${atClose()} (15 min)`
+const SERVER_MS = Date.UTC(2026, 11, 3, 15, 30, 41)
+const ANSWERED = []
+
+function btcMarket(ticker, line, extra = {}) {
+  return {
+    ticker, title: 'BTC price up in next 15 mins?', status: 'active', result: '', line, strike_type: 'greater',
+    open_time: iso(OPEN_MS), close_time: iso(CLOSE_MS), volume_fp: '1200.00', ...extra,
+  }
+}
+
+const HELD_M1 = {
+  id: 'paper-7', ticker: M1, side: 'yes', action: 'buy', limit_cents: 62, contracts: 2, filled: 2, cost_cents: 124, fee_cents: 4,
+  before_fees: false, outcome: 'filled', status: 'filled', mark_cents: 60, unrealized_cents: -4, opened_at: iso(OPEN_MS),
+  fills: [{ at: iso(OPEN_MS + 60000), contracts: 2, price_cents: 62, fee_centicents: 330 }],
+}
+
+function world() {
+  const shot = {
+    snapshot_time: '2026-11-29T08:18:00+00:00',
+    snapshot_label: '2:18 AM CT',
+    timezone: CT,
+    owner: 'owner-a',
+    poll_seconds: null,
+    poll_default_seconds: 10,
+    poll_setting: 'kalshi.poll_seconds',
+    selected: null,
+    settled: [],
+    bars: [],
+    read: 'a written read. not a pick.',
+    mode: 'paper',
+    modes: { paper: { available: true, reason: null }, live: { available: false, reason: 'Live trading is not installed in this build.' } },
+    paper: {
+      on: true, setting: 'kalshi.paper_cash_usd', cash_cents: 10000, book: 'kalshi-paper',
+      in_use: { cash_usd: '100.00', max_contracts: 50, fee_rate: '0.07', starting: [] },
+      fee_setting: 'kalshi.fee_rate', fee_rate: '0.07', fee_error: null, before_fees: false,
+      summary: { cash_cents: 10000, cash_left_cents: 9872, reserved_cents: 0, equity_cents: 9996, realized_cents: 0, open_cents: -4, fees_cents: 4, before_fees: false },
+      placements: [HELD_M1], opening_skips: [], days: {},
+    },
+    opening: { rule: { on: false, setting: 'kalshi.opening_limits_enabled', state: 'off', message: 'kalshi.opening_limits_enabled is off. The next open is skipped.', place_within_seconds: 5, live_armed: { message: 'kalshi.opening_live_armed is NULL. Paper only.' }, sends: false }, log: [], day: null },
+    ticket: { api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
+  }
+  const live = {
+    seq: 1,
+    owner: 'owner-a',
+    server_ms: SERVER_MS,
+    feed: { running: true, kalshi: { ok: true, age_ms: 560 }, book: { ok: true, age_ms: 300 }, spot: { ok: true, age_ms: 200 } },
+    spot: { price: 93300.5 },
+    spot_tail: [],
+    markets: {
+      [M1]: { yes_bid_dollars: '0.6100', yes_ask_dollars: '0.6200', no_bid_dollars: '0.3800', no_ask_dollars: '0.3900' },
+      [M2]: { yes_bid_dollars: '0.3900', yes_ask_dollars: '0.4000', no_bid_dollars: '0.6000', no_ask_dollars: '0.6100' },
+    },
+    book: null,
+  }
+  const list = {
+    open: [
+      btcMarket(M1, 93250, { yes_bid_dollars: '0.6200', yes_ask_dollars: '0.6300', no_bid_dollars: '0.3700', no_ask_dollars: '0.3800' }),
+      btcMarket(M2, 93400, { yes_bid_dollars: '0.3900', yes_ask_dollars: '0.4000', no_bid_dollars: '0.6000', no_ask_dollars: '0.6100' }),
+    ],
+    settled: [],
+    series: [{ ticker: 'KXBTC15M', label: 'BTC 15 min' }, { ticker: 'KXETH15M', label: 'ETH 15 min' }],
+    selected_series: 'KXBTC15M',
+  }
+  return { shot, live, list, history: { bars: [], rows: [] } }
+}
+
+// The dashboard's fetchJSON for this plugin: every call is logged; each answer goes back as a fresh copy, the way a
+// JSON body would, and is kept for the secret scan at the end.
+function deskHost(answers = world()) {
+  const calls = []
+  async function fetchJSON(url, init) {
+    calls.push({ url, method: (init && init.method) || 'GET', headers: (init && init.headers) || null, body: (init && init.body) || null })
+    assert.ok(url.startsWith(`${PREFIX}/`), `the page asked ${url}, outside its own routes`)
+    const path = url.slice(PREFIX.length).split('?')[0]
+    const method = (init && init.method) || 'GET'
+    let answer
+    if (method === 'GET' && path === '/snapshot') answer = answers.shot
+    else if (method === 'GET' && path === '/live') answer = answers.live
+    else if (method === 'GET' && path === '/markets/list') answer = answers.list
+    else if (method === 'GET' && path === '/market/history') answer = answers.history
+    else if (method === 'POST' && path === '/paper') answer = { placement: { id: 'paper-8', status: 'filled', fills: [{ price_cents: 62, contracts: 1 }] } }
+    else if (method === 'POST' && path === '/paper/close') answer = { placement: { id: 'paper-7', status: 'closed' } }
+    else throw new Error(`unexpected ${method} ${url}`)
+    const text = JSON.stringify(answer)
+    ANSWERED.push({ url, text })
+    return JSON.parse(text)
+  }
+  return { calls, fetchJSON, count: path => calls.filter(call => call.url.slice(PREFIX.length).split('?')[0] === path).length }
+}
+
+// ---- the harness ---------------------------------------------------------------------------------------------------
+
+function loadPage(host) {
+  const registered = new Map()
+  window.__HERMES_PLUGIN_SDK__ = { React, fetchJSON: host.fetchJSON }
+  window.__HERMES_PLUGINS__ = { register: (name, component) => registered.set(name, component), registerSlot: () => {} }
+  // eslint-disable-next-line no-new-func
+  new Function(readFileSync(DASHBOARD_BUNDLE, 'utf8'))()
+  return registered
+}
+
+async function openPage(host = deskHost()) {
+  const registered = loadPage(host)
+  const Page = registered.get('kalshi_desk')
+  assert.equal(typeof Page, 'function', 'the bundle registered its page under the manifest name')
+  const node = window.document.createElement('main')
+  window.document.body.appendChild(node)
+  const root = createRoot(node)
+  await within(() => { root.render(React.createElement(Page)) })
+  return {
+    host,
+    node,
+    async unmount() {
+      dropDeskSheets(node)
+      await React.act(async () => { root.unmount() })
+      node.remove()
+      assert.equal(window.document.styleSheets.length, 1, 'only the dashboard stylesheet is left')
+    },
+  }
+}
+
+// jsdom keeps the sheet of a <style> that leaves the document only with an ancestor (an unmount, a Desk/PhoneDesk
+// switch), which a browser drops; the desk's old sheets would go on styling what comes after. Called just before the
+// page's subtree goes.
+function dropDeskSheets(node) {
+  for (const sheet of node.querySelectorAll('style')) sheet.remove()
+}
+
+function resetWindow() {
+  window.localStorage.clear()
+  clock.timers.clear()
+  tabState = 'visible'
+  setViewport(PHONE.width, PHONE.height)
+}
+
+const all = (selector, root = window.document) => [...root.querySelectorAll(selector)]
+const canvasTitles = () => all('.kd-canvas [data-widget] .kd-w-head h2').map(node => node.textContent)
+const phoneLayout = () => JSON.parse(window.localStorage.getItem('hermes.plugin.kalshi_desk.phone.layout.v1'))
+const byLabel = label => window.document.querySelector(`button[aria-label="${label}"]`)
+const buttonText = text => all('button').find(node => node.textContent === text)
+
+async function press(node) {
+  assert.ok(node, 'nothing to press')
+  await within(() => { node.click() })
+}
+
+function px(value) {
+  const found = /^(-?[\d.]+)px$/.exec(value || '')
+  return found ? Number(found[1]) : null
+}
+
+function describe(node) {
+  const cls = typeof node.className === 'string' ? node.className : node.getAttribute('class')
+  return `<${node.tagName.toLowerCase()}${cls ? ` class="${cls}"` : ''}> "${(node.textContent || '').trim().slice(0, 40)}"`
+}
+
+// The size text is drawn at: the nearest declared font-size up the tree, em resolved against the parent's, the
+// browser's 16 px at the top.
+function textPx(node) {
+  const value = getComputedStyle(node).getPropertyValue('font-size')
+  const parent = node.parentElement
+  if (!value || value === 'inherit') return parent ? textPx(parent) : 16
+  const pixels = px(value)
+  if (pixels != null) return pixels
+  const em = /^([\d.]+)em$/.exec(value)
+  if (em) return Number(em[1]) * (parent ? textPx(parent) : 16)
+  throw new Error(`font-size ${value} on ${describe(node)} is not px or em`)
+}
+
+// jsdom weighs a declaration by its own property name (jsdom computed-style.js handleProperty), so the desk's
+// `.fdesk button{font:inherit}` is weighed as `font` and overwrites a heavier font-size rule a browser would keep.
+// While the sizes are measured the desk's sheets say `font-size:inherit` instead; its own text nodes go back after.
+function longhandFontInherit() {
+  const swaps = []
+  for (const sheet of all('.kd-dash style')) {
+    const original = sheet.firstChild
+    if (!original || !original.textContent.includes('font:inherit')) continue
+    const longhand = window.document.createTextNode(original.textContent.replaceAll('font:inherit', 'font-size:inherit'))
+    sheet.replaceChild(longhand, original)
+    swaps.push([sheet, original, longhand])
+  }
+  assert.ok(swaps.length >= 1, 'the desk sheet with font:inherit is on the page')
+  return () => {
+    for (const [sheet, original, longhand] of swaps) sheet.replaceChild(original, longhand)
+  }
+}
+
+function textNodes(root) {
+  return all('*', root).filter(node => node.tagName !== 'STYLE' && ([...node.childNodes].some(child => child.nodeType === 3 && child.textContent.trim()) || node.tagName.toLowerCase() === 'text'))
+}
+
+function accessibleName(node) {
+  const label = node.getAttribute('aria-label')
+  if (label && label.trim()) return label.trim()
+  if (node.tagName === 'BUTTON' || node.tagName === 'SUMMARY') return (node.textContent || '').trim()
+  const wrap = node.closest('label')
+  if (wrap) return (wrap.textContent || '').trim()
+  if (node.id) {
+    const named = window.document.querySelector(`label[for="${node.id}"]`)
+    if (named) return (named.textContent || '').trim()
+  }
+  return ''
+}
+
+async function openEveryWidget() {
+  await press(buttonText('Reset layout'))
+  for (;;) {
+    await press(buttonText('+ Widget'))
+    const add = all('.kd-menu button[aria-label^="Add "]')[0]
+    if (!add) {
+      await press(buttonText('+ Widget'))
+      return
+    }
+    await press(add)
+  }
+}
+
+// ---- the bundle and the manifest -----------------------------------------------------------------------------------
+
+function sections(bundle) {
+  const found = new Map()
+  const parts = bundle.split(/^\/\/ ---- (.+?) ----$/m)
+  for (let index = 1; index < parts.length; index += 2) found.set(parts[index], parts[index + 1].replace(/\n\}\)\(\)\n$/, '\n'))
+  return found
+}
+
+test('one source, two bundles: every Desktop file but plugin.mjs is in the dashboard bundle byte for byte', () => {
+  const desktop = sections(readFileSync(DESKTOP_BUNDLE, 'utf8'))
+  const dashboard = sections(readFileSync(DASHBOARD_BUNDLE, 'utf8'))
+  const shared = [...desktop.keys()].filter(name => name !== 'plugin.mjs')
+  assert.ok(shared.length >= 20 && shared.some(name => name.startsWith('widgets/')), 'the check reads the real sections')
+  for (const name of shared) assert.equal(dashboard.get(name), desktop.get(name), `${name} differs between the bundles`)
+  assert.deepEqual([...dashboard.keys()].filter(name => !desktop.has(name)), ['phone.mjs', 'dashboard-entry.mjs'])
+  const body = readFileSync(DASHBOARD_BUNDLE, 'utf8')
+  assert.doesNotMatch(body, /^\s*(import|export)\s/m, 'a classic script: no module syntax')
+  assert.doesNotMatch(body, /@hermes\/plugin-sdk/, 'the Desktop SDK is not on the dashboard')
+  assert.match(body, /^\(function \(\) \{$/m)
+  assert.match(body, /^\}\)\(\)\n$/m)
+})
+
+test('the manifest shows the tab at /kalshi and names files and an icon the dashboard has', () => {
+  const manifest = JSON.parse(readFileSync(MANIFEST, 'utf8'))
+  assert.equal(manifest.name, 'kalshi_desk')
+  assert.equal(manifest.label, 'Kalshi desk')
+  assert.deepEqual(manifest.tab, { path: '/kalshi', position: 'end' })
+  assert.equal(manifest.entry, 'dist/index.js')
+  assert.equal(manifest.css, 'dist/style.css')
+  assert.equal(manifest.api, 'plugin_api.py')
+  for (const file of [manifest.entry, manifest.css]) assert.equal(existsSync(join(PLUGIN, 'dashboard', file)), true, file)
+  const icons = /const ICON_MAP[^=]*=\s*\{([^}]*)\}/.exec(readFileSync(APP_TSX, 'utf8'))
+  assert.ok(icons, 'web/src/App.tsx has its ICON_MAP')
+  assert.ok(icons[1].split(/[\s,]+/).includes(manifest.icon), `${manifest.icon} is not in the dashboard's ICON_MAP: it would draw as a puzzle`)
+})
+
+test('without the dashboard SDK the bundle says so instead of drawing nothing', () => {
+  delete window.__HERMES_PLUGIN_SDK__
+  // eslint-disable-next-line no-new-func
+  assert.throws(() => new Function(readFileSync(DASHBOARD_BUNDLE, 'utf8'))(), /kalshi desk: this dashboard gives plugins no __HERMES_PLUGIN_SDK__\.React/)
+})
+
+// ---- the phone layout ----------------------------------------------------------------------------------------------
+
+test('at 390 x 844 the page is one column of widgets with no drag grid and no resize handle', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    assert.equal(window.document.querySelector('.kd-dash').dataset.layout, 'phone')
+    assert.deepEqual(all('.kd-resize, .kd-grip, .kd-expand, [draggable="true"]'), [])
+    assert.equal(getComputedStyle(window.document.querySelector('.kd-canvas')).getPropertyValue('grid-template-columns').replace(/\s/g, ''), 'minmax(0,1fr)')
+    assert.equal(all('[data-widget]').every(node => !node.style.getPropertyValue('--kd-span')), true, 'no widget carries a grid span')
+    assert.deepEqual(all('.kd-dock'), [], 'no right column: the docked ticket is the first widget')
+    const order = all('.kd-stage > [data-widget], .kd-canvas > [data-widget]').map(node => node.dataset.widget)
+    assert.equal(order[0], 'ticket')
+    assert.ok(order.includes('market'), 'the market is on the default canvas')
+    for (const frame of all('.kd-canvas > [data-widget]')) {
+      const title = frame.querySelector('h2').textContent
+      for (const label of [`Move ${title} up`, `Move ${title} down`, `Close ${title} widget`]) assert.ok(frame.querySelector(`button[aria-label="${label}"]`), label)
+    }
+    assert.equal(byLabel(`Move ${canvasTitles()[0]} up`).disabled, true, 'the first widget cannot move up')
+    assert.equal(byLabel(`Move ${canvasTitles().at(-1)} down`).disabled, true, 'the last widget cannot move down')
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('Move up and Move down reorder, say so, keep focus on the moved widget, and persist apart from the wide layout', async () => {
+  resetWindow()
+  let view = await openPage()
+  try {
+    const before = canvasTitles()
+    assert.ok(before.length >= 3)
+    await press(byLabel(`Move ${before[1]} up`))
+    assert.deepEqual(canvasTitles(), [before[1], before[0], ...before.slice(2)])
+    assert.equal(window.document.querySelector('.kd-sr').textContent, `${before[1]} moved to position 1 of ${before.length}`)
+    assert.equal(window.document.activeElement.getAttribute('aria-label'), `Move ${before[1]} down`, 'at the top Move up is off, so focus is on Move down')
+    await press(byLabel(`Move ${before[1]} down`))
+    await press(byLabel(`Move ${before[1]} down`))
+    const moved = [before[0], before[2], before[1], ...before.slice(3)]
+    assert.deepEqual(canvasTitles(), moved)
+    assert.equal(window.document.activeElement.getAttribute('aria-label'), `Move ${before[1]} down`)
+    assert.equal(phoneLayout().order.length, before.length)
+    assert.equal(window.localStorage.getItem('hermes.plugin.kalshi_desk.layout.v1'), null, 'the wide layout is untouched')
+    await view.unmount()
+    view = await openPage()
+    assert.deepEqual(canvasTitles(), moved, 'a new page, a new store: the phone order came back from storage')
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('Close and + Widget work by tap and persist; Reset layout restores the default', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    const before = canvasTitles()
+    await press(byLabel(`Close ${before[0]} widget`))
+    assert.deepEqual(canvasTitles(), before.slice(1))
+    assert.equal(window.document.activeElement.textContent, '+ Widget')
+    await press(buttonText('+ Widget'))
+    await press(byLabel(`Add ${before[0]}`))
+    assert.deepEqual(canvasTitles(), [...before.slice(1), before[0]])
+    assert.equal(window.document.activeElement.getAttribute('aria-label'), `Move ${before[0]} up`, 'the added widget takes focus')
+    assert.equal(phoneLayout().order.length, before.length)
+    await press(buttonText('Reset layout'))
+    assert.deepEqual(canvasTitles(), before)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('the top bar wraps into two rows: the mode switch and the LIVE chip first, the rest below', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    const top = window.document.querySelector('.kd-top')
+    assert.equal(getComputedStyle(top).getPropertyValue('flex-wrap'), 'wrap')
+    const order = selector => getComputedStyle(top.querySelector(selector)).getPropertyValue('order')
+    assert.equal(order(':scope > .kd-mode'), '0')
+    assert.equal(order(':scope > .kd-live'), '0')
+    for (const selector of [':scope > h1', ':scope > .kd-owner', ':scope > .kd-cash', ':scope > .kd-src']) assert.equal(order(selector), '2', selector)
+    assert.equal(getComputedStyle(top.querySelector('.kd-spacer')).getPropertyValue('display'), 'none')
+    const breaker = styleRules(readFileSync(DASHBOARD_STYLE, 'utf8')).find(rule => rule.selectors.includes('.kd-phone .kd-top::before'))
+    assert.deepEqual(breaker && breaker.decls, { content: '""', order: '1', flex: '0 0 100%', height: '0' }, 'a full-width break sits between the rows')
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('every default widget renders, and so does every other widget the registry holds', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    const empty = all('[data-widget]').filter(frame => !(frame.querySelector('.kd-w-body').textContent || '').trim())
+    assert.deepEqual(empty.map(frame => frame.dataset.widget), [])
+    const defaults = all('[data-widget]').length
+    await openEveryWidget()
+    assert.ok(all('[data-widget]').length > defaults, 'the closed widgets came onto the canvas')
+    const stillEmpty = all('[data-widget]').filter(frame => !(frame.querySelector('.kd-w-body').textContent || '').trim())
+    assert.deepEqual(stillEmpty.map(frame => frame.dataset.widget), [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('every control has a 44 px target and an accessible name', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    await openEveryWidget()
+    const controls = all('.kd-dash button, .kd-dash input, .kd-dash select, .kd-dash summary')
+    assert.ok(controls.length >= 30, 'the check reads the real controls')
+    const small = []
+    const nameless = []
+    for (const node of controls) {
+      const look = getComputedStyle(node)
+      if (!(Math.max(px(look.getPropertyValue('min-height')) ?? 0, px(look.getPropertyValue('height')) ?? 0) >= TOUCH_PX)) small.push(`${describe(node)} min-height ${look.getPropertyValue('min-height')}`)
+      if (node.tagName === 'BUTTON' && !(Math.max(px(look.getPropertyValue('min-width')) ?? 0, px(look.getPropertyValue('width')) ?? 0) >= TOUCH_PX) && look.getPropertyValue('width') !== '100%') {
+        small.push(`${describe(node)} min-width ${look.getPropertyValue('min-width')}`)
+      }
+      if (!accessibleName(node)) nameless.push(describe(node))
+    }
+    assert.deepEqual(small, [])
+    assert.deepEqual(nameless, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('no text on the phone is under 14 px, and none is drawn smaller than the desk drew it', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    await openEveryWidget()
+    const nodes = textNodes(window.document.querySelector('.kd-dash'))
+    assert.ok(nodes.length >= 100, 'the check reads the real text')
+    const fields = all('.kd-dash input, .kd-dash select')
+    const arrows = all('.kd-pw-tools .kd-wbtn')
+    let withSheet
+    let without
+    let fieldSizes
+    let arrowSizes
+    const restore = longhandFontInherit()
+    try {
+      withSheet = nodes.map(textPx)
+      fieldSizes = fields.map(textPx)
+      arrowSizes = arrows.map(textPx)
+      style.remove()
+      try {
+        without = nodes.map(textPx)
+      } finally {
+        window.document.head.appendChild(style)
+      }
+    } finally {
+      restore()
+    }
+    assert.ok(without.some(size => size < PHONE_TEXT_PX), 'the desk alone has text under 14 px: the sheet is what raises it')
+    const wrong = nodes.map((node, index) => [node, withSheet[index], without[index]])
+      .filter(([, size, before]) => size < PHONE_TEXT_PX || size < before)
+      .map(([node, size, before]) => `${describe(node)}: ${size}px (desk alone ${before}px)`)
+    assert.deepEqual(wrong, [])
+    // a phone browser zooms the page into a field under 16 px
+    assert.ok(fields.length >= 3 && arrows.length >= 3)
+    assert.deepEqual(fields.map((node, index) => [node, fieldSizes[index]]).filter(([, size]) => size !== 16).map(([node, size]) => `${describe(node)}: ${size}px`), [], 'every field is 16 px')
+    assert.deepEqual([...new Set(arrowSizes)], [18], 'the move and close arrows are 18 px')
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('what the desk shows on hover is shown on tap too, and Hide puts it away', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    await openEveryWidget()
+    const titled = all('.kd-dash [title]').filter(node => node.getAttribute('title').trim() !== (node.textContent || '').trim())
+    assert.ok(titled.some(node => node.classList.contains('kd-owner')), 'the top bar\'s owner carries a hover note')
+    for (const node of titled) {
+      await press(node)
+      assert.equal(window.document.querySelector('.kd-tip p').textContent, node.getAttribute('title'), describe(node))
+    }
+    await press(buttonText('Hide'))
+    assert.equal(window.document.querySelector('.kd-tip'), null)
+    const owner = window.document.querySelector('.kd-owner')
+    owner.setAttribute('tabindex', '-1')
+    await within(() => { owner.focus() })
+    assert.equal(window.document.querySelector('.kd-tip p').textContent, 'Whose paper book this is', 'focus shows it as well')
+  } finally {
+    await view.unmount()
+  }
+})
+
+// ---- the backend, the feed, the writes -----------------------------------------------------------------------------
+
+test('a paper buy and a close by tap post JSON through fetchJSON to the desk\'s own routes', async () => {
+  resetWindow()
+  const view = await openPage()
+  try {
+    assert.equal(window.document.querySelector('.kd-tk-market').textContent, m1Words(), 'prices are present: the ticket is on the strike nearest the spot')
+    assert.equal(all('.kd-tk-side .v').map(node => node.textContent).join(' '), '62¢ 39¢')
+    await press(buttonText('Add paper fill'))
+    const buy = view.host.calls.filter(call => call.method === 'POST')
+    assert.equal(buy.length, 1)
+    assert.equal(buy[0].url, `${PREFIX}/paper`)
+    assert.deepEqual(buy[0].headers, { 'Content-Type': 'application/json' })
+    assert.deepEqual(JSON.parse(buy[0].body), {
+      ticker: M1, side: 'yes', action: 'buy', limit_cents: 62, contracts: 1, market_open: iso(OPEN_MS), market_close: iso(CLOSE_MS),
+    })
+    assert.match(window.document.querySelector('.kd-write-done').textContent, /^Paper buy filled: 1 YES on .+ at 62¢, the order book's ask\. Nothing was sent to Kalshi\.$/)
+    await press(window.document.querySelector(`.kd-ticket button[aria-label="Close YES 2 on ${m1Words()}"]`))
+    const close = view.host.calls.filter(call => call.method === 'POST').at(-1)
+    assert.equal(close.url, `${PREFIX}/paper/close`)
+    assert.deepEqual(JSON.parse(close.body), { id: 'paper-7' })
+    assert.equal(view.host.calls.every(call => call.url.startsWith(`${PREFIX}/`)), true)
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('the page polls /live every second only while it is on screen and the tab is visible', async t => {
+  resetWindow()
+  const host = deskHost()
+  const view = await openPage(host)
+  try {
+    // /live twice: once at arm, and once more the moment the market list picks the strike to quote (store.mjs, the
+    // selection-change re-ask Desktop makes too)
+    assert.deepEqual([host.count('/snapshot'), host.count('/live'), host.count('/markets/list')], [1, 2, 1], 'the reads when the page opens')
+    assert.match(host.calls.filter(call => call.url.startsWith(`${PREFIX}/live`)).at(-1).url, new RegExp(M1), 'the second /live quotes the picked strike')
+    assert.deepEqual(intervals(), [1000, 10000, 30000], '/live 1 s, /snapshot the backend\'s 10 s default, /markets/list 30 s')
+    const live = host.count('/live')
+    const all10 = host.calls.length
+    await advance(10_000)
+    const perTen = host.count('/live') - live
+    assert.equal(perTen, 10, '/live: one read a second while visible')
+    t.diagnostic(`visible: /live ${perTen} reads in 10 s (${perTen / 10}/s); all routes ${host.calls.length - all10} in 10 s`)
+
+    await setTab('hidden')
+    assert.deepEqual(intervals(), [], 'a hidden tab clears every timer')
+    const hiddenFrom = host.calls.length
+    await advance(60_000)
+    assert.equal(host.calls.length - hiddenFrom, 0, 'nothing is read while the tab is hidden')
+    t.diagnostic('hidden: 0 reads in 60 s')
+
+    await setTab('visible')
+    assert.deepEqual(intervals(), [1000, 10000, 30000])
+    assert.equal(host.calls.length - hiddenFrom, 3, 'back on screen: one snapshot, one /live and one list read at once')
+    const minuteFrom = host.calls.length
+    const liveFrom = host.count('/live')
+    await advance(60_000)
+    t.diagnostic(`visible: ${host.count('/live') - liveFrom} /live and ${host.calls.length - minuteFrom} reads in all in 60 s`)
+    assert.equal(host.count('/live') - liveFrom, 60)
+    assert.equal(host.calls.length - minuteFrom, 68, 'a visible minute: 60 /live, 6 /snapshot, 2 /markets/list')
+  } finally {
+    await view.unmount()
+  }
+  assert.deepEqual(intervals(), [], 'leaving the page clears every timer')
+  const after = host.calls.length
+  await advance(60_000)
+  assert.equal(host.calls.length - after, 0, 'nothing is read after the page is left')
+})
+
+test('on a wide window the same page is the full canvas, and narrowing it to a phone switches layouts in place', async () => {
+  resetWindow()
+  setViewport(1280, 800)
+  const view = await openPage()
+  try {
+    assert.equal(window.document.querySelector('.kd-dash').dataset.layout, 'wide')
+    assert.ok(all('.kd-resize').length > 0, 'the wide canvas keeps its resize handles')
+    dropDeskSheets(view.node)
+    await within(() => { setViewport(PHONE.width, PHONE.height) })
+    assert.equal(window.document.querySelector('.kd-dash').dataset.layout, 'phone')
+    assert.deepEqual(all('.kd-resize'), [])
+    await press(byLabel(`Move ${canvasTitles()[1]} up`))
+    assert.equal(window.localStorage.getItem('hermes.plugin.kalshi_desk.layout.v1'), null, 'the phone move left the wide layout alone')
+    dropDeskSheets(view.node)
+    await within(() => { setViewport(1280, 800) })
+    assert.equal(window.document.querySelector('.kd-dash').dataset.layout, 'wide')
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('a storage that refuses writes is said on the phone, and the layout still moves', async () => {
+  resetWindow()
+  const setItem = window.Storage.prototype.setItem
+  window.Storage.prototype.setItem = () => { throw new Error('QuotaExceededError') }
+  let view
+  try {
+    view = await openPage()
+    const before = canvasTitles()
+    await press(byLabel(`Move ${before[1]} up`))
+    assert.deepEqual(canvasTitles().slice(0, 2), [before[1], before[0]])
+    assert.equal(window.document.querySelector('.kd-nokeep').textContent, 'This browser keeps no storage for the page, so the layout resets when it reloads.')
+  } finally {
+    window.Storage.prototype.setItem = setItem
+    if (view) await view.unmount()
+  }
+})
+
+// Last: every answer the page was given in this file, scanned for secret material.
+test('no answer any route gave the page carries a private key or a password', () => {
+  assert.ok(ANSWERED.length >= 50, 'the scan reads the real answers')
+  const routes = new Set(ANSWERED.map(item => item.url.slice(PREFIX.length).split('?')[0]))
+  assert.deepEqual([...routes].sort(), ['/live', '/market/history', '/markets/list', '/paper', '/paper/close', '/snapshot'].filter(route => routes.has(route)))
+  for (const { url, text } of ANSWERED) {
+    assert.doesNotMatch(text, PEM_PRIVATE, url)
+    assert.doesNotMatch(text, /"(password|password_hash|secret|basic_auth)"\s*:/i, url)
+  }
+})
