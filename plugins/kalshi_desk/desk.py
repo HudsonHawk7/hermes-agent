@@ -394,12 +394,14 @@ def _open_markets(reader, series, event, out, errors):
             if not rows:
                 errors.append(f"{chosen} has no open markets.")
             if more:
+                out["partial"] = True
                 errors.append(f"{chosen} lists more than {len(rows)} markets; showing the first {len(rows)}.")
             return
     # one market per event (a 15-minute window is its own event) or no events at all: the series' open markets
     rows, more = _paged_markets(reader, {"series_ticker": series, "status": "open"})
     out["open"] = sorted(rows, key=_by_close)
     if more:
+        out["partial"] = True
         errors.append(f"{series} lists more than {len(rows)} open markets; showing the first {len(rows)}.")
 
 
@@ -431,7 +433,9 @@ def markets_list(cfg, client=None, series=None, event=None, now=None, clock=None
     """The canvas's market picker: the configured series, the selected series' open events, the selected event's
     markets by strike (or the series' open markets by close time), the last settled ones, and spot. A failed read
     is a sentence in ``error``; whatever did load is still returned. Every read shares one ``LIST_BUDGET_SECONDS``
-    budget, so a slow Kalshi holds the request that long at most."""
+    budget, so a slow Kalshi holds the request that long at most. ``partial`` is True when ``open`` may lack markets
+    Kalshi has open (a read failed or ran out of time, or Kalshi lists more than one read takes): a market missing from
+    a partial list has not ended, and the pane keeps it picked."""
     moment = now or datetime.now(UTC)
     reader = _Budget(client or PublicClient(), LIST_BUDGET_SECONDS, clock or time.monotonic)
     listed, series_error = configured_series(cfg)
@@ -439,10 +443,11 @@ def markets_list(cfg, client=None, series=None, event=None, now=None, clock=None
     names = [item["ticker"] for item in listed]
     chosen = series.strip() if isinstance(series, str) and series.strip() else names[0]
     out = {"series": listed, "selected_series": None, "events": [], "selected_event": None,
-           "open": [], "settled": [], "spot": {"price": None}, "error": None}
+           "open": [], "settled": [], "spot": {"price": None}, "error": None, "partial": False}
     try:
         _list_reads(reader, names, chosen, event, moment, out, errors)
     except _OutOfTime:
+        out["partial"] = True
         errors.append(f"Kalshi is slow: the list stopped reading at its {LIST_BUDGET_SECONDS:g} s budget; "
                       "showing what loaded.")
     out["error"] = " ".join(errors) or None
@@ -456,11 +461,13 @@ def _list_reads(reader, names, chosen, event, moment, out, errors):
         errors.append(f"BTC spot could not be read: {exc}.")
     if chosen not in names:
         errors.append(f"{chosen[:40]} is not one of the desk's series ({SERIES_SETTING}: {', '.join(names)}).")
+        out["partial"] = True
         return
     out["selected_series"] = chosen
     try:
         _open_markets(reader, chosen, event, out, errors)
     except (KalshiError, ValueError) as exc:
+        out["partial"] = True
         errors.append(f"The open markets of {chosen} could not be read: {exc}.")
     try:
         settled = markets_from(reader.get_json("/markets", {

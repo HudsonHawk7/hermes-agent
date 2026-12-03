@@ -1514,9 +1514,22 @@ const BOOT_SHOT = {
 }
 
 // `outside` is the row of a market picked from outside the list on screen (a search result, a position or a pin in
-// another series): the list's 30 s re-read keeps it selected instead of moving to the list's opening market.
+// another series): the list's 30 s re-read keeps it selected instead of moving to the list's opening market. `kept`
+// marks a market picked from the list that a later read did not carry but that has not ended: `outside` holds its
+// last row so it stays named, and it is let go when Kalshi says it ended.
 function blankSelection(range = 'live') {
-  return { series: null, event: null, ticker: null, range, outside: null }
+  return { series: null, event: null, ticker: null, range, outside: null, kept: false }
+}
+
+// Kalshi's statuses for a market that no longer trades.
+const ENDED_STATUSES = new Set(['closed', 'settled', 'determined', 'finalized', 'disputed', 'amended'])
+
+// True when Kalshi's own row says the market has ended: a result, an ended status, or its close time has passed.
+function marketEnded(row, nowMs) {
+  if (!row) return false
+  if (isSettled(row) || ENDED_STATUSES.has(String(row.status || '').toLowerCase())) return true
+  const closes = Date.parse(row.close_time || '')
+  return Number.isFinite(closes) && closes <= nowMs
 }
 
 // A new market (or series, or owner) starts the ticket over: a buy whose limit follows the ask.
@@ -2053,14 +2066,29 @@ function createDesk({
       }
       const pinned = state.selection.ticker
       const listed = list => Array.isArray(list) && list.some(row => row && row.ticker === pinned)
-      // a picked window that ended and left the list: the desk moves to the list's opening market, not a dead one. A
-      // market picked from outside this list (search, a position, a pin) stays.
-      const unpin = pinned && !state.selection.outside && !listed(answer.open) && !listed(answer.settled)
+      // A market picked from the list that this read does not carry is let go only once Kalshi says it ended (the
+      // window closed or settled); then the desk moves to the list's opening market. A read that missed it (a
+      // partial list while Kalshi is slow) keeps it, with its last row. A market picked from outside the list
+      // (search, a position, a pin) stays.
+      const fromList = pinned && (!state.selection.outside || state.selection.kept)
+      const carried = listed(answer.open) || listed(answer.settled)
+      let selection = null
+      let unpin = false
+      if (fromList && !carried) {
+        const last = knownMarket(state, pinned) || { ticker: pinned }
+        unpin = marketEnded(marketQuote(state, last), now())
+        selection = unpin
+          ? { ...state.selection, ticker: null, outside: null, kept: false }
+          : { ...state.selection, outside: { ...last, ticker: pinned }, kept: true }
+      } else if (fromList && state.selection.kept) {
+        selection = { ...state.selection, outside: null, kept: false }
+      }
       const before = selectedTicker(state)
       set({
         markets: answer,
         marketsError: null,
-        ...(unpin ? { selection: { ...state.selection, ticker: null }, ticket: freshTicket(state.ticket) } : {}),
+        ...(selection ? { selection } : {}),
+        ...(unpin ? { ticket: freshTicket(state.ticket) } : {}),
       })
       const after = selectedTicker(state)
       if (after !== before) {
@@ -2134,7 +2162,7 @@ function createDesk({
     const outside = name && !listsTicker(state.markets, name)
       ? (row && row.ticker === name ? row : knownMarket(state, name) || { ticker: name })
       : null
-    set({ selection: { ...state.selection, ticker: name, outside }, ticket: freshTicket(state.ticket) })
+    set({ selection: { ...state.selection, ticker: name, outside, kept: false }, ticket: freshTicket(state.ticket) })
     if (state.selection.range !== 'live') loadHistory()
     abandonLive()
     liveTick()
@@ -2187,7 +2215,7 @@ function createDesk({
       loadMarkets()
     },
     setEvent(event) {
-      set({ selection: { ...state.selection, event: event || null, ticker: null, outside: null }, markets: null, marketsError: null, ticket: freshTicket(state.ticket) })
+      set({ selection: { ...state.selection, event: event || null, ticker: null, outside: null, kept: false }, markets: null, marketsError: null, ticket: freshTicket(state.ticket) })
       loadMarkets()
     },
     setRange(range) {
@@ -3713,7 +3741,9 @@ function MarketWidget({ state, store }) {
     !markets
       ? (state.marketsError ? null : h('p', { className: 'kalshi-reading fdesk-reading' }, 'Reading the markets…'))
       : h('div', null,
-        h('p', { className: 'fdesk-fine kd-list-say' }, 'Open markets. Click one to chart and trade it.'),
+        h('p', { className: 'fdesk-fine kd-list-say' }, markets.partial
+          ? `Open markets, a partial list: Kalshi did not list them all in time.${state.selection.kept ? ' The market you picked is not in it and stays picked until Kalshi says it closed.' : ''} Click one to chart and trade it.`
+          : 'Open markets. Click one to chart and trade it.'),
         h('div', { className: 'kd-list-head' }, h('span', null, 'Market'), h('span', null, 'Yes ask'), h('span', null, 'No ask')),
         view.rows.length
           ? h('div', { className: 'kalshi-market-rows' }, ...view.rows.map(row => h(StrikeRow, { key: row.ticker, state, store, row, name, on: row.ticker === pickedTicker })))

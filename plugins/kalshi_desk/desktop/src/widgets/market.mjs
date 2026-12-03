@@ -372,7 +372,9 @@ function MarketWidget({ state, store }) {
     !markets
       ? (state.marketsError ? null : h('p', { className: 'kalshi-reading fdesk-reading' }, 'Reading the markets…'))
       : h('div', null,
-        h('p', { className: 'fdesk-fine kd-list-say' }, 'Open markets. Click one to chart and trade it.'),
+        h('p', { className: 'fdesk-fine kd-list-say' }, markets.partial
+          ? `Open markets, a partial list: Kalshi did not list them all in time.${state.selection.kept ? ' The market you picked is not in it and stays picked until Kalshi says it closed.' : ''} Click one to chart and trade it.`
+          : 'Open markets. Click one to chart and trade it.'),
         h('div', { className: 'kd-list-head' }, h('span', null, 'Market'), h('span', null, 'Yes ask'), h('span', null, 'No ask')),
         view.rows.length
           ? h('div', { className: 'kalshi-market-rows' }, ...view.rows.map(row => h(StrikeRow, { key: row.ticker, state, store, row, name, on: row.ticker === pickedTicker })))

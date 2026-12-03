@@ -2070,6 +2070,33 @@ test('3: a Portfolio row opens its market on the desk, by its named button or a 
 
 // ---- P24: the market widget through the UI -------------------------------------------------------------------------
 
+test('5: a market picked by hand stays on the card, the ticket and the chart while Kalshi sends a partial list, and the list says it is partial', async () => {
+  const loaded = await loadBundle()
+  const desk = marketDesk()
+  let view
+  try {
+    view = await mountWithRest(loaded.plugin, desk.answer)
+    await within(() => view.handle.loadMarkets())
+    await press(document.querySelector(`.kd-strike[data-ticker="${M2}"]`))
+    assert.equal(text('.kd-mtitle'), m2Words())
+    const full = desk.world.list
+    desk.world.list = { ...full, open: [full.open[0]], partial: true, error: 'Kalshi is slow: the list stopped reading at its 8 s budget; showing what loaded.' }
+    await within(() => view.handle.loadMarkets())
+    assert.equal(text('.kd-mtitle'), m2Words(), 'the card stays on his pick')
+    assert.match(text('.kd-mtick'), new RegExp(`^${M2} · `))
+    assert.equal(text('.kd-list-say'), 'Open markets, a partial list: Kalshi did not list them all in time. The market you picked is not in it and stays picked until Kalshi says it closed. Click one to chart and trade it.')
+    const lives = view.calls.filter(call => call.path.startsWith('/live?'))
+    assert.ok(lives.at(-1).path.startsWith(`/live?ticker=${M2}`), 'the live read stays on his pick')
+    desk.world.list = full
+    await within(() => view.handle.loadMarkets())
+    assert.equal(text('.kd-list-say'), 'Open markets. Click one to chart and trade it.')
+    assert.equal(text('.kd-mtitle'), m2Words())
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
 test('P24: market rows pick the market, ranges read its one-minute bars with the fills marked, and series, search and Show all work', async () => {
   const loaded = await loadBundle()
   const desk = marketDesk()

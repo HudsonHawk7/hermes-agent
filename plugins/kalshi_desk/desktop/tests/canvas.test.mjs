@@ -748,18 +748,56 @@ test('the history read keeps the backend\'s market row, so a paper row on a mark
   assert.equal(tickerName(run.desk.state, SERVER_MS, 'OLD-1'), 'BTC above $52,000 at 9:30 AM')
 })
 
-test('P10: a pinned window that left the list unpins to the opening market; a pinned settled one stays', async () => {
-  const run = harness()
+test('P10 and 5: a picked window is let go only when Kalshi says it ended; a partial or slow list keeps it, and a settled one stays', async () => {
+  const closes = '1970-01-01T00:00:05.000Z'
+  const run = harness({ list: () => ({ open: [{ ticker: 'T-1', title: 'Window one', status: 'active', close_time: closes }, { ticker: 'T-2' }], settled: [] }) })
   run.desk.arm()
   await run.settle()
   run.desk.selectMarket('T-1')
+  run.desk.setTicket({ contracts: 3 })
   await run.settle()
+  const ticket = run.desk.state.ticket
+  // Kalshi slow: the list ran out of time and came back without the picked window
+  run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [], partial: true, error: 'Kalshi is slow: showing what loaded.' })
+  run.list().fn()
+  await run.settle()
+  assert.equal(selectedTicker(run.desk.state), 'T-1', '5: a market missing from a partial list has not ended, so it stays picked')
+  assert.equal(run.desk.state.ticket, ticket, '5: the ticket is not retargeted under him')
+  assert.equal(selectedMarket(run.desk.state).title, 'Window one', 'the kept pick keeps its last row, so it stays named')
+  // a full list that lacks it while Kalshi still says it is open: still kept
   run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  assert.equal(selectedTicker(run.desk.state), 'T-1')
+  assert.equal(run.desk.state.ticket, ticket)
+  // back in the list: an ordinary pick again
+  run.world.list = () => ({ open: [{ ticker: 'T-1', title: 'Window one', status: 'active', close_time: closes }, { ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  assert.deepEqual([run.desk.state.selection.ticker, run.desk.state.selection.kept, run.desk.state.selection.outside], ['T-1', false, null])
+  // the window's close time passes and the list no longer carries it: Kalshi says it ended, so the desk moves on
+  run.world.clock = 6000
+  run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [], partial: true })
   run.list().fn()
   await run.settle()
   assert.equal(run.desk.state.selection.ticker, null)
   assert.equal(selectedTicker(run.desk.state), 'T-2')
+  assert.notEqual(run.desk.state.ticket, ticket, 'the ticket starts over on the real close')
   assert.match(run.calls.at(-1), /^\/live\?ticker=T-2/, 'the next /live asks for the new market')
+  // a status of closed on /live says it too, whatever the clock
+  run.world.clock = 1000
+  run.world.list = () => ({ open: [{ ticker: 'T-3', status: 'active', close_time: closes }, { ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  run.desk.selectMarket('T-3')
+  await run.settle()
+  run.world.live = () => liveAnswer({ seq: 6, markets: { 'T-3': { status: 'closed', yes_bid_dollars: '0.9900' } } })
+  run.live().fn()
+  await run.settle()
+  run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  assert.equal(selectedTicker(run.desk.state), 'T-2', 'Kalshi said closed on /live')
   run.world.list = () => ({ open: [{ ticker: 'T-3' }], settled: [{ ticker: 'T-2', status: 'settled', result: 'yes' }] })
   run.desk.selectMarket('T-2')
   run.list().fn()

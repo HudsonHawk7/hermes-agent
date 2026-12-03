@@ -367,6 +367,7 @@ def test_markets_list_names_a_failed_read_and_keeps_what_loaded(api, monkeypatch
     assert body["settled"] == []
     assert body["error"] == ("The settled markets of KXBTCD could not be read: public read failed: "
                              "HTTP Error 429: Too Many Requests.")
+    assert body["partial"] is False, "5: every open market loaded; only the settled ones failed"
 
 
 def test_markets_list_takes_its_series_from_the_setting_and_names_a_series_it_does_not_have(api, monkeypatch):
@@ -525,6 +526,7 @@ def test_markets_list_reads_at_most_five_pages_and_says_so(api, monkeypatch):
     assert len([url for url in http.urls if split(url)[1].get("event_ticker")]) == 5
     assert len(body["open"]) == 1000
     assert body["error"] == "KXBTCD-26DEC0310 lists more than 1000 markets; showing the first 1000."
+    assert body["partial"] is True
 
 
 def test_markets_list_names_an_event_that_is_not_open_and_shows_the_first_one(api, monkeypatch):
@@ -588,6 +590,7 @@ def test_markets_list_stops_reading_at_its_8_second_budget_and_returns_what_load
     assert body["spot"] == {"price": "53056.10"}
     assert (body["events"], body["open"], body["settled"]) == ([], [], [])
     assert body["error"] == "Kalshi is slow: the list stopped reading at its 8 s budget; showing what loaded."
+    assert body["partial"] is True, "5: a list cut short says so, so the pane keeps a pick it does not carry"
 
 
 # ---- /market/history ----------------------------------------------------------------------------------------------

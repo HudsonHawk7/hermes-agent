@@ -134,10 +134,15 @@ says "<Title> is already at position N of M".
   On the owner's desk `modes.live` also names what a Live click sends back: `environment`, `order_cap_usd` and
   `daily_cap_usd`; Live is available once that environment's key is connected. `shot.endpoints` names the read addresses in use; `shot.notes` holds the
   sentences about a refused address or a change that needs a restart.
-- `markets`, `marketsError`: the last /markets/list (`null` while a list is loading).
+- `markets`, `marketsError`: the last /markets/list (`null` while a list is loading). `markets.partial` is true when
+  `open` may lack markets Kalshi has open (a read failed or ran out of its time budget, or Kalshi lists more than one
+  read takes); the list says so.
 - `history`: `{ ticker, minutes, market, bars, error, rows, rowsError }` from /market/history, or `null`. `rows` are
   this owner's paper rows on that market; the chart marks their fills.
-- `selection`: `{ series, event, ticker, range, outside }`; `range` is one of `RANGES`: `live`, `5m`, `15m`, `1h`.
+- `selection`: `{ series, event, ticker, range, outside, kept }`; `range` is one of `RANGES`: `live`, `5m`, `15m`, `1h`.
+  A market picked from the list is let go only when Kalshi says it ended (`marketEnded`: a result, an ended status
+  or its close time passed); a read that does not carry it otherwise keeps it (`kept`, its last row in `outside`),
+  so the ticket never changes market without a click or a real close.
   `outside` is the row of a market opened from outside the list on screen (a search result, a pin or a position in
   another series), so the desk keeps it selected through the list's re-reads.
 - `ticket`: the shared paper draft `{ action: 'buy'|'sell', side: 'yes'|'no', count, limit, auto }`. While `auto`,
