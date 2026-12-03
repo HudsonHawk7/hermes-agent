@@ -223,7 +223,13 @@ class FakeIO:
 
     def repoint(self, target):
         self._do("repoint", Path(target).name)
-        self.link = Path(target).name
+        self.link = self.slot_for_path(target)
+
+    def slot_for_path(self, path):
+        for name in jump.SLOT_NAMES:
+            if Path(self.layout.slot_path(name)) == Path(path):
+                return name
+        return Path(path).name
 
     def remove_junction(self):
         self._do("remove_junction")

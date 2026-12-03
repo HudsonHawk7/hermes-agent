@@ -190,6 +190,7 @@ function ReadyPanel({
     building: c.spareBuilding,
     'checks-failed': c.spareChecksFailed,
     empty: c.spareEmpty,
+    'not-ready': c.spareNotReady,
     previous: `${c.sparePrevious}${spareLine ? `: ${spareLine}` : ''}`,
     ready: `${c.spareReady}: ${spareLine}`
   }[view.spareState]

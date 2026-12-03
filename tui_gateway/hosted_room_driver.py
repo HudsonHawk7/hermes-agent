@@ -154,13 +154,15 @@ class HostedRoomRuntime:
         indeterminate_defer_seconds: float = 60.0, max_concurrent_rooms: int = 4,
         unavailable_retry_min_seconds: float = 1.0, unavailable_retry_max_seconds: float = 30.0,
         idle_full_pass_seconds: float = 60.0,
+        idle_poll_backoff_max_seconds: float = 60.0,
         process_generation: str | None = None) -> None:
         positive = dict(
             lease_ttl_seconds=lease_ttl_seconds, poll_interval_seconds=poll_interval_seconds,
             active_poll_interval_seconds=active_poll_interval_seconds,
             turn_timeout_seconds=turn_timeout_seconds,
             indeterminate_defer_seconds=indeterminate_defer_seconds,
-            idle_full_pass_seconds=idle_full_pass_seconds)
+            idle_full_pass_seconds=idle_full_pass_seconds,
+            idle_poll_backoff_max_seconds=idle_poll_backoff_max_seconds)
         for name, value in positive.items():
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
@@ -169,6 +171,8 @@ class HostedRoomRuntime:
             raise ValueError("max_concurrent_rooms must be a positive integer")
         if not 0 < unavailable_retry_min_seconds <= unavailable_retry_max_seconds:
             raise ValueError("unavailable retry bounds are invalid")
+        if idle_poll_backoff_max_seconds < poll_interval_seconds:
+            raise ValueError("idle_poll_backoff_max_seconds must be at least poll_interval_seconds")
         if rpc is None and transport_resolver is None:
             raise ValueError("rpc or transport_resolver is required")
         self.store, self.placement = store, placement
@@ -177,7 +181,7 @@ class HostedRoomRuntime:
         self.pending_action, self.task_progress, self.clock = pending_action, task_progress, clock
         self.retire_task_progress = retire_task_progress
         self.remote_member, self.confirm_deferred_stop = remote_member, confirm_deferred_stop
-        self.maintain = maintain  # once per worker cycle, outside any room (owed grant revokes)
+        self.maintain = maintain  # once per worker cycle, outside any room (owed grant revokes); truthy while it still owes work
         self.local_roster = local_roster  # the profiles this worker serves; a change costs a room a full pass
         for name, value in positive.items():
             setattr(self, name, float(value))
@@ -203,6 +207,7 @@ class HostedRoomRuntime:
         # An idle room is skipped only against a clean record and an epoch no wakeup moved: both live here,
         # never in the store, so a restart or a second process can never inherit a claim of stillness.
         self._dirty_epoch, self._clean = 0, {}
+        self._idle_tick = False
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -663,21 +668,33 @@ class HostedRoomRuntime:
     # ------------------------------------------------------------------ scheduling
     def _worker_loop(self) -> None:
         try:
+            delay = self.poll_interval_seconds
             while not self._stop.is_set():
                 # Clear before work so a write racing the cycle forces a follow-up pass.
                 self._wake.clear()
+                self._idle_tick = False
                 try:
                     self._run_cycle()
                 except Exception as exc:  # keep independent rooms serviceable
                     self._record_error(f"worker cycle failed: {exc}")
                 if self.maintain is not None:
                     try:
-                        self.maintain()
+                        if self.maintain():  # work still owed on the base cadence: not an idle pass
+                            self._idle_tick = False
                     except Exception as exc:  # health: allow BLE001 -- recorded; the next cycle retries
                         self._record_error(f"worker maintenance failed: {exc}")
                 with self._status_lock:
                     self._cycles += 1
-                self._wake.wait(self.poll_interval_seconds)
+                # An empty pass owned no room, and rooms only appear through this service's
+                # own writes (which wakeup()) or an out-of-process write it must eventually
+                # notice: back the recheck off toward the idle ceiling instead of re-reading
+                # the store every poll on profiles that host nothing (#143256).
+                # A pass that found rooms (or failed) waits the base interval, whatever the idle
+                # streak before it reached; a wakeup ends the streak.
+                delay = delay if self._idle_tick else self.poll_interval_seconds
+                woke = self._wake.wait(delay)
+                delay = (min(delay * 2.0, self.idle_poll_backoff_max_seconds) if self._idle_tick and not woke
+                         else self.poll_interval_seconds)
         finally:
             while True:
                 with self._status_lock:
@@ -707,6 +724,7 @@ class HostedRoomRuntime:
             return
         bindings = tuple(self._rooms_provider())
         if not bindings:
+            self._idle_tick = True
             return
         # One batched read per cycle for however many rooms this worker holds: it is what an idle room costs
         # and what earns a busy one its place in the schedule.
@@ -841,7 +859,7 @@ class HostedRoomRuntime:
 
     def _process_room(self, binding: HostedRoomBinding) -> str | None:
         """One full pass over a room. Returns the plan's outcome when the pass reached the end of it,
-        and None when the room still owes work this pass could not finish (a stalled prepare, a deferred
+        and None when the room still owes work this pass could not finish (no plan came back, a deferred
         or blocked room, a route waiting out its backoff, a task that is not terminal yet), because only a
         finished, settled pass may be recorded as clean."""
         # A persisted Stop must recover before historical publication/checkpoint
@@ -854,9 +872,10 @@ class HostedRoomRuntime:
             self._set_blocked(binding.room_id, False)
         outcome: str | None = None
         if self.prepare_room is not None:
+            # A prepare that returns nothing (no plan, a stalled room, a hook that only records its call) is
+            # not a reason to abandon the pass: the pass still owes the room its duties, and None is simply
+            # an outcome no cycle may record as clean.
             outcome = self.prepare_room(binding)
-            if outcome is None:  # prepare gave up on this room: nothing about it is settled
-                return None
         self._inspect_abandoned_attempts(binding)
         deferred_until = self._ambiguous_rooms.get(binding.room_id)
         if deferred_until is not None:

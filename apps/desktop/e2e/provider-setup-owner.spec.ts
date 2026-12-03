@@ -296,9 +296,9 @@ async function selectGateway(page: Page, id: string, label: string, profile: str
 
   // Cross-gateway hops open "Switch to …?" — the dialog can take several
   // seconds after the pill click under a cold remote hop. Poll until either
-  // the dialog is confirmed or the Registered-gateways label already matches.
+  // the dialog is confirmed or the Machines label already matches.
   const switchConfirm = page.getByRole('dialog').getByRole('button', { name: 'Switch', exact: true })
-  const registered = page.getByRole('button', { name: /^Registered gateways: / })
+  const registered = page.getByRole('button', { name: /^Machines: / })
   await expect
     .poll(
       async () => {
@@ -310,12 +310,12 @@ async function selectGateway(page: Page, id: string, label: string, profile: str
 
         const al = await registered.getAttribute('aria-label').catch(() => null)
 
-        return al === `Registered gateways: ${label}` ? 'done' : 'waiting'
+        return al === `Machines: ${label}` ? 'done' : 'waiting'
       },
       { timeout: 30_000 }
     )
     .toMatch(/confirmed|done/)
-  await expect(registered).toHaveAttribute('aria-label', `Registered gateways: ${label}`, {
+  await expect(registered).toHaveAttribute('aria-label', `Machines: ${label}`, {
     timeout: 90_000
   })
   await expect(group).toHaveAttribute('data-active', 'true')

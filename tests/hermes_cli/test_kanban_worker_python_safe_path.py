@@ -202,7 +202,7 @@ def test_the_flag_stops_at_the_worker(monkeypatch, tmp_path):
     workspace, where the script dir and the cwd belong on sys.path. The flag Hermes
     pinned must not leak into those children, only into the worker's own boot.
     """
-    from tools.environments import local
+    from terminal_backends import local
 
     monkeypatch.setenv("PYTHONSAFEPATH", "1")
     monkeypatch.setenv("HERMES_PINNED_PYTHONSAFEPATH", "1")
@@ -215,7 +215,7 @@ def test_the_flag_stops_at_the_worker(monkeypatch, tmp_path):
 
 def test_an_operator_python_safe_path_is_not_taken_away(monkeypatch, tmp_path):
     """AC3b: only our own value is stripped — a deliberate operator value survives."""
-    from tools.environments import local
+    from terminal_backends import local
 
     monkeypatch.setenv("PYTHONSAFEPATH", "keep-me")
     monkeypatch.delenv("HERMES_PINNED_PYTHONSAFEPATH", raising=False)
