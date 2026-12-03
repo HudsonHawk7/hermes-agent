@@ -16,10 +16,8 @@ import type {
 } from './hyperdrive-jump-types'
 
 const SLOT_NAMES: readonly JumpSlotName[] = ['A', 'B']
-// A hex sha only: the value is placed on a cmd.exe command line.
+// A hex sha only: the value is passed to the CLI as `--to`.
 const SHA_PATTERN = /^[0-9a-f]{7,64}$/i
-// cmd.exe re-parses its command line, so a path with any of these would change the command.
-const CMD_UNSAFE_PATH = /["%&|<>^\r\n]/
 // While the helper runs, a REFUSED line counts only once its newline is written (a cut-off reason is not shown);
 // once the helper has exited the log is complete, so a last line without a newline counts too.
 const REFUSED_LINE = /^REFUSED:[ \t]*(.+?)[ \t]*\r?\n/m
@@ -38,26 +36,21 @@ const LOG_TAIL_CHARS = 600
 
 export interface JumpPaths {
   jumpDir: string
-  /** The published launcher the door tries first, run in place: it names absolute paths, so it needs no copy and no slot. */
+  /**
+   * `bin\hermes.exe`, run in place and directly (no cmd.exe): it names absolute paths, so it needs no copy and
+   * lives in no slot. A home's older `bin\hermes.cmd` can name a tool folder an upgrade removed and is never used.
+   */
   launcher: string
-  /** Every launcher a home may publish, in the order the door tries them: a fresh home ships ``bin\hermes.exe``;
-   *  a home converted from the older layout may only have ``bin\hermes.cmd`` (and that one can name a tool
-   *  folder an upgrade has since removed). */
-  launchers: string[]
   slotsDir: string
   stateFile: string
 }
 
 export function jumpPaths(hermesHome: string, isWindows: boolean): JumpPaths {
   const slotsDir = path.join(hermesHome, 'slots')
-  const jumpDir = path.join(slotsDir, '.jump')
-  const bin = path.join(hermesHome, 'bin')
-  const launchers = isWindows ? [path.join(bin, 'hermes.exe'), path.join(bin, 'hermes.cmd')] : [path.join(bin, 'hermes')]
 
   return {
-    jumpDir,
-    launcher: launchers[0],
-    launchers,
+    jumpDir: path.join(slotsDir, '.jump'),
+    launcher: path.join(hermesHome, 'bin', isWindows ? 'hermes.exe' : 'hermes'),
     slotsDir,
     stateFile: path.join(slotsDir, 'state.json')
   }
@@ -77,14 +70,12 @@ export interface JumpSpawnOptions {
   detached?: true
   stdio: ['ignore', number, number]
   windowsHide: true
-  windowsVerbatimArguments?: true
 }
 
 export interface JumpCaptureOptions {
   cwd: string
   timeoutMs: number
   windowsHide: true
-  windowsVerbatimArguments?: true
 }
 
 export interface JumpCaptureResult {
@@ -112,13 +103,6 @@ export interface JumpDeps {
   /** Wait; injected so tests do not sleep. */
   sleepMs?: (ms: number) => Promise<void>
   spawn: (command: string, args: string[], options: JumpSpawnOptions) => JumpChild
-  comSpec?: string
-}
-
-interface Invocation {
-  args: string[]
-  command: string
-  verbatim: boolean
 }
 
 export function parseJumpStatus(stdout: string): JumpStatus | null {
@@ -281,35 +265,8 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
   // status read hands it over once.
   let last: JumpLastResult | null = null
 
-  function invocation(args: string[]): Invocation | null {
-    const launcher = resolveLauncher()
-
-    if (!launcher) {
-      return null
-    }
-
-    if (!deps.isWindows) {
-      return { args, command: launcher, verbatim: false }
-    }
-
-    if (CMD_UNSAFE_PATH.test(launcher)) {
-      return null
-    }
-
-    return {
-      args: ['/d', '/s', '/c', `""${launcher}" ${args.join(' ')}"`],
-      command: deps.comSpec ?? 'cmd.exe',
-      verbatim: true
-    }
-  }
-
-  /** The home's published launcher: ``bin\hermes.exe`` on a fresh install, else an older ``bin\hermes.cmd``. */
-  function resolveLauncher(): null | string {
-    return paths.launchers.find(candidate => deps.fileExists(candidate)) ?? null
-  }
-
   function launcherMissing(): null | string {
-    return resolveLauncher() ? null : `The Hermes launcher was not found at ${paths.launchers.join(' or ')}.`
+    return deps.fileExists(paths.launcher) ? null : `Hermes launcher not found: ${paths.launcher}`
   }
 
   async function status(fetch: boolean): Promise<JumpResult> {
@@ -323,17 +280,10 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       return { kind: 'error', message: failure }
     }
 
-    const run = invocation(['jump', 'status', '--json', ...(fetch ? ['--fetch'] : [])])
-
-    if (!run) {
-      return { kind: 'error', message: 'The update helper path contains characters Windows cannot run safely.' }
-    }
-
-    const result = await deps.runCapture(run.command, run.args, {
+    const result = await deps.runCapture(paths.launcher, ['jump', 'status', '--json', ...(fetch ? ['--fetch'] : [])], {
       cwd: deps.hermesHome,
       timeoutMs: fetch ? STATUS_FETCH_TIMEOUT_MS : STATUS_TIMEOUT_MS,
-      windowsHide: true,
-      ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
+      windowsHide: true
     })
 
     const refused = refusal(result.stderr, true)
@@ -364,12 +314,6 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
   }
 
   function spawnHelper(args: string[], logName: string): { error: JumpResult } | Launched {
-    const run = invocation(args)
-
-    if (!run) {
-      return { error: { kind: 'error', message: 'The update helper path contains characters Windows cannot run safely.' } }
-    }
-
     const logFile = path.join(paths.jumpDir, logName)
     const fd = deps.openLog(logFile)
 
@@ -377,16 +321,15 @@ export function createJumpDoor(deps: JumpDeps): (request: JumpRequest) => Promis
       cwd: deps.hermesHome,
       stdio: ['ignore', fd, fd],
       windowsHide: true,
-      // Never `detached` on Windows: libuv maps it to DETACHED_PROCESS, so the console programs cmd.exe starts
-      // open a new visible console (or die at console init). A plain child is enough to outlive Electron: libuv's
-      // job has SILENT_BREAKAWAY_OK, so only cmd.exe is killed with us, not the helper it started. See
+      // Never `detached` on Windows: libuv maps it to DETACHED_PROCESS, so a console program the launcher starts
+      // opens a new visible console (or dies at console init). libuv puts a plain child in a kill-on-close job with
+      // SILENT_BREAKAWAY_OK, so only the launcher process itself dies with Electron, not what it started. See
       // hyperdrive-jump-spawn.test.ts and updater-process.ts (wrapHandoffForDetachedConsole).
-      ...(deps.isWindows ? {} : { detached: true as const }),
-      ...(run.verbatim ? { windowsVerbatimArguments: true as const } : {})
+      ...(deps.isWindows ? {} : { detached: true as const })
     }
 
     try {
-      return { child: deps.spawn(run.command, run.args, options), logFile }
+      return { child: deps.spawn(paths.launcher, args, options), logFile }
     } catch (error) {
       return { error: { kind: 'error', message: error instanceof Error ? error.message : String(error) } }
     }
