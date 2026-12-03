@@ -28,6 +28,16 @@ STATES_THAT_SPEND = frozenset({"sending", "accepted", "unknown"})
 _THREAD_LOCK = threading.Lock()
 
 
+def damaged_message(path, number, whole_rows):
+    last = next((row.get("at") for row in reversed(whole_rows) if row.get("at")), None)
+    around = f"around {last}" if last else "today"
+    return (f"JOURNAL DAMAGED: line {number} of {path} is not a whole entry, most likely from a crash while it was "
+            f"being written. No live order is sent until a person repairs it. To repair: 1) on Kalshi, check open "
+            f"orders and fills from {around}; 2) remove only the damaged line from the file. The desk counts today's "
+            f"dollars and used client order ids from this file, so an order the damaged line held is no longer "
+            f"counted against the daily cap.")
+
+
 class Journal:
     def __init__(self, directory):
         self._dir = directory
@@ -75,11 +85,11 @@ class Journal:
             try:
                 row = json.loads(line)
             except ValueError:
-                # a torn last line from a crash mid-append is still a send that may have happened: refuse
-                raise KalshiError(500, f"the live order journal has a damaged line ({number}); nothing is sent "
-                                       "until it is looked at", field="journal") from None
-            if isinstance(row, dict):
-                rows.append(row)
+                row = None
+            if not isinstance(row, dict):
+                # a torn line from a crash mid-append may be a send that happened: refuse until a person looks
+                raise KalshiError(500, damaged_message(self._path, number, rows), field="journal_damaged")
+            rows.append(row)
         return rows
 
     def append(self, row):

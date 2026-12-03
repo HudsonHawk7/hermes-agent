@@ -365,6 +365,139 @@ def test_the_journal_holds_no_key_material(desk, key_id):
     assert key_id not in text and "SIGNATURE" not in text
 
 
+# ---------------------------------------------------------------- journal: lock, ordering, damage
+
+def _race(desk, monkeypatch, lock, cid_a, cid_b, price, count):
+    """Two sends at once. Thread A is held right before its "sending" line until B has run the daily-cap read (or
+    1 s passes). With the real lock B cannot get there while A holds it; with a no-op lock B checks the journal
+    before A has written to it, which is exactly the double send the lock exists to stop."""
+    import threading
+    from contextlib import contextmanager
+
+    from plugins.kalshi_desk import journal
+
+    if lock == "noop":
+        @contextmanager
+        def no_lock(self):
+            yield
+        monkeypatch.setattr(journal.Journal, "locked", no_lock)
+    b_checked, a_waiting = threading.Event(), threading.Event()
+    real_spent, real_append = journal.Journal.spent_cents, journal.Journal.append
+
+    def spent(self, day):
+        result = real_spent(self, day)
+        if threading.current_thread().name == "B":
+            b_checked.set()
+        return result
+
+    def append(self, row):
+        if row.get("state") == "sending" and threading.current_thread().name == "A":
+            a_waiting.set()
+            b_checked.wait(1.0)
+        return real_append(self, row)
+
+    monkeypatch.setattr(journal.Journal, "spent_cents", spent)
+    monkeypatch.setattr(journal.Journal, "append", append)
+    conn_a, transport_a = desk(created("o1", cid_a))
+    conn_b, transport_b = desk(created("o2", cid_b))
+    outcomes = {}
+
+    def run(name, conn, cid):
+        try:
+            outcomes[name] = _order(conn, cid=cid, price=price, count=count)["state"]
+        except KalshiError as exc:
+            outcomes[name] = exc.status
+
+    a = threading.Thread(target=run, args=("A", conn_a, cid_a), name="A")
+    b = threading.Thread(target=run, args=("B", conn_b, cid_b), name="B")
+    a.start()
+    assert a_waiting.wait(5)
+    b.start()
+    a.join(10)
+    b.join(10)
+    return len(transport_a.posts()) + len(transport_b.posts()), outcomes
+
+
+@pytest.mark.parametrize("lock,sends", [("real", 1), ("noop", 2)])
+def test_two_concurrent_sends_of_one_client_order_id_go_out_once(desk, monkeypatch, lock, sends):
+    total, outcomes = _race(desk, monkeypatch, lock, "same-id", "same-id", price=10, count=1)
+    assert total == sends
+    if lock == "real":
+        assert outcomes == {"A": "accepted", "B": 409}
+
+
+@pytest.mark.parametrize("lock,sends", [("real", 1), ("noop", 2)])
+def test_two_concurrent_sends_cannot_both_fit_under_the_daily_cap(desk, monkeypatch, lock, sends):
+    # each: 8 x 50c = $4.00 + $0.14 fee = $4.14; two = $8.28 > the $8 daily cap
+    total, outcomes = _race(desk, monkeypatch, lock, "id-a", "id-b", price=50, count=8)
+    assert total == sends
+    if lock == "real":
+        assert outcomes == {"A": "accepted", "B": 403}
+
+
+def test_the_file_lock_alone_serializes_two_journals(desk, monkeypatch):
+    """With the in-process lock taken out, the OS file lock still keeps a second journal out (two processes)."""
+    import threading
+    import time
+    from contextlib import nullcontext
+
+    from plugins.kalshi_desk import journal
+
+    monkeypatch.setattr(journal, "_THREAD_LOCK", nullcontext())
+    directory = desk.root / "kalshi_desk" / "live"
+    first, second = journal.Journal(directory), journal.Journal(directory)
+    held, times = threading.Event(), {}
+
+    def hold():
+        with first.locked():
+            held.set()
+            time.sleep(0.5)
+            times["released"] = time.monotonic()
+
+    def wait():
+        held.wait(5)
+        with second.locked():
+            times["acquired"] = time.monotonic()
+
+    threads = [threading.Thread(target=hold), threading.Thread(target=wait)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    assert times["acquired"] >= times["released"]
+
+
+def test_the_sending_line_is_on_disk_when_the_transport_is_called(desk):
+    journal_file = desk.root / "kalshi_desk" / "live" / "orders.jsonl"
+    seen = {}
+
+    class Checking(FakeTransport):
+        def __call__(self, method, url, headers, body, timeout):
+            rows = [json.loads(line) for line in journal_file.read_text(encoding="utf-8").splitlines()]
+            seen["rows"] = [(row["client_order_id"], row["state"]) for row in rows]
+            return super().__call__(method, url, headers, body, timeout)
+
+    conn, _transport = desk()
+    conn._transport = Checking(created())
+    _order(conn, cid="cid-1")
+    assert seen["rows"] == [("cid-1", "sending")]
+
+
+def test_a_torn_journal_line_refuses_every_send_with_a_named_recovery(desk):
+    conn, transport = desk(created())
+    _order(conn, cid="whole")
+    journal_file = desk.root / "kalshi_desk" / "live" / "orders.jsonl"
+    with open(journal_file, "a", encoding="utf-8") as fd:
+        fd.write('{"client_order_id":"torn","kind":"create","st')  # a crash mid-append
+    again, again_transport = desk()
+    with pytest.raises(KalshiError) as exc:
+        _order(again, cid="next")
+    text = str(exc.value)
+    assert "JOURNAL DAMAGED" in text and "line 3" in text and str(journal_file) in text
+    assert "remove only the damaged line" in text and "Kalshi" in text
+    assert again_transport.calls == []
+
+
 # ---------------------------------------------------------------- cancel and reconcile
 
 def test_cancel_works_with_the_switch_off_and_routes_by_ticker(desk):
