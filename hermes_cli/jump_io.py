@@ -45,8 +45,17 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 STOP_BUDGET_SECONDS = 60
 RENAME_TRIES = 3
 DEPS_BOOT = (
+    # argv: <code root>, <project root>, then venv_sync's own flags. The code root is the checkout whose
+    # venv_sync runs; the project root is the slot whose environment it syncs (they differ when a slot
+    # predates an option and the running install's sync carries its selection in — see DEPS_HELP).
     "import sys; sys.path.insert(0, sys.argv[1]); "
-    "from hermes_cli.venv_sync import main; sys.exit(main(['--project-root', sys.argv[1], *sys.argv[2:]]))"
+    "from hermes_cli.venv_sync import main; sys.exit(main(['--project-root', sys.argv[2], *sys.argv[3:]]))"
+)
+#: Asks a slot's own ``venv_sync`` what its command line takes. 12/3 03:52: slot A's tree predated
+#: ``--carry-from``, so its sync exited 2 on the flag and left A NOT READY (and rollback refused).
+DEPS_HELP = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from hermes_cli.venv_sync import main; sys.exit(main(['--help']))"
 )
 STAGE_BOOT = (
     "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
@@ -73,7 +82,29 @@ RESOLVE_BOOT = (
 )
 
 
+def _pm_tree_digest(root: Path) -> str | None:
+    """A digest of the ``pm`` package in *root*, or ``None`` when there is no tree to compare.
+
+    Two slots may only use each other's ``venv_sync`` when they run the same PM: what a dependency
+    selection means (and how it is carried) is PM's, so a different tree would sync the slot by rules
+    it never had. ``__pycache__`` is excluded — bytecode says nothing about the rules.
+    """
+    pm = Path(root) / "pm"
+    if not pm.is_dir():
+        return None
+    digest = hashlib.sha256()
+    for path in sorted(p for p in pm.rglob("*") if p.is_file() and "__pycache__" not in p.parts):
+        digest.update(path.relative_to(pm).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        try:
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+        except OSError:
+            return None
+    return digest.hexdigest()
+
+
 def install_key(project_root: Path) -> str:
+
     """The same key ``pm.environments.install_key`` computes; a test pins the two together. Copied
     because the helper cannot import ``pm`` once the live folder has moved."""
     return hashlib.sha256(str(Path(project_root).resolve()).encode("utf-8")).hexdigest()[:16]
@@ -254,14 +285,49 @@ class RealJumpIO:
             )
         return Path(answer)
 
+    def accepts_carry_from(self, root: Path) -> bool:
+        """Whether the checkout at *root* has a ``venv_sync`` that takes ``--carry-from``.
+
+        Asked of that checkout's own code, exactly as its slot would run it: a usage without the flag
+        means the tree predates the option, and a tree that cannot answer has no interface to use.
+        """
+        root = Path(root)
+        try:
+            proc = self.run([self.base_python, "-I", "-c", DEPS_HELP, str(root)], cwd=str(root), env=self._env())
+        except OSError:
+            return False
+        answer = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        return proc.returncode == 0 and "--carry-from" in answer
+
+    def _carry_code(self, slot: str, root: Path, running: Path) -> Path:
+        """Which checkout's ``venv_sync`` carries the running selection into *root*.
+
+        The slot's own code, unless it predates ``--carry-from`` (12/3 03:52: slot A's sync exited 2 on
+        the flag, left A NOT READY, and the rollback refused). Then the running install's sync may do it,
+        but only when both slots run the same ``pm``: a different PM would sync the slot by rules it never
+        had. Anything else refuses by name instead of guessing.
+        """
+        if self.accepts_carry_from(root):
+            return root
+        target_pm = _pm_tree_digest(root)
+        if target_pm is not None and target_pm == _pm_tree_digest(running):
+            return running
+        raise JumpRefused(
+            f"slot {slot} predates --carry-from: its own venv_sync cannot take the running install's "
+            f"dependency selection, and its pm tree is not the running slot's, so the running install's "
+            f"sync may not stand in. Update slot {slot} so its code knows --carry-from, then prepare again."
+        )
+
     def _default_commands(self, name: str, slot: str | None) -> list:
         root = self.layout.slot_path(slot) if slot else self.layout.junction
         launcher = str(self.launcher(root))
         if name == "python_deps":
             running = self.junction_target() if slot else None
             same = running is not None and os.path.normcase(str(running)) == os.path.normcase(os.path.realpath(root))
-            carry = ["--carry-from", str(running)] if running is not None and not same else []
-            return [[self.base_python, "-I", "-c", DEPS_BOOT, str(root), *carry]]
+            if slot is None or running is None or same:
+                return [[self.base_python, "-I", "-c", DEPS_BOOT, str(root), str(root)]]
+            code = self._carry_code(slot, Path(root), running)
+            return [[self.base_python, "-I", "-c", DEPS_BOOT, str(code), str(root), "--carry-from", str(running)]]
         if name == "complete_source":
             return [[launcher, "skills", "list"]]
         if name == "desktop":

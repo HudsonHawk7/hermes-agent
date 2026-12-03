@@ -179,7 +179,8 @@ def test_staging_seeds_next_from_the_live_folder_and_never_writes_the_live_one(h
 def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
     make_home_launcher(home)
     deps = io.commands("python_deps", "B")
-    assert deps == [(["C:/base/python.exe", "-I", "-c", DEPS_BOOT, str(home.slot_path("B"))], str(home.slot_path("B")))]
+    assert deps == [(["C:/base/python.exe", "-I", "-c", DEPS_BOOT, str(home.slot_path("B")),
+                      str(home.slot_path("B"))], str(home.slot_path("B")))]
     launcher = str(home.slot_path("B") / ".hermes" / "bin" / "hermes.exe")
     assert io.commands("check_version", "B")[0][0] == [launcher, "--version"]
     assert io.commands("check_plugins", "B")[0][0] == [launcher, "plugins", "list"]
@@ -195,31 +196,134 @@ def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
             assert str(home.slot_path("A")) not in " ".join(argv) + cwd
 
 
-def test_python_deps_names_the_running_slot_so_the_new_slot_keeps_its_dependency_selection(home, io):
+# The marker inside the interface query the adapter launches; a pin below keeps it equal to DEPS_HELP.
+HELP_MARK = "main(['--help'])"
+
+
+def write_pm(layout, slot: str, text: str = "# pm\n") -> None:
+    """A slot's ``pm`` package, the thing both checkouts must agree on before one may sync the other."""
+    pm = layout.slot_path(slot) / "pm"
+    pm.mkdir(parents=True, exist_ok=True)
+    (pm / "__init__.py").write_text(text, encoding="utf-8")
+
+
+class InterfaceRunner(Runner):
+    """Records launches and answers the venv_sync interface query as a checkout of a given age would."""
+
+    def __init__(self, accepts_carry_from: bool = True):
+        super().__init__()
+        self.accepts_carry_from = accepts_carry_from
+
+    def __call__(self, argv, **kwargs):
+        if HELP_MARK in " ".join(map(str, argv)):
+            self.calls.append((list(argv), kwargs))
+            usage = "usage: hermes_cli.venv_sync [--project-root P] [--carry-from C]\n" if self.accepts_carry_from \
+                else "usage: hermes_cli.venv_sync [--project-root P] [--check]\n"
+            return subprocess.CompletedProcess(argv, 0, usage, "")
+        return super().__call__(argv, **kwargs)
+
+
+def real_io(layout, run, python: str = "C:/base/python.exe"):
+    return RealJumpIO(layout, run=run, popen=lambda *a, **k: None, sleep=lambda s: None, config={},
+                      base_python=python)
+
+
+def test_python_deps_names_the_running_slot_so_the_new_slot_keeps_its_dependency_selection(home):
     # 12/3 pre-flight: slot B came up with `all` alone, without slot A's local STT, TTS and SDK extras.
+    write_pm(home, "A")
+    write_pm(home, "B")
+    io = real_io(home, InterfaceRunner(accepts_carry_from=True))
     jump.make_junction(home.junction, home.slot_path("A"))
     ((argv, cwd),) = io.commands("python_deps", "B")
+    running = str(io.junction_target())
     assert argv == ["C:/base/python.exe", "-I", "-c", DEPS_BOOT, str(home.slot_path("B")),
-                    "--carry-from", str(io.junction_target())]
+                    str(home.slot_path("B")), "--carry-from", running]
     assert io.junction_target().name == "A" and cwd == str(home.slot_path("B"))
 
 
-def test_python_deps_carries_nothing_without_a_running_slot_or_into_the_running_slot_itself(home, io):
-    assert io.commands("python_deps", "B")[0][0][4:] == [str(home.slot_path("B"))]
+def test_python_deps_runs_the_running_installs_sync_when_the_slot_predates_carry_from(home):
+    # 12/3 03:52: slot A's own venv_sync exited 2 on `--carry-from`, leaving A NOT READY. With both pm trees
+    # identical the running install's sync carries the selection instead, into slot A's project root.
+    write_pm(home, "A")
+    write_pm(home, "B")
+    io = real_io(home, InterfaceRunner(accepts_carry_from=False))
     jump.make_junction(home.junction, home.slot_path("B"))
-    assert io.commands("python_deps", "B")[0][0][4:] == [str(home.slot_path("B"))]
+    ((argv, cwd),) = io.commands("python_deps", "A")
+    running = str(io.junction_target())
+    assert argv == ["C:/base/python.exe", "-I", "-c", DEPS_BOOT, running,
+                    str(home.slot_path("A")), "--carry-from", running]
+    assert cwd == str(home.slot_path("A")), "the environment synced is the slot's, not the running install's"
 
 
-def test_the_deps_boot_hands_every_argument_after_the_root_to_venv_sync(tmp_path):
-    fake = tmp_path / "hermes_cli"
-    fake.mkdir()
-    (fake / "__init__.py").write_text("", encoding="utf-8")
-    (fake / "venv_sync.py").write_text("import json\n\ndef main(argv):\n    print(json.dumps(argv))\n    return 0\n",
-                                       encoding="utf-8")
-    proc = subprocess.run([sys.executable, "-I", "-c", DEPS_BOOT, str(tmp_path), "--carry-from", "C:/h/slots/A"],
+def test_python_deps_refuses_by_name_when_a_predating_slot_shares_no_pm_tree_with_the_running_install(home):
+    write_pm(home, "A", "# pm, older rules\n")
+    write_pm(home, "B", "# pm, newer rules\n")
+    io = real_io(home, InterfaceRunner(accepts_carry_from=False))
+    jump.make_junction(home.junction, home.slot_path("B"))
+    with pytest.raises(jump.JumpRefused, match="predates --carry-from"):
+        io.commands("python_deps", "A")
+
+
+def test_python_deps_refuses_a_predating_slot_with_no_pm_tree_to_compare(home):
+    write_pm(home, "B")
+    io = real_io(home, InterfaceRunner(accepts_carry_from=False))
+    jump.make_junction(home.junction, home.slot_path("B"))
+    with pytest.raises(jump.JumpRefused, match="predates --carry-from"):
+        io.commands("python_deps", "A")
+
+
+def test_python_deps_carries_nothing_without_a_running_slot_or_into_the_running_slot_itself(home, io):
+    slot = str(home.slot_path("B"))
+    assert io.commands("python_deps", "B")[0][0][4:] == [slot, slot]
+    jump.make_junction(home.junction, home.slot_path("B"))
+    assert io.commands("python_deps", "B")[0][0][4:] == [slot, slot]
+
+
+def test_the_deps_boot_syncs_the_project_root_named_second_using_the_code_named_first(tmp_path):
+    code = tmp_path / "running"
+    (code / "hermes_cli").mkdir(parents=True)
+    (code / "hermes_cli" / "__init__.py").write_text("", encoding="utf-8")
+    (code / "hermes_cli" / "venv_sync.py").write_text(
+        "import json\n\ndef main(argv):\n    print(json.dumps(argv))\n    return 0\n", encoding="utf-8")
+    slot = tmp_path / "slots" / "A"
+    slot.mkdir(parents=True)
+    proc = subprocess.run([sys.executable, "-I", "-c", DEPS_BOOT, str(code), str(slot),
+                           "--carry-from", "C:/h/slots/B"],
                           capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == ["--project-root", str(tmp_path), "--carry-from", "C:/h/slots/A"]
+    assert json.loads(proc.stdout) == ["--project-root", str(slot), "--carry-from", "C:/h/slots/B"]
+
+
+def test_the_carry_probe_reads_the_checkouts_real_interface(tmp_path):
+    from hermes_cli.jump_io import DEPS_HELP
+
+    assert HELP_MARK in DEPS_HELP, "the fake runner keys on the real query"
+
+    def run(argv, **kwargs):
+        return subprocess.run([str(a) for a in argv], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", cwd=kwargs.get("cwd"), env=kwargs.get("env"), timeout=60,
+                              check=False)
+
+    def checkout(name: str, body: str) -> Path:
+        root = tmp_path / name
+        (root / "hermes_cli").mkdir(parents=True)
+        (root / "hermes_cli" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "hermes_cli" / "venv_sync.py").write_text(body, encoding="utf-8")
+        return root
+
+    modern = checkout("modern", "import argparse\n\ndef main(argv=None):\n"
+                                "    p = argparse.ArgumentParser()\n"
+                                "    p.add_argument('--carry-from', default=None)\n"
+                                "    p.parse_args(argv)\n    return 0\n")
+    older = checkout("older", "import argparse\n\ndef main(argv=None):\n"
+                              "    p = argparse.ArgumentParser()\n"
+                              "    p.parse_args(argv)\n    return 0\n")
+    broken = checkout("broken", "raise ImportError('old tree cannot import pm')\n")
+    io = real_io(jump.Layout(tmp_path / "probe-home"), run, python=sys.executable)
+    assert io.accepts_carry_from(modern) is True
+    assert io.accepts_carry_from(older) is False
+    assert io.accepts_carry_from(broken) is False
+
 
 
 def test_the_gateway_proof_allows_a_cold_boot_not_only_the_health_budget(home, monkeypatch):
