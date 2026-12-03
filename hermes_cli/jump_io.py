@@ -46,7 +46,7 @@ STOP_BUDGET_SECONDS = 60
 RENAME_TRIES = 3
 DEPS_BOOT = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
-    "from hermes_cli.venv_sync import main; sys.exit(main(['--project-root', sys.argv[1]]))"
+    "from hermes_cli.venv_sync import main; sys.exit(main(['--project-root', sys.argv[1], *sys.argv[2:]]))"
 )
 STAGE_BOOT = (
     "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
@@ -242,7 +242,10 @@ class RealJumpIO:
         root = self.layout.slot_path(slot) if slot else self.layout.junction
         launcher = str(self.launcher(root))
         if name == "python_deps":
-            return [[self.base_python, "-I", "-c", DEPS_BOOT, str(root)]]
+            running = self.junction_target() if slot else None
+            same = running is not None and os.path.normcase(str(running)) == os.path.normcase(os.path.realpath(root))
+            carry = ["--carry-from", str(running)] if running is not None and not same else []
+            return [[self.base_python, "-I", "-c", DEPS_BOOT, str(root), *carry]]
         if name == "complete_source":
             return [[launcher, "skills", "list"]]
         if name == "desktop":
@@ -518,7 +521,10 @@ class RealJumpIO:
 
     def install_python(self, slot: str) -> StepResult:
         """Hermes' own PM path (``venv_sync``) with the slot as project root: the slot gets its own
-        ``installs/<key>`` environment, since the key hashes the resolved checkout path."""
+        ``installs/<key>`` environment, since the key hashes the resolved checkout path. It is told
+        which install it takes over from (``--carry-from``, the slot the junction points at), so it
+        keeps that install's dependency selection: on 12/3 slot B came up with ``all`` alone, without
+        the local STT, kittentts, piper, edge-tts and Anthropic SDK extras slot A runs."""
         return self._run_commands("python_deps", slot)
 
     def complete_source(self, slot: str, sha: str) -> StepResult:
@@ -677,7 +683,11 @@ class RealJumpIO:
                 return (False, f"hermes-agent holds {head}, want {sha}")
             return (True, f"gateway health 200 pid {pid} sha {sha[:12]}")
 
-        ok, line = flu.poll_until(ready, self._budget("health_seconds", flu.HEALTH_BUDGET_SECONDS), self.sleep, self.now)
+        # A cold gateway start is the restart CLI plus every profile's boot before /health answers:
+        # about 118 s on the GM's 21-profile home (12/3), past the 90 s health budget alone. A slow
+        # boot is not a failure, so the proof (and the rollback's, which reuses it) gets both budgets.
+        default = flu.BOOT_BUDGET_SECONDS + flu.HEALTH_BUDGET_SECONDS
+        ok, line = flu.poll_until(ready, self._budget("health_seconds", default), self.sleep, self.now)
         return StepResult(ok, line if ok else f"gateway proof failed: {line}")
 
     # --- desktop-plugins and Desktop ---------------------------------------------------

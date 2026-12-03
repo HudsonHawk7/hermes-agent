@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -99,8 +100,49 @@ def publish_launchers(project_root: Path, *, create: bool = True) -> None:
         logging.getLogger(__name__).warning("CLI exposure failed: %s", result["error"])
 
 
-def sync(project_root: Path | None = None, *, check: bool = False) -> dict:
-    """Report or sync dependencies. A malformed install stamp is a build error."""
+def _extra_name(name: str) -> str:
+    """The PEP 685 name an extra is matched by (``foo_bar`` is ``foo-bar``), as PM records declines."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def carried_selection(source: Path, root: Path) -> tuple[list[str], list[str], frozenset[str]]:
+    """What the install at *source* hands a checkout that takes over from it (*root*):
+    ``(recorded, held, declined)``.
+
+    ``recorded``: the selection PM recorded at *source*, kept as ``hermes update`` keeps it for an
+    install updated in place: the extras *root* still declares, minus the ones declined at *source*.
+    ``held``: what the committed generation at *source* holds beyond that record (PM's #96180
+    carry), which a sync leaves out with a warning if it no longer builds, as in place.
+    ``declined``: the extras the user dropped at *source*, which *root* must keep declining.
+    No record at *source* hands nothing over; a damaged one raises.
+    """
+    from pm.environments import runtime_facts_path
+    from pm.extras import committed_generation_extras, declined_extras
+    from pm.features import declared_extras
+    from pm.lock import Facts
+
+    declined = declined_extras(source)
+    fact = Facts(runtime_facts_path(source), strict=True).get("venv")
+    if fact is None:
+        return [], [], declined
+    extras = fact.get("extras") if isinstance(fact, dict) else None
+    if not isinstance(extras, list) or not all(isinstance(extra, str) for extra in extras):
+        raise ValueError(f"invalid recorded dependency state: {runtime_facts_path(source)}")
+    keep = {_extra_name(extra) for extra in declared_extras(root)} - declined
+    recorded = sorted({extra for extra in extras if _extra_name(extra) in keep})
+    keep -= {_extra_name(extra) for extra in recorded}
+    held = sorted({extra for extra in committed_generation_extras(source) if _extra_name(extra) in keep})
+    return recorded, held, declined
+
+
+def sync(project_root: Path | None = None, *, check: bool = False, carry_from: Path | None = None) -> dict:
+    """Report or sync dependencies. A malformed install stamp is a build error.
+
+    ``carry_from`` names the install this checkout takes over from: ``hermes jump prepare`` passes the
+    running slot, whose selection (``carried_selection``) the new slot keeps, as ``hermes update``
+    keeps it in place. A slot's first sync would otherwise select only ``all``, and the switch would
+    drop what the profiles use (local STT, a TTS engine, a provider SDK).
+    """
     from hermes_cli.update_stage import publish_stage
 
     root = Path(project_root) if project_root is not None else _project_root()
@@ -111,7 +153,21 @@ def sync(project_root: Path | None = None, *, check: bool = False) -> dict:
     try:
         import pm
 
-        if pm.venv_is_current(project_root=root):
+        recorded, held, declined = ([], [], frozenset()) if carry_from is None else carried_selection(
+            Path(carry_from), root)
+        carried = sorted({*recorded, *held})
+        if declined:
+            from pm.extras import declined_extras
+
+            if check and not declined <= declined_extras(root):
+                return {"state": "would-sync", "ok": True}
+            if not check:
+                from pm.extras import declined_reasons, record_declined_extras
+
+                record_declined_extras(add=declined, reasons=declined_reasons(Path(carry_from)), project_root=root)
+        current = (pm.venv_is_current(extras=carried, project_root=root) if carried
+                   else pm.venv_is_current(project_root=root))
+        if current:
             if not check:
                 publish_launchers(root)
             return {"state": "current", "ok": True}
@@ -121,8 +177,12 @@ def sync(project_root: Path | None = None, *, check: bool = False) -> dict:
         refuse_foreign_owned_venv(root)
         from pm.extras import first_generation_selection
 
-        pm.sync_venv(first_generation_selection(root), explicit=True, project_root=root,
-                     evict_incompatible_plugins=True)
+        selection = first_generation_selection(root)
+        if carried:
+            selection = sorted({*(selection or ()), *carried})
+        # Chosen for the user, never a request: a decline still wins, and only ``held`` may be left out.
+        pm.sync_venv(selection, explicit=True, project_root=root, evict_incompatible_plugins=True,
+                     automatic=carried or None, carried=held or None)
         collect_superseded_generations(root)
         publish_launchers(root)
         return {"state": "synced", "ok": True}
@@ -743,10 +803,15 @@ def main(argv: list | None = None) -> int:
         "--check", action="store_true", help="report; change nothing"
     )
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--carry-from", default=None,
+        help="the install this checkout takes over from; its dependency selection is kept",
+    )
     args = parser.parse_args(argv)
 
     result = sync(
-        Path(args.project_root) if args.project_root else None, check=args.check
+        Path(args.project_root) if args.project_root else None, check=args.check,
+        carry_from=Path(args.carry_from) if args.carry_from else None,
     )
 
     if args.json:

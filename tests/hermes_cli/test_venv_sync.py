@@ -56,16 +56,24 @@ def _checkout(tmp_path: Path, name: str = "co") -> Path:
     return root
 
 
-def _wire_pm(monkeypatch, *, current=False, error=None):
+def _wire_pm(monkeypatch, *, current=False, error=None, seen=None):
     import pm
 
     calls = []
-    monkeypatch.setattr(pm, "venv_is_current", lambda *, project_root: current)
+
+    def is_current(*, project_root, extras=None):
+        if seen is not None:
+            seen.append(("current", extras))
+        return current
+
+    monkeypatch.setattr(pm, "venv_is_current", is_current)
 
     # A tree without PM facts also carries its old venv's extras (the first sync).
     def sync(extras=None, *, explicit, project_root, evict_incompatible_plugins, **carried):
         assert evict_incompatible_plugins, "an update sync must disable misfit plugins, not fail"
         calls.append((project_root, explicit))
+        if seen is not None:
+            seen.append(("sync", extras, carried))
         if error:
             raise pm.InstallError("venv", error)
 
@@ -99,6 +107,110 @@ class TestCheckoutSync:
             assert out["state"] == "failed" and not out["ok"]
             assert "resolution failed" in out["detail"]
         assert calls == [(root, True), (root, True)]
+
+
+def _declaring(tmp_path: Path, name: str, *extras: str) -> Path:
+    root = _checkout(tmp_path, name)
+    table = "".join(f"{extra} = []\n" for extra in extras)
+    (root / "pyproject.toml").write_text(f"[project]\nname='x'\n\n[project.optional-dependencies]\n{table}")
+    return root
+
+
+def _record_selection(source: Path, extras: list[str], *, declined: tuple[str, ...] = ()) -> None:
+    """What PM leaves at an install it synced: the ``venv`` row of its facts, and its declines."""
+    from pm.environments import runtime_facts_path
+    from pm.extras import record_declined_extras
+    from pm.lock import SCHEMA
+
+    path = runtime_facts_path(source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": SCHEMA, "packages": {"venv": {"stamp": "s", "extras": extras}}}),
+                    encoding="utf-8")
+    if declined:
+        record_declined_extras(add=declined, project_root=source)
+
+
+class TestCarryFrom:
+    """A new A/B slot takes over from the running one (``hermes jump prepare --carry-from``). On 12/3
+    slot B came up with ``all`` alone, without slot A's local STT, TTS and Anthropic SDK extras."""
+
+    def test_a_new_slot_keeps_the_running_selection_as_an_update_in_place_would(self, tmp_path, monkeypatch):
+        from pm.extras import declined_extras
+
+        source = _declaring(tmp_path, "A", "all", "stt-whisper", "kittentts", "piper", "hindsight")
+        root = _declaring(tmp_path, "B", "all", "stt-whisper", "kittentts", "piper")
+        # hindsight: the new tree no longer declares it. piper: the user dropped it at A.
+        _record_selection(source, ["all", "hindsight", "kittentts", "piper", "stt_whisper"], declined=("piper",))
+        seen = []
+        _wire_pm(monkeypatch, seen=seen)
+
+        assert venv_sync.sync(root, carry_from=source) == {"state": "synced", "ok": True}
+
+        kept = ["all", "kittentts", "stt_whisper"]  # PEP 685 match, the recorded spelling reaches uv
+        assert seen == [("current", kept), ("sync", kept, {"automatic": kept, "carried": None})]
+        assert declined_extras(root) == frozenset({"piper"}), "B must keep declining what A declined"
+
+    def test_what_the_running_generation_holds_beyond_its_record_is_carried_and_may_be_left_out(
+            self, tmp_path, monkeypatch):
+        import pm.extras
+
+        source = _declaring(tmp_path, "A", "all", "edge-tts", "hindsight")
+        root = _declaring(tmp_path, "B", "all", "edge-tts")
+        _record_selection(source, ["all"])
+        held = {str(source): ["all", "edge_tts", "hindsight"]}  # already recorded / spelt apart / undeclared
+        monkeypatch.setattr(pm.extras, "committed_generation_extras", lambda project_root: held.get(str(project_root), []))
+        seen = []
+        _wire_pm(monkeypatch, seen=seen)
+
+        assert venv_sync.sync(root, carry_from=source)["state"] == "synced"
+
+        assert seen[-1] == ("sync", ["all", "edge_tts"], {"automatic": ["all", "edge_tts"], "carried": ["edge_tts"]})
+
+    def test_with_nothing_recorded_at_the_running_install_the_slot_selects_as_it_always_did(self, tmp_path, monkeypatch):
+        source = _checkout(tmp_path, "A")
+        root = _checkout(tmp_path, "B")
+        seen = []
+        _wire_pm(monkeypatch, seen=seen)
+
+        assert venv_sync.sync(root, carry_from=source)["state"] == "synced"
+
+        assert seen == [("current", None), ("sync", ["all"], {"automatic": None, "carried": None})]
+
+    def test_a_damaged_record_at_the_running_install_fails_and_builds_nothing(self, tmp_path, monkeypatch):
+        from pm.environments import runtime_facts_path
+
+        source = _checkout(tmp_path, "A")
+        root = _checkout(tmp_path, "B")
+        runtime_facts_path(source).parent.mkdir(parents=True, exist_ok=True)
+        runtime_facts_path(source).write_text("{not json", encoding="utf-8")
+        calls = _wire_pm(monkeypatch)
+
+        out = venv_sync.sync(root, carry_from=source)
+
+        assert out["state"] == "failed" and not out["ok"]
+        assert "cannot read recorded package state" in out["detail"] and str(runtime_facts_path(source)) in out["detail"]
+        assert calls == []
+
+    def test_check_is_passive_and_reports_a_decline_it_would_copy(self, tmp_path, monkeypatch):
+        from pm.extras import declined_extras_path
+
+        source = _declaring(tmp_path, "A", "all", "piper")
+        root = _declaring(tmp_path, "B", "all", "piper")
+        _record_selection(source, ["all"], declined=("piper",))
+        calls = _wire_pm(monkeypatch, current=True)
+
+        assert venv_sync.sync(root, check=True, carry_from=source) == {"state": "would-sync", "ok": True}
+
+        assert calls == [] and not declined_extras_path(root).exists()
+
+    def test_the_cli_takes_the_install_to_carry_from(self, tmp_path, monkeypatch):
+        got = {}
+        monkeypatch.setattr(venv_sync, "sync", lambda root, *, check, carry_from: got.update(
+            root=root, carry_from=carry_from) or {"state": "synced", "ok": True})
+
+        assert venv_sync.main(["--project-root", str(tmp_path / "B"), "--carry-from", str(tmp_path / "A")]) == 0
+
+        assert got == {"root": tmp_path / "B", "carry_from": tmp_path / "A"}
 
 
 class TestSealedTrees:
