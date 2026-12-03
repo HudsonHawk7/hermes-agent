@@ -342,6 +342,7 @@ import { snapHudBounds } from './hud-snap'
 import { createHudSnapShortcut } from './hud-snap-shortcut'
 import { buildHudWindowUrl } from './hud-url'
 import { linuxOzoneBackend, resolveHudWindowing } from './hud-windowing'
+import { realJumpDeps, registerHyperdriveJumpIpc } from './hyperdrive-jump-ipc'
 import { INSTALL_STAMP, installShape } from './install-stamp'
 import type { InstallStamp } from './install-stamp'
 import { createKeepAwakeController } from './keep-awake-controller'
@@ -16116,6 +16117,19 @@ ipcMain.handle('hermes:selectPaths', async (_event, options: any = {}) => {
 
 // Clipboard text read/write for the renderer (clipboard-ipc.ts).
 registerClipboardTextIpc(ipcMain, clipboard)
+
+// Hyperdrive Jump: status, prepare, switch and go back (hyperdrive-jump.ts). A switch quits through the
+// handoff latch; the door has already refused it while a chat turn is running.
+registerHyperdriveJumpIpc(
+  ipcMain,
+  realJumpDeps(HERMES_HOME, {
+    activeChatCount: () => mergeActiveWork([...activeWorkByWebContents.values(), lastActiveWorkSeen]).count,
+    quit: () => {
+      isQuittingForHandoff = true
+      app.quit()
+    }
+  })
+)
 
 // Save dialogs: the path picker (profile export) and /save's main-process write (save-text-file.ts).
 registerSaveDialogIpc(ipcMain, {

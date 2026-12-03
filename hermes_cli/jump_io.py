@@ -1,0 +1,820 @@
+"""The live adapter for ``hermes jump``: every side effect of prepare, switch, back and adopt.
+
+Tests construct it on a temp home with ``run``/``popen`` replaced, or override the commands in
+``<home>/slots/jump-config.json`` (``{"commands": {"<name>": [argv, ...]}, "health_url": ..., "budgets": {...}}``).
+A command entry is an argv list, or ``{"argv": [...], "cwd": "..."}``. ``{slot}``, ``{slot_name}``, ``{sha}``,
+``{home}``, ``{junction}``, ``{python}`` and ``{next}`` are substituted.
+
+This module is imported by the switch helper from ``slots/.jump``: pull in nothing but the stdlib and
+``force_live_update`` / ``update_lock`` at module level. Prepare-only imports (``pm``, ``update_custody``)
+are lazy.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone, UTC
+from pathlib import Path
+
+from hermes_cli import force_live_update as flu
+from hermes_cli.jump import (
+    AUTO_MIN_FREE_GB,
+    SLOT_NAMES,
+    JumpRefused,
+    Layout,
+    atomic_write_json,
+    is_link,
+    make_junction,
+    remove_junction,
+    same_path,
+)
+
+StepResult = flu.StepResult
+
+GIT_NO_DETACH = ("-c", "gc.autoDetach=false", "-c", "maintenance.auto=false")
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+STOP_BUDGET_SECONDS = 60
+RENAME_TRIES = 3
+DEPS_BOOT = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from hermes_cli.venv_sync import main; sys.exit(main(['--project-root', sys.argv[1]]))"
+)
+STAGE_BOOT = (
+    "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+    "from hermes_cli.desktop_plugin_halves import reconcile_desktop_halves; "
+    "reconcile_desktop_halves(Path(sys.argv[2]), Path(sys.argv[3]))"
+)
+IMPORT_SMOKE = "import gateway.run"
+
+
+def install_key(project_root: Path) -> str:
+    """The same key ``pm.environments.install_key`` computes; a test pins the two together. Copied
+    because the helper cannot import ``pm`` once the live folder has moved."""
+    return hashlib.sha256(str(Path(project_root).resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _default_run(argv, **kwargs):
+    kwargs.setdefault("capture_output", True)
+    kwargs.setdefault("text", True)
+    # A child prints UTF-8; decoding it as the console code page raised UnicodeDecodeError inside the
+    # reader thread and silently lost the child's output (rehearsal, adopt helper).
+    kwargs.setdefault("encoding", "utf-8")
+    kwargs.setdefault("errors", "replace")
+    if os.name == "nt":
+        kwargs["creationflags"] = int(kwargs.get("creationflags", 0)) | flu.CREATE_NO_WINDOW
+    try:
+        from hermes_cli import update_custody
+    except ImportError:
+        return subprocess.run(list(argv), check=False, **kwargs)
+    return update_custody.run(argv, **kwargs)
+
+
+_SYNCHRONIZE = 0x00100000
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+_ERROR_INVALID_PARAMETER = 87  # OpenProcess says this for a pid that no longer exists
+
+# Generated into slots\.jump\ and run through explorer.exe, which puts the gateway in the signed-in user's
+# session, hidden. The home is found from where the script sits (home\slots\.jump\), never from the
+# environment, and the code is reached through the home launcher, which goes through the hermes-agent junction.
+GATEWAY_START_VBS = r"""' Starts the Hermes gateway for the home this script sits in, hidden, in the signed-in user's session.
+Set sh = CreateObject("WScript.Shell")
+Set fso = CreateObject("Scripting.FileSystemObject")
+home = fso.GetParentFolderName(fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullName)))
+logDir = home & "\logs"
+If Not fso.FolderExists(logDir) Then fso.CreateFolder logDir
+logPath = logDir & "\gateway-restart.log"
+launcher = home & "\bin\hermes.exe"
+If Not fso.FileExists(launcher) Then launcher = home & "\bin\hermes.cmd"
+q = Chr(34)
+Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start requested": f.Close
+rc = sh.Run("cmd /c " & q & q & launcher & q & " gateway restart --yes --detach >> " & q & logPath & q & " 2>&1" & q, 0, True)
+Set f = fso.OpenTextFile(logPath, 8, True): f.WriteLine Now & "  jump start exit " & rc: f.Close
+"""
+
+
+class RealJumpIO:
+    def __init__(self, layout: Layout, *, run=None, popen=None, sleep=time.sleep, now=None,
+                 config: dict | None = None, base_python: str | None = None):
+        self.layout = layout
+        self.run = run or _default_run
+        self.popen = popen or flu.hidden_popen
+        self.sleep = sleep
+        self._now = now or (lambda: datetime.now(UTC))
+        self.config = config if config is not None else self._load_config()
+        self.base_python = base_python or getattr(sys, "_base_executable", None) or sys.executable
+        self._swap: tuple | None = None
+
+    # --- plumbing ----------------------------------------------------------------------
+
+    def _load_config(self) -> dict:
+        try:
+            return json.loads(self.layout.config_path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise JumpRefused(f"{self.layout.config_path} is unreadable: {exc}") from exc
+
+    def now(self) -> datetime:
+        return self._now()
+
+    def _budget(self, name: str, default: float) -> float:
+        return float((self.config.get("budgets") or {}).get(name, default))
+
+    def _env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["HERMES_HOME"] = str(self.layout.home)
+        return env
+
+    def _tool_roots(self) -> tuple[Path, ...]:
+        """Where Hermes keeps its pinned tools: ``<home>\\tools`` on a modern install, ``<home>`` before it."""
+        return (self.layout.home, self.layout.home / "tools")
+
+    def _tool_env(self) -> dict[str, str]:
+        """PATH with the pinned node and pnpm Hermes keeps under its home, when present."""
+        env = self._env()
+        extra = []
+        for root in self._tool_roots():
+            for pattern in ("node", "node-*-win32-x64", "pnpm-*-win32-x64", "npm-*-win32-x64"):
+                extra += [str(p) for p in sorted(root.glob(pattern)) if p.is_dir()]
+        if extra:
+            env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
+        return env
+
+    def _tool_exe(self, folder_pattern: str, *names: str) -> str | None:
+        """The real executable inside a pinned tool folder, newest first, or None when absent.
+
+        A packaged pnpm ships ``pnpm.exe`` (no ``.cmd``), so naming the bare command fails with
+        ``WinError 2``; the Desktop pack must start the file that is actually on disk.
+        """
+        for root in self._tool_roots():
+            for folder in sorted(root.glob(folder_pattern), reverse=True):
+                for name in names:
+                    exe = folder / name
+                    if exe.is_file():
+                        return str(exe)
+        return None
+
+    def _subst(self, text: str, slot: str | None, sha: str | None) -> str:
+        values = {
+            "home": str(self.layout.home), "junction": str(self.layout.junction),
+            "python": self.base_python, "next": str(self.layout.desktop_plugins_next),
+            "sha": sha or "", "slot": str(self.layout.slot_path(slot)) if slot else "", "slot_name": slot or "",
+        }
+        return text.format(**values)
+
+    def home_launcher(self) -> Path:
+        """The launcher that sits outside the slots and reaches the code through the junction.
+
+        A fresh home publishes ``bin\\hermes.exe`` (what ``hermes`` resolves to); an older home may also
+        carry a ``hermes.cmd`` that names a tool folder which no longer exists, so the exe wins whenever
+        it is there. Nothing found: the exe path is returned so the caller names it plainly.
+        """
+        if os.name != "nt":
+            return self.layout.home / "bin" / "hermes"
+        exe = self.layout.home / "bin" / "hermes.exe"
+        if exe.is_file():
+            return exe
+        cmd = self.layout.home / "bin" / "hermes.cmd"
+        return cmd if cmd.is_file() else exe
+
+    def launcher(self, root: Path) -> Path:
+        name = "hermes.exe" if os.name == "nt" else "hermes"
+        return Path(root) / ".hermes" / "bin" / name
+
+    def slot_python(self, slot: str) -> Path:
+        """The interpreter that runs this slot's code.
+
+        A modern home keeps its environment under ``installs/<install key>/`` and records it in that
+        folder's ``facts.json`` (which the env seed points at the environment the live folder already
+        had). The switch/adopt helper cannot import ``pm`` — it is a copy beside a stub package — so
+        the facts file is read directly. An old install with an in-tree ``venv`` still works, and when
+        nothing is found the legacy path is returned so the check fails loudly instead of running some
+        other Python.
+        """
+        root = self.layout.slot_path(slot)
+        sub = Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
+        legacy = root / "venv" / sub
+        if legacy.is_file():
+            return legacy
+        facts = self.layout.home / "installs" / install_key(root) / "facts.json"
+        with contextlib.suppress(OSError, ValueError):
+            packages = json.loads(facts.read_text(encoding="utf-8-sig")).get("packages") or {}
+            environment = (packages.get("venv") or {}).get("environment")
+            if environment:
+                candidate = Path(environment) / sub
+                if candidate.is_file():
+                    return candidate
+        try:
+            from pm.environments import project_python
+
+            return Path(project_python(root))
+        except ImportError:
+            return legacy
+
+    def _default_commands(self, name: str, slot: str | None) -> list:
+        root = self.layout.slot_path(slot) if slot else self.layout.junction
+        launcher = str(self.launcher(root))
+        if name == "python_deps":
+            return [[self.base_python, "-I", "-c", DEPS_BOOT, str(root)]]
+        if name == "complete_source":
+            return [[launcher, "skills", "list"]]
+        if name == "desktop":
+            npm = (self._tool_exe("node-*-win32-x64", "npm.cmd", "npm")
+                   or self._tool_exe("npm-*-win32-x64", "npm.cmd", "npm")
+                   or ("npm.cmd" if os.name == "nt" else "npm"))
+            pnpm = (self._tool_exe("pnpm-*-win32-x64", "pnpm.exe", "pnpm.cmd", "pnpm")
+                    or ("pnpm.cmd" if os.name == "nt" else "pnpm"))
+            app = str(root / "apps" / "desktop")
+            out = f"-c.directories.output={root / 'apps' / 'desktop' / 'release'}"
+            return [
+                {"argv": [pnpm, "install", "--frozen-lockfile"], "cwd": str(root)},
+                {"argv": [npm, "run", "build"], "cwd": app},
+                {"argv": [npm, "run", "builder", "--", "--dir", "--publish", "never", out], "cwd": app},
+            ]
+        if name == "stage_plugins":
+            return [[str(self.slot_python(slot)), "-c", STAGE_BOOT, str(root), str(self.layout.home),
+                     str(self.layout.desktop_plugins_next)]]
+        if name == "check_version":
+            return [[launcher, "--version"]]
+        if name == "check_plugins":
+            return [[launcher, "plugins", "list"]]
+        if name == "check_gateway_import":
+            return [{"argv": [str(self.slot_python(slot)), "-c", IMPORT_SMOKE], "cwd": str(root)}]
+        if name == "pause":
+            return [[str(self.home_launcher()), *flu.pause_argv()[1:]]]
+        if name == "resume":
+            return [[str(self.home_launcher()), *flu.resume_argv()[1:]]]
+        if name == "gateway_stop":
+            return [[str(self.home_launcher()), "gateway", "stop", "--yes"]]
+        raise KeyError(name)
+
+    def commands(self, name: str, slot: str | None = None, sha: str | None = None) -> list[tuple[list[str], str]]:
+        """``[(argv, cwd)]`` for a named step: the config's override, else the real default."""
+        raw = (self.config.get("commands") or {}).get(name)
+        if raw is None:
+            raw = self._default_commands(name, slot)
+        out = []
+        for entry in raw:
+            argv, cwd = (entry["argv"], entry.get("cwd")) if isinstance(entry, dict) else (entry, None)
+            argv = [self._subst(str(a), slot, sha) for a in argv]
+            cwd = self._subst(cwd, slot, sha) if cwd else (
+                str(self.layout.slot_path(slot)) if slot else str(self.layout.home))
+            out.append((argv, cwd))
+        return out
+
+    def _run_commands(self, name: str, slot: str | None = None, sha: str | None = None, *,
+                      env: dict | None = None) -> StepResult:
+        last = ""
+        for argv, cwd in self.commands(name, slot, sha):
+            try:
+                proc = self.run(argv, cwd=cwd, env=env or self._env())
+            except OSError as exc:
+                return StepResult(False, f"{name}: cannot start {argv[0]}: {exc}")
+            last = ((proc.stdout or "").strip().splitlines() or [""])[-1][:200]
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                tail = detail[-1][:300] if detail else f"exit {proc.returncode}"
+                return StepResult(False, f"{name}: {Path(argv[0]).name} exit {proc.returncode}: {tail}")
+        return StepResult(True, last or f"{name} ok")
+
+    def _git(self, path: Path, *args: str):
+        return self.run(["git", *GIT_NO_DETACH, "-C", str(path), *args], env=self._env())
+
+    # --- lock, links, heads ------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def lock(self):
+        """The one update lock: marker plus kernel lock, on the slots folder, so ``hermes update`` and any
+        other jump refuse while this holds."""
+        from hermes_cli.update_lock import UpdateLock, describe_holder
+
+        self.layout.slots_root.mkdir(parents=True, exist_ok=True)
+        held = UpdateLock(install_root=self.layout.slots_root)
+        if not held.acquire():
+            raise JumpRefused(f"another update holds the lock ({describe_holder(held.holder)})")
+        try:
+            yield held
+        finally:
+            held.release()
+
+    def junction_target(self) -> Path | None:
+        if not is_link(self.layout.junction):
+            return None
+        return Path(os.path.realpath(self.layout.junction))
+
+    def head_of(self, path: Path) -> str | None:
+        proc = self._git(path, "rev-parse", "HEAD")
+        return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+    def slot_head(self, slot: str) -> str | None:
+        return self.head_of(self.layout.slot_path(slot))
+
+    def rename(self, src: Path, dst: Path) -> None:
+        last: OSError | None = None
+        for attempt in range(RENAME_TRIES):
+            try:
+                os.rename(src, dst)
+                return
+            except OSError as exc:
+                last = exc
+                if attempt + 1 < RENAME_TRIES:
+                    self.sleep(0.5)
+        raise last  # type: ignore[misc]
+
+    def repoint(self, target: Path) -> None:
+        """Point ``hermes-agent`` at ``target``: build ``hermes-agent.next`` first, swap it in, and put the
+        old junction back if the swap fails. The live junction is untouched when the new one cannot be made."""
+        live = self.layout.junction
+        nxt = live.with_name(live.name + ".next")
+        prev = live.with_name(live.name + ".prev")
+        for leftover in (nxt, prev):
+            if is_link(leftover):
+                remove_junction(leftover)
+            elif leftover.exists():
+                raise OSError(f"{leftover} is a real folder; refusing to touch it")
+        had_old = is_link(live)
+        if live.exists() and not had_old:
+            raise OSError(f"{live} is a real folder, not a junction; refusing to touch it")
+        make_junction(nxt, Path(target))
+        if had_old:
+            self.rename(live, prev)
+        try:
+            self.rename(nxt, live)
+        except OSError:
+            if is_link(nxt):
+                remove_junction(nxt)
+            if had_old and not live.exists():
+                self.rename(prev, live)
+            raise
+        if had_old and is_link(prev):
+            remove_junction(prev)
+
+    def remove_junction(self) -> None:
+        remove_junction(self.layout.junction)
+
+    # --- prepare -----------------------------------------------------------------------
+
+    def ensure_slot(self, slot: str) -> None:
+        path = self.layout.slot_path(slot)
+        if (path / ".git").exists():
+            return
+        if path.exists() and any(path.iterdir()):
+            raise JumpRefused(f"{path} exists but is not a checkout; refusing to use it")
+        active = self.junction_target()
+        if active is None:
+            raise JumpRefused("hermes-agent is not a junction; nothing to clone the new slot from")
+        self.layout.slots_root.mkdir(parents=True, exist_ok=True)
+        cloned = self.run(["git", *GIT_NO_DETACH, "clone", "--no-checkout", str(active), str(path)],
+                          cwd=str(self.layout.slots_root), env=self._env())
+        if cloned.returncode != 0:
+            raise JumpRefused(f"git clone of the active slot failed: {(cloned.stderr or '').strip()[-300:]}")
+        url = self._git(active, "remote", "get-url", "origin")
+        if url.returncode == 0 and url.stdout.strip():
+            self._git(path, "remote", "set-url", "origin", url.stdout.strip())
+
+    def fetch(self, slot: str, remote: str, branch: str, timeout: float | None = None) -> None:
+        argv = ["git", *GIT_NO_DETACH, "-C", str(self.layout.slot_path(slot)), "fetch", "--quiet", remote, branch]
+        try:
+            proc = self.run(argv, env=self._env(), **({"timeout": timeout} if timeout else {}))
+        except subprocess.TimeoutExpired as exc:
+            raise JumpRefused(f"git fetch {remote} {branch} timed out after {timeout:g} s") from exc
+        if proc.returncode != 0:
+            raise JumpRefused(f"git fetch {remote} {branch} failed: {(proc.stderr or proc.stdout or '').strip()[-300:]}")
+
+    def commit_subject(self, slot: str, sha: str) -> str | None:
+        proc = self._git(self.layout.slot_path(slot), "log", "-1", "--format=%s", sha)
+        text = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+        return text or None
+
+    def fetch_upstream(self, remote: str, branch: str, timeout: float) -> str | None:
+        """A quiet fetch of the tracking remote into the active checkout's object store (no working file is
+        touched). Returns the problem as text, or None."""
+        try:
+            proc = self.run(["git", *GIT_NO_DETACH, "-C", str(self.layout.junction), "fetch", "--quiet", remote, branch],
+                            env=self._env(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return f"git fetch {remote} {branch} timed out after {timeout:g} s"
+        except OSError as exc:
+            return f"git fetch {remote} {branch} could not start: {exc}"
+        if proc.returncode != 0:
+            return f"git fetch {remote} {branch} failed: {(proc.stderr or proc.stdout or '').strip()[-300:]}"
+        return None
+
+    def upstream(self, remote: str, branch: str) -> dict | None:
+        """The tracking ref's tip, its subject, and how many commits the active checkout is behind it."""
+        ref = f"{remote}/{branch}"
+        tip = self._git(self.layout.junction, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+        sha = (tip.stdout or "").strip() if tip.returncode == 0 else ""
+        if not sha:
+            return None
+        subject = self._git(self.layout.junction, "log", "-1", "--format=%s", sha)
+        behind = self._git(self.layout.junction, "rev-list", "--count", f"HEAD..{sha}")
+        try:
+            count = int((behind.stdout or "").strip())
+        except ValueError:
+            return None
+        return {"sha": sha, "subject": (subject.stdout or "").strip(), "behind_count": count}
+
+    def lower_priority(self) -> StepResult:
+        """Below-normal priority for this process; on Windows every child inherits it."""
+        if os.name == "nt":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            if not kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS):
+                return StepResult(False, f"SetPriorityClass failed (error {ctypes.GetLastError()})")
+            return StepResult(True, "below-normal priority")
+        try:
+            os.nice(10)
+        except OSError as exc:
+            return StepResult(False, f"os.nice failed: {exc}")
+        return StepResult(True, "niceness +10")
+
+    def free_space_gb(self) -> float:
+        probe = self.layout.slots_root if self.layout.slots_root.exists() else self.layout.home
+        return shutil.disk_usage(probe).free / (1024 ** 3)
+
+    def auto_min_free_gb(self) -> float:
+        return self._budget("auto_min_free_gb", AUTO_MIN_FREE_GB)
+
+    def lock_holder(self) -> dict | None:
+        """The live update marker (a prepare, switch, adopt or ``hermes update`` is running), else None."""
+        from hermes_cli.update_lock import read_live_update, update_marker_path
+
+        return read_live_update(path=update_marker_path(), install_root=self.layout.slots_root)
+
+    def resolve_sha(self, slot: str, to: str | None, remote: str, branch: str) -> str:
+        spec = f"{to}^{{commit}}" if to else f"{remote}/{branch}^{{commit}}"
+        proc = self._git(self.layout.slot_path(slot), "rev-parse", "--verify", spec)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise JumpRefused(f"cannot resolve {to or f'{remote}/{branch}'} in slot {slot}")
+        return proc.stdout.strip()
+
+    def checkout(self, slot: str, sha: str) -> None:
+        proc = self._git(self.layout.slot_path(slot), "checkout", "--force", "--detach", sha)
+        if proc.returncode != 0:
+            raise JumpRefused(f"git checkout {sha} failed: {(proc.stderr or '').strip()[-300:]}")
+
+    def install_python(self, slot: str) -> StepResult:
+        """Hermes' own PM path (``venv_sync``) with the slot as project root: the slot gets its own
+        ``installs/<key>`` environment, since the key hashes the resolved checkout path."""
+        return self._run_commands("python_deps", slot)
+
+    def complete_source(self, slot: str, sha: str) -> StepResult:
+        launched = self._run_commands("complete_source", slot, sha)
+        if not launched.ok:
+            return launched
+        pending = self._pending_marker(slot)
+        if pending is None:
+            return StepResult(True, "first launch ok")
+
+        def ready():
+            return (not pending.is_file(), f"source-completion-pending still at {pending}")
+
+        ok, line = flu.poll_until(ready, flu.SOURCE_BUDGET_SECONDS, self.sleep, self.now)
+        return StepResult(ok, "source completion clear" if ok else f"timed out: {line}")
+
+    def _pending_marker(self, slot: str) -> Path | None:
+        try:
+            from pm.environments import install_state_dir
+        except ImportError:
+            return None
+        return install_state_dir(self.layout.slot_path(slot)) / "source-completion-pending"
+
+    def install_desktop(self, slot: str) -> StepResult:
+        return self._run_commands("desktop", slot, env=self._tool_env())
+
+    def stage_desktop_plugins(self, slot: str) -> StepResult:
+        """Seed ``desktop-plugins.next`` from the current folder, then let the NEW slot's code reconcile
+        the desktop halves into it. The live ``desktop-plugins`` is never written."""
+        staged = self.layout.desktop_plugins_next
+        shutil.rmtree(staged, ignore_errors=True)
+        current = self.layout.desktop_plugins
+        if current.is_dir():
+            shutil.copytree(current, staged, symlinks=True)
+        else:
+            staged.mkdir(parents=True)
+        return self._run_commands("stage_plugins", slot)
+
+    def run_check(self, slot: str, name: str) -> StepResult:
+        result = self._run_commands(f"check_{name}", slot)
+        return result
+
+    # --- switch ------------------------------------------------------------------------
+
+    def running_cards(self):
+        return flu.read_running_cards(flu.discover_board_dbs(self.layout.home))
+
+    def pause(self) -> StepResult:
+        result = self._run_commands("pause")
+        return StepResult(result.ok, "hermes paused" if result.ok else f"hermes pause failed ({result.line})")
+
+    def resume(self) -> StepResult:
+        result = self._run_commands("resume")
+        return StepResult(result.ok, "hermes resumed" if result.ok else f"hermes resume failed ({result.line})")
+
+    def gateway_pid(self) -> int | None:
+        try:
+            return flu.read_gateway_pid(self.layout.home / "gateway.lock")
+        except (OSError, ValueError):
+            return None
+
+    def _pid_alive(self, pid: int | None) -> bool:
+        if pid is None:
+            return False
+        try:
+            import psutil
+        except ImportError:  # the helper runs on a bare interpreter
+            from hermes_cli._early_recovery import _pid_is_running
+
+            return bool(_pid_is_running(pid))
+        return psutil.pid_exists(pid)
+
+    def gateway_running(self) -> bool:
+        return self._pid_alive(self.gateway_pid())
+
+    def stop_gateway(self) -> StepResult:
+        pid = self.gateway_pid()
+        if not self._pid_alive(pid):
+            return StepResult(True, "gateway was not running")
+        stopped = self._run_commands("gateway_stop")
+        if not stopped.ok:
+            return StepResult(False, f"gateway stop failed: {stopped.line}")
+
+        def gone():
+            return (not self._pid_alive(pid), f"gateway pid {pid} still alive")
+
+        ok, line = flu.poll_until(gone, self._budget("stop_seconds", STOP_BUDGET_SECONDS), self.sleep, self.now)
+        return StepResult(ok, f"gateway stopped (pid {pid})" if ok else line)
+
+    def start_gateway(self) -> StepResult:
+        override = (self.config.get("commands") or {}).get("gateway_start")
+        if override:
+            argv, cwd = self.commands("gateway_start")[0]
+        else:
+            if not self.home_launcher().is_file():
+                return StepResult(False, f"gateway start: the home launcher {self.home_launcher()} is missing")
+            vbs = self.layout.helper_root / "gateway-start.vbs"
+            vbs.parent.mkdir(parents=True, exist_ok=True)
+            if not vbs.is_file() or vbs.read_text(encoding="utf-8") != GATEWAY_START_VBS:
+                vbs.write_text(GATEWAY_START_VBS, encoding="utf-8", newline="\r\n")
+            argv, cwd = flu.gateway_restart_argv(vbs), str(self.layout.home)
+        flags = (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+        self.popen(argv, cwd=cwd, env=self._env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, **({"creationflags": flags} if flags else {}))
+        return StepResult(True, "gateway start launched")
+
+    def health_url(self) -> str:
+        return self.config.get("health_url") or flu.RealLiveUpdateIO(self.layout.junction, self.layout.home).health_url()
+
+    def prove_gateway(self, old_pid: int | None, sha: str) -> StepResult:
+        """A new pid answers /health 200, and the folder it starts from holds ``sha``."""
+        url = self.health_url()
+
+        def ready():
+            code = flu.health_status(url)
+            pid = self.gateway_pid()
+            if code != 200:
+                return (False, f"gateway /health is {code}, want 200")
+            if pid is None or pid == old_pid or not self._pid_alive(pid):
+                return (False, "gateway.lock pid did not change to a live process")
+            head = self.head_of(self.layout.junction)
+            if head != sha:
+                return (False, f"hermes-agent holds {head}, want {sha}")
+            return (True, f"gateway health 200 pid {pid} sha {sha[:12]}")
+
+        ok, line = flu.poll_until(ready, self._budget("health_seconds", flu.HEALTH_BUDGET_SECONDS), self.sleep, self.now)
+        return StepResult(ok, line if ok else f"gateway proof failed: {line}")
+
+    # --- desktop-plugins and Desktop ---------------------------------------------------
+
+    def swap_desktop_plugins(self, kind: str) -> bool:
+        cur, nxt, prev = self.layout.desktop_plugins, self.layout.desktop_plugins_next, self.layout.desktop_plugins_prev
+        if nxt.is_dir():
+            if prev.exists():
+                shutil.rmtree(prev)
+            had_cur = cur.exists()
+            if had_cur:
+                self.rename(cur, prev)
+            self.rename(nxt, cur)
+            self._swap = ("next", had_cur)
+            return True
+        if kind == "back" and prev.is_dir():
+            self._toggle_prev()
+            self._swap = ("prev", True)
+            return True
+        return False
+
+    def _toggle_prev(self) -> None:
+        cur, prev = self.layout.desktop_plugins, self.layout.desktop_plugins_prev
+        tmp = cur.with_name(cur.name + ".swap")
+        had_cur = cur.exists()
+        if had_cur:
+            self.rename(cur, tmp)
+        self.rename(prev, cur)
+        if had_cur:
+            self.rename(tmp, prev)
+
+    def restore_desktop_plugins(self) -> None:
+        if self._swap is None:
+            return
+        mode, had_cur = self._swap
+        cur, nxt, prev = self.layout.desktop_plugins, self.layout.desktop_plugins_next, self.layout.desktop_plugins_prev
+        if mode == "next":
+            self.rename(cur, nxt)
+            if had_cur:
+                self.rename(prev, cur)
+        else:
+            self._toggle_prev()
+        self._swap = None
+
+    def write_restart_pending(self, payload: dict) -> None:
+        atomic_write_json(self.layout.restart_pending_path, payload)
+
+    def clear_restart_pending(self) -> None:
+        self.layout.restart_pending_path.unlink(missing_ok=True)
+
+    def _processes(self):
+        try:
+            import psutil
+        except ImportError:  # the helper runs on a bare interpreter: ask Windows instead
+            yield from self._cim_processes()
+            return
+        for proc in psutil.process_iter(["pid", "name", "exe", "cwd", "cmdline"]):
+            yield proc.info
+
+    def _cim_processes(self):
+        """Image path and command line of every process (no working folder: a shell parked inside a
+        folder still makes the rename itself fail, which leaves everything unchanged)."""
+        script = (
+            "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,ExecutablePath,CommandLine "
+            "| ConvertTo-Json -Compress"
+        )
+        proc = self.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            raise JumpRefused(f"cannot list processes: {(proc.stderr or '').strip()[-200:]}")
+        rows = json.loads(proc.stdout)
+        for row in rows if isinstance(rows, list) else [rows]:
+            yield {"pid": row.get("ProcessId"), "name": row.get("Name"), "exe": row.get("ExecutablePath"),
+                   "cwd": None, "cmdline": [row.get("CommandLine") or ""]}
+
+    def desktop_running(self) -> bool:
+        home = os.path.normcase(str(self.layout.home))
+        for info in self._processes():
+            exe = os.path.normcase(str(info.get("exe") or ""))
+            if os.path.basename(exe) == "hermes.exe" and "win-unpacked" in exe and exe.startswith(home):
+                return True
+        return False
+
+    def tracking(self, path: Path) -> tuple[str, str] | None:
+        """The remote and branch the checkout at ``path`` tracks, or None when it tracks nothing."""
+        result = self._git(path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+        text = (result.stdout or "").strip() if result.returncode == 0 else ""
+        remote, _, branch = text.partition("/")
+        return (remote, branch) if remote and branch else None
+
+    def processes_inside(self, path: Path) -> list[str]:
+        """Processes whose image, working folder or arguments sit inside ``path`` (not this one)."""
+        base = os.path.normcase(str(path))
+        found = []
+        for info in self._processes():
+            if info.get("pid") == os.getpid():
+                continue
+            fields = [info.get("exe"), info.get("cwd"), *(info.get("cmdline") or [])]
+            if any(f and os.path.normcase(str(f)).startswith(base) for f in fields):
+                found.append(f"pid {info.get('pid')} {info.get('name')}")
+        return found
+
+    def wait_until_nothing_inside(self, path: Path, seconds: float) -> bool:
+        deadline = time.monotonic() + max(seconds, 0)
+        while True:
+            if not self.processes_inside(path):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            self.sleep(1.0)
+
+    def wait_for_pid_exit(self, pid: int, seconds: float) -> bool:
+        """Wait for exactly this process to exit; True when it has (or was already gone)."""
+        if os.name == "nt":
+            import _winapi
+
+            try:
+                handle = _winapi.OpenProcess(_SYNCHRONIZE, False, pid)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == _ERROR_INVALID_PARAMETER:
+                    return True
+                raise JumpRefused(f"cannot watch process {pid}: {exc}") from exc
+            try:
+                return _winapi.WaitForSingleObject(handle, int(max(seconds, 0) * 1000)) == _winapi.WAIT_OBJECT_0
+            finally:
+                _winapi.CloseHandle(handle)
+        deadline = time.monotonic() + max(seconds, 0)
+        while True:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            self.sleep(0.5)
+
+    def relaunch_desktop(self, slot: str) -> StepResult:
+        exe = self.layout.junction / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe"
+        if not exe.is_file():
+            return StepResult(False, f"desktop relaunch skipped: {exe} does not exist")
+        budget = self._budget("desktop_wait_seconds", 900)
+
+        def gone():
+            return (not self.desktop_running(), "Hermes Desktop still running")
+
+        ok, line = flu.poll_until(gone, budget, self.sleep, self.now)
+        if not ok:
+            return StepResult(False, f"desktop relaunch skipped: {line} after {budget:.0f}s; restart it yourself")
+        flags = (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+        try:
+            self.popen([str(exe)], cwd=str(exe.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, **({"creationflags": flags} if flags else {}))
+        except OSError as exc:
+            return StepResult(False, f"desktop relaunch failed: {exc}; the switch itself is done, start it yourself")
+        return StepResult(True, f"Hermes Desktop launched from slot {slot}")
+
+    # --- adopt -------------------------------------------------------------------------
+
+    def env_keys(self, old_root: Path, new_root: Path) -> tuple[str, str]:
+        return install_key(old_root), install_key(new_root)
+
+    def seed_env(self, keys: tuple[str, str]) -> StepResult:
+        """``installs/<new key>`` becomes a junction to ``installs/<old key>``: the slot starts on the
+        environment the live folder already had, nothing is copied, and the old state stays where it is.
+        (PM refuses a facts.json whose environment lies outside its own key folder, so copying facts.json
+        alone would not start.)"""
+        old_key, new_key = keys
+        installs = self.layout.home / "installs"
+        old_dir, new_dir = installs / old_key, installs / new_key
+        if not old_dir.is_dir():
+            return StepResult(True, f"no installs/{old_key} to seed from; the first launch builds the environment")
+        if is_link(new_dir):
+            if same_path(os.path.realpath(new_dir), old_dir):
+                return StepResult(True, f"installs/{new_key} already seeded")
+            return StepResult(False, f"installs/{new_key} is a junction to somewhere else")
+        if new_dir.exists():
+            return StepResult(False, f"installs/{new_key} already exists; refusing to overwrite it")
+        make_junction(new_dir, old_dir)
+        return StepResult(True, f"installs/{new_key} -> installs/{old_key}")
+
+    def unseed_env(self, keys: tuple[str, str]) -> None:
+        new_dir = self.layout.home / "installs" / keys[1]
+        if is_link(new_dir):
+            remove_junction(new_dir)
+
+    def repair_worktrees(self, repo: Path) -> StepResult:
+        """Make every worktree that still exists on disk name this checkout's REAL ``.git/worktrees/<id>``.
+
+        ``git worktree repair`` runs first for what git itself can fix. It leaves a worktree alone when its
+        ``.git`` file still resolves, and a path spelled through the ``hermes-agent`` junction resolves today
+        and would dangle the day the junction points at the other slot. So each pointer that is not the real
+        path is rewritten in git's own format (``gitdir: <path>``)."""
+        proc = self._git(repo, "worktree", "repair")
+        admin_root = Path(repo) / ".git" / "worktrees"
+        if not admin_root.is_dir():
+            return StepResult(True, "no registered worktrees")
+        good = rewritten = missing = 0
+        for admin in sorted(p for p in admin_root.iterdir() if p.is_dir()):
+            try:
+                dotgit = Path((admin / "gitdir").read_text(encoding="utf-8").strip())
+            except OSError:
+                missing += 1
+                continue
+            if not dotgit.is_file():
+                missing += 1
+                continue
+            real = Path(os.path.realpath(admin))
+            pointer = dotgit.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip()
+            if same_path(pointer, real):
+                good += 1
+                continue
+            tmp = dotgit.with_name(".git.jump-tmp")
+            tmp.write_text(f"gitdir: {real.as_posix()}\n", encoding="utf-8")
+            os.replace(tmp, dotgit)
+            rewritten += 1
+            if not same_path(dotgit.read_text(encoding="utf-8").strip().removeprefix("gitdir:").strip(), real):
+                return StepResult(False, f"worktree {admin.name} still points elsewhere after the rewrite")
+        suffix = f" (git exit {proc.returncode})" if proc.returncode != 0 else ""
+        return StepResult(
+            True,
+            f"{good + rewritten} worktree(s) point at {repo} ({rewritten} rewritten), {missing} missing on disk{suffix}",
+        )
+
+
+__all__ = ["SLOT_NAMES", "RealJumpIO", "install_key"]

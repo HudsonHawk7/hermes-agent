@@ -1,0 +1,672 @@
+"""The live adapter for ``hermes jump``, against real folders, real junctions and real git in a temp home.
+
+Only subprocess launches the machine must not make are faked (``run``/``popen``); the filesystem work,
+the git work and the process probes are real.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import jump
+from hermes_cli import force_live_update as flu
+from hermes_cli.jump_io import DEPS_BOOT, IMPORT_SMOKE, STAGE_BOOT, RealJumpIO, install_key
+from tests.hermes_cli.jump_support import drop_links_then_rmtree, git
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="junction behaviour is Windows-specific here")
+
+
+class Runner:
+    """Records launches; answers by the first word of a table, exit 0 otherwise."""
+
+    def __init__(self):
+        self.calls: list[tuple[list[str], dict]] = []
+        self.codes: dict[str, int] = {}
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        code = next((c for key, c in self.codes.items() if key in " ".join(map(str, argv))), 0)
+        return subprocess.CompletedProcess(argv, code, "out line\n", "" if code == 0 else "it broke\n")
+
+
+@pytest.fixture
+def home(tmp_path):
+    layout = jump.Layout(tmp_path / "home")
+    for slot in jump.SLOT_NAMES:
+        (layout.slot_path(slot) / "apps").mkdir(parents=True)
+        (layout.slot_path(slot) / "name.txt").write_text(slot, encoding="utf-8")
+    yield layout
+    drop_links_then_rmtree(layout.home)
+
+
+@pytest.fixture
+def io(home):
+    return RealJumpIO(home, run=Runner(), popen=lambda *a, **k: None, sleep=lambda s: None, config={},
+                      base_python="C:/base/python.exe")
+
+
+def target_name(layout) -> str:
+    return Path(jump.Path(layout.junction).resolve()).name
+
+
+# --- junction ------------------------------------------------------------------------------
+
+
+def test_repoint_swaps_the_junction_and_never_touches_the_slots(home, io):
+    jump.make_junction(home.junction, home.slot_path("A"))
+    held = open(home.slot_path("A") / "name.txt", "rb")  # a running Hermes holds files open in the live slot
+    try:
+        io.repoint(home.slot_path("B"))
+        assert target_name(home) == "B" and io.junction_target() == home.slot_path("B").resolve()
+        io.repoint(home.slot_path("A"))
+        assert target_name(home) == "A"
+    finally:
+        held.close()
+    assert not (home.home / "hermes-agent.next").exists() and not (home.home / "hermes-agent.prev").exists()
+    assert (home.slot_path("A") / "name.txt").read_text(encoding="utf-8") == "A"
+    assert (home.slot_path("B") / "name.txt").read_text(encoding="utf-8") == "B"
+
+
+def test_repoint_with_no_junction_creates_one(home, io):
+    io.repoint(home.slot_path("A"))
+    assert target_name(home) == "A"
+
+
+def test_a_failed_swap_leaves_the_live_junction_exactly_where_it_was(home, io, monkeypatch):
+    jump.make_junction(home.junction, home.slot_path("A"))
+    real_rename = io.rename
+
+    def flaky(src, dst):
+        if Path(src).name == "hermes-agent.next":
+            raise PermissionError("simulated swap failure")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(io, "rename", flaky)
+    with pytest.raises(PermissionError):
+        io.repoint(home.slot_path("B"))
+    assert target_name(home) == "A"
+    assert not (home.home / "hermes-agent.next").exists() and not (home.home / "hermes-agent.prev").exists()
+
+
+def test_repoint_refuses_a_real_folder_and_a_missing_target(home, io):
+    home.junction.mkdir()
+    with pytest.raises(OSError, match="real folder"):
+        io.repoint(home.slot_path("A"))
+    home.junction.rmdir()
+    jump.make_junction(home.junction, home.slot_path("A"))
+    with pytest.raises(OSError, match="not a folder"):
+        io.repoint(home.slots_root / "nope")
+    assert target_name(home) == "A", "no new junction means the live one is untouched"
+
+
+def test_remove_junction_never_deletes_the_target(home, io):
+    jump.make_junction(home.junction, home.slot_path("A"))
+    io.remove_junction()
+    assert not home.junction.exists() and (home.slot_path("A") / "name.txt").is_file()
+
+
+# --- desktop plugins -----------------------------------------------------------------------
+
+
+def write_plugins(folder: Path, text: str) -> None:
+    (folder / "demo").mkdir(parents=True)
+    (folder / "demo" / "plugin.js").write_text(text, encoding="utf-8")
+
+
+def read_plugin(folder: Path) -> str:
+    return (folder / "demo" / "plugin.js").read_text(encoding="utf-8")
+
+
+def test_desktop_plugins_swap_in_from_next_and_restore(home, io):
+    write_plugins(home.desktop_plugins, "old")
+    write_plugins(home.desktop_plugins_next, "new")
+    assert io.swap_desktop_plugins("switch") is True
+    assert read_plugin(home.desktop_plugins) == "new" and read_plugin(home.desktop_plugins_prev) == "old"
+    assert not home.desktop_plugins_next.exists()
+    io.restore_desktop_plugins()
+    assert read_plugin(home.desktop_plugins) == "old" and read_plugin(home.desktop_plugins_next) == "new"
+    assert not home.desktop_plugins_prev.exists()
+
+
+def test_back_swaps_the_previous_plugins_in_and_restore_toggles_them_back(home, io):
+    write_plugins(home.desktop_plugins, "newer")
+    write_plugins(home.desktop_plugins_prev, "older")
+    assert io.swap_desktop_plugins("switch") is False, "no next staged and not a back: nothing to swap"
+    assert io.swap_desktop_plugins("back") is True
+    assert read_plugin(home.desktop_plugins) == "older" and read_plugin(home.desktop_plugins_prev) == "newer"
+    io.restore_desktop_plugins()
+    assert read_plugin(home.desktop_plugins) == "newer" and read_plugin(home.desktop_plugins_prev) == "older"
+
+
+def test_desktop_plugins_swap_with_no_current_folder(home, io):
+    write_plugins(home.desktop_plugins_next, "new")
+    assert io.swap_desktop_plugins("switch") is True
+    assert read_plugin(home.desktop_plugins) == "new" and not home.desktop_plugins_prev.exists()
+    io.restore_desktop_plugins()
+    assert read_plugin(home.desktop_plugins_next) == "new" and not home.desktop_plugins.exists()
+
+
+def test_staging_seeds_next_from_the_live_folder_and_never_writes_the_live_one(home, io):
+    write_plugins(home.desktop_plugins, "live")
+    write_plugins(home.desktop_plugins_next, "stale staging from an older prepare")
+    result = io.stage_desktop_plugins("B")
+    assert result.ok
+    assert read_plugin(home.desktop_plugins_next) == "live" and read_plugin(home.desktop_plugins) == "live"
+    argv, kwargs = io.run.calls[-1]
+    assert argv[1:3] == ["-c", STAGE_BOOT] and argv[3:] == [str(home.slot_path("B")), str(home.home),
+                                                           str(home.desktop_plugins_next)]
+    assert kwargs["cwd"] == str(home.slot_path("B"))
+
+
+# --- commands ------------------------------------------------------------------------------
+
+
+def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
+    deps = io.commands("python_deps", "B")
+    assert deps == [(["C:/base/python.exe", "-I", "-c", DEPS_BOOT, str(home.slot_path("B"))], str(home.slot_path("B")))]
+    launcher = str(home.slot_path("B") / ".hermes" / "bin" / "hermes.exe")
+    assert io.commands("check_version", "B")[0][0] == [launcher, "--version"]
+    assert io.commands("check_plugins", "B")[0][0] == [launcher, "plugins", "list"]
+    smoke = io.commands("check_gateway_import", "B")[0]
+    assert smoke[0][1:] == ["-c", IMPORT_SMOKE] and smoke[1] == str(home.slot_path("B"))
+    steps = io.commands("desktop", "B")
+    assert [a[0][0] for a in steps] == ["pnpm.cmd", "npm.cmd", "npm.cmd"]
+    assert steps[0][0][1:] == ["install", "--frozen-lockfile"] and steps[0][1] == str(home.slot_path("B"))
+    assert steps[2][0][-1] == f"-c.directories.output={home.slot_path('B') / 'apps' / 'desktop' / 'release'}"
+    assert steps[2][1] == str(home.slot_path("B") / "apps" / "desktop")
+    for name in ("pause", "resume", "gateway_stop"):
+        assert io.commands(name)[0][0][0] == str(io.home_launcher())
+    assert io.commands("pause")[0][0][1:] == ["pause", "--reason", flu.PAUSE_REASON]
+    for name in ("python_deps", "desktop", "check_version", "stage_plugins"):
+        for argv, cwd in io.commands(name, "B"):
+            assert str(home.slot_path("A")) not in " ".join(argv) + cwd
+
+
+def test_a_config_override_replaces_a_default_and_substitutes_placeholders(home):
+    config = {"commands": {"python_deps": [{"argv": ["tool", "{slot}", "{sha}", "{slot_name}", "{home}"], "cwd": "{home}"}]}}
+    io = RealJumpIO(home, run=Runner(), config=config, base_python="py")
+    ((argv, cwd),) = io.commands("python_deps", "B", "abc123")
+    assert argv == ["tool", str(home.slot_path("B")), "abc123", "B", str(home.home)] and cwd == str(home.home)
+
+
+def test_the_config_file_is_read_from_the_slots_folder(home):
+    home.config_path.write_text(json.dumps({"commands": {"pause": [["x"]]}}), encoding="utf-8")
+    assert RealJumpIO(home, run=Runner()).commands("pause")[0][0] == ["x"]
+    home.config_path.write_text("{nope", encoding="utf-8")
+    with pytest.raises(jump.JumpRefused, match="unreadable"):
+        RealJumpIO(home, run=Runner())
+
+
+def make_home_launcher(home):
+    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("rem launcher", encoding="utf-8")
+    return launcher
+
+
+@pytest.mark.parametrize("name, tail", [
+    ("pause", ["pause", "--reason", flu.PAUSE_REASON]),
+    ("resume", ["resume"]),
+    ("gateway_stop", ["gateway", "stop", "--yes"]),
+])
+def test_quiet_window_and_gateway_stop_go_through_the_home_launcher_outside_every_slot(home, io, name, tail):
+    argv = io.commands(name)[0][0]
+    launcher = home.home / "bin" / ("hermes.exe" if os.name == "nt" else "hermes")
+    assert argv[0] == str(launcher), "the launcher that reaches the code through the junction, not a slot's own"
+    assert argv[-len(tail):] == tail
+    assert not any(slot_path in Path(argv[0]).parents for slot_path in (home.slot_path("A"), home.slot_path("B"), home.junction))
+
+
+def test_the_default_gateway_start_is_a_jump_owned_script_that_never_names_a_slot_or_localappdata(home):
+    launched = []
+    io = RealJumpIO(home, run=Runner(), popen=lambda argv, **kw: launched.append((argv, kw)), sleep=lambda s: None,
+                    config={}, base_python="C:/base/python.exe")
+    make_home_launcher(home)
+    result = io.start_gateway()
+    assert result.ok, result.line
+    script = home.helper_root / "gateway-start.vbs"
+    assert launched[0][0] == ["explorer.exe", str(script)], "explorer starts it inside the signed-in user's session"
+    text = script.read_text(encoding="utf-8")
+    low = text.lower()
+    assert "localappdata" not in low and "venv" not in low and "hermes-agent" not in low
+    assert "ScriptFullName" in text, "the home comes from where the script sits"
+    assert "bin" in text and "hermes.exe" in text and "hermes.cmd" in text and "gateway restart --yes --detach" in text
+    assert "hermes.exe" in text.split("If Not fso.FileExists")[0], "the exe is tried first; the cmd is the fallback"
+    assert str(home.home) not in text, "no home path baked in: the script is the same for any home"
+
+
+def test_the_gateway_start_script_resolves_to_this_homes_launcher_from_its_own_location(home):
+    """Three folders up from the script is the home, which is where the launcher in bin lives."""
+    script = home.helper_root / "gateway-start.vbs"
+    assert script.parent.parent.parent == home.home
+
+
+def test_the_default_gateway_start_refuses_loudly_when_the_home_launcher_is_missing(home, io):
+    result = io.start_gateway()
+    assert not result.ok and "bin" in result.line and "hermes" in result.line and "missing" in result.line
+
+
+def test_the_home_launcher_prefers_the_exe_over_a_stale_cmd(home, io):
+    """A fresh home publishes ``bin\\hermes.exe``; an old ``hermes.cmd`` can name a tool folder that is gone."""
+    bin_dir = home.home / "bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "hermes.cmd").write_text("rem python-3.14.7 that no longer exists", encoding="utf-8")
+    assert io.home_launcher() == bin_dir / "hermes.cmd", "with no exe the cmd is still the only launcher there is"
+    (bin_dir / "hermes.exe").write_text("stub", encoding="utf-8")
+    assert io.home_launcher() == bin_dir / "hermes.exe"
+    assert io.commands("gateway_stop")[0][0][0] == str(bin_dir / "hermes.exe")
+
+
+def test_slot_python_comes_from_the_pm_environment_when_the_checkout_has_no_venv(home, io, tmp_path):
+    """Modern homes keep the environment under ``installs/<key>``; the helper cannot import ``pm`` to find it."""
+    environment = tmp_path / "env"
+    (environment / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.write_text("", encoding="utf-8")
+    install = home.home / "installs" / install_key(home.slot_path("B"))
+    install.mkdir(parents=True)
+    (install / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(environment)}}}), encoding="utf-8"
+    )
+    assert io.slot_python("B") == python
+    assert io.commands("check_gateway_import", "B")[0][0][0] == str(python)
+
+
+def test_slot_python_without_any_environment_names_the_legacy_path_so_the_check_fails_loudly(home, io):
+    """Never a different Python than the slot's own: no environment means the check must fail, not drift."""
+    legacy = home.slot_path("B") / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert not legacy.exists()
+    assert io.slot_python("B") == legacy
+    io.run_check("B", "gateway_import")
+    assert io.run.calls[-1][0][0] == str(legacy)
+
+
+def test_the_default_run_decodes_a_childs_utf8_output_instead_of_losing_it():
+    from hermes_cli.jump_io import _default_run
+
+    proc = _default_run([sys.executable, "-c", "import sys; sys.stdout.buffer.write('ok \u00e9'.encode('utf-8') + bytes([10]))"])
+    assert proc.returncode == 0 and "ok \u00e9" in proc.stdout
+
+
+def test_a_failing_command_names_the_step_and_the_tail_of_its_error(home, io):
+    io.run.codes["check_unused"] = 0
+    io.run.codes["--version"] = 3
+    result = io.run_check("B", "version")
+    assert not result.ok and "check_version" in result.line and "exit 3" in result.line and "it broke" in result.line
+
+
+def test_pause_and_resume_report_in_the_words_the_protocol_uses(home, io):
+    assert io.pause() == flu.StepResult(True, "hermes paused")
+    io.run.codes["hermes.exe pause"] = 1
+    assert io.pause().line.startswith("hermes pause failed")
+    assert io.resume().ok
+
+
+def test_every_launch_gets_the_homes_hermes_home_so_a_child_never_reads_the_wrong_install(home, io):
+    io.run_check("B", "version")
+    assert io.run.calls[-1][1]["env"]["HERMES_HOME"] == str(home.home)
+
+
+def test_pinned_node_and_pnpm_folders_lead_the_desktop_path(home, io):
+    (home.home / "node-26.12.1-win32-x64").mkdir()
+    (home.home / "pnpm-12.15.0-win32-x64").mkdir()
+    io.install_desktop("B")
+    path = io.run.calls[0][1]["env"]["PATH"].split(";")
+    assert path[0].endswith("node-26.12.1-win32-x64") and path[1].endswith("pnpm-12.15.0-win32-x64")
+
+
+def test_a_modern_home_keeps_its_tools_under_tools_and_they_still_lead_the_desktop_path(home, io):
+    (home.home / "tools" / "node-26.12.1-win32-x64").mkdir(parents=True)
+    (home.home / "tools" / "pnpm-12.15.0-win32-x64").mkdir(parents=True)
+    io.install_desktop("B")
+    path = io.run.calls[0][1]["env"]["PATH"].split(";")
+    assert path[0].endswith("node-26.12.1-win32-x64") and path[1].endswith("pnpm-12.15.0-win32-x64")
+
+
+def test_the_desktop_pack_starts_the_packaged_pnpm_exe_that_is_really_on_disk(home, io):
+    pnpm = home.home / "tools" / "pnpm-12.15.0-win32-x64"
+    node = home.home / "tools" / "node-26.12.1-win32-x64"
+    pnpm.mkdir(parents=True)
+    node.mkdir(parents=True)
+    (pnpm / "pnpm.exe").write_bytes(b"MZ")
+    (node / "npm.cmd").write_text("@echo off\n", encoding="utf-8")
+    steps = io.commands("desktop", "B")
+    assert steps[0][0][0] == str(pnpm / "pnpm.exe")
+    assert steps[1][0][0] == str(node / "npm.cmd") and steps[2][0][0] == str(node / "npm.cmd")
+
+
+def test_install_key_matches_pms(home):
+    from pm.environments import install_key as pm_key
+
+    for path in (home.slot_path("A"), home.slot_path("B"), home.junction, home.home / "hermes-agent"):
+        assert install_key(path) == pm_key(path)
+    jump.make_junction(home.junction, home.slot_path("A"))
+    assert install_key(home.junction) == pm_key(home.junction) == install_key(home.slot_path("A"))
+
+
+# --- environment seeding -------------------------------------------------------------------
+
+
+def test_seed_makes_the_new_key_a_junction_to_the_old_state_and_unseed_removes_only_the_link(home, io):
+    installs = home.home / "installs"
+    (installs / "oldkey").mkdir(parents=True)
+    (installs / "oldkey" / "facts.json").write_text("{}", encoding="utf-8")
+    result = io.seed_env(("oldkey", "newkey"))
+    assert result.ok and (installs / "newkey" / "facts.json").is_file()
+    assert io.seed_env(("oldkey", "newkey")).line.endswith("already seeded")
+    io.unseed_env(("oldkey", "newkey"))
+    assert not (installs / "newkey").exists() and (installs / "oldkey" / "facts.json").is_file()
+
+
+def test_seed_refuses_to_overwrite_state_and_tolerates_a_missing_old_one(home, io):
+    installs = home.home / "installs"
+    assert io.seed_env(("oldkey", "newkey")).ok, "nothing to seed is fine: the first launch builds it"
+    (installs / "oldkey").mkdir(parents=True)
+    (installs / "newkey").mkdir()
+    assert not io.seed_env(("oldkey", "newkey")).ok
+    io.unseed_env(("oldkey", "newkey"))
+    assert (installs / "newkey").is_dir(), "unseed never removes a real folder"
+
+
+# --- git: slot creation, fetch, checkout, worktrees ----------------------------------------
+
+
+@pytest.fixture
+def repo_world(tmp_path):
+    """A bare origin, and a 'live' checkout of it adopted as slot A behind a junction."""
+    layout = jump.Layout(tmp_path / "home")
+    layout.slots_root.mkdir(parents=True)
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    git(tmp_path, "init", "--bare", "-b", "force/carry", str(origin))
+    git(tmp_path, "clone", str(origin), str(seed))
+    (seed / "f.txt").write_text("one", encoding="utf-8")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-m", "one")
+    git(seed, "push", "origin", "HEAD:force/carry")
+    git(tmp_path, "clone", "-b", "force/carry", str(origin), str(layout.slot_path("A")))
+    jump.make_junction(layout.junction, layout.slot_path("A"))
+    io = RealJumpIO(layout, sleep=lambda s: None, config={})
+    yield layout, io, origin, seed
+    drop_links_then_rmtree(tmp_path)
+
+
+def test_ensure_fetch_resolve_and_checkout_build_the_inactive_slot_from_real_git(repo_world):
+    layout, io, _origin, seed = repo_world
+    head_a = git(layout.slot_path("A"), "rev-parse", "HEAD")
+    (seed / "f.txt").write_text("two", encoding="utf-8")
+    git(seed, "commit", "-am", "two")
+    git(seed, "push", "origin", "HEAD:force/carry")
+    tip = git(seed, "rev-parse", "HEAD")
+
+    io.ensure_slot("B")
+    assert (layout.slot_path("B") / ".git").exists()
+    assert git(layout.slot_path("B"), "remote", "get-url", "origin") == git(layout.slot_path("A"), "remote", "get-url", "origin")
+    io.fetch("B", "origin", "force/carry")
+    assert io.resolve_sha("B", None, "origin", "force/carry") == tip
+    assert io.resolve_sha("B", head_a, "origin", "force/carry") == head_a
+    io.checkout("B", tip)
+    assert io.slot_head("B") == tip and (layout.slot_path("B") / "f.txt").read_text(encoding="utf-8") == "two"
+    assert io.slot_head("A") == head_a, "the active slot never moved"
+    with pytest.raises(jump.JumpRefused, match="cannot resolve"):
+        io.resolve_sha("B", "0" * 40, "origin", "force/carry")
+
+
+def test_tracking_reads_the_upstream_remote_and_branch_of_a_real_checkout(repo_world):
+    layout, io, _origin, _seed = repo_world
+    assert io.tracking(layout.slot_path("A")) == ("origin", "force/carry")
+    git(layout.slot_path("A"), "branch", "--unset-upstream")
+    assert io.tracking(layout.slot_path("A")) is None
+
+
+def test_ensure_slot_refuses_a_folder_that_is_not_a_checkout(repo_world):
+    layout, io, *_ = repo_world
+    layout.slot_path("B").mkdir()
+    (layout.slot_path("B") / "stray.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(jump.JumpRefused, match="not a checkout"):
+        io.ensure_slot("B")
+
+
+def test_worktrees_are_repaired_to_the_slots_real_path(repo_world, tmp_path):
+    layout, io, *_ = repo_world
+    live = layout.slot_path("A")
+    work = tmp_path / "worktrees"
+    for name in ("w1", "w2"):
+        git(live, "worktree", "add", "-b", name, str(work / name))
+    gone = work / "w3"
+    git(live, "worktree", "add", "-b", "w3", str(gone))
+    import shutil
+
+    shutil.rmtree(gone)
+    result = io.repair_worktrees(live)
+    assert result.ok, result.line
+    assert "2 worktree(s)" in result.line and "1 missing on disk" in result.line and "(0 rewritten)" in result.line
+    for name in ("w1", "w2"):
+        pointer = (work / name / ".git").read_text(encoding="utf-8")
+        assert Path(pointer.removeprefix("gitdir:").strip()).resolve() == (live / ".git" / "worktrees" / name).resolve()
+        assert git(work / name, "rev-parse", "--show-toplevel")
+
+
+def test_worktrees_survive_the_move_and_a_later_switch_to_the_other_slot(repo_world, tmp_path):
+    """The whole point of the repair: after hermes-agent moves to slot B, the worktrees still work."""
+    layout, io, _origin, _seed = repo_world
+    live = layout.slot_path("A")
+    wt = tmp_path / "wt"
+    git(live, "worktree", "add", "-b", "feature", str(wt))
+    assert io.repair_worktrees(live).ok
+    io.ensure_slot("B")
+    io.fetch("B", "origin", "force/carry")
+    io.checkout("B", io.resolve_sha("B", None, "origin", "force/carry"))
+    io.repoint(layout.slot_path("B"))
+    assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "feature"
+    assert git(wt, "status", "--short") == ""
+    io.repoint(live)
+    assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "feature"
+
+
+# --- processes and the lock ----------------------------------------------------------------
+
+
+def test_processes_inside_finds_a_process_working_in_the_folder_and_ignores_itself(home, io):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=str(home.slot_path("A")))
+    try:
+        deadline = time.monotonic() + 15
+        found = []
+        while not found and time.monotonic() < deadline:
+            found = io.processes_inside(home.slot_path("A"))
+            time.sleep(0.2)
+        assert any(f"pid {child.pid} " in line for line in found), found
+        assert io.processes_inside(home.slot_path("B")) == []
+        assert io.wait_until_nothing_inside(home.slot_path("A"), 0) is False
+    finally:
+        child.kill()
+        child.wait()
+    assert io.wait_until_nothing_inside(home.slot_path("A"), 15) is True
+
+
+def test_desktop_running_looks_only_at_this_homes_win_unpacked(home, io):
+    assert io.desktop_running() is False
+
+
+def test_relaunch_desktop_needs_the_new_slots_exe(home, io):
+    jump.make_junction(home.junction, home.slot_path("A"))
+    result = io.relaunch_desktop("A")
+    assert not result.ok and "does not exist" in result.line
+
+
+def test_relaunch_desktop_launches_once_desktop_has_exited(home, io):
+    jump.make_junction(home.junction, home.slot_path("A"))
+    exe = home.slot_path("A") / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("x", encoding="utf-8")
+    launched = []
+    io.popen = lambda argv, **kw: launched.append(argv)
+    result = io.relaunch_desktop("A")
+    assert result.ok and launched == [[str(home.junction / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe")]]
+
+
+def test_a_desktop_that_cannot_be_launched_is_a_failed_step_not_a_crash(home, io):
+    jump.make_junction(home.junction, home.slot_path("A"))
+    exe = home.slot_path("A") / "apps" / "desktop" / "release" / "win-unpacked" / "Hermes.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("x", encoding="utf-8")
+
+    def refuse(argv, **kw):
+        raise OSError("not a valid Windows program")
+
+    io.popen = refuse
+    result = io.relaunch_desktop("A")
+    assert not result.ok and "desktop relaunch failed" in result.line and "switch itself is done" in result.line
+
+
+def test_the_lock_is_the_update_lock_on_the_slots_folder(home, io, monkeypatch):
+    from hermes_cli import update_lock
+
+    monkeypatch.setenv("HERMES_HOME", str(home.home))
+    with io.lock():
+        marker = update_lock.read_live_update(path=update_lock.update_marker_path(), install_root=home.slots_root)
+        assert marker is not None
+    assert update_lock.read_live_update(path=update_lock.update_marker_path(), install_root=home.slots_root) is None
+
+
+def test_without_psutil_the_process_list_comes_from_windows(home):
+    """The switch helper runs on a bare interpreter, so adopt must work without psutil."""
+    io = RealJumpIO(home, config={})
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(home.slot_path("A"))])
+    try:
+        deadline = time.monotonic() + 30
+        found = []
+        while not found and time.monotonic() < deadline:
+            found = [p for p in io._cim_processes() if p["pid"] == child.pid]
+            time.sleep(0.5)
+        assert found and str(home.slot_path("A")) in found[0]["cmdline"][0]
+    finally:
+        child.kill()
+        child.wait()
+
+
+# --- waiting for exactly one process -------------------------------------------------------
+
+
+def test_wait_for_pid_exit_returns_when_that_process_ends_and_times_out_while_it_lives(home, io):
+    import subprocess
+    import sys
+
+    quick = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1)"])  # test stand-in: ok
+    try:
+        assert io.wait_for_pid_exit(quick.pid, 30) is True
+    finally:
+        quick.kill()
+        quick.wait()
+    slow = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # test stand-in: ok
+    try:
+        assert io.wait_for_pid_exit(slow.pid, 0.3) is False, "a live process times out instead of waiting forever"
+    finally:
+        slow.kill()
+        slow.wait()
+    assert io.wait_for_pid_exit(slow.pid, 5) is True, "a process that is already gone counts as closed"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="OpenProcess is Windows only")
+def test_only_an_invalid_pid_error_means_gone_an_access_denied_error_is_a_refusal(home, io, monkeypatch):
+    import _winapi
+
+    def denied(*args):
+        raise PermissionError(13, "Access is denied", None, 5)
+
+    monkeypatch.setattr(_winapi, "OpenProcess", denied)
+    with pytest.raises(jump.JumpRefused, match="cannot watch process 4242"):
+        io.wait_for_pid_exit(4242, 1)
+
+    def invalid(*args):
+        raise OSError(22, "The parameter is incorrect", None, 87)
+
+    monkeypatch.setattr(_winapi, "OpenProcess", invalid)
+    assert io.wait_for_pid_exit(4242, 1) is True
+
+
+def test_upstream_subject_and_behind_count_come_from_the_tracking_ref_and_fetch_moves_it(repo_world):
+    layout, io, _origin, seed = repo_world
+    first = io.upstream("origin", "force/carry")
+    assert first is not None and first["behind_count"] == 0 and first["subject"] == "one"
+    assert first["sha"] == git(layout.junction, "rev-parse", "HEAD")
+    (seed / "f.txt").write_text("two", encoding="utf-8")
+    git(seed, "commit", "-am", "second change")
+    git(seed, "push", "origin", "HEAD:force/carry")
+    assert io.upstream("origin", "force/carry")["behind_count"] == 0, "no network until a fetch is asked for"
+    assert io.fetch_upstream("origin", "force/carry", 60) is None
+    after = io.upstream("origin", "force/carry")
+    assert after["behind_count"] == 1 and after["subject"] == "second change"
+    assert after["sha"] == git(seed, "rev-parse", "HEAD")
+    assert io.upstream("origin", "no/such-branch") is None
+
+
+def test_a_fetch_that_fails_is_reported_not_raised(repo_world):
+    _layout, io, _origin, _seed = repo_world
+    problem = io.fetch_upstream("nowhere", "force/carry", 60)
+    assert problem and "git fetch nowhere force/carry failed" in problem
+
+
+def test_commit_subject_reads_the_slots_own_history(repo_world):
+    layout, io, _origin, _seed = repo_world
+    assert io.commit_subject("A", git(layout.slot_path("A"), "rev-parse", "HEAD")) == "one"
+    assert io.commit_subject("A", "0" * 40) is None
+
+
+# --- prepare --auto: priority, window, disk --------------------------------------------------
+
+PRIORITY_PROBE = "\n".join([
+    "import ctypes, subprocess, sys",
+    "from pathlib import Path",
+    "from hermes_cli import jump",
+    "from hermes_cli.jump_io import RealJumpIO",
+    "k = ctypes.windll.kernel32",
+    "k.GetCurrentProcess.restype = ctypes.c_void_p",
+    "k.GetPriorityClass.argtypes = [ctypes.c_void_p]",
+    "io = RealJumpIO(jump.Layout(Path(sys.argv[1])))",
+    "assert io.lower_priority().ok",
+    "print(hex(k.GetPriorityClass(k.GetCurrentProcess())))",
+    "child = subprocess.run([sys.executable, '-c', 'import ctypes; k = ctypes.windll.kernel32; "
+    "k.GetCurrentProcess.restype = ctypes.c_void_p; k.GetPriorityClass.argtypes = [ctypes.c_void_p]; "
+    "print(hex(k.GetPriorityClass(k.GetCurrentProcess())))'], capture_output=True, text=True)",
+    "print(child.stdout.strip())",
+])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="priority classes are Windows only")
+def test_lower_priority_sets_below_normal_and_children_inherit_it(tmp_path):
+    repo = Path(__file__).resolve().parents[2]
+    done = subprocess.run([sys.executable, "-c", PRIORITY_PROBE, str(tmp_path)], capture_output=True, text=True,
+                          cwd=str(repo), env={**os.environ, "PYTHONPATH": str(repo)}, check=False)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.split() == ["0x4000", "0x4000"], done.stdout
+
+
+def test_every_child_runs_without_a_window(monkeypatch):
+    from hermes_cli import jump_io, update_custody
+
+    seen = {}
+
+    def capture(argv, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(update_custody, "run", capture)
+    jump_io._default_run(["git", "--version"])
+    if os.name == "nt":
+        assert seen["creationflags"] & flu.CREATE_NO_WINDOW
+
+
+def test_free_space_is_read_from_the_slots_volume_and_the_floor_is_configurable(home):
+    io = RealJumpIO(home, run=Runner(), popen=lambda *a, **k: None, sleep=lambda s: None, config={})
+    assert io.free_space_gb() > 0
+    assert io.auto_min_free_gb() == 15
+    configured = RealJumpIO(home, run=Runner(), sleep=lambda s: None, config={"budgets": {"auto_min_free_gb": 40}})
+    assert configured.auto_min_free_gb() == 40.0
