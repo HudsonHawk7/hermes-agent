@@ -35,9 +35,72 @@ import shutil
 import time
 from pathlib import Path
 
-from pm.filesystem import long_root
+from pm.filesystem import is_junction, long_root
 
 logger = logging.getLogger(__name__)
+
+
+def _junction_target_name(entry: Path) -> str | None:
+    """The real state dir behind an ``installs/`` entry that is a link, by name.
+
+    A junction is how a state dir is moved to another disk without losing its path, and
+    ``Path.is_symlink()`` is False for one. Its target is a deletion candidate in its own right
+    whenever it is reachable under a second name, so a kept entry keeps its target too.
+    """
+    if not (entry.is_symlink() or is_junction(entry)):
+        return None
+    try:
+        target = entry.resolve()
+    except OSError:
+        return None
+    return target.name if target.is_dir() and target.name else None
+
+
+def _remove_link(entry: Path) -> bool:
+    """Remove one ``installs/`` entry that is a link: the entry, never what it points at.
+
+    A junction is removed by ``rmdir`` (the target stays); a symlink is unlinked. Recursing with
+    ``rmtree`` instead would walk through the link and empty the real state dir behind it.
+    """
+    with contextlib.suppress(OSError):
+        if is_junction(entry) or (os.name == "nt" and entry.is_dir()):
+            entry.rmdir()
+        else:
+            entry.unlink()
+    return not os.path.lexists(entry)
+
+
+def _slot_checkouts(data_root: Path) -> list[Path]:
+    """Every jump slot that is a real checkout under ``<data root>/slots``."""
+    from hermes_cli.jump import Layout
+
+    layout = Layout(data_root)  # derived from installs/, never a hardcoded home
+    return [path for path in (layout.slot_path(slot) for slot in ("A", "B")) if (path / "hermes_cli").is_dir()]
+
+
+def _slot_state_names(installs: Path, slots: list[Path]) -> set[str]:
+    """State dirs that hold a slot's environment under a name its path no longer hashes to.
+
+    ``jump adopt`` turns the live ``hermes-agent`` checkout into ``slots/A``, and a state dir keeps
+    the key of the path it was first built under. The slot's own key alone would leave that state
+    unkept -- slot A lost its environment this way -- so a state whose record names a slot checkout
+    is kept by its own name as well.
+    """
+    if not slots:
+        return set()
+    wanted = {slot.resolve() for slot in slots}
+    names: set[str] = set()
+    for entry in installs.iterdir():
+        record = entry / "inputs" / ".project-root"
+        if not record.is_file():
+            continue
+        try:
+            root = Path(record.read_text(encoding="utf-8-sig").strip()).resolve()
+        except OSError:
+            continue
+        if root in wanted:
+            names.add(entry.name)
+    return names
 
 
 def _provably_deleted(root: Path, data_root: Path) -> bool:
@@ -148,7 +211,9 @@ def _remove_contents(state: Path) -> bool:
     for child in state.iterdir():
         if child.name in _KEPT_UNTIL_LAST:
             continue
-        if child.is_dir() and not child.is_symlink():
+        if is_junction(child):
+            _remove_link(child)  # a child junction is unlinked, never emptied through
+        elif child.is_dir() and not child.is_symlink():
             shutil.rmtree(long_root(child), ignore_errors=True)
         else:
             with contextlib.suppress(OSError):
@@ -168,6 +233,12 @@ def collect_orphan_install_states(installs: Path) -> list[Path]:
     retention = _retention_seconds(installs.parent)
     removed: list[Path] = []
     for state in [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention)]:
+        if is_junction(state) or state.is_symlink():
+            # The record was read through the link: remove the entry, never what it points at.
+            if _remove_link(state):
+                removed.append(state)
+                logger.info("removed orphan install-state link %s", state.name)
+            continue
         with _install_lock(state) as locked:
             if not locked or not _is_orphan(state, data_root, retention) or _leased(state):
                 logger.debug("orphan install state %s is held or back in use; skipped", state.name)
@@ -219,7 +290,11 @@ def live_install_state_names(installs: Path) -> set[str]:
     """State-dir names the running gateway's checkout still needs.
 
     Reads the gateway lock when one is held, plus the install next to this
-    ``installs/`` tree (the live checkout). Empty means detection failed.
+    ``installs/`` tree (the live checkout), plus every jump slot checkout under
+    ``<data root>/slots``: each slot is a full install, and the standby slot's environment
+    must survive or ``hermes jump back`` finds the slot not ready. A kept entry that is a
+    junction also keeps the state dir behind it, by name.
+    Empty means detection failed.
     Callers must not mtime-prune on an empty set.
     """
     from pm.environments import install_key
@@ -248,6 +323,13 @@ def live_install_state_names(installs: Path) -> set[str]:
     sibling = data_root / "hermes-agent"
     if (sibling / "hermes_cli").is_dir():
         names.add(install_key(sibling))
+    slots = _slot_checkouts(data_root)
+    names.update(install_key(slot) for slot in slots)
+    names.update(_slot_state_names(installs, slots))
+    for name in list(names):
+        target_name = _junction_target_name(installs / name)
+        if target_name is not None:
+            names.add(target_name)
     return names
 
 
@@ -280,6 +362,10 @@ def retain_install_state_names(
     others.sort(key=_state_mtime, reverse=True)
     kept = set(live_names)
     kept.update(p.name for p in others[: max(0, keep_newest)])
+    for name in list(kept):  # a kept junction keeps the state dir behind it too
+        target_name = _junction_target_name(installs / name)
+        if target_name is not None:
+            kept.add(target_name)
     return kept
 
 
@@ -326,7 +412,15 @@ def prune_install_states(
         return removed
     keep = retain_install_state_names(installs, keep_newest=keep_newest, live_names=live)
     for state in sorted(installs.iterdir(), key=lambda path: path.name):
-        if not state.is_dir() or state.name in keep:
+        if state.name in keep:
+            continue
+        if is_junction(state) or state.is_symlink():
+            # Never empty a state dir through the link: remove the entry, leave the target whole.
+            if _remove_link(state):
+                removed.append(state)
+                logger.info("removed non-retained install-state link %s", state.name)
+            continue
+        if not state.is_dir():
             continue
         if _remove_unheld(state):
             removed.append(state)
