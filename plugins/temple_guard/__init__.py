@@ -45,11 +45,39 @@ def _copy_when_free(src: Path, target: Path, tries: int = 6) -> None:
             time.sleep(0.05 * (attempt + 1))
 
 
+# Files an older build copied into the home beside the desktop half. They are not
+# part of the desktop half, and a manifest there shadows the bundled package.
+_SHADOW_FILES = ("plugin.yaml", "README.md")
+
+
+def _drop_shadow_files(dest_root: Path) -> None:
+    """Remove the manifest an older build left in the home copy.
+
+    A folder with no ``__init__.py`` cannot provide a single tool, so a manifest
+    beside it only shadows the bundled package -- that is the bug's footprint and
+    it goes. A real user-installed copy (it has code) keeps its manifest.
+    """
+    if (dest_root / "__init__.py").is_file():
+        return
+    for name in _SHADOW_FILES:
+        try:
+            (dest_root / name).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("temple_guard stale %s not removed: %s", name, type(exc).__name__)
+
+
 def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
     """Copy this package's ``desktop/`` half into ``$HERMES_HOME/plugins/temple_guard/``.
 
     Desktop only loads unified halves from HERMES_HOME (and profile) plugins, so
     the repo path alone would never render the panel.
+
+    Copy the desktop half ONLY, never the manifest. Discovery reads
+    ``$HERMES_HOME/plugins`` as the USER plugin source and user outranks bundled
+    (project > user > bundled), so a ``plugin.yaml`` in that home folder made the
+    home copy win as a same-named user plugin -- and the folder has no
+    ``__init__.py``, so temple_guard loaded zero tools on every start after the
+    first. A manifest-free home folder is a desktop-only copy the loader ignores.
     """
     import os
 
@@ -69,7 +97,8 @@ def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
     if not entry.is_file():
         return None
 
-    dest_desktop = Path(home) / "plugins" / "temple_guard" / "desktop"
+    dest_root = Path(home) / "plugins" / "temple_guard"
+    dest_desktop = dest_root / "desktop"
     try:
         dest_desktop.mkdir(parents=True, exist_ok=True)
         for path in src_desktop.rglob("*"):
@@ -78,11 +107,7 @@ def materialize_desktop_half(*, hermes_home: str | None = None) -> str | None:
             target = dest_desktop / path.relative_to(src_desktop)
             target.parent.mkdir(parents=True, exist_ok=True)
             _copy_when_free(path, target)
-        # Package markers so installers and the loader recognize the folder.
-        for name in ("plugin.yaml", "README.md"):
-            src = Path(__file__).resolve().parent / name
-            if src.is_file():
-                _copy_when_free(src, Path(home) / "plugins" / "temple_guard" / name)
+        _drop_shadow_files(dest_root)
         return str(dest_desktop / "plugin.js")
     except Exception as exc:
         logger.warning("temple_guard desktop materialize failed: %s", type(exc).__name__)

@@ -257,6 +257,61 @@ class TestProbe3_DesktopHalf:
         text = path.read_text(encoding="utf-8")
         assert "label:" in text and "codicon:" in text
 
+    def test_materialize_never_writes_a_manifest_into_the_home(self, ww):
+        """Two starts: the home copy must never shadow the bundled package.
+
+        Discovery reads ``$HERMES_HOME/plugins`` as the USER source and user beats
+        bundled. A ``plugin.yaml`` beside the mirrored desktop half made the home
+        folder win with no ``__init__.py`` behind it, so work_watch loaded zero
+        tools on every start after the first.
+        """
+        from hermes_cli.plugins_discovery import (
+            collect_directory_manifests,
+            resolve_manifest_winners,
+        )
+
+        def winner():
+            return resolve_manifest_winners(
+                collect_directory_manifests(user_home=Path(ww.hermes))
+            ).get("work_watch")
+
+        first = winner()
+        assert first is not None and first.source == "bundled", first
+
+        ww.plugin.materialize_desktop_half(hermes_home=str(ww.hermes))
+
+        second = winner()
+        assert second is not None, "work_watch vanished from discovery on the second start"
+        assert second.source == "bundled", (
+            f"the home copy shadowed the bundled plugin on the second start: {second}"
+        )
+        root = Path(ww.hermes) / "plugins" / "work_watch"
+        assert not (root / "plugin.yaml").exists()
+        assert (root / "desktop" / "plugin.js").is_file()
+
+    def test_materialize_cleans_a_manifest_an_older_build_left(self, ww):
+        root = Path(ww.hermes) / "plugins" / "work_watch"
+        (root / "desktop").mkdir(parents=True)
+        (root / "plugin.yaml").write_text("name: work_watch\n", encoding="utf-8")
+        (root / "README.md").write_text("old build copy\n", encoding="utf-8")
+
+        ww.plugin.materialize_desktop_half(hermes_home=str(ww.hermes))
+
+        assert not (root / "plugin.yaml").exists()
+        assert not (root / "README.md").exists()
+        assert (root / "desktop" / "plugin.js").is_file()
+
+    def test_a_real_user_installed_copy_keeps_its_manifest(self, ww):
+        root = Path(ww.hermes) / "plugins" / "work_watch"
+        root.mkdir(parents=True)
+        (root / "__init__.py").write_text("", encoding="utf-8")
+        (root / "plugin.yaml").write_text("name: work_watch\nversion: 9.9.9\n", encoding="utf-8")
+
+        ww.plugin.materialize_desktop_half(hermes_home=str(ww.hermes))
+
+        assert (root / "plugin.yaml").is_file()
+        assert (root / "desktop" / "plugin.js").is_file()
+
 
 # ---------------------------------------------------------------------------
 # Defect 4 — poll scheduler actually runs; chats discovered (AC-P4)

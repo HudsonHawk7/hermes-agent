@@ -46,10 +46,12 @@ def is_test_library(directory, skin: str = "call") -> bool:
 
 
 def read_yaml(path: Path):
-    import yaml
+    # Hermes ships ruamel, not PyYAML: read through the reader the plugin guide publishes.
+    from hermes_yaml import safe_load
+    from ruamel.yaml.error import YAMLError
     try:
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError):
+        data = safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, YAMLError):
         return None
     return data if isinstance(data, dict) else None
 
