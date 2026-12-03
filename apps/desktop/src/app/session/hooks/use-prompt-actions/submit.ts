@@ -29,6 +29,7 @@ import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { consumePendingCredentialWarning, requestDesktopOnboarding } from '@/store/onboarding'
 import { trackPendingSubmission } from '@/store/pending-submissions'
 import { isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
+import { sendHoldLabel, sendsHeld, waitForSendHolds } from '@/store/send-hold'
 import {
   $activeSessionId,
   $sessions,
@@ -116,6 +117,17 @@ interface SubmitPromptDeps {
     setMessages: (updater: (current: ChatMessage[]) => ChatMessage[]) => void
   }
 }
+
+/** How long a user send waits for a chat that is being opened to bind before
+ *  it gives the draft back with an error. Long enough to cover a cold backend
+ *  plus the bind (12/2 measured ~2.8 s warm; cold spawns are tens of seconds),
+ *  short enough that a wedged open is not a composer that ignores Enter. */
+const SEND_HOLD_MAX_WAIT_MS = 120_000
+
+/** One held submit at a time: a second Enter while the first is waiting must
+ *  not queue the same draft twice the moment the hold clears. Module scope is
+ *  per window/renderer, which is exactly the scope of the composer. */
+let heldSubmitWaiter = false
 
 // #140968: serve unstages the images of a send the gateway owner refused, so the restored chips must
 // not claim the session still holds them. Un-stage them (original source path back, no session
@@ -422,6 +434,49 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // frequently not the session on screen, so the foreground flag would gate
       // one session's send on another session's turn.
       const hasSendable = Boolean(visibleText || attachments.length || hasImage)
+
+      // The window can be MOVING between chats when Enter lands: a roster click
+      // opens a bot's chat, and that chat cannot be bound until it exists on
+      // HER backend — seconds on a cold one (12/2: the pane's owner hint in
+      // 4 ms, her row in her state.db ~2.8 s later, the bind after that). A
+      // line typed in the gap is meant for HER, but everything below resolves
+      // its destination from what is on screen, so the turn was stored in the
+      // previous bot's profile with no signal at all. The surface doing the
+      // move claims a send hold for the window; wait it out here, then read
+      // the destination — which is now the chat that actually got bound.
+      // Nothing is dropped: the draft stays in the composer while we wait, and
+      // the composer shows the hold. Explicitly targeted sends (a tile's own
+      // session, a queue drain) are not waiting on anybody's move.
+      if (
+        hasSendable &&
+        !options?.sessionId &&
+        !options?.storedSessionId &&
+        !options?.fromQueue &&
+        sendsHeld()
+      ) {
+        if (heldSubmitWaiter) {
+          // A second Enter during the wait must not turn one draft into two
+          // sends the moment the hold clears — the first press owns it.
+          return false
+        }
+
+        heldSubmitWaiter = true
+
+        try {
+          if ((await waitForSendHolds(SEND_HOLD_MAX_WAIT_MS)) === 'timeout') {
+            notifyError(
+              new Error(
+                `${sendHoldLabel() ?? 'The chat you opened'} is taking longer than expected. Your message is still in the composer — press Enter again when the chat opens.`
+              ),
+              copy.promptFailed
+            )
+
+            return false
+          }
+        } finally {
+          heldSubmitWaiter = false
+        }
+      }
 
       const guardSessionId = options?.sessionId ?? activeSessionIdRef.current
       const serverQueue = serverOwnsComposerQueue(options?.storedSessionId ?? guardSessionId)
