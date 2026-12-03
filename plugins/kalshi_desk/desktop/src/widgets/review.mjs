@@ -34,7 +34,7 @@ function spotAgainstLine(market, spot) {
 // One side's break-even in words: the whole-cent price paper pays at the ask, and the share of wins it needs.
 function breakEvenLine(market, side, count, facts) {
   const SIDE = side.toUpperCase()
-  if (market.stale) return `${SIDE}: no fresh quote, so no price to break even against.`
+  if (market.missing) return `${SIDE}: no fresh quote, so no price to break even against.`
   const units = unitsOf(market[`${side}_ask_dollars`])
   if (units != null && units > 9900 && units < 10000) return `${SIDE}: the ask is ${quoteWord(market, side, 'ask')}, above the 99¢ paper can buy.`
   const price = askFor(market, side)
@@ -75,7 +75,8 @@ function ReviewWidget({ state, store }) {
       ? null
       : h('div', { className: 'kd-even', 'data-fact': 'break-even' },
         h('h3', null, 'Break-even after the fee'),
-        ...['yes', 'no'].map(side => h('p', { key: side, 'data-side': side }, breakEvenLine(market, side, count, facts))),
+        ...['yes', 'no'].map(side => h('p', { key: side, 'data-side': side, className: market.stale === true ? 'kd-stale-v' : undefined }, breakEvenLine(market, side, count, facts))),
+        market.stale === true ? h('p', { className: 'kd-old' }, 'These asks are from an old quote; the live feed has not read a newer one.') : null,
         h('p', { className: 'fdesk-fine' }, `At the ask, for the ticket's ${count} contract${count === 1 ? '' : 's'}: the price plus its share of the order's taker fee, out of the $1 a win pays.`)),
     h('div', { className: 'kd-last5', 'data-fact': 'settled' },
       h('h3', null, 'Last five settled in this series'),
@@ -89,4 +90,4 @@ function ReviewWidget({ state, store }) {
   )
 }
 
-registerWidget({ id: 'review', title: 'Market review', defaultOn: true, span: 3, dock: null, render: ReviewWidget })
+registerWidget({ id: 'review', title: 'Market review', defaultOn: true, span: 3, minSpan: 2, dock: null, render: ReviewWidget })

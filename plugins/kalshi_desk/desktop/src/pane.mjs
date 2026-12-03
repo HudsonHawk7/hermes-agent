@@ -74,20 +74,6 @@ export function startPolling({ visible, refresh, schedule, clear, interval }) {
   return { arm, stop, follow, get timer() { return timer }, get armed() { return armed } }
 }
 
-export function ticketModel(ticket) {
-  const liveNull = ticket.live_orders_enabled == null
-  return {
-    locked: true,
-    placeEnabled: false,
-    liveRed: liveNull,
-    liveText: ticket.live_message,
-    keyLines: [
-      `${ticket.api_key_setting} is ${ticket.api_key_id}`,
-      `${ticket.private_key_setting} is ${ticket.private_key}`,
-    ],
-  }
-}
-
 export function dollars(centsValue) {
   if (centsValue == null) return '—'
   const whole = Math.abs(Number(centsValue))

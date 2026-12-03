@@ -78,8 +78,6 @@ const CT = 'America/Chicago'
 
 function ticket() {
   return {
-    live_orders_enabled: null,
-    live_message: 'kalshi.live_orders_enabled is NULL. Real orders are off.',
     api_key_id: 'NULL',
     private_key: 'NULL',
     api_key_setting: 'kalshi.api_key_id',
@@ -99,7 +97,9 @@ function shotWith(rule) {
     settled: [],
     bars: [],
     read: 'a written read. not a pick.',
-    paper: { on: false, setting: 'kalshi.paper_cash_usd', message: 'kalshi.paper_cash_usd is NULL. Paper desk is off.' },
+    paper: startingBook(),
+    mode: 'paper',
+    modes: { paper: { available: true, reason: null }, live: { available: false, reason: 'Live trading is not installed in this build.' } },
     opening: {
       rule,
       log: [],
@@ -132,9 +132,19 @@ const OFF_WITH_BOUND = {
   sends: false,
 }
 
+// I: paper with every setting NULL runs on its starting values; there is no off state and no ledger until a fill.
+function startingBook() {
+  return {
+    ...onBook(),
+    in_use: { cash_usd: '100.00', max_contracts: 50, fee_rate: '0.07', starting: ['kalshi.paper_cash_usd', 'kalshi.paper_max_contracts', 'kalshi.fee_rate'] },
+    ledger_path_set: false,
+  }
+}
+
 function onBook() {
   return {
     on: true, setting: 'kalshi.paper_cash_usd', cash_cents: 10000, book: 'kalshi-paper',
+    in_use: { cash_usd: '100.00', max_contracts: 50, fee_rate: '0.07', starting: [] },
     fee_setting: 'kalshi.fee_rate', fee_rate: '0.07', fee_error: null, before_fees: false,
     summary: { cash_cents: 10000, cash_left_cents: 10000, reserved_cents: 0, equity_cents: 10000, realized_cents: 0, open_cents: 0, fees_cents: 0, before_fees: false },
     placements: [], opening_skips: [], days: {},
@@ -421,6 +431,9 @@ const text = (selector, root = document) => {
   return node ? node.textContent : null
 }
 
+// Every stylesheet the mounted desk drew, as one string.
+const CANVAS_TEXT = () => [...document.querySelectorAll('.kd style')].map(node => node.textContent).join('\n')
+
 function factValue(label) {
   const row = [...document.querySelectorAll('.fdesk-facts.stack div')].find(node => node.querySelector('span') && node.querySelector('span').textContent === label)
   return row ? row.querySelector('b').textContent : null
@@ -679,11 +692,11 @@ test('a null place-within bound stays named NULL', async () => {
   }
 })
 
-// ---- B: the paper ticket when paper is off: the settings door ---------------------------------------------------
+// ---- I: one mode, paper on its starting values -------------------------------------------------------------------
 
-// t_e20f8100 slice a: the GM's live config has every paper setting NULL, so the desk said "Paper desk is off" and
-// he could not book a paper trade at all. The ticket's red NULL line carries the desk's own settings door.
-test('B: with paper off the ticket is the settings door, and Turn on paper trading posts through ctx.rest and re-reads', async () => {
+// t_e20f8100 slice a, then ruling I: every paper setting NULL used to read "Paper desk is off" behind a "Turn on
+// paper trading" gate. Paper now runs on its starting values; the ticket says which, with a Change.
+test('I: with every paper setting NULL the ticket trades on the starting values, says them on one line, and Change saves new ones', async () => {
   const loaded = await loadBundle()
   let view
   try {
@@ -691,18 +704,41 @@ test('B: with paper off the ticket is the settings door, and Turn on paper tradi
     shot.paper_setup = setupDoor()
     view = await mountWithRest(loaded.plugin, deskRest(shot, { '/paper/setup': { written: shot.paper_setup.settings, sent: false } }))
     const ticketBox = document.querySelector('.kd-dock [data-widget="ticket"]')
-    assert.equal(text('.kalshi-null', ticketBox), 'kalshi.paper_cash_usd is NULL. Paper desk is off.')
+    assert.equal(text('.kd-inuse > span', ticketBox), 'Paper: $100.00 cash · 50 contracts max a fill · fee rate 0.07 (starting values)')
+    assert.equal(text('.kd-ticket > p.fdesk-fine', ticketBox), 'No open market to trade in this read.', 'the ticket is there from the first read, waiting only on a market')
+    assert.doesNotMatch(document.body.textContent, /Paper desk is off|Turn on paper trading|paper off|is off\b.*Paper/i)
+    assert.equal(button('Turn on paper trading'), undefined)
+    const change = button('Change', ticketBox)
+    assert.equal(change.getAttribute('aria-expanded'), 'false')
+    assert.equal(ticketBox.querySelector('.kalshi-paper-setup'), null, 'the form is shut until Change')
+    await press(change)
+    assert.equal(button('Cancel', ticketBox).getAttribute('aria-expanded'), 'true')
     assert.match(ticketBox.textContent, /July 7, 2026/)
-    assert.match(ticketBox.textContent, /Blank keeps kalshi\.fee_rate as it is/, 'UI driver finding 5: blank never means NULL when a rate is set')
-    assert.deepEqual([...ticketBox.querySelectorAll('.kalshi-paper-setup input')].map(item => item.value), ['100', '50', '0.07'], 'the defaults come from the snapshot, shown for the GM to change')
-    assert.equal(button('Add paper fill'), undefined, 'no ticket while paper is off')
-    assert.match(text('[data-widget="paperbook"] .kd-paperbook'), /Turn paper trading on from the Paper ticket\./)
-    await press(button('Turn on paper trading'))
+    const inputs = [...ticketBox.querySelectorAll('.kalshi-paper-setup input')]
+    assert.deepEqual(inputs.map(item => item.value), ['100', '50', '0.07'], 'the form opens on the values in use')
+    await typeInto(inputs[0], '25')
+    await press(button('Save paper values', ticketBox))
     const setup = view.calls.find(call => call.path === '/paper/setup')
     assert.ok(setup, 'the setup did not go through ctx.rest')
     assert.equal(setup.method, 'POST')
-    assert.deepEqual(setup.body, { cash_usd: 100, max_contracts: 50, fee_rate: 0.07 })
-    assert.equal(view.calls.filter(call => call.path === '/snapshot').length, 2, 'the desk re-reads itself after the setup')
+    assert.deepEqual(setup.body, { cash_usd: 25, max_contracts: 50, fee_rate: 0.07 })
+    assert.equal(view.calls.filter(call => call.path === '/snapshot').length, 2, 'the desk re-reads itself after the save')
+    assert.equal(ticketBox.querySelector('.kalshi-paper-setup'), null, 'a save closes the form')
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('I: a set value is said without "starting"; one NULL value names itself as the starting one', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const shot = shotWith(ON_RULE)
+    shot.paper_setup = setupDoor()
+    shot.paper = { ...onBook(), cash_cents: 2500, in_use: { cash_usd: '25.00', max_contracts: 10, fee_rate: '0.07', starting: ['kalshi.fee_rate'] } }
+    view = await mountWithRest(loaded.plugin, deskRest(shot))
+    assert.equal(text('.kd-dock .kd-inuse > span'), 'Paper: $25.00 cash · 10 contracts max a fill · fee rate 0.07 (kalshi.fee_rate at the starting value)')
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()
@@ -723,9 +759,10 @@ test('a door opened before the snapshot answers takes the proposed values when t
     view = await mountWithRest(loaded.plugin, deskRest(() => (answered ? { ...ready } : { ...bare })))
     assert.match(document.body.textContent, /Reading the desk/)
     assert.doesNotMatch(document.body.textContent, /undefined is NULL/, 'UI driver finding 3: the boot state must not name a NULL setting it never read')
-    assert.equal(button('Turn on paper trading'), undefined)
+    assert.equal(button('Change'), undefined, 'nothing to change before the desk is read')
     answered = true
     await within(() => view.handle.refresh())
+    await press(button('Change'))
     const inputs = () => [...document.querySelectorAll('.kalshi-paper-setup input')]
     assert.deepEqual(inputs().map(item => item.value), ['100', '50', '0.07'])
     await typeInto(inputs()[0], '25')
@@ -757,23 +794,23 @@ test('a failed snapshot read is said on the pane and the next good read clears i
     fail = false
     await within(() => view.handle.refresh())
     assert.equal(document.querySelector('.kd-read-error'), null)
-    assert.ok(button('Turn on paper trading'), 'the door shows once the desk was read')
+    assert.ok(button('Change'), 'Change shows once the desk was read')
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()
   }
 })
 
-test('a host that cannot write settings says so and names what stays NULL', async () => {
+test('a host that cannot write settings says so and offers no Change; paper still trades on the values in use', async () => {
   const loaded = await loadBundle()
   let view
   try {
     const shot = shotWith(ON_RULE)
     shot.paper_setup = setupDoor(false)
     view = await mountWithRest(loaded.plugin, deskRest(shot))
-    assert.equal(button('Turn on paper trading'), undefined)
-    assert.match(document.body.textContent, /cannot write settings from the desk/)
-    assert.match(document.body.textContent, /kalshi\.ledger_path, kalshi\.paper_cash_usd, kalshi\.paper_max_contracts/)
+    assert.equal(button('Change'), undefined)
+    assert.equal(text('.kd-dock .kd-inuse .fdesk-fine'), 'This Hermes cannot write settings from the desk.')
+    assert.equal(text('.kd-dock .kd-inuse > span'), 'Paper: $100.00 cash · 50 contracts max a fill · fee rate 0.07 (starting values)')
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()
@@ -789,9 +826,10 @@ test('a refused setup is said in words on the pane, not swallowed', async () => 
     view = await mountWithRest(loaded.plugin, deskRest(shot, {
       '/paper/setup': () => { throw new Error('409: {"detail":"kalshi.paper_max_contracts was not written: managed by the fleet"}') },
     }))
-    await press(button('Turn on paper trading'))
+    await press(button('Change'))
+    await press(button('Save paper values'))
     assert.match(document.body.textContent, /kalshi\.paper_max_contracts was not written: managed by the fleet/)
-    assert.ok(button('Turn on paper trading'), 'the door stays open for another try')
+    assert.ok(button('Save paper values'), 'the form stays open for another try')
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()
@@ -868,12 +906,16 @@ test('B: Add paper fill posts one exact buy limit, says it is busy while it runs
       market_open: iso(OPEN_MS), market_close: iso(CLOSE_MS),
     })
     assert.equal(view.calls.filter(call => call.path === '/snapshot').length, 2, 'the desk re-reads itself after the fill')
-    assert.equal(text('.kd-write-done'), `Paper buy booked: 2 NO on ${openWords()} at a 77¢ limit. Nothing was sent to Kalshi.`)
+    assert.equal(text('.kd-write-done'), `Paper limit resting: 2 NO on ${openWords()} at 77¢; the book's ask is above it. Nothing was sent to Kalshi.`, 'a placement with no fill rests')
     assert.equal(document.querySelector('.kd-add').textContent, 'Add paper fill')
     post.refuse = true
     await press(button('Add paper fill'))
     assert.deepEqual([...document.querySelectorAll('.kd-ticket .kd-write-error')].map(item => item.textContent), ['kalshi.paper_max_contracts is 1; this fill asks for 2.'])
     assert.equal(document.querySelector('.kd-write-done'), null)
+    post.refuse = false
+    post.gate = { promise: Promise.resolve({ placement: { id: 'paper-2', status: 'filled', fills: [{ price_cents: 76, contracts: 2 }] } }) }
+    await press(button('Add paper fill'))
+    assert.equal(text('.kd-write-done'), `Paper buy filled: 2 NO on ${openWords()} at 76¢, the order book's ask. Nothing was sent to Kalshi.`, 'D: a fill says it took the book\'s ask')
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()
@@ -905,7 +947,7 @@ test('with no open market the paper ticket says so instead of offering a fill', 
     const shot = shotWith(ON_RULE)
     shot.paper = onBook()
     view = await mountWithRest(loaded.plugin, deskRest(shot))
-    assert.equal(text('[data-widget="ticket"] .kd-w-body'), 'No open market to trade in this read.')
+    assert.equal(text('[data-widget="ticket"] .kd-ticket > p.fdesk-fine'), 'No open market to trade in this read.')
     assert.equal(button('Add paper fill'), undefined)
   } finally {
     if (view) await view.unmount()
@@ -946,7 +988,7 @@ test('B: the ticket\'s position summary marks this market\'s rows at the live bi
   try {
     view = await mountWithRest(loaded.plugin, desk.answer)
     await within(() => view.handle.loadMarkets())
-    assert.equal(text('.kd-ticket .kd-position-side[data-side="yes"]'), 'YES · 2 contracts · average 62¢ · open P&L −$0.02 at the 61¢ bid')
+    assert.equal(text('.kd-ticket .kd-position-side[data-side="yes"]'), 'YES · 2 contracts · average 62¢ · open P&L −$0.02 at the 61¢ listed bid')
     assert.equal(document.querySelector('.kd-ticket .kd-position-side[data-side="no"]'), null)
     const close = document.querySelector(`.kd-ticket button[aria-label="Close YES 2 on ${m1Words()}"]`)
     assert.ok(close, 'the held row offers Close, named with its market')
@@ -994,7 +1036,7 @@ test('C: an on paper book shows cash, money in positions and P&L today and all t
     assert.deepEqual(kpi('P&L all time'), ['−$0.42', '−$0.40 closed, −$0.02 open, before fees'])
     assert.match(document.body.textContent, /kalshi\.fee_rate is NULL\. P&L is before fees\./)
     assert.deepEqual(tabCounts(), [['positions', '1', 'true'], ['orders', '1', 'false'], ['fills', '1', 'false'], ['fees', '1', 'false']])
-    assert.deepEqual(rowCells(), ['KXBTC15M-26NOV290330-30', 'YES', '1/4', '50¢', '48¢ at the last read', '−$0.02', 'Close'],
+    assert.deepEqual(rowCells(), ['KXBTC15M-26NOV290330-30', 'YES', '1/4', '50¢', '48¢ listed bid at the last read', '−$0.02', 'Close'],
       'a market the desk cannot name is its ticker, once')
     const close = document.querySelector('.kd-paperbook button[aria-label="Close YES 1 on KXBTC15M-26NOV290330-30"]')
     assert.ok(close, 'a held row offers Close')
@@ -1180,7 +1222,7 @@ test('C: the book\'s tabs switch by click and arrow key, and "This market only" 
     await press(document.querySelector('.kd-book-tabs [data-tab="positions"]'))
     assert.deepEqual(document.querySelectorAll('.kd-book-panel tbody tr').length, 1)
     assert.equal(rowCells()[0], `${m1Words()}${M1}`)
-    assert.deepEqual(rowCells().slice(4, 6), ['61¢ bid', '−$0.02'], 'marked at the live bid')
+    assert.deepEqual(rowCells().slice(4, 6), ['61¢ listed bid', '−$0.02'], 'marked at the live bid')
     await press(document.querySelector(`.kd-strike[data-ticker="${M2}"]`))
     assert.deepEqual(tabCounts().map(item => item[1]), ['1', '1', '1', '1'], 'the filter follows the selected market')
     await press(only)
@@ -1417,7 +1459,7 @@ test('F: a book the feed holds back as old is not drawn: its note is', async () 
   }
 })
 
-test('F: a market /live leaves out as stale shows "no fresh quote" in the list, the head, the ticket and the review, never its old price', async () => {
+test('F / H: a market /live was asked for and has nothing for shows "no fresh quote" in the list, the head, the ticket and the review, never its old price', async () => {
   const loaded = await loadBundle()
   const desk = marketDesk()
   const fresh = liveOf()
@@ -1430,12 +1472,105 @@ test('F: a market /live leaves out as stale shows "no fresh quote" in the list, 
     assert.equal(text('.kd-nofresh', row), 'no fresh quote')
     assert.doesNotMatch(row.textContent, /63¢|38¢/, 'the list\'s old prices are not shown')
     assert.equal(text('.kd-qbtn.yes .v'), 'no fresh quote')
-    assert.equal(text('.kd-qbtn.yes .s'), 'the live feed left this quote out as old')
+    assert.equal(text('.kd-qbtn.yes .s'), 'the live feed has no quote for this market')
+    assert.equal(document.querySelector('.kd-srcline'), null, 'nothing to name a source for')
     assert.deepEqual([...document.querySelectorAll('.kd-tk-side .v')].map(item => item.textContent), ['no fresh quote', 'no fresh quote'])
     assert.equal(text('.kalshi-no-ask'), `No fresh quote for ${m1Words()} right now, so the limit cannot follow the ask. Type a limit to rest one.`)
     assert.deepEqual(ticketInputs(), ['1', ''])
     assert.equal(text('[data-fact="break-even"] [data-side="yes"]'), 'YES: no fresh quote, so no price to break even against.')
     assert.doesNotMatch(document.querySelector('.kd-strike[data-ticker="' + M2 + '"]').textContent, /no fresh quote/, 'the market /live did quote is live')
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+const HELD_M1_FOR_CLOSE = {
+  id: 'paper-8', ticker: M1, side: 'yes', action: 'buy', limit_cents: 62, contracts: 2, filled: 2, cost_cents: 124, fee_cents: 4,
+  before_fees: false, outcome: 'filled', status: 'filled', mark_cents: 60, unrealized_cents: -4, opened_at: iso(OPEN_MS - 60000),
+  fills: [{ at: iso(OPEN_MS - 60000), contracts: 2, price_cents: 62, fee_centicents: 330 }],
+}
+
+test('H: a stale quote is shown dimmed with its age, a stale book turns buy and Close off with the reason under each, and the source says where the price came from', async () => {
+  const loaded = await loadBundle()
+  const desk = marketDesk({ placements: [HELD_M1_FOR_CLOSE] })
+  const fresh = liveOf()
+  const staleBook = { ticker: M1, ts_ms: SERVER_MS - 5000, stale: true, age_ms: 5000, yes_bids: [[61, '0.6100', 100]], no_bids: [[38, '0.3800', 50]] }
+  desk.world.live = {
+    ...fresh,
+    markets: { ...fresh.markets, [M1]: { ...fresh.markets[M1], stale: true, age_ms: 4000, quote_ts_ms: SERVER_MS - 4000, quote_source: 'list' } },
+    book: staleBook,
+    books: { [M1]: staleBook },
+  }
+  let view
+  try {
+    view = await mountWithRest(loaded.plugin, desk.answer)
+    await within(() => view.handle.loadMarkets())
+    assert.ok(view.calls.some(call => call.path.startsWith(`/live?ticker=${M1}`) && call.path.includes(`books=${M1}`)), 'E: the pane asks for the selected market\'s book')
+    const yes = document.querySelector('.kd-qbtn.yes')
+    assert.equal(text('.v', yes), '62¢', 'the old price is shown, not blanked')
+    assert.equal(yes.querySelector('.v').classList.contains('kd-stale-v'), true, 'dimmed')
+    assert.equal(text('.kd-old', yes), ' · 4 s old')
+    assert.equal(document.querySelector(`.kd-strike[data-ticker="${M1}"] [aria-label^="Yes ask"]`).getAttribute('aria-label'), 'Yes ask 62¢, 4 s old')
+    assert.equal(text('.kd-srcline'), 'Kalshi\'s listed quote (can trail the book by seconds)')
+    const wait = 'The order book for this market is 5 s old; buying and closing wait for a fresh one.'
+    assert.equal(document.querySelector('.kd-add').disabled, true)
+    assert.equal(text('.kd-ticket .kd-wait'), wait)
+    const close = document.querySelector(`.kd-ticket button[aria-label="Close YES 2 on ${m1Words()}"]`)
+    assert.equal(close.disabled, true)
+    assert.equal(text('.kd-close .kd-wait', close.parentNode.parentNode), wait)
+    assert.equal(document.querySelector('[data-widget="paperbook"] .kd-close button').disabled, true, 'the Paper book\'s Close waits too')
+    assert.match(text('.kd-book-old'), /^This book is 5\.\d s old: the feed has not read a newer one\. Showing the last one\.$/)
+    assert.equal(document.querySelector('.kd-ladder').classList.contains('kd-stale-v'), true)
+
+    const bookRow = { ...fresh.markets[M1], quote_source: 'book', quote_ts_ms: SERVER_MS - 300 }
+    desk.world.live = {
+      ...fresh,
+      seq: 2,
+      feed: { ...FRESH_FEED, kalshi: { ...FRESH_FEED.kalshi, list_lag: { yes_ask_gap_c: 3, no_ask_gap_c: 0 } } },
+      markets: { ...fresh.markets, [M1]: bookRow },
+      book: { ticker: M1, ts_ms: SERVER_MS - 300, yes_bids: [[61, '0.6100', 100]], no_bids: [[38, '0.3800', 50]] },
+      books: {},
+    }
+    await within(() => view.handle.liveTick())
+    assert.match(text('.kd-srcline'), /^From the order book, 0\.\d s old$/)
+    assert.equal(document.querySelector('.kd-qbtn.yes .kd-old'), null)
+    assert.equal(document.querySelector('.kd-add').disabled, false, 'a fresh book lets the buy through')
+    assert.equal(document.querySelector('.kd-ticket .kd-wait'), null)
+    assert.equal(text('.kd-lag'), 'Kalshi\'s listed quote is 3¢ behind this book.')
+    desk.world.live = { ...desk.world.live, seq: 3, feed: { ...FRESH_FEED, kalshi: { ...FRESH_FEED.kalshi, list_lag: { yes_ask_gap_c: 1, no_ask_gap_c: -1 } } } }
+    await within(() => view.handle.liveTick())
+    assert.equal(document.querySelector('.kd-lag'), null, 'under 2¢ the lag is not said')
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('3: a Paper book row opens its market on the desk, by its named button or a click anywhere on the row', async () => {
+  const loaded = await loadBundle()
+  const resting = { id: 'paper-9', ticker: M2, side: 'no', action: 'buy', limit_cents: 30, contracts: 2, filled: 0, reserved_cents: 60, status: 'open', fills: [], opened_at: iso(OPEN_MS) }
+  const desk = marketDesk({ placements: [HELD_M1_FOR_CLOSE, resting] })
+  let view
+  try {
+    view = await mountWithRest(loaded.plugin, desk.answer)
+    await within(() => view.handle.loadMarkets())
+    assert.equal(text('.kd-tk-market'), m1Words())
+    await press(document.querySelector('.kd-book-tabs [data-tab="orders"]'))
+    const open = document.querySelector(`.kd-book-panel button[aria-label="Open ${M2}"]`)
+    assert.ok(open, 'the row\'s market is a button named Open <ticker>')
+    await press(open)
+    assert.equal(text('.kd-tk-market'), m2Words(), 'the ticket is on that market now')
+    assert.equal(document.querySelector(`.kd-strike[data-ticker="${M2}"]`).getAttribute('aria-pressed'), 'true', 'the same as picking it in the Market list')
+    await press(document.querySelector('.kd-book-tabs [data-tab="fills"]'))
+    const row = document.querySelector('.kd-book-panel tbody tr')
+    assert.equal(row.classList.contains('kd-open-row'), true)
+    await fire(row.querySelector('td'), new window.MouseEvent('click', { bubbles: true }))
+    assert.equal(text('.kd-tk-market'), m1Words(), 'a click on the row\'s time cell opens it too')
+    await press(document.querySelector('.kd-book-tabs [data-tab="positions"]'))
+    await press(document.querySelector(`.kd-strike[data-ticker="${M2}"]`))
+    await press(document.querySelector('[data-widget="paperbook"] .kd-close button'))
+    assert.equal(text('.kd-tk-market'), m2Words(), 'Close on a row closes; it does not also open the row')
   } finally {
     if (view) await view.unmount()
     loaded.cleanup()
@@ -1736,35 +1871,152 @@ test('the book draws asks from the other side\'s bids to the tenth of a cent, an
   }
 })
 
-test('the LIVE chip shows the server clock and quote age when fresh, and says Delayed with the feed\'s own note when not', async () => {
+test('E / H: the LIVE chip shows the server clock and each lane\'s age, amber per lane, and one banner line when a lane is behind', async () => {
   const loaded = await loadBundle()
   const desk = bookDesk()
   let view
   try {
     view = await mountWithRest(loaded.plugin, desk.answer)
     const chip = () => document.querySelector('.kd-live')
+    const lanes = () => [...chip().querySelectorAll('.kd-lane')].map(item => [item.dataset.lane, item.textContent.replace(/^ · /, ''), item.classList.contains('amber')])
     assert.equal(chip().dataset.live, 'waiting')
     assert.equal(chip().textContent, 'Connecting')
     await within(() => view.handle.liveTick())
     assert.equal(chip().dataset.live, 'fresh')
     assert.equal(chip().querySelector('b').textContent, 'Live')
     assert.equal(chip().querySelector('.kd-clock').textContent, '9:30:41 AM CT')
-    const age = /^quotes (\d+\.\d) s old$/.exec(chip().querySelector('.kd-age').textContent)
-    assert.ok(age && Number(age[1]) >= 0.6 && Number(age[1]) < 3, 'the feed\'s 560 ms plus the time since the answer arrived')
+    const seen = lanes()
+    assert.deepEqual(seen.map(([name]) => name), ['book', 'kalshi', 'spot'])
+    assert.match(seen.map(([, words]) => words).join(' · '), /^book 0\.\d s · list 0\.\d s · spot 0\.\d s$/, 'E: "book 0.3 s · list 0.9 s · spot 0.1 s"')
+    assert.deepEqual(seen.map(([, , amber]) => amber), [false, false, false])
     assert.equal(document.querySelector('.kd-amber'), null)
-    const note = 'The book socket closed at 9:30:12 and is reconnecting.'
-    desk.world.live = liveWith({ seq: 2, book: { yes_bids: [], no_bids: [] }, feed: { running: true, kalshi: { ok: true, age_ms: 560 }, book: { ok: false, note }, spot: { ok: true, age_ms: 200 } } })
+    desk.world.live = liveWith({
+      seq: 2,
+      book: { yes_bids: [[62, '0.6200', 100]], no_bids: [[37, '0.3700', 40]] },
+      feed: { running: true, kalshi: { ok: false, age_ms: 0, every_ms: 5000, stale_ms: 4000, cause: 'Kalshi answered 429; slowed to every 5 s', note: 'Kalshi answered 429; slowed to every 5 s; quotes are 4 s old; showing the ones last read' }, book: { ok: true, age_ms: 300 }, spot: { ok: true, age_ms: 200 } },
+    })
     await within(() => view.handle.liveTick())
     assert.equal(chip().dataset.live, 'stale')
     assert.equal(chip().querySelector('b').textContent, 'Delayed')
     assert.doesNotMatch(chip().textContent, /Live/)
-    assert.equal(document.querySelector('.kd-amber').textContent, note)
-    desk.world.live = liveWith({ seq: 3, book: { yes_bids: [], no_bids: [] }, feed: { running: true, kalshi: { ok: true, age_ms: 4200 }, book: { ok: true, age_ms: 300 }, spot: { ok: true, age_ms: 200 } } })
-    await within(() => view.handle.liveTick())
-    assert.equal(chip().querySelector('b').textContent, 'Delayed')
-    assert.match(document.querySelector('.kd-amber').textContent, /^Quotes are 4\.\d s old\.$/)
+    assert.deepEqual(lanes().map(([name, , amber]) => [name, amber]), [['book', false], ['kalshi', true], ['spot', false]], 'only the lane behind is amber')
+    assert.equal(chip().querySelector('[data-lane="kalshi"]').getAttribute('title'), 'Kalshi answered 429; slowed to every 5 s; quotes are 4 s old; showing the ones last read')
+    assert.deepEqual([...document.querySelectorAll('.kd-head .kd-amber:not(.kd-note)')].map(item => item.textContent), ['Prices are 4 s behind: Kalshi is turning reads away (429). Showing the last ones.'], 'H3: one line, the worst lane')
   } finally {
     if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('I / F / J: the top bar has one Paper | Live choice named by its words, Live off with its visible reason; no off chip; TEST DATA when reading a stand-in; the window controls are kept clear', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    const shot = { ...shotWith(ON_RULE), owner: 'owner-a', endpoints: { public_base: 'http://127.0.0.1:8765/trade-api/v2', spot_rest: 'http://127.0.0.1:8765/spot', spot_stream: 'ws://127.0.0.1:8765/feed', test_data: true }, notes: ['kalshi.public_base_url is saved as http://127.0.0.1:9999/x, but the desk reads from http://127.0.0.1:8765/trade-api/v2 until the gateway restarts.'] }
+    const placed = { id: 'paper-td', ticker: M1, side: 'yes', action: 'buy', status: 'filled', contracts: 1, filled: 1, cost_cents: 62, fee_cents: 2, test_data: true, mark_source: 'book', mark_cents: 61, unrealized_cents: -1, fills: [{ at: iso(OPEN_MS), contracts: 1, price_cents: 62, fee_centicents: 175 }] }
+    shot.paper = { ...onBook(), placements: [placed] }
+    view = await mountWithRest(loaded.plugin, deskRest(shot, { '/live': () => liveOf({ endpoints: shot.endpoints }) }))
+    const group = document.querySelector('.kd-modes')
+    assert.equal(group.getAttribute('role'), 'radiogroup')
+    assert.equal(group.getAttribute('aria-label'), 'Trading mode')
+    const radios = [...group.querySelectorAll('[role="radio"]')]
+    assert.deepEqual(radios.map(item => [item.textContent, item.getAttribute('aria-checked'), item.disabled]), [['Paper', 'true', false], ['Live', 'false', true]], 'the name is the word alone')
+    const why = document.getElementById(radios[1].getAttribute('aria-describedby'))
+    assert.equal(why.textContent, 'Live trading is not installed in this build.')
+    assert.equal(why.classList.contains('kd-sr'), false, 'the reason is on screen, not hidden')
+    assert.equal(radios[0].getAttribute('aria-describedby'), null)
+    await press(radios[0])
+    assert.equal(document.querySelector('.kd-mode-error'), null)
+    assert.equal(document.querySelectorAll('[role="radio"][aria-checked="true"]').length, 1)
+    assert.equal(text('.kd-testdata'), 'TEST DATA (not the market)')
+    assert.equal(text('.kd-note'), shot.notes[0], 'J: a saved address waiting on a restart is said')
+    assert.doesNotMatch(document.body.textContent, /Paper off|Live orders off|live_orders_enabled|Turn on paper trading|Paper desk is off/)
+    assert.equal(document.querySelector('[data-widget="paperbook"] [data-test-data="true"]').textContent, 'test data', 'J: a row written on test data says so')
+    assert.match(CANVAS_TEXT(), /\.kd-page \.kd-top\{padding-left:max\(12px,var\(--titlebar-content-inset,0rem\)\);padding-right:calc\(var\(--titlebar-tools-right,0\.75rem\) \+ var\(--titlebar-tools-width,0px\) \+ 0\.75rem\)\}/, 'F: the page bar keeps out from under the window buttons')
+    assert.equal(view.calls.some(call => call.path === '/mode'), false, 'pressing the mode already on sends nothing')
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('2 / I: the Opening limits switch is named "Paper rule" with its state in aria-checked; the live arm and the Real ticket say live trading is not installed and have no control', async () => {
+  const loaded = await loadBundle()
+  let view
+  try {
+    view = await mount(loaded.plugin, shotWith(OFF_WITH_BOUND))
+    await addWidget('Opening limits')
+    await addWidget('Real ticket')
+    const toggle = document.querySelector('[data-widget="opening"] [role="switch"]')
+    assert.equal(document.getElementById(toggle.getAttribute('aria-labelledby')).textContent, 'Paper rule')
+    assert.equal(toggle.getAttribute('aria-checked'), 'false')
+    await press(toggle)
+    assert.equal(toggle.getAttribute('aria-checked'), 'true')
+    assert.equal(toggle.textContent, 'On')
+    const opening = document.querySelector('[data-widget="opening"]')
+    assert.equal(text('.kd-live-missing', opening), 'Live trading is not installed in this build.')
+    assert.equal(button('Arm live'), undefined)
+    const real = document.querySelector('[data-widget="realticket"] .kd-w-body')
+    assert.equal(text('.kd-live-missing', real), 'Live trading is not installed in this build.')
+    assert.deepEqual([...real.querySelectorAll('button, input, select, a')].map(item => item.outerHTML), [], 'nothing on the Real ticket can be pressed')
+    assert.doesNotMatch(document.body.textContent, /Off · |live_orders_enabled/)
+  } finally {
+    if (view) await view.unmount()
+    loaded.cleanup()
+  }
+})
+
+test('K: a widget resizes by dragging its corner or by the arrow keys on it, clamped, said, saved with the layout, and Reset clears it', async () => {
+  window.localStorage.clear()
+  const loaded = await loadBundle()
+  let view
+  try {
+    const shot = shotWith(ON_RULE)
+    view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
+    const said = () => text('.kd-sr')
+    const frame = () => document.querySelector('[data-widget="market"]')
+    const handle = () => frame().querySelector('button.kd-resize')
+    assert.equal(handle().getAttribute('aria-label'), 'Resize Market')
+    assert.deepEqual([...document.querySelectorAll('.kd-canvas button.kd-resize')].map(item => item.getAttribute('aria-label')), ['Resize Market', 'Resize Order book', 'Resize Market review', 'Resize Paper book'])
+    assert.equal(document.querySelector('.kd-dock .kd-resize'), null, 'the docked ticket has no handle')
+    assert.equal(frame().dataset.size, '6xauto')
+    // jsdom lays nothing out: the grid is 1288 px (12 columns of 100 px, 8 px gaps) and Market fills 6 columns, 2 rows
+    Object.defineProperty(document.querySelector('.kd-canvas'), 'clientWidth', { configurable: true, value: 1288 })
+    Object.defineProperty(frame(), 'offsetWidth', { configurable: true, value: 640 })
+    Object.defineProperty(frame(), 'offsetHeight', { configurable: true, value: 248 })
+    const pointer = (type, x, y) => new window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 })
+    await fire(handle(), pointer('pointerdown', 700, 300))
+    await fire(handle(), pointer('pointermove', 484, 436))
+    assert.equal(frame().dataset.size, '4x3', 'the drag shows the size it would take')
+    assert.equal(frame().classList.contains('resizing'), true)
+    assert.equal(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), null, 'nothing is saved mid-drag')
+    await fire(handle(), pointer('pointerup', 484, 436))
+    assert.equal(frame().dataset.size, '4x3')
+    assert.equal(frame().style.getPropertyValue('--kd-span'), '4')
+    assert.equal(frame().style.getPropertyValue('--kd-h'), '376px')
+    assert.equal(frame().classList.contains('sized'), true)
+    assert.equal(said(), 'Market is now 4 wide, 3 tall')
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)).sizes, { market: { w: 4, h: 3 } })
+    handle().focus()
+    await fire(handle(), new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+    assert.equal(said(), 'Market is now 5 wide, 3 tall')
+    await fire(handle(), new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))
+    assert.equal(said(), 'Market is now 5 wide, 2 tall')
+    await fire(handle(), new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+    assert.equal(said(), 'Market is now 5 wide, 3 tall')
+    for (let step = 0; step < 6; step += 1) await fire(handle(), new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+    assert.equal(said(), 'Market is now 3 wide, 3 tall', 'Market declares a 3-column minimum')
+    assert.equal(document.activeElement, handle(), 'the handle keeps focus for the next key')
+    await view.unmount()
+    view = await mountWithRest(loaded.plugin, deskRest(shot), { storage: hostStorage() })
+    assert.equal(frame().dataset.size, '3x3', 'a reload keeps the size')
+    await press(button('Reset layout'))
+    assert.equal(frame().dataset.size, '6xauto')
+    assert.equal(frame().classList.contains('sized'), false)
+    assert.deepEqual(JSON.parse(window.localStorage.getItem(LAYOUT_STORAGE_KEY)), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook'], expanded: null })
+  } finally {
+    if (view) await view.unmount()
+    window.localStorage.clear()
     loaded.cleanup()
   }
 })

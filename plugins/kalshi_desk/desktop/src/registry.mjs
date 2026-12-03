@@ -4,7 +4,7 @@
 export function createRegistry() {
   const widgets = []
   function register(widget) {
-    const { id, title, defaultOn, span, dock, render, note } = widget || {}
+    const { id, title, defaultOn, span, dock, render, note, minSpan, maxSpan } = widget || {}
     if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(id)) throw new Error(`widget id must be a lowercase word, got ${JSON.stringify(id)}`)
     if (widgets.some(item => item.id === id)) throw new Error(`widget ${id} is registered twice`)
     if (typeof title !== 'string' || !title.trim()) throw new Error(`widget ${id} has no title`)
@@ -13,7 +13,13 @@ export function createRegistry() {
     if (note != null && typeof note !== 'function') throw new Error(`widget ${id}: note is a function of the state, or null`)
     const columns = Number(span)
     if (!Number.isInteger(columns) || columns < 1 || columns > 12) throw new Error(`widget ${id}: span is 1 to 12 columns, got ${JSON.stringify(span)}`)
-    const entry = Object.freeze({ id, title: title.trim(), defaultOn: defaultOn === true, span: columns, dock: dock || null, render, note: note || null })
+    // a resize keeps the widget between minSpan and maxSpan columns (1 and 12 when it declares none)
+    const least = minSpan == null ? 1 : Number(minSpan)
+    const most = maxSpan == null ? 12 : Number(maxSpan)
+    if (!Number.isInteger(least) || !Number.isInteger(most) || least < 1 || most > 12 || least > columns || columns > most) {
+      throw new Error(`widget ${id}: minSpan <= span <= maxSpan, each 1 to 12 columns, got ${JSON.stringify({ minSpan, span, maxSpan })}`)
+    }
+    const entry = Object.freeze({ id, title: title.trim(), defaultOn: defaultOn === true, span: columns, minSpan: least, maxSpan: most, dock: dock || null, render, note: note || null })
     widgets.push(entry)
     return entry
   }

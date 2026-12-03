@@ -9,11 +9,11 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRegistry } from '../src/registry.mjs'
 import {
-  LAYOUT_KEY, addWidget, arrange, cleanLayout, closeWidget, defaultLayout, moveWidget, nudgeWidget, readLayout,
-  toggleExpand, writeLayout,
+  LAYOUT_KEY, MAX_ROWS, MIN_ROWS, ROW_GAP_PX, ROW_PX, addWidget, arrange, cleanLayout, closeWidget, defaultLayout, moveWidget,
+  nudgeWidget, readLayout, resizeWidget, rowsFor, rowsHeight, sizeOf, sizeWords, stepSize, toggleExpand, writeLayout,
 } from '../src/layout.mjs'
 import {
-  createDesk, flashClass, knownMarket, liveChanges, liveQuery, liveRestarted, liveStatus, marketQuote, mergeTail, selectedMarket,
+  booksAsked, createDesk, flashClass, knownMarket, staleBookReason, liveChanges, liveQuery, liveRestarted, liveStatus, marketQuote, mergeTail, selectedMarket,
   selectedTicker, tickerName,
 } from '../src/store.mjs'
 import { deciCents, ladder, levelLimitCents, openingTicker, priceText, quotePrice, quoteWord, strikeWindow } from '../src/format.mjs'
@@ -84,6 +84,17 @@ test('the registry refuses a widget that breaks the contract, in words that name
   assert.deepEqual(registry.list().map(item => item.id), ['market'], 'a refused widget is not half-registered')
 })
 
+test('K: a widget may declare the span it can be resized between; none declared is 1 to 12', () => {
+  const registry = createRegistry()
+  const plain = registry.register(widget('plain'))
+  const bounded = registry.register(widget('bounded', { span: 6, minSpan: 3, maxSpan: 8 }))
+  assert.deepEqual([plain.minSpan, plain.maxSpan, bounded.minSpan, bounded.maxSpan], [1, 12, 3, 8])
+  const message = item => `widget ${item.id}: minSpan <= span <= maxSpan, each 1 to 12 columns, got ${JSON.stringify({ minSpan: item.minSpan, span: item.span, maxSpan: item.maxSpan })}`
+  for (const item of [widget('low', { span: 2, minSpan: 3 }), widget('high', { span: 10, maxSpan: 8 }), widget('zero', { minSpan: 0 }), widget('big', { maxSpan: 13 })]) {
+    assert.throws(() => registry.register(item), error => error.message === message(item))
+  }
+})
+
 // ---- layout ------------------------------------------------------------------------------------------------
 
 test('the default layout is the default-on canvas widgets in load order; the docked ticket is never in it', () => {
@@ -143,6 +154,54 @@ test('reset, move, nudge, close, add and expand each change exactly what they na
   writeLayout(storage, start)
   writeLayout(storage, defaultLayout(DESK))
   assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook'], expanded: null })
+})
+
+const MARKET = { ...DESK[0], minSpan: 3, maxSpan: 12 }
+
+test('K: a resize is clamped to the widget\'s span limits and the grid\'s rows, and back to the default it is no size at all', () => {
+  const start = defaultLayout(DESK)
+  assert.deepEqual(sizeOf(start, MARKET), { w: 6, h: null }, 'the declared span, as tall as its content')
+  const sized = resizeWidget(start, MARKET, { w: 4, h: 3 })
+  assert.deepEqual(sized.sizes, { market: { w: 4, h: 3 } })
+  assert.deepEqual(sizeOf(sized, MARKET), { w: 4, h: 3 })
+  assert.deepEqual(resizeWidget(start, MARKET, { w: 1, h: 0 }).sizes, { market: { w: 3, h: MIN_ROWS } }, 'never narrower than minSpan, never under one row')
+  assert.deepEqual(resizeWidget(start, MARKET, { w: 40, h: 99 }).sizes, { market: { w: 12, h: MAX_ROWS } }, 'never past the grid')
+  assert.equal(resizeWidget(sized, MARKET, { w: 6, h: null }).sizes, undefined, 'the default size again keeps nothing')
+  assert.equal(rowsHeight(3), 3 * ROW_PX + 2 * ROW_GAP_PX)
+  assert.equal(rowsFor(0), 1)
+  assert.equal(rowsFor(rowsHeight(4)), 4)
+  assert.equal(sizeWords('Market', { w: 2, h: 1 }), 'Market is now 2 wide, 1 tall')
+  assert.equal(sizeWords('Market', { w: 6, h: null }), 'Market is now 6 wide, as tall as its content')
+})
+
+test('K: the arrow keys on the handle step one column or one row, from the rows a content-tall widget fills now', () => {
+  let layout = defaultLayout(DESK)
+  layout = stepSize(layout, MARKET, 'ArrowRight')
+  assert.deepEqual(sizeOf(layout, MARKET), { w: 7, h: null })
+  layout = stepSize(layout, MARKET, 'ArrowLeft')
+  layout = stepSize(layout, MARKET, 'ArrowLeft')
+  assert.deepEqual(sizeOf(layout, MARKET), { w: 5, h: null })
+  layout = stepSize(layout, MARKET, 'ArrowDown', 3)
+  assert.deepEqual(sizeOf(layout, MARKET), { w: 5, h: 4 }, 'a widget filling 3 rows grows to 4')
+  layout = stepSize(layout, MARKET, 'ArrowUp', 99)
+  assert.deepEqual(sizeOf(layout, MARKET), { w: 5, h: 3 }, 'a sized widget steps from its own rows, not the measured ones')
+  for (let step = 0; step < 20; step += 1) layout = stepSize(layout, MARKET, 'ArrowLeft')
+  assert.equal(sizeOf(layout, MARKET).w, 3, 'clamped at minSpan')
+  assert.equal(stepSize(layout, MARKET, 'Enter'), layout)
+})
+
+test('K: sizes are saved with the positions, cleaned on read, and Reset layout clears them', () => {
+  const storage = memoryStorage()
+  let layout = resizeWidget(moveWidget(defaultLayout(DESK), 'review', 'market'), DESK[0], { w: 8, h: 2 })
+  writeLayout(storage, layout)
+  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['review', 'market', 'orderbook', 'paperbook'], expanded: null, sizes: { market: { w: 8, h: 2 } } })
+  assert.deepEqual(readLayout(storage, DESK), layout)
+  const dirty = { v: 1, order: ['market'], expanded: null, sizes: { market: { w: 30, h: 2 }, ticket: { w: 4, h: 2 }, gone: { w: 2, h: 2 }, review: { w: 'x' }, orderbook: { w: 3, h: 1.5 } } }
+  assert.deepEqual(cleanLayout(dirty, DESK).sizes, { market: { w: 12, h: 2 } }, 'a docked, unknown or malformed size is dropped; a too-wide one is clamped')
+  assert.deepEqual(cleanLayout({ ...dirty, sizes: 'nope' }, DESK), { v: 1, order: ['market'], expanded: null })
+  layout = defaultLayout(DESK)
+  writeLayout(storage, layout)
+  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook'], expanded: null }, 'the default has no sizes')
 })
 
 // ---- the store's timers --------------------------------------------------------------------------------------
@@ -238,14 +297,14 @@ test('a visible pane reads /live now and every second, the markets every 30 s, a
   run.desk.arm()
   await run.settle()
   assert.deepEqual(run.calls.slice(0, 3), ['/snapshot', '/live', '/markets/list'])
-  assert.deepEqual(run.calls.slice(3), ['/live?ticker=T-1'], 'the list named the opening market: /live asks for it at once, not a second later')
+  assert.deepEqual(run.calls.slice(3), ['/live?ticker=T-1&books=T-1'], 'the list named the opening market: /live asks for it at once, not a second later')
   assert.deepEqual(run.timers.map(item => [item.ms, item.cleared]), [[5000, true], [1000, false], [30000, false], [15000, false]],
     'snapshot 5 s until read, then poll_default_seconds; live 1 s; list 30 s')
   assert.equal(selectedTicker(run.desk.state), 'T-1')
   run.desk.watch('market', ['T-1', 'T-2'])
   run.live().fn()
   await run.settle()
-  assert.equal(run.calls.at(-1), '/live?ticker=T-1&tickers=T-2&since_seq=5', 'the selected ticker, the ones on screen, and the last sequence')
+  assert.equal(run.calls.at(-1), '/live?ticker=T-1&tickers=T-2&books=T-1&since_seq=5', 'the selected ticker, the ones on screen, and the last sequence')
   run.desk.arm()
   assert.equal(run.armed().length, 3, 'a second arm adds no timer')
 })
@@ -333,8 +392,8 @@ test('a /live answer for another owner re-reads the snapshot and the markets at 
   const before = run.calls.length
   run.live().fn()
   await run.settle()
-  assert.deepEqual(run.calls.slice(before, before + 3), ['/live?ticker=T-2&since_seq=5', '/snapshot', '/markets/list'])
-  assert.deepEqual(run.calls.slice(before + 3), ['/live?ticker=B-1'], 'the new owner\'s opening market is asked for at once, with no old sequence')
+  assert.deepEqual(run.calls.slice(before, before + 3), ['/live?ticker=T-2&books=T-2&since_seq=5', '/snapshot', '/markets/list'])
+  assert.deepEqual(run.calls.slice(before + 3), ['/live?ticker=B-1&books=B-1'], 'the new owner\'s opening market is asked for at once, with no old sequence')
   assert.equal(run.desk.state.shot.owner, 'owner-b')
   assert.equal(run.desk.state.switching, null, 'the snapshot arrived: the desk is no longer switching')
   assert.equal(run.desk.state.selection.ticker, null)
@@ -343,7 +402,7 @@ test('a /live answer for another owner re-reads the snapshot and the markets at 
   const after = run.calls.length
   run.live().fn()
   await run.settle()
-  assert.deepEqual(run.calls.slice(after), ['/live?ticker=B-1&since_seq=1'], 'the same owner again reads nothing more, on its own sequence')
+  assert.deepEqual(run.calls.slice(after), ['/live?ticker=B-1&books=B-1&since_seq=1'], 'the same owner again reads nothing more, on its own sequence')
 })
 
 test('a snapshot that names another owner re-reads the markets without reading the snapshot twice', async () => {
@@ -355,8 +414,36 @@ test('a snapshot that names another owner re-reads the markets without reading t
   const before = run.calls.length
   await run.desk.refresh()
   await run.settle()
-  assert.deepEqual(run.calls.slice(before), ['/snapshot', '/markets/list', '/live?ticker=T-1'], 'the snapshot once; then the markets, and /live for the market the new list opens on, with no old sequence')
+  assert.deepEqual(run.calls.slice(before), ['/snapshot', '/markets/list', '/live?ticker=T-1&books=T-1'], 'the snapshot once; then the markets, and /live for the market the new list opens on, with no old sequence')
   assert.deepEqual(run.desk.state.live.spot_tail, [[SERVER_MS + 5000, 53060]], 'nothing of the last bot\'s spot tail is kept')
+})
+
+test('I: setMode posts the one mode and re-reads; the backend\'s refusal of live comes back as its sentence, and nothing changes', async () => {
+  const run = harness()
+  run.desk.arm()
+  await run.settle()
+  run.world.write = (path, body) => {
+    if (path === '/mode' && body.mode === 'live') throw new Error('409: {"detail":"Live trading is not installed in this build."}')
+    return { mode: body.mode, written: ['kalshi.mode'] }
+  }
+  const reads = run.calls.filter(path => path === '/snapshot').length
+  await assert.rejects(run.desk.setMode('live'), error => error.message.includes('Live trading is not installed in this build.'))
+  assert.equal(run.calls.filter(path => path === '/snapshot').length, reads, 'a refused write re-reads nothing')
+  assert.deepEqual(await run.desk.setMode('paper'), { mode: 'paper', written: ['kalshi.mode'] })
+  assert.deepEqual(run.calls.filter(path => path.startsWith('POST')), ['POST /mode', 'POST /mode'])
+  assert.equal(run.calls.filter(path => path === '/snapshot').length, reads + 1, 'a saved mode re-reads the desk')
+})
+
+test('E: the pane asks for the selected market\'s book first, then the held markets newest first, 8 at most; a stale book says why buying waits', () => {
+  const held = Array.from({ length: 9 }, (_, index) => ({ id: `p${index}`, ticker: `H-${index}`, side: 'yes', action: 'buy', status: 'filled', contracts: 1, filled: 1, opened_at: `2026-12-03T15:0${index}:00Z` }))
+  const state = { shot: { paper: { placements: [...held, { ...held[2], id: 'again' }] } } }
+  assert.deepEqual(booksAsked(state, 'SEL'), ['SEL', 'H-8', 'H-7', 'H-6', 'H-5', 'H-4', 'H-3', 'H-2'])
+  assert.deepEqual(booksAsked(state, 'H-3'), ['H-3', 'H-8', 'H-7', 'H-6', 'H-5', 'H-4', 'H-2', 'H-1'], 'a market held and selected is asked for once, first')
+  assert.deepEqual(booksAsked({ shot: {} }, null), [])
+  const live = { server_ms: 10000, book: { ticker: 'SEL', stale: true, age_ms: 4200 }, books: { 'H-1': { ticker: 'H-1', ts_ms: 9800 } } }
+  assert.equal(staleBookReason({ live, liveAt: 1000 }, 'SEL', 1300), 'The order book for this market is 5 s old; buying and closing wait for a fresh one.')
+  assert.equal(staleBookReason({ live, liveAt: 1000 }, 'H-1', 1300), null, 'a fresh book lets it through')
+  assert.equal(staleBookReason({ live, liveAt: 1000 }, 'NONE', 1300), null, 'no book in /live: the backend reads one itself for the fill')
 })
 
 test('P4: a paper write while the desk switches bots is refused before any POST, and works once the new desk is read', async () => {
@@ -411,7 +498,7 @@ test('P5: a /live that never answers is given up after 4 s, said on the chip, an
   run.world.live = () => liveAnswer({ seq: 6 })
   run.live().fn()
   await run.settle()
-  assert.equal(run.calls.at(-1), '/live?ticker=T-1&since_seq=5', 'the next tick asks again')
+  assert.equal(run.calls.at(-1), '/live?ticker=T-1&books=T-1&since_seq=5', 'the next tick asks again')
   assert.equal(run.desk.state.liveError, null)
   stuck.resolve(liveAnswer({ seq: 99, owner: 'owner-late' }))
   await run.settle()
@@ -476,7 +563,7 @@ test('F / P23: a backend that started again (a new boot, or a sequence that went
   const before = run.calls.length
   run.live().fn()
   await run.settle()
-  assert.deepEqual(run.calls.slice(before), ['/live?ticker=T-1&since_seq=41', '/live?ticker=T-1'], 'a new boot: asked again at once, from no sequence')
+  assert.deepEqual(run.calls.slice(before), ['/live?ticker=T-1&books=T-1&since_seq=41', '/live?ticker=T-1&books=T-1'], 'a new boot: asked again at once, from no sequence')
   assert.deepEqual(run.desk.state.live.spot_tail, [[7, 20], [8, 21]], 'only the new process\'s tail; nothing of the old one')
   assert.equal(liveRestarted({ seq: 50 }, { seq: 3 }), true, 'no boot field: a sequence that went back')
   assert.equal(liveRestarted({ boot: 'a', seq: 50 }, { boot: 'a', seq: 3 }), false, 'the boot field wins when both send one')
@@ -496,13 +583,16 @@ test('F: a market the last /live was asked for and left out shows no number, nev
   const row = { ticker: 'T-1', yes_ask_dollars: '0.6200', yes_bid_dollars: '0.6100', yes_ask_cents: 62 }
   const state = { live: { markets: {} }, liveAsked: ['T-1'], markets: { open: [row] }, selection: { ticker: 'T-1' }, shot: {} }
   const quote = marketQuote(state, row)
-  assert.equal(quote.stale, true)
+  assert.equal(quote.missing, true)
   assert.equal(quote.yes_ask_dollars, null)
   assert.equal(quote.yes_ask_cents, null)
   assert.equal(quoteWord(quote, 'yes', 'ask'), 'no fresh quote')
   assert.equal(quotePrice(quote, 'yes', 'ask'), '—')
   assert.equal(askFor(quote, 'yes'), null, 'the ticket\'s limit cannot follow a quote the feed held back')
-  assert.equal(selectedMarket(state).stale, true)
+  assert.equal(selectedMarket(state).missing, true)
+  const stale = marketQuote({ ...state, live: { markets: { 'T-1': { yes_ask_dollars: '0.6300', stale: true, age_ms: 4000 } } } }, row)
+  assert.deepEqual([stale.missing, stale.stale, stale.yes_ask_dollars], [undefined, true, '0.6300'], 'H: a stale quote is shown with its age, not blanked')
+  assert.equal(quoteWord(stale, 'yes', 'ask'), '63¢')
   assert.equal(marketQuote({ ...state, liveAsked: [] }, row).yes_ask_dollars, '0.6200', 'a ticker /live was not asked for keeps the list\'s quote')
   assert.equal(marketQuote({ ...state, live: { markets: { 'T-1': { yes_ask_dollars: '0.6400' } } } }, row).yes_ask_dollars, '0.6400')
 })
@@ -633,38 +723,99 @@ function chip(live, { liveAt = 1000, now = 1200, liveError = null } = {}) {
   return liveStatus({ live, liveAt, liveError }, now, 'America/Chicago')
 }
 
-test('fresh quotes read Live, the server clock to the second, and the quote age', () => {
-  assert.deepEqual(chip(liveAnswer()), { fresh: true, word: 'Live', clock: '9:30:41 AM CT', age: 'quotes 0.6 s old', lines: [] })
+const laneTexts = status => status.lanes.map(lane => [lane.text, lane.amber])
+
+test('fresh lanes read Live, the server clock to the second, and each lane\'s age: book, list, spot', () => {
+  const status = chip(liveAnswer())
+  assert.deepEqual([status.fresh, status.word, status.clock, status.banner], [true, 'Live', '9:30:41 AM CT', null])
+  assert.deepEqual(laneTexts(status), [['book 0.5 s', false], ['list 0.6 s', false], ['spot 0.4 s', false]])
 })
 
-test('quotes past 3 s read Delayed with the age in a sentence, never Live', () => {
-  assert.deepEqual(chip(liveAnswer(), { now: 3700 }), {
-    fresh: false, word: 'Delayed', clock: '9:30:41 AM CT', age: 'quotes 3.1 s old', lines: ['Quotes are 3.1 s old.'],
-  })
-  const feed = { running: true, kalshi: { ok: true, age_ms: 100 }, book: { ok: true, age_ms: 100 }, spot: { ok: true, age_ms: 3500 } }
-  assert.deepEqual(chip(liveAnswer({ feed })).lines, ['Spot is 3.7 s old.'])
+test('a lane past a fixed 3 s is amber and Delayed with one sentence, however far its loop has backed off', () => {
+  const backedOff = {
+    running: true,
+    kalshi: { ok: false, age_ms: 0, every_ms: 10000, stale_ms: 4000, cause: 'Kalshi answered 429; slowed to every 10 s' },
+    book: { ok: true, age_ms: 300, every_ms: 1000 },
+    spot: { ok: true, age_ms: 200 },
+  }
+  const status = chip(liveAnswer({ feed: backedOff }))
+  assert.equal(status.word, 'Delayed')
+  assert.equal(status.banner, 'Prices are 4 s behind: Kalshi is turning reads away (429). Showing the last ones.')
+  assert.deepEqual(laneTexts(status)[1], ['list 0.2 s', true], 'the lane that is not ok is amber')
+  const slow = { running: true, kalshi: { ok: true, age_ms: 3500, every_ms: 5000 }, book: { ok: true, age_ms: 100 }, spot: { ok: true, age_ms: 100 } }
+  const late = chip(liveAnswer({ feed: slow }))
+  assert.deepEqual(laneTexts(late)[1], ['list 3.7 s', true], '3.7 s is past 3 s even on a lane that reads every 5 s')
+  assert.equal(late.banner, 'Prices are 4 s behind: Kalshi answered slowly. Showing the last ones.')
+  assert.equal(late.fresh, false)
 })
 
-test('a feed that is not ok reads Delayed with its own note, or a plain sentence when it sent none', () => {
-  const note = 'The spot socket closed at 9:30:12 and is reconnecting.'
-  const withNote = chip(liveAnswer({ feed: { running: true, kalshi: { ok: true, age_ms: 400 }, book: { ok: true, age_ms: 300 }, spot: { ok: false, note } } }))
-  assert.equal(withNote.fresh, false)
-  assert.equal(withNote.word, 'Delayed')
-  assert.deepEqual(withNote.lines, [note])
-  const silent = chip(liveAnswer({ feed: { running: false, kalshi: { ok: false }, book: { ok: false }, spot: { ok: true, age_ms: 200 } } }))
-  assert.deepEqual(silent.lines, ['The live feed is not running.', 'Kalshi quotes are not answering.', 'The order book is not answering.'])
-  assert.equal(silent.age, null)
-  assert.deepEqual(chip(liveAnswer({ feed: { running: true } })).lines, ['No Kalshi quote has arrived yet.'])
+test('one banner line, the worst lane wins; a lane that fails without an age says its cause', () => {
+  const two = {
+    running: true,
+    kalshi: { ok: false, age_ms: 0, stale_ms: 5000, cause: 'Kalshi read failed: timed out' },
+    book: { ok: false, age_ms: 0, stale_ms: 9000, cause: 'Kalshi answered 429; slowed to every 2 s' },
+    spot: { ok: true, age_ms: 100 },
+  }
+  assert.equal(chip(liveAnswer({ feed: two })).banner, 'Prices are 9 s behind: Kalshi is turning reads away (429). Showing the last ones.')
+  const failing = { running: true, kalshi: { ok: true, age_ms: 400 }, book: { ok: true, age_ms: 300 }, spot: { ok: false, age_ms: 900, cause: 'Coinbase read failed: refused' } }
+  assert.equal(chip(liveAnswer({ feed: failing })).banner, 'Coinbase did not answer.')
+  assert.equal(chip(liveAnswer({ feed: { running: false, kalshi: { ok: false }, book: { ok: false }, spot: { ok: true, age_ms: 200 } } })).banner, 'The live feed is not running.')
+  assert.equal(chip(liveAnswer({ feed: { running: true } })).banner, 'No Kalshi quote has arrived yet.')
+})
+
+test('a lane with no read yet says "starting", never a dash or an age', () => {
+  const status = chip(liveAnswer({ feed: { running: true, kalshi: { ok: true, age_ms: null }, book: { ok: true, age_ms: null }, spot: { ok: true, age_ms: null } } }))
+  assert.deepEqual(laneTexts(status), [['book starting', false], ['list starting', false], ['spot starting', false]])
+})
+
+test('H3: while the Coinbase stream is down spot is read once a second, and the banner says so until the stream is back', () => {
+  const down = 'spot stream reconnecting (could not connect: OSError: refused); polling Coinbase every 1 s'
+  const polling = { running: true, kalshi: { ok: true, age_ms: 400 }, book: { ok: true, age_ms: 300 }, spot: { ok: true, mode: 'poll', age_ms: 200, cause: down, note: down } }
+  const status = chip(liveAnswer({ feed: polling }))
+  assert.equal(status.banner, 'The Coinbase stream is down, so spot is read once a second.')
+  assert.equal(status.word, 'Live', 'spot still arrives every second: the desk is live, and says how')
+  assert.equal(status.lanes[2].note, down)
+  const back = { ...polling, spot: { ok: true, mode: 'stream', age_ms: 100, cause: null, note: null } }
+  assert.equal(chip(liveAnswer({ feed: back })).banner, null, 'the sentence clears when the stream returns')
+})
+
+test('H1 / 11:16 CT: a /live answer past 15 s is dropped: the chip says Reconnecting, never a three-digit age', () => {
+  const idle = chip(liveAnswer(), { liveAt: 1000, now: 1000 + 635700 })
+  assert.deepEqual([idle.word, idle.lanes, idle.clock], ['Reconnecting', [], null])
+  assert.equal(idle.banner, 'Reconnecting to the live feed; the last prices were over 15 s old and are not shown.')
+  assert.doesNotMatch(JSON.stringify(idle), /\d{3}(\.\d)? s/)
+  const lane = chip(liveAnswer({ feed: { running: true, kalshi: { ok: false, age_ms: 40000 }, book: { ok: true, age_ms: 300 }, spot: { ok: true, age_ms: 200 } } }))
+  assert.deepEqual(laneTexts(lane)[1], ['list reconnecting', true], 'a lane whose last good read is over 15 s old says reconnecting')
 })
 
 test('a failed live read says so: Not live before any answer, Delayed over the last answer after one', () => {
-  assert.deepEqual(chip(null), { fresh: false, word: 'Connecting', clock: null, age: null, lines: [] })
+  assert.deepEqual(chip(null), { fresh: false, word: 'Connecting', clock: null, lanes: [], banner: null })
   assert.deepEqual(chip(null, { liveError: '502: gateway timeout' }), {
-    fresh: false, word: 'Not live', clock: null, age: null, lines: ['The live read failed: 502: gateway timeout'],
+    fresh: false, word: 'Not live', clock: null, lanes: [], banner: 'The live read failed: 502: gateway timeout',
   })
   const over = chip(liveAnswer(), { liveError: 'timed out' })
   assert.equal(over.word, 'Delayed')
-  assert.deepEqual(over.lines, ['The live read failed: timed out. The numbers shown are from the last answer.'])
+  assert.equal(over.banner, 'The live read failed: timed out. Showing the last numbers.')
+})
+
+test('H1: the store drops a /live answer past 15 s before anything draws it, when the pane comes back', async () => {
+  const run = harness({ live: () => liveAnswer({ markets: { 'T-1': { yes_ask_dollars: '0.6200' } } }) })
+  run.desk.arm()
+  await run.settle()
+  assert.equal(run.desk.state.live.markets['T-1'].yes_ask_dollars, '0.6200')
+  run.world.visible = false
+  run.desk.stop()
+  run.world.clock += 600000
+  const stuck = deferred()
+  run.world.live = () => stuck.promise
+  run.world.visible = true
+  run.desk.arm()
+  assert.equal(run.desk.state.live, null, 'the ten-minute-old answer is gone before the new read lands')
+  assert.equal(liveStatus(run.desk.state, run.world.clock, 'America/Chicago').word, 'Reconnecting')
+  assert.equal(marketQuote(run.desk.state, { ticker: 'T-1', yes_ask_dollars: '0.5000' }).yes_ask_dollars, '0.5000', 'no old /live price is laid over the list')
+  stuck.resolve(liveAnswer({ seq: 9, markets: {}, feed: { running: true, kalshi: { ok: true, age_ms: null }, book: { ok: true, age_ms: null }, spot: { ok: true, age_ms: null } } }))
+  await run.settle()
+  assert.deepEqual(laneTexts(liveStatus(run.desk.state, run.world.clock, 'America/Chicago')), [['book starting', false], ['list starting', false], ['spot starting', false]])
 })
 
 test('a changed number flashes up or down, under a class that alternates so the same move replays', () => {
@@ -689,6 +840,8 @@ test('a changed number flashes up or down, under a class that alternates so the 
 test('the live query names the selected ticker once, the others at most 60, and the last sequence', () => {
   assert.equal(liveQuery(null, [], null), '/live')
   assert.equal(liveQuery('T-1', ['T-2', 'T-1', 'T-2', null, ''], 0), '/live?ticker=T-1&tickers=T-2&since_seq=0')
+  assert.equal(liveQuery('T-1', [], 4, ['T-1', 'T-3', 'T-1', '', null]), '/live?ticker=T-1&books=T-1,T-3&since_seq=4', 'books once each, in the order asked')
+  assert.equal(liveQuery('T-1', [], null, Array.from({ length: 12 }, (_, index) => `B-${index}`)).split('books=')[1].split(',').length, 8, 'at most 8 books')
   const many = Array.from({ length: 70 }, (_, index) => `M-${index}`)
   const query = liveQuery('T-1', many, null)
   assert.equal(query.split('tickers=')[1].split(',').length, 60)

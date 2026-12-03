@@ -1,12 +1,13 @@
 // Order book: Kalshi's public book for the selected market from /live, asks above in red and bids below in green,
 // 10 levels a side (5 under 720 px). The YES/NO switch is the ticket's side; a click on a level sets the ticket's
-// limit by hand and says so here. A book the feed holds back as old is not drawn: its reason is.
+// limit by hand and says so here. A book /live sends as stale is drawn dimmed with its age; one it no longer sends
+// is not drawn: its reason is. When Kalshi's listed quote is 2¢ or more off this book, a line says by how much.
 import { useState } from 'react'
 import { h } from '../jsx.mjs'
-import { ageSeconds, ladder, levelLimitCents, priceText, sizeText } from '../format.mjs'
+import { ageSeconds, ladder, lagWords, levelLimitCents, priceText, sizeText } from '../format.mjs'
 import { registerWidget } from '../registry.mjs'
 import { marketLabel } from '../ui.mjs'
-import { flashClass, namer, selectedMarket } from '../store.mjs'
+import { bookFor, flashClass, namer, selectedMarket } from '../store.mjs'
 
 const BOOK_DEPTH = 10
 
@@ -39,17 +40,21 @@ function OrderBookWidget({ state, store }) {
   const side = state.ticket.side
   const ticker = market ? market.ticker : null
   const words = market ? namer(state, store.now())(market) : null
-  const book = state.live && state.live.book && state.live.book.ticker === ticker ? state.live.book : null
-  const feedBook = state.live && state.live.feed && state.live.feed.book ? state.live.feed.book : {}
+  const book = bookFor(state, ticker)
+  const feed = state.live && state.live.feed ? state.live.feed : {}
+  const feedBook = feed.book || {}
   const view = book ? ladder(book, side, BOOK_DEPTH) : { bids: [], asks: [], spread: null }
   const best = name => {
     const asks = book ? ladder(book, name, 1).asks : []
     return asks.length ? `ask ${asks[0].price}` : (book ? 'no ask' : '')
   }
   const widest = Math.max(0, ...view.asks.map(level => level.size), ...view.bids.map(level => level.size))
-  const age = feedBook.age_ms != null
-    ? `${ageSeconds(Number(feedBook.age_ms) + Math.max(0, store.now() - (state.liveAt ?? store.now())))} s old`
-    : null
+  const late = Math.max(0, store.now() - (state.liveAt ?? store.now()))
+  const bookAge = book && state.live.server_ms != null ? Math.max(0, Number(state.live.server_ms) - Number(book.ts_ms)) + late : null
+  const age = bookAge != null ? `${ageSeconds(bookAge)} s old` : null
+  const old = book && book.stale === true
+  // the gap is measured on the selected market's own row, so it is said only beside that market's book
+  const lag = book && feed.kalshi && ticker === (state.live && state.live.book && state.live.book.ticker) ? lagWords(feed.kalshi.list_lag) : null
   const pick = limit => {
     store.setTicket({ limit, auto: false })
     setPicked({ ticker, limit, side })
@@ -61,7 +66,7 @@ function OrderBookWidget({ state, store }) {
   else if (!book) body = h('p', { className: 'fdesk-fine' }, `No book yet for ${words}.`)
   else if (!view.asks.length && !view.bids.length) body = h('p', { className: 'fdesk-fine' }, 'Nobody is bidding on either side of this market.')
   else {
-    body = h('div', { className: 'kd-ladder' },
+    body = h('div', { className: `kd-ladder${old ? ' kd-stale-v' : ''}` },
       h('div', { className: 'kd-lad-head', 'aria-hidden': 'true' }, h('span', null, 'Price'), h('span', null, 'Shares'), h('span', null, 'Total')),
       h('div', { className: 'kd-asks', role: 'group', 'aria-label': `${side.toUpperCase()} asks, best first` },
         ...view.asks.map(level => h(LadderLevel, { key: level.key, state, level, widest, onPick: pick }))),
@@ -79,10 +84,12 @@ function OrderBookWidget({ state, store }) {
     h('div', { className: 'kd-side', role: 'group', 'aria-label': 'Book side, the ticket side' },
       ...['yes', 'no'].map(name => h('button', { key: name, type: 'button', 'aria-pressed': side === name ? 'true' : 'false', onClick: () => store.setTicket({ side: name, auto: true }) },
         `${name.toUpperCase()} `, h('span', { className: 'kd-num' }, best(name))))),
+    old ? h('p', { className: 'kd-old kd-book-old', role: 'status' }, `This book is ${age}: the feed has not read a newer one. Showing the last one.`) : null,
     body,
+    lag ? h('p', { className: 'kd-lag', 'data-lag': 'list' }, `${lag}.`) : null,
     h('p', { className: 'kd-book-set', role: 'status' }, confirm ? `Limit set to ${picked.limit}¢ on the paper ticket, ${picked.side.toUpperCase()} side.` : ''),
     h('p', { className: 'fdesk-fine' }, `Kalshi public book · no key${age ? ` · ${age}` : ''}. A click on a level sets the paper ticket's limit.`),
   )
 }
 
-registerWidget({ id: 'orderbook', title: 'Order book', defaultOn: true, span: 3, dock: null, render: OrderBookWidget })
+registerWidget({ id: 'orderbook', title: 'Order book', defaultOn: true, span: 3, minSpan: 2, dock: null, render: OrderBookWidget })

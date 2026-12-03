@@ -4,8 +4,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   averagePrice, barGeometry, bidCents, breakEven, centicentsText, closesLabel, dayKey, feeEstimateCents, feeTrades, fillHistory, heldRows,
-  lineGeometry, marketWords, openPnl, percentText, quotePrice, quoteWord, restingRows, resultWord, rowBadge, secondsClock, shortClock,
-  shortTicker, strikeLines, strikeText, timeLabel, timeLeft, volumeText,
+  lagWords, lineGeometry, marketWords, openPnl, percentText, quotePrice, quoteWord, restingRows, resultWord, rowBadge, secondsClock, shortClock,
+  shortTicker, sourceWords, strikeLines, strikeText, timeLabel, timeLeft, volumeText,
 } from '../src/format.mjs'
 
 const CT = 'America/Chicago'
@@ -153,8 +153,9 @@ test('P12: a quote line says "ask 62¢" or "ask —", never "ask no ask"; a held
   assert.equal(quotePrice(row, 'yes', 'bid'), '—')
   assert.equal(quoteWord(row, 'yes', 'bid'), 'no bid')
   assert.equal(quotePrice(row, 'no', 'ask'), '4.2¢')
-  assert.equal(quotePrice({ ...row, stale: true }, 'yes', 'ask'), '—')
-  assert.equal(quoteWord({ ...row, stale: true }, 'yes', 'ask'), 'no fresh quote')
+  assert.equal(quotePrice({ ...row, missing: true }, 'yes', 'ask'), '—')
+  assert.equal(quoteWord({ ...row, missing: true }, 'yes', 'ask'), 'no fresh quote')
+  assert.equal(quoteWord({ ...row, stale: true, age_ms: 4000 }, 'yes', 'ask'), '62¢', 'H: a stale quote keeps its price; the widget dims it and says its age')
   assert.equal(quoteWord({ yes_ask_cents: 100 }, 'yes', 'ask'), 'no ask')
 })
 
@@ -199,7 +200,8 @@ test('C: the average price keeps the hundredth of a cent; the bid rounds down th
   assert.equal(averagePrice(BOOK[1]), null)
   assert.equal(bidCents({ yes_bid_dollars: '0.6150' }, 'yes'), 61)
   assert.equal(bidCents({ yes_bid_dollars: '0.0000' }, 'yes'), null, 'nobody bidding')
-  assert.equal(bidCents({ yes_bid_dollars: '0.6150', stale: true }, 'yes'), null, 'a held-back quote marks nothing')
+  assert.equal(bidCents({ yes_bid_dollars: '0.6150', missing: true }, 'yes'), null, 'a held-back quote marks nothing')
+  assert.equal(bidCents({ yes_bid_dollars: '0.6150', stale: true }, 'yes'), 61, 'a stale quote still marks, at its own bid')
   assert.equal(bidCents({ no_bid_cents: 40 }, 'no'), 40)
   assert.equal(bidCents(null, 'yes'), null)
 })
@@ -231,4 +233,21 @@ test('C: the fees tab lists every buy fill and every close, newest first, in the
   assert.equal(centicentsText(1680), '16.8¢')
   assert.equal(centicentsText(100), '1¢')
   assert.equal(centicentsText(null), '—')
+})
+
+// ---- E: each number says its source ------------------------------------------------------------------------------
+
+test('E: the source line names the order book with its age, or Kalshi\'s listed quote and that it can trail', () => {
+  assert.equal(sourceWords({ quote_source: 'book' }, 300), 'from the order book, 0.3 s old')
+  assert.equal(sourceWords({ quote_source: 'list' }, 900), 'Kalshi\'s listed quote (can trail the book by seconds)')
+  assert.equal(sourceWords({ quote_source: 'book', missing: true }, 300), null)
+  assert.equal(sourceWords({}, 300), null, 'a row /live has not priced says nothing about a source')
+})
+
+test('E: the lag sentence appears at a 2¢ gap or more on either side, never under it', () => {
+  assert.equal(lagWords({ yes_ask_gap_c: 1, no_ask_gap_c: -1 }), null)
+  assert.equal(lagWords({ yes_ask_gap_c: 2, no_ask_gap_c: null }), 'Kalshi\'s listed quote is 2¢ behind this book')
+  assert.equal(lagWords({ yes_ask_gap_c: -1, no_ask_gap_c: -4 }), 'Kalshi\'s listed quote is 4¢ behind this book')
+  assert.equal(lagWords({ yes_ask_gap_c: null, no_ask_gap_c: null }), null)
+  assert.equal(lagWords(null), null)
 })

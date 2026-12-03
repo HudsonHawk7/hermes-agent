@@ -32,6 +32,25 @@ export const CANVAS_CSS = `
 .kd-live.stale .dot{background:var(--ui-yellow)}
 .kd-live.stale b{color:var(--kd-amber)}
 @keyframes kd-pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.kd-lanes{font-size:13px;color:var(--ui-text-secondary)}
+.kd-lane.amber{color:var(--kd-amber);font-weight:600}
+.kd-page .kd-top{padding-left:max(12px,var(--titlebar-content-inset,0rem));padding-right:calc(var(--titlebar-tools-right,0.75rem) + var(--titlebar-tools-width,0px) + 0.75rem)}
+.kd-mode{display:inline-flex;align-items:center;gap:6px}
+.kd-modes{display:inline-flex;border:1px solid var(--ui-stroke-secondary);border-radius:8px;overflow:hidden}
+.kd-mode-opt{border:0;background:transparent;padding:4px 12px;font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-mode-opt[aria-checked=true]{background:color-mix(in srgb,var(--ui-cyan) 16%,transparent);color:var(--ui-text-primary);font-weight:650}
+.kd-mode-opt:disabled{cursor:not-allowed;color:var(--ui-text-secondary);text-decoration:line-through}
+.kd-mode-error{font-size:13px}
+.kd-mode-why{font-size:13px;color:var(--ui-text-secondary);max-width:22rem}
+.kd-testdata{font-size:13px;font-weight:700;padding:2px 8px;border-radius:6px;color:var(--kd-amber);border:1px solid color-mix(in srgb,var(--ui-yellow) 55%,transparent)}
+.kd-note{font-size:13.5px}
+.kd .kd-stale-v{opacity:.55}
+.kd .kd-old{color:var(--kd-amber);font-size:13px;font-weight:600}
+.kd-srcline{margin:0 0 6px;font-size:13px;color:var(--ui-text-secondary)}
+.kd-lag{margin:6px 0 0;font-size:13.5px;color:var(--kd-amber)}
+.kd-wait{margin:6px 0 0;font-size:13px;color:var(--kd-amber)}
+.kd-inuse{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:0 0 10px;font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-tdtag{margin-left:6px;font-size:13px;font-weight:650;color:var(--kd-amber)}
 .kd-amber{margin:0;padding:6px 12px;font-size:14px;color:var(--kd-amber);background:color-mix(in srgb,var(--ui-yellow) 10%,transparent);border-top:1px solid color-mix(in srgb,var(--ui-yellow) 32%,transparent)}
 .kd-status{margin:0;padding:4px 12px 8px;font-size:13px;color:var(--ui-text-secondary);display:flex;flex-wrap:wrap;gap:2px 12px}
 .kd-setting{font-size:13px;color:var(--ui-text-secondary);font-family:var(--font-mono,ui-monospace,Consolas,monospace)}
@@ -57,6 +76,12 @@ export const CANVAS_CSS = `
 .kd-grip:hover,.kd-wbtn:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
 .kd-w-body{padding:10px 12px 12px;min-width:0}
 .kd-w-body > .fdesk-card{border:0;background:transparent;padding:0;border-radius:0}
+.kd-w{position:relative}
+.kd-w.sized{height:var(--kd-h)}
+.kd-w.sized .kd-w-body{flex:1;min-height:0;overflow:auto}
+.kd-w.resizing{outline:2px dashed var(--ui-cyan);outline-offset:-3px}
+.kd-resize{position:absolute;right:2px;bottom:2px;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:13px;line-height:1;cursor:nwse-resize;touch-action:none}
+.kd-resize:hover,.kd-resize:focus-visible{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
 .kd-empty{padding:12px}
 .kd-dock{order:-1}
 .kd-w-note{flex:0 1 auto;min-width:0;font-size:13px;color:var(--ui-text-secondary);overflow-wrap:anywhere}
@@ -117,6 +142,11 @@ export const CANVAS_CSS = `
 .kd .fdesk-switch button.on{color:var(--kd-up)}
 .kd .fdesk-switch button.off{color:var(--kd-down)}
 .kd-mcell{white-space:normal}
+.kd-open-row{cursor:pointer}
+.kd-open-row:hover td{background:var(--ui-row-hover-background)}
+.kd-open-market{display:inline-flex;flex-direction:column;align-items:flex-start;gap:1px;border:0;background:transparent;padding:0;text-align:left;font-size:13px;color:var(--ui-cyan)}
+.kd-open-market:hover .kd-mwords{text-decoration:underline}
+.kd-live-missing{margin:8px 0;font-size:13.5px;font-weight:600;color:var(--ui-text-primary)}
 .kd-mwords{display:block;font-weight:600;color:var(--ui-text-primary);overflow-wrap:anywhere}
 .kd-mticker{display:block;font-size:13px;color:var(--ui-text-secondary);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .kd-ticket .kd-tk-market{margin:0;font-size:16px;font-weight:650;color:var(--ui-text-primary)}

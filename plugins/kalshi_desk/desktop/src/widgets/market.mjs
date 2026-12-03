@@ -4,10 +4,10 @@
 // open ones. Markets are named in plain words, the ticker in small type under the name.
 import { useEffect, useId, useRef, useState } from 'react'
 import { h } from '../jsx.mjs'
-import { clockLabel, closesLabel, isSettled, lineGeometry, quotePrice, quoteWord, rowBadge, strikeLines, strikeWindow, usdText, volumeText } from '../format.mjs'
+import { clockLabel, closesLabel, isSettled, lineGeometry, quotePrice, quoteWord, rowBadge, sourceWords, strikeLines, strikeWindow, usdText, volumeText } from '../format.mjs'
 import { red } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
-import { RANGES, RANGE_MINUTES, flashClass, marketQuote, namer, selectedMarket, spotPrice } from '../store.mjs'
+import { RANGES, RANGE_MINUTES, flashClass, marketQuote, namer, quoteAgeMs, selectedMarket, spotPrice } from '../store.mjs'
 
 const RANGE_WORDS = { live: 'LIVE', '5m': '5m', '15m': '15m', '1h': '1H' }
 const NEAR_SPOT = 12
@@ -155,14 +155,26 @@ function MarketChart({ state, store, market }) {
   )
 }
 
+// "4 s old" for a quote /live sent as stale, in amber beside the dimmed number; null for a fresh one.
+function oldWords(state, store, row) {
+  if (!row || row.stale !== true) return null
+  const age = quoteAgeMs(state, row, store.now())
+  return age == null ? 'old' : `${Math.round(age / 1000)} s old`
+}
+
 function QuoteBox({ state, store, market, side }) {
   const settled = isSettled(market)
   const ask = quoteWord(market, side, 'ask')
   const SIDE = side === 'yes' ? 'Yes' : 'No'
+  const old = settled ? null : oldWords(state, store, market)
   return h('button', { type: 'button', className: `kd-qbtn ${side}`, 'aria-pressed': state.ticket.side === side ? 'true' : 'false', onClick: () => store.setTicket({ side, auto: true }) },
     h('span', { className: 'l' }, SIDE),
-    h('span', { className: `v kd-num ${flashClass(state, `${market.ticker}:${side}_ask_dollars`)}` }, settled ? (market.result === side ? '$1' : '0¢') : ask),
-    h('span', { className: 's kd-num' }, settled ? `settled ${market.result}` : market.stale ? 'the live feed left this quote out as old' : `bid ${quotePrice(market, side, 'bid')} · ask ${quotePrice(market, side, 'ask')}`))
+    h('span', { className: `v kd-num ${old ? 'kd-stale-v ' : ''}${flashClass(state, `${market.ticker}:${side}_ask_dollars`)}` }, settled ? (market.result === side ? '$1' : '0¢') : ask),
+    h('span', { className: 's kd-num' },
+      settled
+        ? `settled ${market.result}`
+        : market.missing ? 'the live feed has no quote for this market' : `bid ${quotePrice(market, side, 'bid')} · ask ${quotePrice(market, side, 'ask')}`,
+      old ? h('span', { className: 'kd-old' }, ` · ${old}`) : null))
 }
 
 function MarketHead({ state, store, market, spot, words }) {
@@ -183,22 +195,38 @@ function MarketHead({ state, store, market, spot, words }) {
     h('div', { className: 'kd-quotes' },
       h(QuoteBox, { state, store, market, side: 'yes' }),
       h(QuoteBox, { state, store, market, side: 'no' })),
+    isSettled(market) ? null : h(SourceLine, { state, store, market }),
   )
+}
+
+// Where these prices came from: the order book and its age, or Kalshi's listed quote.
+function SourceLine({ state, store, market }) {
+  const words = sourceWords(market, quoteAgeMs(state, market, store.now()))
+  if (!words) return null
+  return h('p', { className: 'kd-srcline', 'data-source': market.quote_source }, sentenceCase(words))
+}
+
+function sentenceCase(text) {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 }
 
 function StrikeRow({ state, store, row, on, name }) {
   const quote = marketQuote(state, row)
   const timeZone = state.shot && state.shot.timezone
   const words = name(quote)
-  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${quote.stale ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+  const old = oldWords(state, store, quote)
+  const dim = old ? 'kd-stale-v ' : ''
+  const said = old ? `, ${old}` : ''
+  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
     h('span', { className: 'kd-sname' },
       h('span', { className: 'title' }, words),
-      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(quote, timeZone)} · vol ${volumeText(quote.volume_fp)}`)),
-    quote.stale
+      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(quote, timeZone)} · vol ${volumeText(quote.volume_fp)}`,
+        old ? h('span', { className: 'kd-old' }, ` · ${old}`) : null)),
+    quote.missing
       ? h('span', { className: 'kd-px kd-nofresh' }, quoteWord(quote, 'yes', 'ask'))
       : [
-        h('span', { key: 'yes', className: `kd-px kd-num ${flashClass(state, `${row.ticker}:yes_ask_dollars`)}`, 'aria-label': `Yes ask ${quoteWord(quote, 'yes', 'ask')}` }, quoteWord(quote, 'yes', 'ask')),
-        h('span', { key: 'no', className: `kd-px kd-num ${flashClass(state, `${row.ticker}:no_ask_dollars`)}`, 'aria-label': `No ask ${quoteWord(quote, 'no', 'ask')}` }, quoteWord(quote, 'no', 'ask')),
+        h('span', { key: 'yes', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:yes_ask_dollars`)}`, 'aria-label': `Yes ask ${quoteWord(quote, 'yes', 'ask')}${said}` }, quoteWord(quote, 'yes', 'ask')),
+        h('span', { key: 'no', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:no_ask_dollars`)}`, 'aria-label': `No ask ${quoteWord(quote, 'no', 'ask')}${said}` }, quoteWord(quote, 'no', 'ask')),
       ])
 }
 
@@ -271,4 +299,4 @@ function MarketWidget({ state, store }) {
   )
 }
 
-registerWidget({ id: 'market', title: 'Market', defaultOn: true, span: 6, dock: null, render: MarketWidget })
+registerWidget({ id: 'market', title: 'Market', defaultOn: true, span: 6, minSpan: 3, dock: null, render: MarketWidget })

@@ -1,14 +1,16 @@
-// Paper ticket, docked right on a wide desk (first under 720 px): the selected market in plain words, a side with
-// its live ask, contracts, a limit that follows the ask until it is edited, what the order costs, its fee and what a
-// win pays; then this market's position with a Close per held row. A paper buy only: nothing is sent to Kalshi.
+// Paper ticket, docked right on a wide desk (first under 720 px): the paper values in use with their Change, the
+// selected market in plain words, a side with its ask, contracts, a limit that follows the ask until it is edited,
+// what the order costs, its fee and what a win pays; then this market's position with a Close per held row. A paper
+// buy fills at the order book's ask, never Kalshi's listed quote; nothing is sent to Kalshi. While /live holds this
+// market's book as stale, buying and closing wait, and say so under the button.
 import { useState } from 'react'
 import { h } from '../jsx.mjs'
 import { askFor, dollars, restReason, signed } from '../pane.mjs'
 import { averagePrice, bidCents, deciCents, feeEstimateCents, heldRows, isSettled, openPnl, quoteWord, unitsOf } from '../format.mjs'
-import { CloseButton, PaperSetup, paperFacts } from '../paper-ui.mjs'
-import { hasSnapshot, nullLine, readingLine, red, tone } from '../ui.mjs'
+import { CloseButton, PaperInUse, paperFacts } from '../paper-ui.mjs'
+import { hasSnapshot, readingLine, red, tone } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
-import { marketQuote, namer, selectedMarket } from '../store.mjs'
+import { marketQuote, namer, selectedMarket, staleBookReason } from '../store.mjs'
 
 function wholeCount(value) {
   const count = Number(value)
@@ -24,7 +26,7 @@ function wholeLimit(value) {
 // Why the limit cannot follow the ask, in words, or null when it can.
 function askProblem(market, side, words) {
   const SIDE = side.toUpperCase()
-  if (market.stale) return `No fresh quote for ${words} right now, so the limit cannot follow the ask. Type a limit to rest one.`
+  if (market.missing) return `No fresh quote for ${words} right now, so the limit cannot follow the ask. Type a limit to rest one.`
   const units = unitsOf(market[`${side}_ask_dollars`])
   if (units != null && units > 9900 && units < 10000) {
     return `The ask is ${deciCents(market[`${side}_ask_dollars`])}. Paper trades in whole cents up to 99¢, so this side cannot be bought on paper right now.`
@@ -65,17 +67,19 @@ function Position({ state, store, market, facts, words }) {
     const pnls = mine.map(row => openPnl(row, quote).cents)
     const pnl = pnls.some(value => value == null) ? null : pnls.reduce((sum, value) => sum + value, 0)
     const bid = bidCents(quote, side)
+    const where = quote && quote.quote_source === 'book' ? 'book' : 'listed'
     return h('p', { key: side, className: 'kd-position-side', 'data-side': side },
       `${side.toUpperCase()} · ${held} contract${held === 1 ? '' : 's'} · average ${averagePrice({ filled: held, cost_cents: cost })} · open P&L `,
       h('b', { className: `kd-num ${tone(pnl)}` }, signed(pnl)),
-      bid == null ? ' at the last desk read' : ` at the ${bid}¢ bid`)
+      bid == null ? ' at the last desk read' : ` at the ${bid}¢ ${where} bid`)
   })
+  const wait = staleBookReason(state, market.ticker, store.now())
   return h('div', { className: 'kd-position' },
     ...sides.filter(Boolean),
     h('ul', { className: 'kd-position-rows' },
       ...rows.map(row => h('li', { key: row.id },
         h('span', null, `${row.side.toUpperCase()} ${row.filled}/${row.contracts} at ${averagePrice(row)}`),
-        h(CloseButton, { row, label: `Close ${row.side.toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper })))),
+        h(CloseButton, { row, label: `Close ${row.side.toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper, wait })))),
   )
 }
 
@@ -90,11 +94,12 @@ function TicketForm({ state, store, market, facts, words }) {
   const askText = market[`${side}_ask_dollars`]
   const askUnits = unitsOf(askText)
   const rounded = askUnits != null && askUnits % 100 !== 0 && ticket.auto && limit != null
-  const blocked = facts.feeError != null
+  const wait = staleBookReason(state, market.ticker, store.now())
+  const blocked = facts.feeError != null || wait != null
   async function add() {
     setWrite({ busy: true, error: null, done: null })
     try {
-      await store.addPaperFill({
+      const answer = await store.addPaperFill({
         ticker: market.ticker,
         side,
         action: 'buy',
@@ -103,9 +108,17 @@ function TicketForm({ state, store, market, facts, words }) {
         market_open: market.open_time || null,
         market_close: market.close_time || null,
       })
-      // the fill is booked; the next limit follows the live ask again, not the one just used
+      // the order is booked; the next limit follows the live ask again, not the one just used
       store.setTicket({ auto: true })
-      setWrite({ busy: false, error: null, done: `Paper buy booked: ${count} ${SIDE} on ${words} at a ${limit}¢ limit. Nothing was sent to Kalshi.` })
+      const row = answer && answer.placement
+      const fill = row && row.status === 'filled' && Array.isArray(row.fills) && row.fills.length ? row.fills[row.fills.length - 1] : null
+      setWrite({
+        busy: false,
+        error: null,
+        done: fill
+          ? `Paper buy filled: ${count} ${SIDE} on ${words} at ${fill.price_cents}¢, the order book's ask. Nothing was sent to Kalshi.`
+          : `Paper limit resting: ${count} ${SIDE} on ${words} at ${limit}¢; the book's ask is above it. Nothing was sent to Kalshi.`,
+      })
     } catch (error) {
       setWrite({ busy: false, error: restReason(error), done: null })
     }
@@ -130,11 +143,12 @@ function TicketForm({ state, store, market, facts, words }) {
     rounded ? h('p', { className: 'fdesk-fine kd-rounded' }, `Ask ${deciCents(askText)} → limit ${limit}¢: paper buys in whole cents, rounded up so the limit reaches the ask.`) : null,
     problem ? h('p', { className: 'kalshi-null fdesk-null kalshi-no-ask' }, problem) : null,
     h(MoneyLines, { count, limit, facts }),
-    blocked ? red(`No paper fill is booked until ${facts.feeSetting} is fixed; the Paper book says what is wrong with it.`) : null,
+    facts.feeError != null ? red(`No paper fill is booked until ${facts.feeSetting} is fixed; the Paper book says what is wrong with it.`) : null,
     h('button', { type: 'submit', className: 'fdesk-btn primary kd-add', disabled: write.busy || count == null || limit == null || blocked }, write.busy ? 'Adding paper fill…' : 'Add paper fill'),
+    wait ? h('p', { className: 'kd-wait', role: 'status' }, wait) : null,
     write.error ? h('p', { className: 'kalshi-null fdesk-null kd-write-error', role: 'alert' }, write.error) : null,
     write.done ? h('p', { className: 'fdesk-fine kd-write-done', role: 'status' }, write.done) : null,
-    h('p', { className: 'fdesk-fine' }, `A paper buy limit: it fills when the ${SIDE} ask, rounded up to a whole cent, is at or under it, at that ask, and pays the fee. Nothing is sent to Kalshi.`),
+    h('p', { className: 'fdesk-fine' }, `A paper buy reads this market's order book: at or under your limit it fills now at the book's ${SIDE} ask, rounded up to a whole cent, if the best offer holds the whole order, and pays the fee; above it the limit rests. Never at Kalshi's listed quote. Nothing is sent to Kalshi.`),
   )
 }
 
@@ -142,16 +156,13 @@ function PaperTicketWidget({ state, store }) {
   const shot = state.shot
   if (!hasSnapshot(shot)) return readingLine()
   const facts = paperFacts(shot)
-  if (!facts.on) {
-    return h('section', { className: 'kd-ticket kalshi-paper' },
-      nullLine(facts.paper.setting, facts.paper.message),
-      h(PaperSetup, { setup: shot.paper_setup, onSetup: store.setupPaper }))
-  }
+  const values = h(PaperInUse, { shot, onSetup: store.setupPaper })
   const market = selectedMarket(state)
-  if (!market) return h('p', { className: 'fdesk-fine' }, 'No open market to trade in this read.')
+  if (!market) return h('section', { className: 'kd-ticket' }, values, h('p', { className: 'fdesk-fine' }, 'No open market to trade in this read.'))
   const words = namer(state, store.now())(market)
   const settled = isSettled(market)
   return h('section', { className: 'kd-ticket' },
+    values,
     h('h3', { className: 'kd-tk-market' }, words),
     words === market.ticker ? null : h('p', { className: 'fdesk-fine kd-tk-ticker' }, market.ticker),
     settled

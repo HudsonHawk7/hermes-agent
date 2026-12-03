@@ -185,6 +185,27 @@ def book_reads(urls):
             if split(url)[0].endswith("/orderbook")]
 
 
+NO_LAG = {"yes_ask_gap_c": None, "no_ask_gap_c": None}
+
+
+def lane(**values):
+    """A whole poll lane view as ``/live`` gives it, with these values changed."""
+    view = {"mode": "poll", "every_ms": 1000, "age_ms": None, "ok": True, "note": None, "cause": None,
+            "stale_ms": None, "last_read_ms": None}
+    view.update(values)
+    return view
+
+
+def kalshi_lane(**values):
+    return dict(lane(**values), list_lag=values.get("list_lag", NO_LAG))
+
+
+def spot_lane(**values):
+    view = lane(**{"mode": "stream", **values})
+    view.pop("every_ms")
+    return dict(view, source="Coinbase BTC-USD")
+
+
 # ---- start and stop ---------------------------------------------------------------------------------------------
 
 def test_nothing_runs_before_a_touch_then_three_loops_start_and_each_stops_after_30_idle_seconds():
@@ -235,16 +256,68 @@ def test_after_an_idle_stop_a_returning_pane_sees_no_old_prices_until_a_fresh_re
     rig.feed.touch(HOURLY, [WINDOW])
     back = rig.feed.live(HOURLY, [WINDOW], since_seq=first["seq"])
     assert (back["markets"], back["book"], back["spot"], back["spot_tail"]) == ({}, None, None, [])
-    assert back["feed"]["kalshi"] == {"mode": "poll", "every_ms": 1000, "age_ms": None, "ok": True, "note": None}
-    assert back["feed"]["book"] == {"mode": "poll", "every_ms": 1000, "age_ms": None, "ok": True, "note": None}
-    assert back["feed"]["spot"] == {"mode": "stream", "source": "Coinbase BTC-USD", "age_ms": None, "ok": True,
-                                    "note": None}
+    assert back["feed"]["kalshi"] == kalshi_lane()
+    assert back["feed"]["book"] == lane()
+    assert back["feed"]["spot"] == spot_lane()
 
     rig.feed.read_quotes_once()
     fresh = rig.feed.live(HOURLY, [WINDOW])
     assert sorted(fresh["markets"]) == [WINDOW, HOURLY]
     assert fresh["markets"][HOURLY]["ts_ms"] == T0_MS + 31000
     assert fresh["feed"]["kalshi"]["age_ms"] == 0
+
+
+def test_the_first_live_after_a_long_idle_carries_no_old_value_even_while_a_loop_still_sleeps_in_its_backoff():
+    rig = Rig(kalshi_answer)
+    rig.feed.touch(HOURLY, [WINDOW], books=[HOURLY_2])
+    rig.feed.read_quotes_once()
+    rig.feed.read_book_once()
+    rig.feed.read_spot_once()
+    assert rig.feed.live(HOURLY, [WINDOW], books=[HOURLY_2])["markets"]
+
+    # ten minutes with the page not looked at; no loop has woken to notice the idle (each is asleep in a retry)
+    rig.clock.advance(600)
+    rig.feed.touch(HOURLY, [WINDOW], books=[HOURLY_2])
+    back = rig.feed.live(HOURLY, [WINDOW], books=[HOURLY_2])
+    assert (back["markets"], back["book"], back["books"], back["spot"], back["spot_tail"]) == ({}, None, {}, None, [])
+    assert [back["feed"][name]["age_ms"] for name in ("kalshi", "book", "spot")] == [None, None, None], \
+        "no lane says it is 600 s old: it says nothing until a fresh read"
+    assert [back["feed"][name]["stale_ms"] for name in ("kalshi", "book", "spot")] == [None, None, None]
+
+
+def test_stale_is_a_fixed_3_s_and_gone_a_fixed_15_s_however_far_the_lane_has_backed_off():
+    answers = {"fail": False}
+
+    def answer(url):
+        if answers["fail"]:
+            return too_many(url)
+        return {"markets": [market_row(HOURLY, "0.5200", "0.5400", "0.4600", "0.4800")]}
+
+    rig = Rig(answer)
+    rig.feed.touch(HOURLY, [])
+    rig.feed.read_quotes_once()
+    answers["fail"] = True
+    rig.clock.advance(1)
+    assert rig.feed.read_quotes_once() == 2
+    rig.clock.advance(2)
+    assert rig.feed.read_quotes_once() == 5, "backed off to every 5 s: three of its reads would be 15 s"
+    rig.clock.advance(1)
+    shot = rig.feed.live(HOURLY, [])
+    row = shot["markets"][HOURLY]
+    assert (row["stale"], row["age_ms"]) == (True, 4000), "a 4 s slow answer is 4 s old, not hidden by the backoff"
+    assert shot["feed"]["kalshi"]["stale_ms"] == 4000
+    assert shot["feed"]["kalshi"]["ok"] is False
+    assert shot["feed"]["kalshi"]["note"].startswith("Kalshi answered 429; slowed to every 5 s; quotes are 4 s old")
+
+    rig.clock.advance(5)
+    assert rig.feed.read_quotes_once() == 10
+    rig.clock.advance(6)
+    shot = rig.feed.live(HOURLY, [])
+    assert shot["markets"][HOURLY]["age_ms"] == 15000
+    rig.clock.advance(1)
+    shot = rig.feed.live(HOURLY, [])
+    assert shot["markets"] == {}, "16 s old is left out even though the lane now reads every 10 s"
+    assert shot["feed"]["kalshi"]["note"].endswith("1 market over 15 s old left out")
 
 
 class FirstThreeFail(Threads):
@@ -354,14 +427,64 @@ def test_the_default_thread_factory_makes_an_unstarted_named_daemon_thread_under
     assert seen == ["the spawner's"]
 
 
-def test_every_upstream_read_carries_the_5_second_timeout():
+def test_every_upstream_read_carries_the_2_5_second_timeout():
     rig = Rig(kalshi_answer)
     rig.feed.touch(HOURLY, [])
     rig.feed.read_quotes_once()
     rig.feed.read_book_once()
     rig.feed.read_spot_once()
     assert len(rig.http.timeouts) == 3
-    assert set(rig.http.timeouts) == {feed_mod.READ_TIMEOUT} == {5}
+    assert set(rig.http.timeouts) == {feed_mod.READ_TIMEOUT} == {2.5}
+
+
+def test_each_lane_says_how_long_its_last_read_took():
+    def slow(url):
+        rig.clock.advance(0.75 if split(url)[0] == "/markets" else 0.25)
+        return kalshi_answer(url)
+
+    rig = Rig(slow)
+    rig.feed.touch(HOURLY, [])
+    assert {name: view["last_read_ms"] for name, view in rig.feed.live(HOURLY)["feed"].items()
+            if isinstance(view, dict)} == {"kalshi": None, "book": None, "spot": None}
+    rig.feed.read_quotes_once()
+    rig.feed.read_book_once()
+    rig.feed.read_spot_once()
+    lanes = rig.feed.live(HOURLY)["feed"]
+    assert (lanes["kalshi"]["last_read_ms"], lanes["book"]["last_read_ms"], lanes["spot"]["last_read_ms"]) == (
+        750, 250, 250)
+
+
+def test_a_failed_read_still_says_how_long_it_took():
+    def timed_out(url):
+        rig.clock.advance(2.5)
+        return TimeoutError("timed out")
+
+    rig = Rig(timed_out)
+    rig.feed.touch(HOURLY, [])
+    rig.feed.read_quotes_once()
+    lane_view = rig.feed.live(HOURLY)["feed"]["kalshi"]
+    assert (lane_view["last_read_ms"], lane_view["ok"]) == (2500, False)
+    assert lane_view["cause"] == "Kalshi read failed: public read failed: timed out; slowed to every 2 s"
+
+
+def test_a_lane_never_starts_a_second_read_while_its_last_one_is_still_out():
+    inner = []
+
+    def answer(url):
+        if not inner:
+            # another caller asks the same lane to read while this read is still out
+            inner.append(rig.feed.read_quotes_once())
+            inner.append(rig.feed.read_book_once())
+        return kalshi_answer(url)
+
+    rig = Rig(answer)
+    rig.feed.touch(HOURLY, [])
+    assert rig.feed.read_quotes_once() == 1
+    assert inner[0] == 1, "the second quotes read returned the lane's period without reading"
+    assert [split(url)[0] for url in rig.http.urls] == ["/markets", f"/markets/{HOURLY}/orderbook"], \
+        "only the book read (a different lane) went out while the quotes read was out"
+    assert rig.feed.read_quotes_once() == 1
+    assert [split(url)[0] for url in rig.http.urls].count("/markets") == 2, "the lock is free again after the read"
 
 
 def test_each_feed_has_its_own_boot_id_so_a_client_can_tell_a_restart():
@@ -403,12 +526,16 @@ def test_one_quotes_read_asks_for_every_watched_market_in_one_request_and_keeps_
     assert shot["seq"] == 1
     assert shot["server_ms"] == T0_MS + 500
     assert shot["owner"] == "default"
-    assert shot["feed"]["kalshi"] == {"mode": "poll", "every_ms": 1000, "age_ms": 500, "ok": True, "note": None}
-    assert shot["book"] is None
+    assert shot["feed"]["kalshi"] == kalshi_lane(age_ms=500, last_read_ms=0)
+    assert (first["quote_source"], first["quote_ts_ms"]) == ("list", T0_MS), "no book read yet: the listed quote"
+    assert first["listed"] == {"yes_bid_dollars": "0.9290", "yes_ask_dollars": "0.9310", "no_bid_dollars": "0.0690",
+                               "no_ask_dollars": "0.0710", "ts_ms": T0_MS}
+    assert "stale" not in first
+    assert shot["book"] is None and shot["books"] == {}
     assert shot["spot"] is None and shot["spot_tail"] == []
 
 
-def test_a_watched_market_whose_quote_is_older_than_three_reads_is_left_out_and_the_lane_says_so():
+def test_a_quote_older_than_three_reads_is_still_shown_marked_stale_with_its_age_until_15_s_then_left_out():
     listed = {"rows": [market_row(HOURLY, "0.5200", "0.5400", "0.4600", "0.4800"),
                        market_row(HOURLY_2, "0.4200", "0.4400", "0.5600", "0.5800")]}
     rig = Rig(lambda url: {"markets": listed["rows"]})
@@ -418,19 +545,36 @@ def test_a_watched_market_whose_quote_is_older_than_three_reads_is_left_out_and_
     for _ in range(3):
         rig.clock.advance(1)
         rig.feed.read_quotes_once()
-    assert sorted(rig.feed.live(HOURLY, [HOURLY_2])["markets"]) == [HOURLY, HOURLY_2], "3 s old is still shown"
+    shot = rig.feed.live(HOURLY, [HOURLY_2])
+    assert "stale" not in shot["markets"][HOURLY_2], "3 s old is not stale yet"
+    assert shot["feed"]["kalshi"]["ok"] is True
 
     rig.clock.advance(1)
     rig.feed.read_quotes_once()
     shot = rig.feed.live(HOURLY, [HOURLY_2])
+    assert sorted(shot["markets"]) == [HOURLY, HOURLY_2], "a stale quote is shown, not blanked"
+    old = shot["markets"][HOURLY_2]
+    assert (old["stale"], old["age_ms"], old["yes_ask_dollars"], old["quote_source"]) == (True, 4000, "0.4400", "list")
+    assert "stale" not in shot["markets"][HOURLY]
+    stale_note = "quotes are 4 s old; showing the ones last read"
+    assert shot["feed"]["kalshi"] == kalshi_lane(age_ms=0, ok=False, note=stale_note, stale_ms=4000, last_read_ms=0)
+
+    rig.clock.advance(11)
+    shot = rig.feed.live(HOURLY, [HOURLY_2])
+    assert {name: row["age_ms"] for name, row in shot["markets"].items()} == {HOURLY: 11000, HOURLY_2: 15000}, \
+        "15 s old is still shown"
+    assert shot["feed"]["kalshi"]["note"] == "quotes are 15 s old; showing the ones last read"
+
+    rig.clock.advance(1)
+    shot = rig.feed.live(HOURLY, [HOURLY_2])
     assert sorted(shot["markets"]) == [HOURLY]
-    assert shot["feed"]["kalshi"] == {"mode": "poll", "every_ms": 1000, "age_ms": 0, "ok": False,
-                                      "note": f"quotes for {HOURLY_2} are 4 s old; left out"}
+    assert shot["feed"]["kalshi"]["note"] == "quotes are 12 s old; showing the ones last read; 1 market over 15 s old left out"
+    assert shot["feed"]["kalshi"]["stale_ms"] == 12000
 
     rig.clock.advance(4)
     shot = rig.feed.live(HOURLY, [HOURLY_2])
     assert shot["markets"] == {}
-    assert shot["feed"]["kalshi"]["note"] == "quotes for 2 markets are over 3 s old; left out"
+    assert shot["feed"]["kalshi"]["note"] == "2 markets over 15 s old left out"
 
 
 def test_the_book_is_the_selected_markets_levels_best_first_with_kalshis_exact_dollar_strings():
@@ -488,21 +632,34 @@ def test_more_than_four_selected_markets_share_the_book_reads_and_the_newest_is_
         [newest, rest[1], rest[2], rest[3]],
     ]
     assert {name for read in rounds for name in read} == set(tickers)
+    assert rig.feed.live(newest, [])["feed"]["book"]["note"] == "6 books, each read every 2 s"
 
 
-def test_a_book_older_than_three_reads_is_not_shown_and_the_book_lane_says_so():
+def test_a_book_older_than_three_reads_is_shown_stale_with_its_age_and_prices_nothing_then_goes_after_15_s():
     rig = Rig(kalshi_answer)
     rig.feed.touch(HOURLY, [])
+    rig.feed.read_quotes_once()
     rig.feed.read_book_once()
     rig.clock.advance(3)
-    assert rig.feed.live(HOURLY, [])["book"]["ticker"] == HOURLY
+    shot = rig.feed.live(HOURLY, [])
+    assert (shot["book"]["ticker"], "stale" in shot["book"]) == (HOURLY, False)
+    assert shot["markets"][HOURLY]["quote_source"] == "book"
+
     rig.clock.advance(1)
+    rig.feed.read_quotes_once()
+    shot = rig.feed.live(HOURLY, [])
+    assert (shot["book"]["stale"], shot["book"]["age_ms"], shot["book"]["yes_bids"]) == (
+        True, 4000, [[52, "0.5200", 140.0]]), "a stale book is shown with its age, not blanked"
+    assert shot["markets"][HOURLY]["quote_source"] == "list", "a stale book never prices the row"
+    assert shot["feed"]["book"] == lane(age_ms=4000, ok=False, note="the book is 4 s old; showing the one last read",
+                                        stale_ms=4000, last_read_ms=0)
+
+    rig.clock.advance(12)
     shot = rig.feed.live(HOURLY, [])
     assert shot["book"] is None
-    assert shot["feed"]["book"] == {"mode": "poll", "every_ms": 1000, "age_ms": 4000, "ok": False,
-                                    "note": f"the book for {HOURLY} is 4 s old; not shown"}
+    assert shot["feed"]["book"]["note"] == "1 market over 15 s old left out"
     rig.feed.read_book_once()
-    assert rig.feed.live(HOURLY, [])["book"]["ts_ms"] == T0_MS + 4000
+    assert rig.feed.live(HOURLY, [])["book"]["ts_ms"] == T0_MS + 16000
 
 
 # ---- backoff ----------------------------------------------------------------------------------------------------
@@ -564,9 +721,9 @@ def test_the_book_backs_off_on_its_own_and_leaves_the_quotes_lane_alone():
     rig.feed.read_quotes_once()
     assert rig.feed.read_book_once() == 2
     lanes = rig.feed.live(HOURLY, [])["feed"]
-    assert lanes["book"] == {"mode": "poll", "every_ms": 2000, "age_ms": None, "ok": False,
-                             "note": "Kalshi answered 429; slowed to every 2 s"}
-    assert lanes["kalshi"] == {"mode": "poll", "every_ms": 1000, "age_ms": 0, "ok": True, "note": None}
+    slowed = "Kalshi answered 429; slowed to every 2 s"
+    assert lanes["book"] == lane(every_ms=2000, ok=False, note=slowed, cause=slowed, last_read_ms=0)
+    assert lanes["kalshi"] == kalshi_lane(age_ms=0, last_read_ms=0)
 
 
 # ---- spot -------------------------------------------------------------------------------------------------------
@@ -614,8 +771,7 @@ def test_the_spot_stream_reconnects_after_a_refusal_and_its_ticks_fill_a_one_poi
     assert shot["spot"] == {"price": "53058.25", "ts_ms": T0_MS + 4250}
     assert shot["spot_tail"] == [[T0_MS, "52999.00"], [T0_MS + 1000, "53056.50"], [T0_MS + 2000, "53057.00"],
                                  [T0_MS + 4000, "53058.25"]]
-    assert shot["feed"]["spot"] == {"mode": "stream", "source": "Coinbase BTC-USD", "age_ms": 0, "ok": True,
-                                    "note": None}
+    assert shot["feed"]["spot"] == spot_lane(age_ms=0, last_read_ms=0), "the one REST read before the stream came up"
 
 
 def test_when_the_stream_keeps_failing_spot_polls_rest_every_second_and_retries_the_stream_with_backoff():
@@ -637,10 +793,10 @@ def test_when_the_stream_keeps_failing_spot_polls_rest_every_second_and_retries_
     assert set(rig.sleeper.slept) == {1}
     last = shots[-1]
     assert last["spot_tail"] == [[T0_MS + 1000 * n, f"{53000 + n}.00"] for n in range(50)]
-    assert last["feed"]["spot"] == {
-        "mode": "poll", "source": "Coinbase BTC-USD", "age_ms": 1000, "ok": True,
-        "note": "spot stream reconnecting (could not connect: OSError: connection refused); polling Coinbase every 1 s",
-    }
+    reconnecting = ("spot stream reconnecting (could not connect: OSError: connection refused); polling Coinbase "
+                    "every 1 s")
+    assert last["feed"]["spot"] == spot_lane(mode="poll", age_ms=1000, note=reconnecting, cause=reconnecting,
+                                             last_read_ms=0)
     after = rig.feed.live()
     assert (after["spot"], after["spot_tail"], after["feed"]["spot"]["note"]) == (None, [], None), \
         "the idle stop dropped what the lane held"
@@ -770,3 +926,167 @@ def test_the_live_query_takes_kalshi_tickers_only_and_at_most_60_others():
     with pytest.raises(KalshiError) as many:
         feed_mod.parse_watch(None, ",".join(f"KXBTCD-26DEC0310-T{n}" for n in range(61)))
     assert (many.value.status, str(many.value)) == (400, "tickers takes at most 60 markets; got 61")
+
+
+# ---- the order book is the price ----------------------------------------------------------------------------------
+
+def priced_answer(book):
+    """Kalshi lists YES at 52/54 and NO at 46/48; the book says something else."""
+    def answer(url):
+        path, _query = split(url)
+        if path.endswith("/orderbook"):
+            return {"orderbook_fp": book}
+        return kalshi_answer(url)
+    return answer
+
+
+def test_a_market_with_a_fresh_book_is_priced_from_the_book_and_keeps_the_listed_quote_beside_it():
+    book = {"yes_dollars": [["0.5550", "12.70"], ["0.5000", "3.00"]], "no_dollars": [["0.3420", "8.40"]]}
+    rig = Rig(priced_answer(book))
+    rig.feed.touch(HOURLY, [WINDOW])
+    rig.feed.read_quotes_once()
+    rig.clock.advance(0.25)
+    rig.feed.read_book_once()
+    rig.clock.advance(0.05)
+    shot = rig.feed.live(HOURLY, [WINDOW])
+    row = shot["markets"][HOURLY]
+    # YES bid 0.5550 rounds down to 55; YES ask is 1 - the NO bid 0.3420 = 0.6580, rounded up to 66, with that size
+    assert {key: row[key] for key in ("yes_bid_dollars", "yes_bid_cents", "yes_bid_size", "yes_ask_dollars",
+                                       "yes_ask_cents", "yes_ask_size", "no_bid_dollars", "no_bid_cents",
+                                       "no_bid_size", "no_ask_dollars", "no_ask_cents", "no_ask_size")} == {
+        "yes_bid_dollars": "0.5550", "yes_bid_cents": 55, "yes_bid_size": 12,
+        "yes_ask_dollars": "0.6580", "yes_ask_cents": 66, "yes_ask_size": 8,
+        "no_bid_dollars": "0.3420", "no_bid_cents": 34, "no_bid_size": 8,
+        "no_ask_dollars": "0.4450", "no_ask_cents": 45, "no_ask_size": 12,
+    }
+    assert (row["quote_source"], row["quote_ts_ms"]) == ("book", T0_MS + 250)
+    assert row["listed"] == {"yes_bid_dollars": "0.5200", "yes_ask_dollars": "0.5400", "no_bid_dollars": "0.4600",
+                             "no_ask_dollars": "0.4800", "ts_ms": T0_MS}
+    # listed ask minus book ask: YES 54 - 65.8 = -11.8 -> -12; NO 48 - 44.5 = 3.5 -> 4
+    assert shot["feed"]["kalshi"]["list_lag"] == {"yes_ask_gap_c": -12, "no_ask_gap_c": 4}
+    assert shot["markets"][WINDOW]["quote_source"] == "list", "no book was read for the other market"
+
+
+def test_a_one_sided_book_leaves_the_empty_side_none_never_0_or_100():
+    rig = Rig(priced_answer({"yes_dollars": [["0.9900", "4.00"]], "no_dollars": []}))
+    rig.feed.touch(HOURLY, [])
+    rig.feed.read_quotes_once()
+    rig.feed.read_book_once()
+    shot = rig.feed.live(HOURLY, [])
+    row = shot["markets"][HOURLY]
+    assert (row["yes_bid_cents"], row["no_ask_cents"], row["no_ask_dollars"]) == (99, 1, "0.0100")
+    assert (row["yes_ask_cents"], row["yes_ask_dollars"], row["yes_ask_size"]) == (None, None, None)
+    assert (row["no_bid_cents"], row["no_bid_dollars"], row["no_bid_size"]) == (None, None, None)
+    assert shot["feed"]["kalshi"]["list_lag"] == {"yes_ask_gap_c": None, "no_ask_gap_c": 47}
+
+
+def test_the_books_query_reads_each_asked_for_book_and_returns_them_by_ticker_beside_the_selected_book():
+    rig = Rig(kalshi_answer)
+    rig.feed.touch(HOURLY, [WINDOW], books=[WINDOW, HOURLY_2])
+    rig.feed.read_book_once()
+    assert book_reads(rig.http.urls) == [HOURLY, WINDOW, HOURLY_2], "the selected market first, then the asked-for"
+    shot = rig.feed.live(HOURLY, [WINDOW], books=[WINDOW, HOURLY_2])
+    assert shot["book"]["ticker"] == HOURLY
+    assert sorted(shot["books"]) == sorted([HOURLY_2, WINDOW])
+    assert shot["books"][WINDOW]["yes_bids"] == [[52, "0.5200", 140.0]]
+    assert sorted(rig.feed.live(HOURLY, [], books=[HOURLY])["books"]) == [HOURLY], \
+        "the selected market's book is in books too when it is asked for there"
+
+
+def test_five_asked_for_books_share_the_reads_and_the_lane_says_how_often_each_is_read():
+    names = [f"KXBTCD-26DEC0310-T5{n}699.99" for n in range(5)]
+    rig = Rig(kalshi_answer)
+    rig.feed.touch(names[0], [], books=names[1:])
+    seen = []
+    for _ in range(2):
+        before = len(rig.http.urls)
+        rig.feed.read_book_once()
+        seen.append(book_reads(rig.http.urls[before:]))
+    assert [read[0] for read in seen] == [names[0], names[0]], "the selected book is read every time"
+    assert all(len(read) == 4 for read in seen)
+    assert {name for read in seen for name in read} == set(names), "every asked-for book is read within two reads"
+    assert rig.feed.live(names[0], [], books=names[1:])["feed"]["book"]["note"] == "5 books, each read every 2 s"
+
+
+def test_the_books_query_is_cleaned_like_tickers_and_takes_at_most_8():
+    assert feed_mod.parse_books(f"{WINDOW}, {HOURLY},{WINDOW}") == [WINDOW, HOURLY]
+    assert feed_mod.parse_books(None) == []
+    with pytest.raises(KalshiError) as bad:
+        feed_mod.parse_books("../portfolio/balance")
+    assert (bad.value.status, str(bad.value)) == (400, "books is not a Kalshi ticker: '../portfolio/balance'")
+    with pytest.raises(KalshiError) as many:
+        feed_mod.parse_books(",".join(f"KXBTCD-26DEC0310-T{n}" for n in range(9)))
+    assert (many.value.status, str(many.value)) == (400, "books takes at most 8 markets; got 9")
+
+
+def test_a_fill_uses_the_feeds_book_when_it_is_at_most_2_s_old_and_reads_one_itself_otherwise():
+    rig = Rig(kalshi_answer)
+    rig.feed.touch(HOURLY, [])
+    rig.feed.read_book_once()
+    rig.clock.advance(2)
+    assert rig.feed.fresh_book(HOURLY)["ts_ms"] == T0_MS
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def get_json(self, path, query=None, timeout=None):
+            self.calls.append((path, query, timeout))
+            return {"orderbook_fp": {"yes_dollars": [["0.6100", "9.00"]], "no_dollars": [["0.3800", "4.00"]]}}
+
+    own = Client()
+    assert rig.feed.book_for_fill(HOURLY, own)["yes_bids"] == [[52, "0.5200", 140.0]]
+    assert own.calls == []
+    rig.clock.advance(0.5)
+    assert rig.feed.fresh_book(HOURLY) is None
+    read = rig.feed.book_for_fill(HOURLY, own)
+    assert own.calls == [(f"/markets/{HOURLY}/orderbook", {"depth": 5}, 5)]
+    assert (read["ticker"], read["yes_bids"], read["no_bids"]) == (HOURLY, [[61, "0.6100", 9.0]], [[38, "0.3800", 4.0]])
+
+
+def test_a_fill_book_that_cannot_be_read_is_one_sentence_and_nothing_fills():
+    class Down:
+        def get_json(self, path, query=None, timeout=None):
+            raise KalshiError(502, "public read failed: timed out")
+
+    with pytest.raises(KalshiError) as failed:
+        feed_mod.read_book(Down(), HOURLY)
+    assert (failed.value.status, str(failed.value)) == (
+        502, f"The order book for {HOURLY} could not be read (public read failed: timed out); nothing filled.")
+
+
+# ---- read addresses ---------------------------------------------------------------------------------------------
+
+def test_a_feed_reads_from_its_endpoints_and_says_which_in_live():
+    local = {"public_base": "http://127.0.0.1:8765/trade-api/v2", "spot_rest": "http://127.0.0.1:8765/spot",
+             "spot_stream": "ws://127.0.0.1:8765/stream", "test_data": True}
+    clock = Clock()
+    http = Http(lambda url: {"markets": []} if "/markets" in url else {"data": {"amount": "1.00"}})
+    connector = Connector(clock)
+    feed = feed_mod.Feed(http_get=http, ws_connect=connector, clock=clock, sleeper=Sleeper(clock),
+                         thread_factory=Threads(), endpoints=local)
+    feed.touch(HOURLY, [])
+    feed.read_quotes_once()
+    feed.read_spot_once()
+    assert http.urls == [f"http://127.0.0.1:8765/trade-api/v2/markets?tickers={HOURLY}", "http://127.0.0.1:8765/spot"]
+    feed._stream_session(0)
+    assert connector.calls[0][0] == "ws://127.0.0.1:8765/stream"
+    assert feed.live()["endpoints"] == local
+    assert Rig(kalshi_answer).feed.live()["endpoints"] == {
+        "public_base": KALSHI, "spot_rest": SPOT_URL, "spot_stream": STREAM_URL, "test_data": False}
+
+
+def test_shared_reads_the_saved_addresses_once_when_the_feed_is_made(monkeypatch):
+    monkeypatch.setattr(feed_mod, "_SHARED", None)
+    asked = []
+
+    def saved():
+        asked.append(1)
+        return {"public_base": "http://localhost:9000/trade-api/v2/", "spot_rest": None,
+                "spot_stream": "ws://example.com/stream"}
+
+    first = feed_mod.shared(saved)
+    assert feed_mod.shared(saved) is first and asked == [1]
+    assert first.endpoints == {"public_base": "http://localhost:9000/trade-api/v2", "spot_rest": SPOT_URL,
+                               "spot_stream": STREAM_URL, "test_data": True}
+    monkeypatch.setattr(feed_mod, "_SHARED", None)

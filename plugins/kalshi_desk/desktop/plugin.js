@@ -224,20 +224,6 @@ function startPolling({ visible, refresh, schedule, clear, interval }) {
   return { arm, stop, follow, get timer() { return timer }, get armed() { return armed } }
 }
 
-function ticketModel(ticket) {
-  const liveNull = ticket.live_orders_enabled == null
-  return {
-    locked: true,
-    placeEnabled: false,
-    liveRed: liveNull,
-    liveText: ticket.live_message,
-    keyLines: [
-      `${ticket.api_key_setting} is ${ticket.api_key_id}`,
-      `${ticket.private_key_setting} is ${ticket.private_key}`,
-    ],
-  }
-}
-
 function dollars(centsValue) {
   if (centsValue == null) return '—'
   const whole = Math.abs(Number(centsValue))
@@ -475,12 +461,13 @@ function deciCents(text) {
 }
 
 // One side's bid or ask for a market row: the dollar string when Kalshi gave one, else the whole cents. A 0¢ or
-// 100¢ quote is nobody on that side, said in words. A row the live feed left out as stale has no number to show.
+// 100¢ quote is nobody on that side, said in words. A stale row still shows its last number (the widget dims it and
+// says its age); only a row /live was asked for and has nothing at all for is "no fresh quote".
 const NO_FRESH_QUOTE = 'no fresh quote'
 
 function quoteWord(row, side, kind) {
   if (!row) return '—'
-  if (row.stale) return NO_FRESH_QUOTE
+  if (row.missing) return NO_FRESH_QUOTE
   const units = unitsOf(row[`${side}_${kind}_dollars`])
   if (units != null) return units <= 0 || units >= 10000 ? `no ${kind}` : priceText(units)
   const cents = row[`${side}_${kind}_cents`]
@@ -729,6 +716,27 @@ function ageSeconds(ms) {
   return (Math.max(0, Number(ms)) / 1000).toFixed(1)
 }
 
+// Where a market row's prices came from, for the line under them: the order book and how old it is, or Kalshi's
+// listed quote, which trails the book in a fast market. Null for a row /live has not priced.
+function sourceWords(row, ageMs) {
+  if (!row || row.missing) return null
+  if (row.quote_source === 'book') return `from the order book, ${ageMs == null ? '—' : ageSeconds(ageMs)} s old`
+  if (row.quote_source === 'list') return 'Kalshi\'s listed quote (can trail the book by seconds)'
+  return null
+}
+
+// The measured gap between Kalshi's listed ask and the book's (feed.kalshi.list_lag), as a sentence when either
+// side is 2¢ or more apart; null when they agree or there is no gap to measure.
+const LAG_SAYS_C = 2
+
+function lagWords(lag) {
+  const gaps = [lag && lag.yes_ask_gap_c, lag && lag.no_ask_gap_c]
+    .filter(value => value != null && Number.isFinite(Number(value)))
+    .map(value => Math.abs(Number(value)))
+  const widest = gaps.length ? Math.max(...gaps) : 0
+  return widest >= LAG_SAYS_C ? `Kalshi's listed quote is ${widest}¢ behind this book` : null
+}
+
 // A line chart laid out at the width it is drawn: points are {t: ms, v: number}. Each line (the strike, or both
 // edges of a range) joins the scale when it is near the data; far off, it is named at the edge it lies beyond
 // instead of flattening the curve. Marks ({t, v, label}: the owner's fills) join the scale and sit on the curve's
@@ -812,7 +820,7 @@ function averagePrice(row) {
 
 // The live bid of a side in whole cents, rounded down the way a paper close sells; null when nobody bids.
 function bidCents(quote, side) {
-  if (!quote || quote.stale) return null
+  if (!quote || quote.missing) return null
   const units = unitsOf(quote[`${side}_bid_dollars`])
   if (units != null) return units <= 0 || units >= 10000 ? null : Math.floor(units / 100)
   const cents = quote[`${side}_bid_cents`]
@@ -886,6 +894,9 @@ function h(type, props, ...kids) {
 // ---- ui.mjs ----
 // Small view pieces every widget shares, and the hook that keeps the pane on the store's latest state.
 
+// The words for a live mode this build does not have, the same as the snapshot's own reason.
+const LIVE_NOT_INSTALLED = 'Live trading is not installed in this build.'
+
 function useDesk(store) {
   const [state, setState] = useState(store.state)
   useEffect(() => store.subscribe(setState), [store])
@@ -945,8 +956,9 @@ function marketLabel(words, ticker, small = ticker) {
 }
 
 // ---- paper-ui.mjs ----
-// Pieces the Paper ticket and the Paper book share: the settings door that turns paper trading on, and the Close
-// button of a held row. Nothing here sends anything to Kalshi.
+// Pieces the Paper ticket and the Paper book share: the line of paper values in use with its Change form, and the
+// Close button of a held row. Paper works out of the box on its starting values. Nothing here sends anything to
+// Kalshi.
 
 function seedForm(defaults) {
   return {
@@ -956,10 +968,30 @@ function seedForm(defaults) {
   }
 }
 
-// The settings door at the red NULL line: the GM turns paper trading on from the desk itself. The values shown
-// come from the snapshot (what is set, else the schedule's proposal), and he changes them before anything is
-// written. Nothing here is a key or a live switch.
-function PaperSetup({ setup, onSetup }) {
+// The three paper values the desk runs on, in one line: each the saved setting, or its starting value when NULL.
+// "Change" opens the form that saves them through Hermes's own config writer; a Hermes that cannot write settings
+// from the desk gets no Change, and the line says so.
+function PaperInUse({ shot, onSetup }) {
+  const [open, setOpen] = useState(false)
+  const paper = (shot && shot.paper) || {}
+  const inUse = paper.in_use || {}
+  const setup = shot && shot.paper_setup
+  const starting = Array.isArray(inUse.starting) ? inUse.starting : []
+  const writable = Boolean(setup && setup.writable === true)
+  const words = `Paper: ${dollars(paper.cash_cents)} cash · ${inUse.max_contracts ?? '—'} contracts max a fill · fee rate ${inUse.fee_rate ?? '—'}`
+  const note = starting.length === 3 ? ' (starting values)' : starting.length ? ` (${starting.join(', ')} at the starting value)` : ''
+  return h('div', { className: 'kd-paper-values' },
+    h('p', { className: 'kd-inuse', 'data-inuse': 'paper' },
+      h('span', null, `${words}${note}`),
+      writable
+        ? h('button', { type: 'button', className: 'kd-link kd-change', 'aria-expanded': open ? 'true' : 'false', onClick: () => setOpen(!open) }, open ? 'Cancel' : 'Change')
+        : h('span', { className: 'fdesk-fine' }, 'This Hermes cannot write settings from the desk.')),
+    open && writable ? h(PaperChange, { setup, onSetup, onDone: () => setOpen(false) }) : null)
+}
+
+// The Change form: the three values, shown as they are in use, saved together. Nothing here is a key or a live
+// switch; a refusal is one red sentence and the form stays open.
+function PaperChange({ setup, onSetup, onDone }) {
   const defaults = (setup && setup.defaults) || {}
   const [form, setForm] = useState(() => seedForm(defaults))
   const [touched, setTouched] = useState(false)
@@ -967,18 +999,11 @@ function PaperSetup({ setup, onSetup }) {
   useEffect(() => {
     if (!touched) setForm(seedForm(defaults))
   }, [touched, defaults.cash_usd, defaults.max_contracts, defaults.fee_rate])
-  if (!setup) {
-    return readingLine()
-  }
-  if (setup.writable !== true) {
-    const names = setup.settings || []
-    return red(`This Hermes cannot write settings from the desk. ${names.join(', ')} stay NULL.`)
-  }
   function field(name, value) {
     setTouched(true)
     setForm(current => ({ ...current, [name]: value }))
   }
-  async function turnOn() {
+  async function save() {
     setState({ busy: true, error: null })
     try {
       await onSetup({
@@ -987,13 +1012,12 @@ function PaperSetup({ setup, onSetup }) {
         fee_rate: form.fee_rate === '' ? null : Number(form.fee_rate),
       })
       setState({ busy: false, error: null })
+      onDone()
     } catch (error) {
       setState({ busy: false, error: restReason(error) })
     }
   }
-  const feeName = (setup.settings || []).slice(-1)[0] || 'the fee rate'
   return h('section', { className: 'kalshi-paper-setup' },
-    h('p', { className: 'fdesk-read' }, 'Turn on paper trading: a local book marked to the public quote. No money, no key, nothing is sent.'),
     h('div', { className: 'fdesk-form' },
       h('label', null, 'Starting cash, dollars',
         h('input', { type: 'number', min: 1, step: '0.01', value: form.cash_usd, onChange: event => field('cash_usd', event.target.value) })),
@@ -1001,18 +1025,16 @@ function PaperSetup({ setup, onSetup }) {
         h('input', { type: 'number', min: 1, step: 1, value: form.max_contracts, onChange: event => field('max_contracts', event.target.value) })),
       h('label', null, 'Taker fee rate',
         h('input', { type: 'number', min: 0, max: 1, step: '0.0001', value: form.fee_rate, onChange: event => field('fee_rate', event.target.value) })),
-      h('button', { type: 'button', className: 'fdesk-btn primary', disabled: state.busy, onClick: turnOn }, state.busy ? 'Turning on…' : 'Turn on paper trading')),
-    h('p', { className: 'fdesk-fine kalshi-fee-source' }, `Fee rate from the ${setup.fee_source}. Blank keeps ${feeName} as it is; NULL there means P&L before fees, said in red.`),
-    (setup.set || []).length
-      ? h('p', { className: 'fdesk-fine kalshi-fine' }, `Already set and shown above: ${setup.set.join(', ')}. A value left as it is is not written again.`)
-      : null,
+      h('button', { type: 'button', className: 'fdesk-btn primary', disabled: state.busy, onClick: save }, state.busy ? 'Saving…' : 'Save paper values')),
+    h('p', { className: 'fdesk-fine kalshi-fee-source' }, `The starting fee rate is the ${setup.fee_source}. A value left as it is is not written again.`),
     state.error ? red(state.error) : null,
   )
 }
 
-// A held row's Close: sells all of it at the live bid on paper. "Closing…" while the write runs; a refusal is one
-// red sentence beside the button, and the next press clears it.
-function CloseButton({ row, label, onClose }) {
+// A held row's Close: sells all of it at the book bid on paper. "Closing…" while the write runs; a refusal is one
+// red sentence beside the button, and the next press clears it. `wait` (a sentence) turns it off while that
+// market's book is stale, said under it.
+function CloseButton({ row, label, onClose, wait = null }) {
   const [state, setState] = useState({ busy: false, error: null })
   async function close() {
     setState({ busy: true, error: null })
@@ -1024,16 +1046,16 @@ function CloseButton({ row, label, onClose }) {
     }
   }
   return h('span', { className: 'kd-close' },
-    h('button', { type: 'button', className: 'fdesk-btn', disabled: state.busy, 'aria-label': label, onClick: close }, state.busy ? 'Closing…' : 'Close'),
+    h('button', { type: 'button', className: 'fdesk-btn', disabled: state.busy || wait != null, 'aria-label': label, onClick: close }, state.busy ? 'Closing…' : 'Close'),
+    wait ? h('span', { className: 'kd-wait' }, wait) : null,
     state.error ? h('span', { className: 'kalshi-null fdesk-null kd-row-error' }, state.error) : null)
 }
 
-// The paper book's state in one place: on or off, its fee rate (null when NULL or refused), and why there is none.
+// The paper book's state in one place: its fee rate (null when refused) and why there is none.
 function paperFacts(shot) {
   const paper = (shot && shot.paper) || {}
   return {
     paper,
-    on: paper.on === true,
     rate: paper.fee_error ? null : (paper.fee_rate ?? null),
     beforeFees: paper.before_fees === true,
     feeError: paper.fee_error || null,
@@ -1049,7 +1071,7 @@ function paperFacts(shot) {
 function createRegistry() {
   const widgets = []
   function register(widget) {
-    const { id, title, defaultOn, span, dock, render, note } = widget || {}
+    const { id, title, defaultOn, span, dock, render, note, minSpan, maxSpan } = widget || {}
     if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(id)) throw new Error(`widget id must be a lowercase word, got ${JSON.stringify(id)}`)
     if (widgets.some(item => item.id === id)) throw new Error(`widget ${id} is registered twice`)
     if (typeof title !== 'string' || !title.trim()) throw new Error(`widget ${id} has no title`)
@@ -1058,7 +1080,13 @@ function createRegistry() {
     if (note != null && typeof note !== 'function') throw new Error(`widget ${id}: note is a function of the state, or null`)
     const columns = Number(span)
     if (!Number.isInteger(columns) || columns < 1 || columns > 12) throw new Error(`widget ${id}: span is 1 to 12 columns, got ${JSON.stringify(span)}`)
-    const entry = Object.freeze({ id, title: title.trim(), defaultOn: defaultOn === true, span: columns, dock: dock || null, render, note: note || null })
+    // a resize keeps the widget between minSpan and maxSpan columns (1 and 12 when it declares none)
+    const least = minSpan == null ? 1 : Number(minSpan)
+    const most = maxSpan == null ? 12 : Number(maxSpan)
+    if (!Number.isInteger(least) || !Number.isInteger(most) || least < 1 || most > 12 || least > columns || columns > most) {
+      throw new Error(`widget ${id}: minSpan <= span <= maxSpan, each 1 to 12 columns, got ${JSON.stringify({ minSpan, span, maxSpan })}`)
+    }
+    const entry = Object.freeze({ id, title: title.trim(), defaultOn: defaultOn === true, span: columns, minSpan: least, maxSpan: most, dock: dock || null, render, note: note || null })
     widgets.push(entry)
     return entry
   }
@@ -1080,7 +1108,8 @@ function widgetList() {
 }
 
 // ---- layout.mjs ----
-// Which widgets are on the canvas, in what order, and which one is expanded. Saved through the host's plugin
+// Which widgets are on the canvas, in what order, which one is expanded, and the size of each one resized
+// (`sizes`, kept only for widgets that left their default). Saved through the host's plugin
 // storage (window.localStorage under hermes.plugin.kalshi_desk.<LAYOUT_KEY>). A saved layout from another version,
 // or one naming a widget this build does not have, is cleaned or replaced by the default, never trusted blindly.
 
@@ -1102,7 +1131,90 @@ function cleanLayout(saved, widgets) {
   for (const id of saved.order) {
     if (known.has(id) && !order.includes(id)) order.push(id)
   }
-  return { v: LAYOUT_VERSION, order, expanded: order.includes(saved.expanded) ? saved.expanded : null }
+  const layout = { v: LAYOUT_VERSION, order, expanded: order.includes(saved.expanded) ? saved.expanded : null }
+  const sizes = cleanSizes(saved.sizes, widgets)
+  return sizes ? { ...layout, sizes } : layout
+}
+
+// ---- size -------------------------------------------------------------------------------------------------------
+// A canvas widget's size is `w` grid columns (of 12) by `h` rows of ROW_PX; `h` null means as tall as its content.
+// Sizes live in `layout.sizes` only for widgets that were resized, so Reset layout (the default) clears them all.
+
+const GRID_COLUMNS = 12
+const ROW_PX = 120
+const ROW_GAP_PX = 8
+const MIN_ROWS = 1
+const MAX_ROWS = 10
+
+function spanLimits(widget) {
+  return { min: widget.minSpan ?? 1, max: widget.maxSpan ?? GRID_COLUMNS }
+}
+
+function clampTo(value, min, max) {
+  return Math.min(max, Math.max(min, value))
+}
+
+// The size the widget is drawn at: its saved size, else its declared span and its content's height.
+function sizeOf(layout, widget) {
+  const saved = layout && layout.sizes ? layout.sizes[widget.id] : null
+  const { min, max } = spanLimits(widget)
+  return {
+    w: clampTo(saved && Number.isInteger(saved.w) ? saved.w : widget.span, min, max),
+    h: saved && Number.isInteger(saved.h) ? clampTo(saved.h, MIN_ROWS, MAX_ROWS) : null,
+  }
+}
+
+// The pixel height of `h` rows, gaps included.
+function rowsHeight(h) {
+  return h * ROW_PX + (h - 1) * ROW_GAP_PX
+}
+
+// A new size, clamped to the widget's span limits and the rows the grid allows. A size equal to the default is kept
+// out of `sizes`, so a widget resized back to where it started is a default widget again.
+function resizeWidget(layout, widget, size) {
+  const { min, max } = spanLimits(widget)
+  const w = clampTo(Math.round(Number(size.w)), min, max)
+  const h = size.h == null ? null : clampTo(Math.round(Number(size.h)), MIN_ROWS, MAX_ROWS)
+  const sizes = { ...(layout.sizes || {}) }
+  if (w === clampTo(widget.span, min, max) && h == null) delete sizes[widget.id]
+  else sizes[widget.id] = { w, h }
+  const { sizes: _old, ...rest } = layout
+  return Object.keys(sizes).length ? { ...rest, sizes } : rest
+}
+
+// Keyboard: left/right one column narrower/wider, up/down one row shorter/taller. A widget as tall as its content
+// starts from the rows it fills now (`fromRows`, measured by the canvas).
+function stepSize(layout, widget, key, fromRows = MIN_ROWS) {
+  const now = sizeOf(layout, widget)
+  const rows = now.h ?? clampTo(fromRows, MIN_ROWS, MAX_ROWS)
+  if (key === 'ArrowLeft') return resizeWidget(layout, widget, { w: now.w - 1, h: now.h })
+  if (key === 'ArrowRight') return resizeWidget(layout, widget, { w: now.w + 1, h: now.h })
+  if (key === 'ArrowUp') return resizeWidget(layout, widget, { w: now.w, h: rows - 1 })
+  if (key === 'ArrowDown') return resizeWidget(layout, widget, { w: now.w, h: rows + 1 })
+  return layout
+}
+
+// The rows a pixel height fills, at least MIN_ROWS.
+function rowsFor(px) {
+  return Math.max(MIN_ROWS, Math.round((Number(px) + ROW_GAP_PX) / (ROW_PX + ROW_GAP_PX)))
+}
+
+// "Market is now 6 wide, 3 tall": what a resize says in the live region.
+function sizeWords(title, size) {
+  return `${title} is now ${size.w} wide, ${size.h == null ? 'as tall as its content' : `${size.h} tall`}`
+}
+
+function cleanSizes(saved, widgets) {
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return null
+  const out = {}
+  for (const widget of widgets.filter(item => !item.dock)) {
+    const size = saved[widget.id]
+    if (!size || typeof size !== 'object' || !Number.isInteger(size.w)) continue
+    if (size.h != null && !Number.isInteger(size.h)) continue
+    const kept = resizeWidget({ v: LAYOUT_VERSION, order: [] }, widget, size)
+    if (kept.sizes) out[widget.id] = kept.sizes[widget.id]
+  }
+  return Object.keys(out).length ? out : null
 }
 
 // A storage that throws on read (a corrupt value, storage switched off) opens the default layout.
@@ -1185,12 +1297,13 @@ const RANGE_MINUTES = { '5m': 5, '15m': 15, '1h': 60 }
 const LIVE_TIMEOUT_MS = 4000
 const TAIL_POINTS = 900
 const MAX_WATCH = 60
+const MAX_BOOKS = 8
 const QUOTE_FIELDS = ['yes_bid_dollars', 'yes_ask_dollars', 'no_bid_dollars', 'no_ask_dollars', 'last_price_dollars']
 const PRICE_FIELDS = [...QUOTE_FIELDS, 'yes_bid_cents', 'yes_ask_cents', 'no_bid_cents', 'no_ask_cents', 'last_cents']
 
 const BOOT_SHOT = {
   lag: LAG,
-  ticket: { live_orders_enabled: null, live_message: 'kalshi.live_orders_enabled is NULL. Real orders are off.', api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
+  ticket: { api_key_id: 'NULL', private_key: 'NULL', api_key_setting: 'kalshi.api_key_id', private_key_setting: 'kalshi.private_key' },
 }
 
 function blankSelection(range = 'live') {
@@ -1210,18 +1323,67 @@ function selectedTicker(state) {
   return shot.selected && shot.selected.ticker ? shot.selected.ticker : null
 }
 
-// A market row with the freshest quote laid over it: /live's view of that ticker when it has one. A ticker the last
-// /live answer was asked for and left out is stale on the backend: its old numbers are dropped, never shown.
+// A market row with the freshest quote laid over it: /live's view of that ticker when it has one. /live sends an old
+// quote for up to 15 s marked `stale` with its age, and it is shown that way (dimmed, its age said). A ticker the
+// last /live answer was asked for and has nothing at all for is `missing`: no number is shown for it.
 function marketQuote(state, row) {
   if (!row) return null
   const live = state.live && state.live.markets ? state.live.markets[row.ticker] : null
   if (live) return { ...row, ...live }
   if (state.live && Array.isArray(state.liveAsked) && state.liveAsked.includes(row.ticker)) {
-    const blank = { ...row, stale: true }
+    const blank = { ...row, missing: true }
     for (const field of PRICE_FIELDS) blank[field] = null
     return blank
   }
   return row
+}
+
+// How long ago /live drew from its source: the server's own age plus the time since this answer arrived.
+function drift(state, now) {
+  return Math.max(0, now - (state.liveAt ?? now))
+}
+
+// How old a market row's prices are, in ms: the book's age when it is priced from the book, the listed quote's when
+// it is listed. Null for a row /live has not priced.
+function quoteAgeMs(state, row, now) {
+  if (!row || row.missing || !state.live || state.live.server_ms == null) return null
+  const at = row.quote_ts_ms ?? row.ts_ms
+  if (at == null) return null
+  return Math.max(0, Number(state.live.server_ms) - Number(at)) + drift(state, now)
+}
+
+// The order book /live holds for a ticker (the selected market's `book`, or one of the asked-for `books`), or null.
+function bookFor(state, ticker) {
+  const live = state.live
+  if (!live || !ticker) return null
+  if (live.books && live.books[ticker]) return live.books[ticker]
+  return live.book && live.book.ticker === ticker ? live.book : null
+}
+
+// Why a paper buy or Close on this market waits, in a sentence, or null: /live holds its book but it is stale.
+// The backend reads a fresh book itself for every fill; the buttons stay off so a stale ladder is never acted on.
+function staleBookReason(state, ticker, now) {
+  const book = bookFor(state, ticker)
+  if (!book || book.stale !== true) return null
+  const age = book.age_ms == null ? null : Number(book.age_ms) + drift(state, now)
+  return `The order book for this market is ${age == null ? 'old' : `${Math.round(age / 1000)} s old`}; buying and closing wait for a fresh one.`
+}
+
+// The books the pane asks /live for: the selected market first, then the markets with open paper positions,
+// newest position first, MAX_BOOKS at most.
+function booksAsked(state, ticker) {
+  const paper = state.shot && state.shot.paper
+  const held = heldRows(paper && Array.isArray(paper.placements) ? paper.placements : [])
+    .slice()
+    .sort((a, b) => String(b.opened_at || '').localeCompare(String(a.opened_at || '')))
+  return [...new Set([ticker, ...held.map(row => row.ticker)].filter(Boolean))].slice(0, MAX_BOOKS)
+}
+
+// True when the desk reads from a stand-in address, not the market (kalshi.public_base_url and its two siblings).
+function readingTestData(state) {
+  const fromLive = state.live && state.live.endpoints
+  const fromShot = state.shot && state.shot.endpoints
+  return Boolean((fromLive && fromLive.test_data) || (!fromLive && fromShot && fromShot.test_data))
 }
 
 function selectedMarket(state) {
@@ -1274,38 +1436,101 @@ function flashClass(state, key) {
   return way ? `kd-fx-${way}-${state.tick % 2}` : ''
 }
 
-const FEED_SILENT = { kalshi: 'Kalshi quotes are not answering.', book: 'The order book is not answering.', spot: 'The spot stream is not answering.' }
+// The chip's three lanes, in the order a price is built: the book, Kalshi's listed quote, the spot.
+const CHIP_LANES = [
+  { name: 'book', label: 'book', source: 'Kalshi' },
+  { name: 'kalshi', label: 'list', source: 'Kalshi' },
+  { name: 'spot', label: 'spot', source: 'Coinbase' },
+]
 
-// The LIVE chip in words. Fresh only when every feed is ok and the quotes and spot are under 3 s old, counting the
-// time since this answer arrived; anything else is "Delayed" with the reason in plain sentences.
+// The feed's own limits, fixed ages whatever a lane's backoff: older than STALE_MS (pane.mjs) is behind (amber,
+// said); older than DROP_MS is gone, never shown as an age.
+const DROP_MS = 15000
+
+const STREAM_DOWN = /spot stream (reconnecting|unavailable)/
+
+// A lane's trouble in a few plain words, from its cause: who answered how.
+function causeWords(part, source) {
+  const cause = String((part && part.cause) || '')
+  if (/\b429\b/.test(cause)) return `${source} is turning reads away (429)`
+  if (STREAM_DOWN.test(cause)) return 'the Coinbase stream is down, so spot is read once a second'
+  if (/loop (could not start|stopped)/.test(cause)) return `the ${source} reader stopped and restarts on its own`
+  if (cause && !/timed out|timeout/i.test(cause)) return `${source} did not answer`
+  return `${source} answered slowly`
+}
+
+function sentence(text) {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
+}
+
+// True when the last /live answer is older than DROP_MS: nothing in it may be shown as current any more.
+function liveExpired(state, now) {
+  return state.live != null && state.liveAt != null && now - state.liveAt > DROP_MS
+}
+
+// One lane's chip text: its age; "starting" before its first read; "reconnecting" past DROP_MS (never a big age).
+function laneText(label, age) {
+  if (age == null) return `${label} starting`
+  if (age > DROP_MS) return `${label} reconnecting`
+  return `${label} ${ageSeconds(age)} s`
+}
+
+// The LIVE chip and the one banner line under the top bar. The chip says each lane's age ("book 0.3 s · list 0.9 s
+// · spot 0.1 s"), amber when that lane is older than STALE_MS (a fixed 3 s, whatever its backoff) or not ok. Fresh
+// only when every lane is in time and nothing is wrong; anything else is "Delayed" with ONE plain sentence, the worst
+// lane's. A spot read by REST because the Coinbase stream is down is said in the banner without making it Delayed.
 function liveStatus(state, now, timeZone) {
-  const live = state.live
+  const dropped = state.liveDropped === true || liveExpired(state, now)
+  const live = dropped ? null : state.live
   if (!live) {
-    if (state.liveError) return { fresh: false, word: 'Not live', clock: null, age: null, lines: [`The live read failed: ${state.liveError}`] }
-    return { fresh: false, word: 'Connecting', clock: null, age: null, lines: [] }
+    const word = state.liveError ? 'Not live' : (dropped ? 'Reconnecting' : 'Connecting')
+    const banner = state.liveError
+      ? `The live read failed: ${state.liveError}`
+      : (dropped ? 'Reconnecting to the live feed; the last prices were over 15 s old and are not shown.' : null)
+    return { fresh: false, word, clock: null, lanes: [], banner }
   }
-  const drift = Math.max(0, now - (state.liveAt ?? now))
+  const late = drift(state, now)
   const feed = live.feed || {}
-  const lines = []
-  if (state.liveError) lines.push(`The live read failed: ${state.liveError}. The numbers shown are from the last answer.`)
-  if (feed.running === false) lines.push('The live feed is not running.')
-  for (const name of ['kalshi', 'book', 'spot']) {
-    const part = feed[name]
-    if (part && part.ok === false) lines.push(part.note || FEED_SILENT[name])
+  const lanes = CHIP_LANES.map(({ name, label, source }) => {
+    const part = feed[name] || {}
+    const age = part.age_ms != null ? Number(part.age_ms) + late : null
+    const amber = part.ok === false || (age != null && age > STALE_MS)
+    return { name, label, source, part, age, amber, text: laneText(label, age), note: part.note || null }
+  })
+  let banner = null
+  let trouble = true
+  if (state.liveError) {
+    banner = `The live read failed: ${state.liveError}. Showing the last numbers.`
+  } else if (feed.running === false) {
+    banner = 'The live feed is not running.'
+  } else {
+    const behind = lanes
+      .filter(lane => lane.part.stale_ms != null || (lane.age != null && lane.age > STALE_MS && lane.age <= DROP_MS))
+      .map(lane => ({ lane, ms: lane.part.stale_ms != null ? Number(lane.part.stale_ms) + late : lane.age }))
+      .filter(item => item.ms <= DROP_MS)
+      .sort((a, b) => b.ms - a.ms)[0]
+    const failing = lanes.filter(lane => lane.part.ok === false).sort((a, b) => (b.age ?? Infinity) - (a.age ?? Infinity))[0]
+    const streamDown = lanes.find(lane => lane.name === 'spot' && STREAM_DOWN.test(String(lane.part.cause || '')))
+    if (behind) {
+      banner = `Prices are ${Math.round(behind.ms / 1000)} s behind: ${causeWords(behind.lane.part, behind.lane.source)}. Showing the last ones.`
+    } else if (failing) {
+      banner = `${sentence(causeWords(failing.part, failing.source))}.`
+    } else if (lanes[1].age == null) {
+      banner = 'No Kalshi quote has arrived yet.'
+    } else if (streamDown) {
+      banner = `${sentence(causeWords(streamDown.part, streamDown.source))}.`
+      trouble = false
+    } else {
+      trouble = false
+    }
   }
-  const quotes = feed.kalshi && feed.kalshi.age_ms != null ? Number(feed.kalshi.age_ms) + drift : null
-  const kalshiOk = !(feed.kalshi && feed.kalshi.ok === false)
-  if (kalshiOk && quotes == null) lines.push('No Kalshi quote has arrived yet.')
-  if (kalshiOk && quotes != null && quotes > STALE_MS) lines.push(`Quotes are ${ageSeconds(quotes)} s old.`)
-  const spot = feed.spot && feed.spot.age_ms != null && feed.spot.ok !== false ? Number(feed.spot.age_ms) + drift : null
-  if (spot != null && spot > STALE_MS) lines.push(`Spot is ${ageSeconds(spot)} s old.`)
-  const fresh = lines.length === 0
+  const fresh = !trouble && !lanes.some(lane => lane.amber)
   return {
     fresh,
     word: fresh ? 'Live' : 'Delayed',
     clock: live.server_ms != null ? clockSeconds(live.server_ms, timeZone) : null,
-    age: quotes == null ? null : `quotes ${ageSeconds(quotes)} s old`,
-    lines,
+    lanes,
+    banner,
   }
 }
 
@@ -1315,11 +1540,13 @@ function watchList(ticker, watched) {
   return [...new Set(watched)].filter(item => item && item !== ticker).slice(0, MAX_WATCH)
 }
 
-function liveQuery(ticker, watched, sinceSeq) {
+function liveQuery(ticker, watched, sinceSeq, books = []) {
   const others = watchList(ticker, watched)
+  const booked = [...new Set(books)].filter(Boolean).slice(0, MAX_BOOKS)
   const parts = []
   if (ticker) parts.push(`ticker=${encodeURIComponent(ticker)}`)
   if (others.length) parts.push(`tickers=${others.map(encodeURIComponent).join(',')}`)
+  if (booked.length) parts.push(`books=${booked.map(encodeURIComponent).join(',')}`)
   if (sinceSeq != null) parts.push(`since_seq=${sinceSeq}`)
   return parts.length ? `/live?${parts.join('&')}` : '/live'
 }
@@ -1389,6 +1616,7 @@ function createDesk({
     liveAsked: [],
     liveError: null,
     liveAt: null,
+    liveDropped: false,
     tick: 0,
     flash: {},
     markets: null,
@@ -1435,6 +1663,7 @@ function createDesk({
       marketsError: null,
       history: null,
       live: null,
+      liveDropped: false,
       liveAsked: [],
       liveError: null,
       flash: {},
@@ -1477,8 +1706,18 @@ function createDesk({
     })
   }
 
+  // A pane back after a long hide holds a /live answer past DROP_MS: it is dropped before anything draws it, and the
+  // chip says it is reconnecting until the next answer.
+  function expireLive() {
+    if (!liveExpired(state, now())) return
+    liveSeq = null
+    set({ live: null, liveAsked: [], liveDropped: true, flash: {} })
+  }
+
   async function liveTick() {
-    if (disposed || !visible() || liveBusy) return
+    if (disposed || !visible()) return
+    expireLive()
+    if (liveBusy) return
     const mine = ++liveReq
     liveBusy = true
     const ticker = selectedTicker(state)
@@ -1486,11 +1725,12 @@ function createDesk({
     const askedSeq = liveSeq
     let answer
     try {
-      answer = await withTimeout(rest(liveQuery(ticker, others, askedSeq)))
+      answer = await withTimeout(rest(liveQuery(ticker, others, askedSeq, booksAsked(state, ticker))))
     } catch (error) {
       if (mine !== liveReq) return
       liveBusy = false
       set({ liveError: restReason(error), flash: {} })
+      expireLive()
       return
     }
     if (mine !== liveReq) return
@@ -1511,13 +1751,13 @@ function createDesk({
     if (restarted && askedSeq != null) {
       // asked with the old process's sequence: its tail is a slice of the new one. Start over from a whole tail.
       liveSeq = null
-      set({ live: { ...answer, spot_tail: [] }, liveAsked: asked, liveError: null, liveAt: now(), tick: state.tick + 1, flash: {} })
+      set({ live: { ...answer, spot_tail: [] }, liveAsked: asked, liveError: null, liveAt: now(), liveDropped: false, tick: state.tick + 1, flash: {} })
       liveTick()
       return
     }
     liveSeq = answer.seq ?? null
     const merged = { ...answer, spot_tail: mergeTail(restarted ? null : prev && prev.spot_tail, answer.spot_tail) }
-    set({ live: merged, liveAsked: asked, liveError: null, liveAt: now(), tick: state.tick + 1, flash: liveChanges(prev, merged) })
+    set({ live: merged, liveAsked: asked, liveError: null, liveAt: now(), liveDropped: false, tick: state.tick + 1, flash: liveChanges(prev, merged) })
     if (answer.owner && answer.owner === shotOwner && pendingOwner != null && pendingOwner !== shotOwner) {
       // the switch went back before its snapshot came: the desk on screen is the live owner's again
       pendingOwner = null
@@ -1623,6 +1863,7 @@ function createDesk({
     },
     arm() {
       if (disposed) return
+      expireLive()
       snapshotPoll.arm()
       livePoll.arm()
       listPoll.arm()
@@ -1700,6 +1941,11 @@ function createDesk({
       // the write is done; a re-read that fails is a read error on the pane, not a failed setup
       return afterWrite(await rest('/paper/setup', { method: 'POST', body: form }))
     },
+    // The desk's one mode. The backend refuses live in words while this build has no live trading.
+    async setMode(mode) {
+      checkOwner()
+      return afterWrite(await rest('/mode', { method: 'POST', body: { mode } }))
+    },
     async addPaperFill(body) {
       checkOwner()
       return afterWrite(await rest('/paper', { method: 'POST', body }))
@@ -1746,6 +1992,25 @@ const CANVAS_CSS = `
 .kd-live.stale .dot{background:var(--ui-yellow)}
 .kd-live.stale b{color:var(--kd-amber)}
 @keyframes kd-pulse{0%,100%{opacity:1}50%{opacity:.35}}
+.kd-lanes{font-size:13px;color:var(--ui-text-secondary)}
+.kd-lane.amber{color:var(--kd-amber);font-weight:600}
+.kd-page .kd-top{padding-left:max(12px,var(--titlebar-content-inset,0rem));padding-right:calc(var(--titlebar-tools-right,0.75rem) + var(--titlebar-tools-width,0px) + 0.75rem)}
+.kd-mode{display:inline-flex;align-items:center;gap:6px}
+.kd-modes{display:inline-flex;border:1px solid var(--ui-stroke-secondary);border-radius:8px;overflow:hidden}
+.kd-mode-opt{border:0;background:transparent;padding:4px 12px;font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-mode-opt[aria-checked=true]{background:color-mix(in srgb,var(--ui-cyan) 16%,transparent);color:var(--ui-text-primary);font-weight:650}
+.kd-mode-opt:disabled{cursor:not-allowed;color:var(--ui-text-secondary);text-decoration:line-through}
+.kd-mode-error{font-size:13px}
+.kd-mode-why{font-size:13px;color:var(--ui-text-secondary);max-width:22rem}
+.kd-testdata{font-size:13px;font-weight:700;padding:2px 8px;border-radius:6px;color:var(--kd-amber);border:1px solid color-mix(in srgb,var(--ui-yellow) 55%,transparent)}
+.kd-note{font-size:13.5px}
+.kd .kd-stale-v{opacity:.55}
+.kd .kd-old{color:var(--kd-amber);font-size:13px;font-weight:600}
+.kd-srcline{margin:0 0 6px;font-size:13px;color:var(--ui-text-secondary)}
+.kd-lag{margin:6px 0 0;font-size:13.5px;color:var(--kd-amber)}
+.kd-wait{margin:6px 0 0;font-size:13px;color:var(--kd-amber)}
+.kd-inuse{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin:0 0 10px;font-size:13.5px;color:var(--ui-text-secondary)}
+.kd-tdtag{margin-left:6px;font-size:13px;font-weight:650;color:var(--kd-amber)}
 .kd-amber{margin:0;padding:6px 12px;font-size:14px;color:var(--kd-amber);background:color-mix(in srgb,var(--ui-yellow) 10%,transparent);border-top:1px solid color-mix(in srgb,var(--ui-yellow) 32%,transparent)}
 .kd-status{margin:0;padding:4px 12px 8px;font-size:13px;color:var(--ui-text-secondary);display:flex;flex-wrap:wrap;gap:2px 12px}
 .kd-setting{font-size:13px;color:var(--ui-text-secondary);font-family:var(--font-mono,ui-monospace,Consolas,monospace)}
@@ -1771,6 +2036,12 @@ const CANVAS_CSS = `
 .kd-grip:hover,.kd-wbtn:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
 .kd-w-body{padding:10px 12px 12px;min-width:0}
 .kd-w-body > .fdesk-card{border:0;background:transparent;padding:0;border-radius:0}
+.kd-w{position:relative}
+.kd-w.sized{height:var(--kd-h)}
+.kd-w.sized .kd-w-body{flex:1;min-height:0;overflow:auto}
+.kd-w.resizing{outline:2px dashed var(--ui-cyan);outline-offset:-3px}
+.kd-resize{position:absolute;right:2px;bottom:2px;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--ui-text-secondary);font-size:13px;line-height:1;cursor:nwse-resize;touch-action:none}
+.kd-resize:hover,.kd-resize:focus-visible{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
 .kd-empty{padding:12px}
 .kd-dock{order:-1}
 .kd-w-note{flex:0 1 auto;min-width:0;font-size:13px;color:var(--ui-text-secondary);overflow-wrap:anywhere}
@@ -1831,6 +2102,11 @@ const CANVAS_CSS = `
 .kd .fdesk-switch button.on{color:var(--kd-up)}
 .kd .fdesk-switch button.off{color:var(--kd-down)}
 .kd-mcell{white-space:normal}
+.kd-open-row{cursor:pointer}
+.kd-open-row:hover td{background:var(--ui-row-hover-background)}
+.kd-open-market{display:inline-flex;flex-direction:column;align-items:flex-start;gap:1px;border:0;background:transparent;padding:0;text-align:left;font-size:13px;color:var(--ui-cyan)}
+.kd-open-market:hover .kd-mwords{text-decoration:underline}
+.kd-live-missing{margin:8px 0;font-size:13.5px;font-weight:600;color:var(--ui-text-primary)}
 .kd-mwords{display:block;font-weight:600;color:var(--ui-text-primary);overflow-wrap:anywhere}
 .kd-mticker{display:block;font-size:13px;color:var(--ui-text-secondary);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .kd-ticket .kd-tk-market{margin:0;font-size:16px;font-weight:650;color:var(--ui-text-primary)}
@@ -2103,14 +2379,26 @@ function MarketChart({ state, store, market }) {
   )
 }
 
+// "4 s old" for a quote /live sent as stale, in amber beside the dimmed number; null for a fresh one.
+function oldWords(state, store, row) {
+  if (!row || row.stale !== true) return null
+  const age = quoteAgeMs(state, row, store.now())
+  return age == null ? 'old' : `${Math.round(age / 1000)} s old`
+}
+
 function QuoteBox({ state, store, market, side }) {
   const settled = isSettled(market)
   const ask = quoteWord(market, side, 'ask')
   const SIDE = side === 'yes' ? 'Yes' : 'No'
+  const old = settled ? null : oldWords(state, store, market)
   return h('button', { type: 'button', className: `kd-qbtn ${side}`, 'aria-pressed': state.ticket.side === side ? 'true' : 'false', onClick: () => store.setTicket({ side, auto: true }) },
     h('span', { className: 'l' }, SIDE),
-    h('span', { className: `v kd-num ${flashClass(state, `${market.ticker}:${side}_ask_dollars`)}` }, settled ? (market.result === side ? '$1' : '0¢') : ask),
-    h('span', { className: 's kd-num' }, settled ? `settled ${market.result}` : market.stale ? 'the live feed left this quote out as old' : `bid ${quotePrice(market, side, 'bid')} · ask ${quotePrice(market, side, 'ask')}`))
+    h('span', { className: `v kd-num ${old ? 'kd-stale-v ' : ''}${flashClass(state, `${market.ticker}:${side}_ask_dollars`)}` }, settled ? (market.result === side ? '$1' : '0¢') : ask),
+    h('span', { className: 's kd-num' },
+      settled
+        ? `settled ${market.result}`
+        : market.missing ? 'the live feed has no quote for this market' : `bid ${quotePrice(market, side, 'bid')} · ask ${quotePrice(market, side, 'ask')}`,
+      old ? h('span', { className: 'kd-old' }, ` · ${old}`) : null))
 }
 
 function MarketHead({ state, store, market, spot, words }) {
@@ -2131,22 +2419,38 @@ function MarketHead({ state, store, market, spot, words }) {
     h('div', { className: 'kd-quotes' },
       h(QuoteBox, { state, store, market, side: 'yes' }),
       h(QuoteBox, { state, store, market, side: 'no' })),
+    isSettled(market) ? null : h(SourceLine, { state, store, market }),
   )
+}
+
+// Where these prices came from: the order book and its age, or Kalshi's listed quote.
+function SourceLine({ state, store, market }) {
+  const words = sourceWords(market, quoteAgeMs(state, market, store.now()))
+  if (!words) return null
+  return h('p', { className: 'kd-srcline', 'data-source': market.quote_source }, sentenceCase(words))
+}
+
+function sentenceCase(text) {
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
 }
 
 function StrikeRow({ state, store, row, on, name }) {
   const quote = marketQuote(state, row)
   const timeZone = state.shot && state.shot.timezone
   const words = name(quote)
-  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${quote.stale ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+  const old = oldWords(state, store, quote)
+  const dim = old ? 'kd-stale-v ' : ''
+  const said = old ? `, ${old}` : ''
+  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
     h('span', { className: 'kd-sname' },
       h('span', { className: 'title' }, words),
-      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(quote, timeZone)} · vol ${volumeText(quote.volume_fp)}`)),
-    quote.stale
+      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(quote, timeZone)} · vol ${volumeText(quote.volume_fp)}`,
+        old ? h('span', { className: 'kd-old' }, ` · ${old}`) : null)),
+    quote.missing
       ? h('span', { className: 'kd-px kd-nofresh' }, quoteWord(quote, 'yes', 'ask'))
       : [
-        h('span', { key: 'yes', className: `kd-px kd-num ${flashClass(state, `${row.ticker}:yes_ask_dollars`)}`, 'aria-label': `Yes ask ${quoteWord(quote, 'yes', 'ask')}` }, quoteWord(quote, 'yes', 'ask')),
-        h('span', { key: 'no', className: `kd-px kd-num ${flashClass(state, `${row.ticker}:no_ask_dollars`)}`, 'aria-label': `No ask ${quoteWord(quote, 'no', 'ask')}` }, quoteWord(quote, 'no', 'ask')),
+        h('span', { key: 'yes', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:yes_ask_dollars`)}`, 'aria-label': `Yes ask ${quoteWord(quote, 'yes', 'ask')}${said}` }, quoteWord(quote, 'yes', 'ask')),
+        h('span', { key: 'no', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:no_ask_dollars`)}`, 'aria-label': `No ask ${quoteWord(quote, 'no', 'ask')}${said}` }, quoteWord(quote, 'no', 'ask')),
       ])
 }
 
@@ -2219,12 +2523,13 @@ function MarketWidget({ state, store }) {
   )
 }
 
-registerWidget({ id: 'market', title: 'Market', defaultOn: true, span: 6, dock: null, render: MarketWidget })
+registerWidget({ id: 'market', title: 'Market', defaultOn: true, span: 6, minSpan: 3, dock: null, render: MarketWidget })
 
 // ---- widgets/orderbook.mjs ----
 // Order book: Kalshi's public book for the selected market from /live, asks above in red and bids below in green,
 // 10 levels a side (5 under 720 px). The YES/NO switch is the ticket's side; a click on a level sets the ticket's
-// limit by hand and says so here. A book the feed holds back as old is not drawn: its reason is.
+// limit by hand and says so here. A book /live sends as stale is drawn dimmed with its age; one it no longer sends
+// is not drawn: its reason is. When Kalshi's listed quote is 2¢ or more off this book, a line says by how much.
 
 const BOOK_DEPTH = 10
 
@@ -2257,17 +2562,21 @@ function OrderBookWidget({ state, store }) {
   const side = state.ticket.side
   const ticker = market ? market.ticker : null
   const words = market ? namer(state, store.now())(market) : null
-  const book = state.live && state.live.book && state.live.book.ticker === ticker ? state.live.book : null
-  const feedBook = state.live && state.live.feed && state.live.feed.book ? state.live.feed.book : {}
+  const book = bookFor(state, ticker)
+  const feed = state.live && state.live.feed ? state.live.feed : {}
+  const feedBook = feed.book || {}
   const view = book ? ladder(book, side, BOOK_DEPTH) : { bids: [], asks: [], spread: null }
   const best = name => {
     const asks = book ? ladder(book, name, 1).asks : []
     return asks.length ? `ask ${asks[0].price}` : (book ? 'no ask' : '')
   }
   const widest = Math.max(0, ...view.asks.map(level => level.size), ...view.bids.map(level => level.size))
-  const age = feedBook.age_ms != null
-    ? `${ageSeconds(Number(feedBook.age_ms) + Math.max(0, store.now() - (state.liveAt ?? store.now())))} s old`
-    : null
+  const late = Math.max(0, store.now() - (state.liveAt ?? store.now()))
+  const bookAge = book && state.live.server_ms != null ? Math.max(0, Number(state.live.server_ms) - Number(book.ts_ms)) + late : null
+  const age = bookAge != null ? `${ageSeconds(bookAge)} s old` : null
+  const old = book && book.stale === true
+  // the gap is measured on the selected market's own row, so it is said only beside that market's book
+  const lag = book && feed.kalshi && ticker === (state.live && state.live.book && state.live.book.ticker) ? lagWords(feed.kalshi.list_lag) : null
   const pick = limit => {
     store.setTicket({ limit, auto: false })
     setPicked({ ticker, limit, side })
@@ -2279,7 +2588,7 @@ function OrderBookWidget({ state, store }) {
   else if (!book) body = h('p', { className: 'fdesk-fine' }, `No book yet for ${words}.`)
   else if (!view.asks.length && !view.bids.length) body = h('p', { className: 'fdesk-fine' }, 'Nobody is bidding on either side of this market.')
   else {
-    body = h('div', { className: 'kd-ladder' },
+    body = h('div', { className: `kd-ladder${old ? ' kd-stale-v' : ''}` },
       h('div', { className: 'kd-lad-head', 'aria-hidden': 'true' }, h('span', null, 'Price'), h('span', null, 'Shares'), h('span', null, 'Total')),
       h('div', { className: 'kd-asks', role: 'group', 'aria-label': `${side.toUpperCase()} asks, best first` },
         ...view.asks.map(level => h(LadderLevel, { key: level.key, state, level, widest, onPick: pick }))),
@@ -2297,13 +2606,15 @@ function OrderBookWidget({ state, store }) {
     h('div', { className: 'kd-side', role: 'group', 'aria-label': 'Book side, the ticket side' },
       ...['yes', 'no'].map(name => h('button', { key: name, type: 'button', 'aria-pressed': side === name ? 'true' : 'false', onClick: () => store.setTicket({ side: name, auto: true }) },
         `${name.toUpperCase()} `, h('span', { className: 'kd-num' }, best(name))))),
+    old ? h('p', { className: 'kd-old kd-book-old', role: 'status' }, `This book is ${age}: the feed has not read a newer one. Showing the last one.`) : null,
     body,
+    lag ? h('p', { className: 'kd-lag', 'data-lag': 'list' }, `${lag}.`) : null,
     h('p', { className: 'kd-book-set', role: 'status' }, confirm ? `Limit set to ${picked.limit}¢ on the paper ticket, ${picked.side.toUpperCase()} side.` : ''),
     h('p', { className: 'fdesk-fine' }, `Kalshi public book · no key${age ? ` · ${age}` : ''}. A click on a level sets the paper ticket's limit.`),
   )
 }
 
-registerWidget({ id: 'orderbook', title: 'Order book', defaultOn: true, span: 3, dock: null, render: OrderBookWidget })
+registerWidget({ id: 'orderbook', title: 'Order book', defaultOn: true, span: 3, minSpan: 2, dock: null, render: OrderBookWidget })
 
 // ---- widgets/review.mjs ----
 // Market review: facts about the selected market, nothing predictive. Time left to the second, where the spot sits
@@ -2336,7 +2647,7 @@ function spotAgainstLine(market, spot) {
 // One side's break-even in words: the whole-cent price paper pays at the ask, and the share of wins it needs.
 function breakEvenLine(market, side, count, facts) {
   const SIDE = side.toUpperCase()
-  if (market.stale) return `${SIDE}: no fresh quote, so no price to break even against.`
+  if (market.missing) return `${SIDE}: no fresh quote, so no price to break even against.`
   const units = unitsOf(market[`${side}_ask_dollars`])
   if (units != null && units > 9900 && units < 10000) return `${SIDE}: the ask is ${quoteWord(market, side, 'ask')}, above the 99¢ paper can buy.`
   const price = askFor(market, side)
@@ -2377,7 +2688,8 @@ function ReviewWidget({ state, store }) {
       ? null
       : h('div', { className: 'kd-even', 'data-fact': 'break-even' },
         h('h3', null, 'Break-even after the fee'),
-        ...['yes', 'no'].map(side => h('p', { key: side, 'data-side': side }, breakEvenLine(market, side, count, facts))),
+        ...['yes', 'no'].map(side => h('p', { key: side, 'data-side': side, className: market.stale === true ? 'kd-stale-v' : undefined }, breakEvenLine(market, side, count, facts))),
+        market.stale === true ? h('p', { className: 'kd-old' }, 'These asks are from an old quote; the live feed has not read a newer one.') : null,
         h('p', { className: 'fdesk-fine' }, `At the ask, for the ticket's ${count} contract${count === 1 ? '' : 's'}: the price plus its share of the order's taker fee, out of the $1 a win pays.`)),
     h('div', { className: 'kd-last5', 'data-fact': 'settled' },
       h('h3', null, 'Last five settled in this series'),
@@ -2391,12 +2703,14 @@ function ReviewWidget({ state, store }) {
   )
 }
 
-registerWidget({ id: 'review', title: 'Market review', defaultOn: true, span: 3, dock: null, render: ReviewWidget })
+registerWidget({ id: 'review', title: 'Market review', defaultOn: true, span: 3, minSpan: 2, dock: null, render: ReviewWidget })
 
 // ---- widgets/ticket.mjs ----
-// Paper ticket, docked right on a wide desk (first under 720 px): the selected market in plain words, a side with
-// its live ask, contracts, a limit that follows the ask until it is edited, what the order costs, its fee and what a
-// win pays; then this market's position with a Close per held row. A paper buy only: nothing is sent to Kalshi.
+// Paper ticket, docked right on a wide desk (first under 720 px): the paper values in use with their Change, the
+// selected market in plain words, a side with its ask, contracts, a limit that follows the ask until it is edited,
+// what the order costs, its fee and what a win pays; then this market's position with a Close per held row. A paper
+// buy fills at the order book's ask, never Kalshi's listed quote; nothing is sent to Kalshi. While /live holds this
+// market's book as stale, buying and closing wait, and say so under the button.
 
 function wholeCount(value) {
   const count = Number(value)
@@ -2412,7 +2726,7 @@ function wholeLimit(value) {
 // Why the limit cannot follow the ask, in words, or null when it can.
 function askProblem(market, side, words) {
   const SIDE = side.toUpperCase()
-  if (market.stale) return `No fresh quote for ${words} right now, so the limit cannot follow the ask. Type a limit to rest one.`
+  if (market.missing) return `No fresh quote for ${words} right now, so the limit cannot follow the ask. Type a limit to rest one.`
   const units = unitsOf(market[`${side}_ask_dollars`])
   if (units != null && units > 9900 && units < 10000) {
     return `The ask is ${deciCents(market[`${side}_ask_dollars`])}. Paper trades in whole cents up to 99¢, so this side cannot be bought on paper right now.`
@@ -2453,17 +2767,19 @@ function Position({ state, store, market, facts, words }) {
     const pnls = mine.map(row => openPnl(row, quote).cents)
     const pnl = pnls.some(value => value == null) ? null : pnls.reduce((sum, value) => sum + value, 0)
     const bid = bidCents(quote, side)
+    const where = quote && quote.quote_source === 'book' ? 'book' : 'listed'
     return h('p', { key: side, className: 'kd-position-side', 'data-side': side },
       `${side.toUpperCase()} · ${held} contract${held === 1 ? '' : 's'} · average ${averagePrice({ filled: held, cost_cents: cost })} · open P&L `,
       h('b', { className: `kd-num ${tone(pnl)}` }, signed(pnl)),
-      bid == null ? ' at the last desk read' : ` at the ${bid}¢ bid`)
+      bid == null ? ' at the last desk read' : ` at the ${bid}¢ ${where} bid`)
   })
+  const wait = staleBookReason(state, market.ticker, store.now())
   return h('div', { className: 'kd-position' },
     ...sides.filter(Boolean),
     h('ul', { className: 'kd-position-rows' },
       ...rows.map(row => h('li', { key: row.id },
         h('span', null, `${row.side.toUpperCase()} ${row.filled}/${row.contracts} at ${averagePrice(row)}`),
-        h(CloseButton, { row, label: `Close ${row.side.toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper })))),
+        h(CloseButton, { row, label: `Close ${row.side.toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper, wait })))),
   )
 }
 
@@ -2478,11 +2794,12 @@ function TicketForm({ state, store, market, facts, words }) {
   const askText = market[`${side}_ask_dollars`]
   const askUnits = unitsOf(askText)
   const rounded = askUnits != null && askUnits % 100 !== 0 && ticket.auto && limit != null
-  const blocked = facts.feeError != null
+  const wait = staleBookReason(state, market.ticker, store.now())
+  const blocked = facts.feeError != null || wait != null
   async function add() {
     setWrite({ busy: true, error: null, done: null })
     try {
-      await store.addPaperFill({
+      const answer = await store.addPaperFill({
         ticker: market.ticker,
         side,
         action: 'buy',
@@ -2491,9 +2808,17 @@ function TicketForm({ state, store, market, facts, words }) {
         market_open: market.open_time || null,
         market_close: market.close_time || null,
       })
-      // the fill is booked; the next limit follows the live ask again, not the one just used
+      // the order is booked; the next limit follows the live ask again, not the one just used
       store.setTicket({ auto: true })
-      setWrite({ busy: false, error: null, done: `Paper buy booked: ${count} ${SIDE} on ${words} at a ${limit}¢ limit. Nothing was sent to Kalshi.` })
+      const row = answer && answer.placement
+      const fill = row && row.status === 'filled' && Array.isArray(row.fills) && row.fills.length ? row.fills[row.fills.length - 1] : null
+      setWrite({
+        busy: false,
+        error: null,
+        done: fill
+          ? `Paper buy filled: ${count} ${SIDE} on ${words} at ${fill.price_cents}¢, the order book's ask. Nothing was sent to Kalshi.`
+          : `Paper limit resting: ${count} ${SIDE} on ${words} at ${limit}¢; the book's ask is above it. Nothing was sent to Kalshi.`,
+      })
     } catch (error) {
       setWrite({ busy: false, error: restReason(error), done: null })
     }
@@ -2518,11 +2843,12 @@ function TicketForm({ state, store, market, facts, words }) {
     rounded ? h('p', { className: 'fdesk-fine kd-rounded' }, `Ask ${deciCents(askText)} → limit ${limit}¢: paper buys in whole cents, rounded up so the limit reaches the ask.`) : null,
     problem ? h('p', { className: 'kalshi-null fdesk-null kalshi-no-ask' }, problem) : null,
     h(MoneyLines, { count, limit, facts }),
-    blocked ? red(`No paper fill is booked until ${facts.feeSetting} is fixed; the Paper book says what is wrong with it.`) : null,
+    facts.feeError != null ? red(`No paper fill is booked until ${facts.feeSetting} is fixed; the Paper book says what is wrong with it.`) : null,
     h('button', { type: 'submit', className: 'fdesk-btn primary kd-add', disabled: write.busy || count == null || limit == null || blocked }, write.busy ? 'Adding paper fill…' : 'Add paper fill'),
+    wait ? h('p', { className: 'kd-wait', role: 'status' }, wait) : null,
     write.error ? h('p', { className: 'kalshi-null fdesk-null kd-write-error', role: 'alert' }, write.error) : null,
     write.done ? h('p', { className: 'fdesk-fine kd-write-done', role: 'status' }, write.done) : null,
-    h('p', { className: 'fdesk-fine' }, `A paper buy limit: it fills when the ${SIDE} ask, rounded up to a whole cent, is at or under it, at that ask, and pays the fee. Nothing is sent to Kalshi.`),
+    h('p', { className: 'fdesk-fine' }, `A paper buy reads this market's order book: at or under your limit it fills now at the book's ${SIDE} ask, rounded up to a whole cent, if the best offer holds the whole order, and pays the fee; above it the limit rests. Never at Kalshi's listed quote. Nothing is sent to Kalshi.`),
   )
 }
 
@@ -2530,16 +2856,13 @@ function PaperTicketWidget({ state, store }) {
   const shot = state.shot
   if (!hasSnapshot(shot)) return readingLine()
   const facts = paperFacts(shot)
-  if (!facts.on) {
-    return h('section', { className: 'kd-ticket kalshi-paper' },
-      nullLine(facts.paper.setting, facts.paper.message),
-      h(PaperSetup, { setup: shot.paper_setup, onSetup: store.setupPaper }))
-  }
+  const values = h(PaperInUse, { shot, onSetup: store.setupPaper })
   const market = selectedMarket(state)
-  if (!market) return h('p', { className: 'fdesk-fine' }, 'No open market to trade in this read.')
+  if (!market) return h('section', { className: 'kd-ticket' }, values, h('p', { className: 'fdesk-fine' }, 'No open market to trade in this read.'))
   const words = namer(state, store.now())(market)
   const settled = isSettled(market)
   return h('section', { className: 'kd-ticket' },
+    values,
     h('h3', { className: 'kd-tk-market' }, words),
     words === market.ticker ? null : h('p', { className: 'fdesk-fine kd-tk-ticker' }, market.ticker),
     settled
@@ -2562,8 +2885,9 @@ registerWidget({
 
 // ---- widgets/paperbook.mjs ----
 // Paper book: this desk's paper ledger in four tabs (held positions, resting limits, every fill with how it ended,
-// every fee paid), under a strip of cash, money in positions and P&L. Open rows are marked to the live bid when /live
-// has one. Read-only but for Close, which sells a held row at the bid on paper. Nothing here sends anything to Kalshi.
+// every fee paid), under a strip of cash, money in positions and P&L. Open rows are marked to the book bid when /live
+// holds a fresh book, else the listed bid, and say which. Read-only but for Close, which sells a held row at the book
+// bid on paper. A row written while the desk read test data says so. Nothing here sends anything to Kalshi.
 
 const BOOK_TABS = [
   { id: 'positions', label: 'Positions' },
@@ -2589,8 +2913,30 @@ function markWords(marked) {
   ].filter(Boolean).join(', ')
 }
 
-function MarketCell({ words, ticker }) {
-  return h('td', { className: 'kd-mcell' }, ...marketLabel(words, ticker))
+// A row's market, as a button that opens that market on the desk (the same as picking it in the Market list). A row
+// written while the desk read from a stand-in address carries `test_data`; it says so wherever it is listed.
+function MarketCell({ words, ticker, row = null, onOpen }) {
+  return h('td', { className: 'kd-mcell' },
+    h('button', { type: 'button', className: 'kd-open-market', 'aria-label': `Open ${ticker}`, onClick: () => onOpen(ticker) }, ...marketLabel(words, ticker)),
+    row && row.test_data === true ? h('span', { className: 'kd-tdtag', 'data-test-data': 'true' }, 'test data') : null)
+}
+
+// A click anywhere on a row opens its market, except on a control of its own (Close).
+function rowOpens(view, ticker) {
+  return {
+    className: 'kd-open-row',
+    onClick: event => {
+      const inner = event.target && event.target.closest ? event.target.closest('button, a, input, select, summary') : null
+      if (!inner) view.open(ticker)
+    },
+  }
+}
+
+// Which bid a mark is: the order book's or Kalshi's listed one, now or at the last desk read.
+function markText(pnl, quote, row) {
+  if (pnl.mark == null) return '—'
+  if (pnl.live) return `${pnl.mark}¢ ${quote && quote.quote_source === 'book' ? 'book' : 'listed'} bid`
+  return `${pnl.mark}¢ ${row.mark_source === 'book' ? 'book' : 'listed'} bid at the last read`
 }
 
 function BookTable({ heads, rows, label }) {
@@ -2607,15 +2953,16 @@ function PositionsTab({ rows, view, store }) {
     heads: ['Market', 'Side', 'Held', 'Average', 'Mark', 'Open P&L', ''],
     rows: rows.map(row => {
       const words = view.nameOf(row.ticker)
-      const pnl = openPnl(row, view.quoteOf(row.ticker))
-      return h('tr', { key: row.id, 'data-row': row.id },
-        h(MarketCell, { words, ticker: row.ticker }),
+      const quote = view.quoteOf(row.ticker)
+      const pnl = openPnl(row, quote)
+      return h('tr', { key: row.id, 'data-row': row.id, ...rowOpens(view, row.ticker) },
+        h(MarketCell, { words, ticker: row.ticker, row, onOpen: view.open }),
         h('td', null, String(row.side).toUpperCase()),
         h('td', { className: 'kd-num' }, `${row.filled}/${row.contracts}`),
         h('td', { className: 'kd-num' }, averagePrice(row) || '—'),
-        h('td', { className: 'kd-num' }, pnl.mark == null ? '—' : pnl.live ? `${pnl.mark}¢ bid` : `${pnl.mark}¢ at the last read`),
+        h('td', { className: 'kd-num' }, markText(pnl, quote, row)),
         h('td', { className: `kd-num ${tone(pnl.cents)}` }, signed(pnl.cents)),
-        h('td', null, h(CloseButton, { row, label: `Close ${String(row.side).toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper })))
+        h('td', null, h(CloseButton, { row, label: `Close ${String(row.side).toUpperCase()} ${row.filled} on ${words}`, onClose: store.closePaper, wait: view.waitOf(row.ticker) })))
     }),
   })
 }
@@ -2625,9 +2972,9 @@ function OrdersTab({ rows, view }) {
   return h(BookTable, {
     label: 'Resting orders',
     heads: ['Placed', 'Market', 'Side', 'Limit', 'Filled', 'Cash held', 'Ends'],
-    rows: rows.map(row => h('tr', { key: row.id, 'data-row': row.id },
+    rows: rows.map(row => h('tr', { key: row.id, 'data-row': row.id, ...rowOpens(view, row.ticker) },
       h('td', { className: 'kd-num' }, secondsClock(row.opened_at, view.timeZone, view.now)),
-      h(MarketCell, { words: view.nameOf(row.ticker), ticker: row.ticker }),
+      h(MarketCell, { words: view.nameOf(row.ticker), ticker: row.ticker, row, onOpen: view.open }),
       h('td', null, String(row.side).toUpperCase()),
       h('td', { className: 'kd-num' }, `${row.limit_cents}¢`),
       h('td', { className: 'kd-num' }, `${row.filled || 0}/${row.contracts}`),
@@ -2646,9 +2993,9 @@ function FillsTab({ lines, view, facts }) {
     h(BookTable, {
       label: 'Fills history',
       heads: ['Time', 'Market', 'Side', 'Contracts', 'Price', 'Fee', 'Result', 'P&L'],
-      rows: lines.map(line => h('tr', { key: line.row.id, 'data-row': line.row.id },
+      rows: lines.map(line => h('tr', { key: line.row.id, 'data-row': line.row.id, ...rowOpens(view, line.row.ticker) },
         h('td', { className: 'kd-num' }, secondsClock(line.at, view.timeZone, view.now)),
-        h(MarketCell, { words: view.nameOf(line.row.ticker), ticker: line.row.ticker }),
+        h(MarketCell, { words: view.nameOf(line.row.ticker), ticker: line.row.ticker, row: line.row, onOpen: view.open }),
         h('td', null, String(line.row.side).toUpperCase()),
         h('td', { className: 'kd-num' }, String(line.contracts)),
         h('td', { className: 'kd-num' }, `${line.price || '—'}${line.fills > 1 ? ` over ${line.fills} fills` : ''}`),
@@ -2660,7 +3007,7 @@ function FillsTab({ lines, view, facts }) {
       `${lines.length} trade${lines.length === 1 ? '' : 's'} · ${contracts} contract${contracts === 1 ? '' : 's'} · fees ${dollars(fees)} · P&L `,
       h('b', { className: `kd-num ${tone(pnl)}` }, signed(pnl)),
       facts.beforeFees ? ' before fees' : ' after fees'),
-    h('p', { className: 'fdesk-fine' }, 'Open rows are marked to the live bid when the desk has one, else to the last desk read. Closed early means sold at the bid with Close.'),
+    h('p', { className: 'fdesk-fine' }, 'Open rows are marked to the order book\'s bid when the desk holds a fresh book, else to Kalshi\'s listed bid, and the Mark column says which. Closed early means sold at the book bid with Close. A row marked test data was written while the desk read from a stand-in, not the market.'),
   )
 }
 
@@ -2670,10 +3017,10 @@ function FeesTab({ trades, view, total }) {
     h(BookTable, {
       label: 'Fees',
       heads: ['Time', 'Market', 'Trade', 'Contracts', 'Price', 'Fee a contract', 'Fee'],
-      rows: trades.map((trade, index) => h('tr', { key: `${trade.row.id}-${trade.kind}-${index}` },
+      rows: trades.map((trade, index) => h('tr', { key: `${trade.row.id}-${trade.kind}-${index}`, ...rowOpens(view, trade.row.ticker) },
         h('td', { className: 'kd-num' }, secondsClock(trade.at, view.timeZone, view.now)),
-        h(MarketCell, { words: view.nameOf(trade.row.ticker), ticker: trade.row.ticker }),
-        h('td', null, trade.kind === 'close' ? `Close ${String(trade.row.side).toUpperCase()} at the bid` : `Buy ${String(trade.row.side).toUpperCase()}`),
+        h(MarketCell, { words: view.nameOf(trade.row.ticker), ticker: trade.row.ticker, row: trade.row, onOpen: view.open }),
+        h('td', null, trade.kind === 'close' ? `Close ${String(trade.row.side).toUpperCase()} at the book bid` : `Buy ${String(trade.row.side).toUpperCase()}`),
         h('td', { className: 'kd-num' }, String(trade.contracts)),
         h('td', { className: 'kd-num' }, Number.isFinite(trade.price) ? `${trade.price}¢` : '—'),
         h('td', { className: 'kd-num' }, trade.centicents == null || !trade.contracts ? '—' : centicentsText(Number(trade.centicents) / trade.contracts)),
@@ -2704,11 +3051,6 @@ function PaperBookWidget({ state, store }) {
     return () => store.watch(`paperbook${uid}`, [])
   }, [store, uid, watchKey])
   if (!hasSnapshot(shot)) return readingLine()
-  if (!facts.on) {
-    return h('section', { className: 'kd-paperbook kalshi-paper' },
-      nullLine(facts.paper.setting, facts.paper.message),
-      h('p', { className: 'fdesk-fine' }, 'Turn paper trading on from the Paper ticket. This book fills in from its first paper fill.'))
-  }
   const now = store.now()
   const timeZone = shot.timezone
   const name = namer(state, now)
@@ -2716,6 +3058,8 @@ function PaperBookWidget({ state, store }) {
     now,
     timeZone,
     quoteOf: ticker => marketQuote(state, knownMarket(state, ticker) || { ticker }),
+    waitOf: ticker => staleBookReason(state, ticker, now),
+    open: ticker => store.selectMarket(ticker),
     nameOf: ticker => {
       const row = knownMarket(state, ticker)
       return row ? name(row) : ticker
@@ -2803,11 +3147,11 @@ function PaperBookWidget({ state, store }) {
       h('summary', null, 'About paper trading'),
       h('div', { className: 'fdesk-gates' },
         gate('What an agent may do', 'Read markets, the quote, and this written-style status. Propose a paper fill, which this desk can refuse. No tool can place, size, or time a real trade. No tool can move money.'),
-        gate('What stays off', `${(shot.ticket && shot.ticket.live_message) || 'kalshi.live_orders_enabled is NULL. Real orders are off.'} Both keys stay NULL. A later real order would need your confirm, with the dollar amount on the button. Not this build.`, true))),
+        gate('What stays off', 'Live trading is not installed in this build. Both keys stay NULL. A later real order would need your confirm, with the dollar amount on the button. Not this build.', true))),
   )
 }
 
-registerWidget({ id: 'paperbook', title: 'Paper book', defaultOn: true, span: 12, dock: null, render: PaperBookWidget })
+registerWidget({ id: 'paperbook', title: 'Paper book', defaultOn: true, span: 12, minSpan: 4, dock: null, render: PaperBookWidget })
 
 // ---- widgets/research.mjs ----
 // Research: this window's one-minute yes bars, the last settled windows, and the written read (never a pick).
@@ -2876,10 +3220,11 @@ function ResearchWidget({ state, store }) {
   return h(Research, { shot: state.shot, onRefresh: store.refreshNow })
 }
 
-registerWidget({ id: 'research', title: 'Research', defaultOn: false, span: 12, dock: null, render: ResearchWidget })
+registerWidget({ id: 'research', title: 'Research', defaultOn: false, span: 12, minSpan: 3, dock: null, render: ResearchWidget })
 
 // ---- widgets/opening.mjs ----
-// Opening limits: the paper rule placed at each KXBTC15M open, its log, and the live arm, which stays locked.
+// Opening limits: the paper rule placed at each KXBTC15M open and its log. A live arm is not installed in this build,
+// so the box under the rule says so and has no control.
 
 function openingEnabledLine(rule) {
   if (rule.on === true) {
@@ -2899,22 +3244,14 @@ function openingWithinLine(rule) {
   return `kalshi.opening_place_within_seconds is ${rule.place_within_seconds}. A named setting.`
 }
 
-function formAsRule(form) {
-  return {
-    side: form.side,
-    contracts: form.contracts === '' ? null : Number(form.contracts),
-    max_price_cents: form.max_price_cents === '' ? null : Number(form.max_price_cents),
-    daily_dollar_cap: form.daily_dollar_cap === '' ? null : Number(form.daily_dollar_cap),
-  }
-}
-
 function armLine(form) {
   const price = form.max_price_cents === '' || form.max_price_cents == null ? '—' : `${form.max_price_cents}¢`
   const cap = form.daily_dollar_cap === '' || form.daily_dollar_cap == null ? '—' : `$${Number(form.daily_dollar_cap).toFixed(2)}`
   return `Each new KXBTC15M at its open · ${String(form.side || 'yes').toUpperCase()} · ${form.contracts || '—'} contracts · limit ${price} · max daily ${cap}`
 }
 
-function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
+function Opening({ shot, nameOf, onSave }) {
+  const switchLabel = `kd-rule-switch${useId()}`
   const opening = shot.opening || {}
   const rule = opening.rule || {}
   const live = rule.live_armed || {}
@@ -2963,8 +3300,8 @@ function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
         h('label', null, 'Place within, seconds of the open',
           h('input', { type: 'number', min: 1, max: 300, placeholder: 'not set', value: form.place_within_seconds, onChange: event => field('place_within_seconds', event.target.value) }))),
       h('div', { className: 'fdesk-switch' },
-        h('span', null, 'Paper rule'),
-        h('button', { type: 'button', className: form.enabled ? 'on' : 'off', 'aria-pressed': form.enabled ? 'true' : 'false', onClick: () => field('enabled', !form.enabled) }, form.enabled ? 'On' : 'Off')),
+        h('span', { id: switchLabel }, 'Paper rule'),
+        h('button', { type: 'button', role: 'switch', className: form.enabled ? 'on' : 'off', 'aria-checked': form.enabled ? 'true' : 'false', 'aria-labelledby': switchLabel, onClick: () => field('enabled', !form.enabled) }, form.enabled ? 'On' : 'Off')),
       h('div', { className: 'fdesk-actions' },
         h('button', { type: 'button', className: 'fdesk-btn primary', disabled: state.busy, onClick: save }, state.busy ? 'Saving…' : 'Save rule'),
         state.saved ? h('span', { className: 'fdesk-fine', style: { margin: 0, alignSelf: 'center' } }, 'Saved. Nothing was sent.') : null),
@@ -2975,14 +3312,10 @@ function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
         fact('kalshi.opening_place_within_seconds', withoutKey('kalshi.opening_place_within_seconds', openingWithinLine(rule)), rule.place_within_seconds == null ? 'kalshi-null fdesk-null' : undefined),
         fact('kalshi.opening_live_armed', withoutKey('kalshi.opening_live_armed', live.message || 'kalshi.opening_live_armed is NULL. Paper only.'), 'kalshi-null fdesk-null')),
       h('div', { className: 'fdesk-lockbox kalshi-arm-lock' },
-        h('h3', null, 'Live arm · later card · locked'),
+        h('h3', null, 'Live arm'),
         h('p', { className: 'fdesk-read' }, armLine(form)),
-        h('div', { className: 'fdesk-actions' },
-          h('button', { type: 'button', className: 'fdesk-btn stub', onClick: () => onArm && onArm() }, 'Arm live'),
-          h('button', { type: 'button', className: 'fdesk-btn', disabled: true, 'aria-disabled': 'true' }, 'Off · opening_live_armed is NULL')),
-        h('p', { className: 'fdesk-fine' }, 'Arm live opens the confirm. It does not arm. An agent cannot arm this, size it, or time it. No tool can arm, size, or time this rule.'),
-        // the confirm draws here, inside the lock box and the pane's own scroll, never below the pane's edge
-        armOpen ? h(ArmConfirm, { rule: { ...rule, ...formAsRule(form) }, onClose: onArmClose }) : null)),
+        h('p', { className: 'kd-live-missing', 'data-live': 'not-installed' }, LIVE_NOT_INSTALLED),
+        h('p', { className: 'fdesk-fine' }, 'This rule places paper orders only. An agent cannot arm this, size it, or time it. No tool can arm, size, or time this rule.'))),
     h('div', { className: 'fdesk-card' },
       h('h2', null, 'Paper book at each open · not a Kalshi receipt'),
       h('div', { className: 'fdesk-kpis two' },
@@ -3008,71 +3341,50 @@ function Opening({ shot, nameOf, onSave, armOpen, onArm, onArmClose }) {
   )
 }
 
-function ArmConfirm({ rule, onClose }) {
-  const side = (rule.side || '—').toUpperCase()
-  const count = rule.contracts ?? '—'
-  const limit = rule.max_price_cents == null ? '—' : `${rule.max_price_cents}¢`
-  const cap = rule.daily_dollar_cap == null ? '—' : `$${Number(rule.daily_dollar_cap).toFixed(2)}`
-  return h('section', { className: 'fdesk-modal kalshi-arm-confirm', role: 'dialog', 'aria-label': 'Arm live, locked', 'data-testid': 'kalshi-arm-confirm' },
-    h('h3', null, 'Arm live · locked'),
-    h('p', { className: 'fdesk-fine', style: { marginTop: 0 } }, 'A later card only. This confirm would show the rule before any real order. v1 does not send it.'),
-    h('div', { className: 'fdesk-amount' }, cap),
-    h('p', { className: 'fdesk-fine', style: { marginTop: 0 } }, 'Max daily dollars.'),
-    h('div', { style: { margin: '12px 0' } },
-      setrow('Ticker', 'Each new KXBTC15M at its open'),
-      setrow('Side', side),
-      setrow('Count', String(count)),
-      setrow('Limit', limit),
-      setrow('Max daily dollars', cap),
-      setrow('kalshi.opening_live_armed', 'NULL · off', 'kalshi-null fdesk-null')),
-    h('div', { className: 'fdesk-actions' },
-      h('button', { type: 'button', className: 'fdesk-btn', onClick: onClose }, 'Close'),
-      h('button', { type: 'button', className: 'fdesk-btn', disabled: true, 'aria-disabled': 'true' }, 'Off · opening_live_armed is NULL')),
-    h('p', { className: 'fdesk-fine' }, 'kalshi.opening_live_armed stays NULL. An agent session cannot press this. No tool can arm, size, or time this rule.'),
-  )
-}
-
 // The rule form seeds itself from the snapshot once, so it waits for the first read and starts over for another
 // bot's desk rather than carry one bot's rule into the next.
 function OpeningWidget({ state, store }) {
-  const [armOpen, setArmOpen] = useState(false)
   if (!hasSnapshot(state.shot)) return readingLine()
-  return h(Opening, { key: state.shot.owner || 'desk', shot: state.shot, nameOf: ticker => tickerName(state, store.now(), ticker), onSave: store.saveRule, armOpen, onArm: () => setArmOpen(true), onArmClose: () => setArmOpen(false) })
+  return h(Opening, { key: state.shot.owner || 'desk', shot: state.shot, nameOf: ticker => tickerName(state, store.now(), ticker), onSave: store.saveRule })
 }
 
-registerWidget({ id: 'opening', title: 'Opening limits', defaultOn: false, span: 12, dock: null, render: OpeningWidget })
+registerWidget({ id: 'opening', title: 'Opening limits', defaultOn: false, span: 12, minSpan: 4, dock: null, render: OpeningWidget })
 
 // ---- widgets/realticket.mjs ----
-// Real ticket: what a real order on the ticket draft would cost, drawn locked. It never sends.
+// Real ticket: what a real order on the ticket draft would cost, and that live trading is not installed in this
+// build. It has no control: nothing here can send an order.
+
+// The snapshot's own reason when it sends one, so the words match the top bar's disabled Live.
+function liveReason(shot) {
+  const live = shot && shot.modes && shot.modes.live
+  return live && live.available !== true && live.reason ? live.reason : LIVE_NOT_INSTALLED
+}
 
 function RealTicket({ shot, ticket, market, words }) {
   const titleId = `kalshi-real-ticket-title${useId()}`
-  const model = ticketModel(shot.ticket || {})
-  const live = shot.ticket || {}
+  const keys = (shot && shot.ticket) || {}
   const limit = ticket.limit !== '' && ticket.limit != null ? Number(ticket.limit) : askFor(market, ticket.side)
   const count = Number(ticket.count) || 1
   const amount = market && limit != null ? limit * count : null
-  const rate = shot.paper && shot.paper.fee_rate != null
-    ? shot.paper.fee_rate
-    : (shot.paper_setup && shot.paper_setup.defaults ? shot.paper_setup.defaults.fee_rate : null)
+  const paper = (shot && shot.paper) || {}
+  const rate = paper.fee_rate != null
+    ? paper.fee_rate
+    : (shot && shot.paper_setup && shot.paper_setup.defaults ? shot.paper_setup.defaults.fee_rate : null)
   const fee = amount != null && rate != null ? feeEstimateCents(count, limit, rate) : null
   return h('section', { className: 'fdesk-modal kalshi-ticket', 'aria-labelledby': titleId },
-    h('h3', { id: titleId }, 'Real ticket · locked'),
-    h('p', { className: 'fdesk-fine', style: { marginTop: 0 } }, 'This is the only way a real order would ever be asked. v1 does not send it.'),
+    h('h3', { id: titleId }, 'Real ticket'),
+    h('p', { className: 'kd-live-missing', 'data-live': 'not-installed' }, liveReason(shot)),
     h('div', { className: 'fdesk-amount' }, amount == null ? '—' : dollars(amount)),
     h('p', { className: 'fdesk-read' }, market
       ? `${String(ticket.side || 'yes').toUpperCase()} · ${count} contract${count === 1 ? '' : 's'} · limit ${limit == null ? '—' : limit + '¢'} · ${words} (${market.ticker})`
       : 'No open market in this read.'),
     h('p', { className: 'fdesk-fine' }, amount == null
       ? 'Nothing to price without a market.'
-      : `You would pay ${dollars(amount)} if this were live${fee == null ? '' : `, plus about ${dollars(fee)} in taker fees at the schedule`}. It is not.`),
+      : `A real order like this would cost ${dollars(amount)}${fee == null ? '' : `, plus about ${dollars(fee)} in taker fees at the schedule`}. This build cannot place it.`),
     h('div', { style: { margin: '12px 0' } },
-      setrow('kalshi.live_orders_enabled', live.live_orders_enabled == null ? 'NULL · off' : 'set · the ticket stays locked in v1', model.liveRed ? 'kalshi-live-red kalshi-null fdesk-null' : 'kalshi-live'),
-      setrow('kalshi.api_key_id', `${live.api_key_id || 'NULL'} · secret, never shown`, live.api_key_id === 'set' ? undefined : 'kalshi-null fdesk-null'),
-      setrow('kalshi.private_key', `${live.private_key || 'NULL'} · secret, never shown`, live.private_key === 'set' ? undefined : 'kalshi-null fdesk-null')),
-    h('div', { className: 'fdesk-actions' },
-      h('button', { type: 'button', className: 'fdesk-btn', disabled: true, 'aria-disabled': 'true' }, live.live_orders_enabled == null ? 'Off · live_orders_enabled is NULL' : 'Locked · v1 does not send')),
-    h('p', { className: 'fdesk-fine' }, 'Place binds to KalshiOrders.Confirm. An agent session cannot press it. Agents have no order tool.'),
+      setrow('kalshi.api_key_id', `${keys.api_key_id || 'NULL'} · secret, never shown`, keys.api_key_id === 'set' ? undefined : 'kalshi-null fdesk-null'),
+      setrow('kalshi.private_key', `${keys.private_key || 'NULL'} · secret, never shown`, keys.private_key === 'set' ? undefined : 'kalshi-null fdesk-null')),
+    h('p', { className: 'fdesk-fine' }, 'Agents have no order tool. Paper trades go through the Paper ticket.'),
   )
 }
 
@@ -3081,64 +3393,175 @@ function RealTicketWidget({ state, store }) {
   return h(RealTicket, { shot: state.shot, ticket: state.ticket, market, words: market ? namer(state, store.now())(market) : '' })
 }
 
-registerWidget({ id: 'realticket', title: 'Real ticket', defaultOn: false, span: 6, dock: null, render: RealTicketWidget })
+registerWidget({ id: 'realticket', title: 'Real ticket', defaultOn: false, span: 6, minSpan: 3, dock: null, render: RealTicketWidget })
 
 // ---- topbar.mjs ----
-// The desk's top bar: whose book this is, the paper cash, paper and live-order state in plain words, and the LIVE
-// chip (clock with seconds, how old the quotes are). When the feed is slow or wrong the chip says Delayed and the
-// reason sits in an amber line under the bar. It never says Live about stale numbers. In the pane it also opens the
-// full /kalshi page. It stays at the top while the canvas scrolls.
+// The desk's top bar: whose book this is, the paper cash, the desk's one mode (Paper | Live), a TEST DATA label
+// when it reads from a stand-in, and the LIVE chip (clock with seconds and each lane's age: book, listed quote,
+// spot). When the feed is slow or wrong the chip says Delayed and ONE plain sentence sits in an amber line under the
+// bar, the worst lane's. It never says Live about stale numbers. In the pane it also opens the full /kalshi page. It
+// stays at the top while the canvas scrolls.
+
+const MODE_WORDS = { paper: 'Paper', live: 'Live' }
 
 function LiveChip({ status }) {
-  const mood = status.fresh ? 'fresh' : (status.word === 'Connecting' ? 'waiting' : 'stale')
+  const mood = status.fresh ? 'fresh' : (status.word === 'Connecting' || status.word === 'Reconnecting' ? 'waiting' : 'stale')
   return h('span', { className: `kd-live ${mood}`, 'data-live': mood },
     h('i', { className: 'dot', 'aria-hidden': 'true' }),
     h('b', null, status.word),
     status.clock ? h('span', { className: 'kd-num kd-clock' }, status.clock) : null,
-    status.age ? h('span', { className: 'kd-num kd-age' }, status.age) : null)
+    status.lanes.length
+      ? h('span', { className: 'kd-lanes' },
+        ...status.lanes.map((lane, index) => h('span', {
+          key: lane.name,
+          className: `kd-num kd-lane${lane.amber ? ' amber' : ''}`,
+          'data-lane': lane.name,
+          title: lane.note || undefined,
+        }, `${index ? ' · ' : ''}${lane.text}`)))
+      : null)
+}
+
+// Paper | Live, one choice. Live stays drawn so the GM sees it exists; while this build cannot trade live it is
+// disabled and says why as its accessible description. Paper is pressed only to put a saved live mode back.
+function ModeSwitch({ shot, store }) {
+  const uid = useId()
+  const [write, setWrite] = useState({ busy: false, error: null })
+  const modes = shot.modes || { paper: { available: true, reason: null }, live: { available: false, reason: null } }
+  const current = shot.mode || 'paper'
+  async function choose(mode) {
+    if (mode === current || write.busy) return
+    setWrite({ busy: true, error: null })
+    try {
+      await store.setMode(mode)
+      setWrite({ busy: false, error: null })
+    } catch (error) {
+      setWrite({ busy: false, error: restReason(error) })
+    }
+  }
+  const why = mode => `kd-mode-why-${mode}${uid}`
+  const shut = ['paper', 'live'].filter(mode => (modes[mode] || {}).available !== true && (modes[mode] || {}).reason)
+  return h('span', { className: 'kd-mode' },
+    h('span', { className: 'kd-modes', role: 'radiogroup', 'aria-label': 'Trading mode' },
+      ...['paper', 'live'].map(mode => {
+        const info = modes[mode] || { available: false, reason: null }
+        const off = info.available !== true
+        // the name is the mode word alone; why it is off is the visible line beside the group, as its description
+        return h('button', {
+          key: mode,
+          type: 'button',
+          role: 'radio',
+          className: `kd-mode-opt ${mode}`,
+          'aria-checked': current === mode ? 'true' : 'false',
+          'aria-disabled': off ? 'true' : undefined,
+          'aria-describedby': off && info.reason ? why(mode) : undefined,
+          disabled: off,
+          onClick: () => choose(mode),
+        }, MODE_WORDS[mode])
+      })),
+    ...shut.map(mode => h('span', { key: `why-${mode}`, id: why(mode), className: 'kd-mode-why', 'data-mode-why': mode }, modes[mode].reason)),
+    write.error ? h('span', { className: 'kalshi-null fdesk-null kd-mode-error', role: 'alert' }, write.error) : null)
 }
 
 function TopBar({ state, store, onOpenPage = null }) {
   const shot = state.shot || {}
   const read = hasSnapshot(shot)
   const paper = shot.paper || {}
-  const ticket = shot.ticket || {}
   const summary = paper.summary || {}
   const owner = shot.owner || (state.live && state.live.owner) || null
   const status = liveStatus(state, store.now(), shot.timezone)
+  const testData = readingTestData(state)
   return h('div', { className: 'kd-head' },
     h('header', { className: 'kd-top' },
       h('h1', null, 'Desk'),
       owner ? h('span', { className: 'kd-owner', title: 'Whose paper book this is' }, h('span', { className: 'kd-label' }, 'Book'), h('b', null, owner)) : null,
-      h('span', { className: 'kd-src' }, 'Kalshi public data · no key'),
+      testData
+        ? h('span', { className: 'kd-testdata', role: 'note' }, 'TEST DATA (not the market)')
+        : h('span', { className: 'kd-src' }, 'Kalshi public data · no key'),
       h('span', { className: 'kd-spacer' }),
-      read && paper.on && summary.cash_left_cents != null
+      read && summary.cash_left_cents != null
         ? h('span', { className: 'kd-cash' }, h('span', { className: 'kd-label' }, 'Paper cash'), h('b', { className: 'kd-num' }, dollars(summary.cash_left_cents)))
         : null,
-      read ? h('span', { className: `fdesk-tag ${paper.on ? 'paper' : 'off'}` }, paper.on ? 'Paper on' : 'Paper off') : null,
-      h('span', { className: 'fdesk-tag off' }, ticket.live_orders_enabled == null ? 'Live orders off' : 'Live orders locked'),
+      read ? h(ModeSwitch, { shot, store }) : null,
       h(LiveChip, { status }),
       onOpenPage ? h('button', { type: 'button', className: 'kd-ghost kd-open-page', onClick: onOpenPage }, 'Open full desk') : null),
     state.switching ? h('p', { className: 'kd-switching', role: 'status' }, `Reading ${state.switching}'s desk… Nothing from the last desk is shown, and no paper write is sent until it is read.`) : null,
-    status.lines.length ? h('p', { className: 'kd-amber', role: 'status' }, status.lines.join(' ')) : null,
+    status.banner ? h('p', { className: 'kd-amber', role: 'status' }, status.banner) : null,
+    ...(read && Array.isArray(shot.notes) ? shot.notes : []).map((note, index) => h('p', { key: `note-${index}`, className: 'kd-amber kd-note' }, note)),
     h('p', { className: 'kd-status' },
-      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · paper only, nothing here sends an order`,
-      ticket.live_message ? h('span', { className: 'kd-setting' }, ticket.live_message) : null),
+      `Desk read ${read ? shot.snapshot_label || '—' : '…'} · paper only, nothing here sends an order`),
   )
 }
 
 // ---- canvas.mjs ----
 // The canvas: a 12-column grid of widgets (one column under about 720 px of pane), each with a header to drag,
-// expand or close it, and docked widgets in a right column (first, under 720 px). "+ Widget" brings a closed one
-// back and "Reset layout" restores the default. Drag by the grip or move it with the arrow keys; every move, close,
+// expand or close it and a corner handle to resize it, and docked widgets in a right column (first, under 720 px).
+// "+ Widget" brings a closed one back and "Reset layout" restores the default, sizes included. Drag by the grip or
+// move it with the arrow keys; drag the corner or press the arrow keys on it to resize. Every move, resize, close,
 // add and reset is said in a polite live region. The same Desk draws in the right-dock pane and on the /kalshi page,
 // both on the one store, so every id is made unique per mount.
 
 const KEY_MOVES = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }
 
-function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focusToken, onDragId, onDrop, onNudge, onClose, onExpand }) {
+// The corner handle: drag it to a new size, or press the arrow keys on it (left/right one column, up/down one row).
+// A drag shows the size it would take as it goes and saves it once, on release.
+function ResizeHandle({ widget, size, frame, onSize, onPreview }) {
+  const drag = useRef(null)
+  const measure = () => {
+    const box = frame.current
+    const grid = box && box.parentNode
+    const width = grid && grid.clientWidth ? grid.clientWidth : 0
+    return {
+      column: width ? (width - ROW_GAP_PX * (GRID_COLUMNS - 1)) / GRID_COLUMNS : 0,
+      height: box ? box.offsetHeight : 0,
+      width: box ? box.offsetWidth : 0,
+    }
+  }
+  const sizeAt = event => {
+    const start = drag.current
+    const dx = event.clientX - start.x
+    const dy = event.clientY - start.y
+    const w = start.column ? Math.round((start.width + dx + ROW_GAP_PX) / (start.column + ROW_GAP_PX)) : size.w
+    return { w, h: rowsFor(start.height + dy) }
+  }
+  return h('button', {
+    type: 'button',
+    className: 'kd-resize',
+    'aria-label': `Resize ${widget.title}`,
+    title: 'Drag to resize, or use the arrow keys: left and right change the width, up and down the height.',
+    onKeyDown: event => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
+      event.preventDefault()
+      onSize(layout => stepSize(layout, widget, event.key, rowsFor(measure().height)))
+    },
+    onPointerDown: event => {
+      if (event.button != null && event.button !== 0) return
+      event.preventDefault()
+      drag.current = { x: event.clientX, y: event.clientY, ...measure() }
+      if (event.currentTarget.setPointerCapture && event.pointerId != null) event.currentTarget.setPointerCapture(event.pointerId)
+    },
+    onPointerMove: event => {
+      if (!drag.current) return
+      onPreview(sizeAt(event))
+    },
+    onPointerUp: event => {
+      if (!drag.current) return
+      const next = sizeAt(event)
+      drag.current = null
+      onPreview(null)
+      onSize(layout => resizeWidget(layout, widget, next))
+    },
+    onPointerCancel: () => {
+      drag.current = null
+      onPreview(null)
+    },
+  }, h('span', { 'aria-hidden': 'true' }, '◢'))
+}
+
+function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focusToken, size = null, onDragId, onDrop, onNudge, onClose, onExpand, onSize }) {
   const [over, setOver] = useState(false)
+  const [preview, setPreview] = useState(null)
   const grip = useRef(null)
+  const frame = useRef(null)
   // a keyboard move re-orders the DOM and an added widget mounts below the fold: the grip takes focus and comes into view
   useEffect(() => {
     if (focusToken == null || !grip.current) return
@@ -3149,11 +3572,16 @@ function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focu
   const canDrop = !docked && dragId && dragId !== widget.id
   const titleId = `kd-title-${widget.id}${uid}`
   const note = widget.note ? widget.note(state) : null
+  const shown = preview ? { w: Math.min(widget.maxSpan, Math.max(widget.minSpan, preview.w)), h: preview.h } : size
+  const style = { '--kd-span': String(shown ? shown.w : widget.span) }
+  if (shown && shown.h != null) style['--kd-h'] = `${rowsHeight(shown.h)}px`
   return h('article', {
-    className: `kd-w${expanded ? ' expanded' : ''}${docked ? ' docked' : ''}${over ? ' drop' : ''}${dragId === widget.id ? ' dragging' : ''}`,
+    ref: frame,
+    className: `kd-w${expanded ? ' expanded' : ''}${docked ? ' docked' : ''}${over ? ' drop' : ''}${dragId === widget.id ? ' dragging' : ''}${shown && shown.h != null ? ' sized' : ''}${preview ? ' resizing' : ''}`,
     'data-widget': widget.id,
+    'data-size': shown ? `${shown.w}x${shown.h ?? 'auto'}` : undefined,
     'aria-labelledby': titleId,
-    style: { '--kd-span': String(widget.span) },
+    style,
     onDragOver: event => {
       if (!canDrop) return
       event.preventDefault()
@@ -3195,7 +3623,8 @@ function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focu
     note ? h('span', { className: 'kd-w-note' }, note) : null,
     docked ? null : h('button', { type: 'button', className: 'kd-wbtn kd-expand', 'aria-pressed': expanded ? 'true' : 'false', 'aria-label': `Expand ${widget.title}`, onClick: onExpand }, expanded ? '⤡' : '⤢'),
     docked ? null : h('button', { type: 'button', className: 'kd-wbtn', 'aria-label': `Close ${widget.title} widget`, onClick: onClose }, '✕')),
-  h('div', { className: 'kd-w-body' }, h(Body, { state, store })))
+  h('div', { className: 'kd-w-body' }, h(Body, { state, store })),
+  docked ? null : h(ResizeHandle, { widget, size, frame, onSize, onPreview: setPreview }))
 }
 
 function Desk({ state, store, where = 'pane', onOpenPage = null }) {
@@ -3261,6 +3690,7 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
           store,
           uid,
           expanded: layout.expanded === widget.id,
+          size: sizeOf(layout, widget),
           dragId,
           focusToken: focus.id === widget.id ? focus.n : null,
           onDragId: setDragId,
@@ -3284,6 +3714,11 @@ function Desk({ state, store, where = 'pane', onOpenPage = null }) {
           onExpand: () => {
             save(toggleExpand(layout, widget.id))
             setSaid(layout.expanded === widget.id ? `${widget.title} back to its size` : `${widget.title} expanded`)
+          },
+          onSize: change => {
+            const next = change(store.state.layout)
+            save(next)
+            setSaid(sizeWords(widget.title, sizeOf(next, widget)))
           },
         })),
         canvas.length ? null : h('p', { className: 'fdesk-fine kd-empty' }, 'Every widget is closed. + Widget brings one back.')),

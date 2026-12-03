@@ -102,7 +102,7 @@ def no_config():
     raise AssertionError("the route read config")
 
 
-def fake_feed(module, monkeypatch, answer):
+def fake_feed(module, monkeypatch, answer, endpoints=None):
     feed_mod = module._part("feed")
     clock, http, threads, dials = Clock(), Http(answer), Threads(), []
 
@@ -111,7 +111,7 @@ def fake_feed(module, monkeypatch, answer):
         raise OSError("not in tests")
 
     feed = feed_mod.Feed(http_get=http, ws_connect=connect, clock=clock, sleeper=lambda seconds: False,
-                         thread_factory=threads)
+                         thread_factory=threads, endpoints=endpoints)
     monkeypatch.setattr(feed_mod, "_SHARED", feed)
     return feed, clock, http, threads, dials
 
@@ -148,20 +148,26 @@ def test_live_answers_from_memory_with_no_network_call_and_no_config_read(api, m
     assert threads.made == ["kalshi-feed-spot", "kalshi-feed-quotes", "kalshi-feed-book"]
     body = response.json()
     assert (body["server_ms"], body["seq"], body["owner"], body["boot"]) == (T0_MS + 500, 3, "default", feed.boot)
+    quiet = {"age_ms": 500, "ok": True, "note": None, "cause": None, "stale_ms": None, "last_read_ms": 0}
     assert body["feed"] == {
         "running": True,
-        "kalshi": {"mode": "poll", "every_ms": 1000, "age_ms": 500, "ok": True, "note": None},
-        "book": {"mode": "poll", "every_ms": 1000, "age_ms": 500, "ok": True, "note": None},
-        "spot": {"mode": "poll", "source": "Coinbase BTC-USD", "age_ms": 500, "ok": True, "note": None},
+        "kalshi": {"mode": "poll", "every_ms": 1000, **quiet, "list_lag": {"yes_ask_gap_c": 0, "no_ask_gap_c": 0}},
+        "book": {"mode": "poll", "every_ms": 1000, **quiet},
+        "spot": {"mode": "poll", "source": "Coinbase BTC-USD", **quiet},
     }
+    assert body["endpoints"] == {"public_base": "https://external-api.kalshi.com/trade-api/v2", "spot_rest": SPOT_URL,
+                                 "spot_stream": "wss://ws-feed.exchange.coinbase.com", "test_data": False}
     assert body["spot"] == {"price": "53056.10", "ts_ms": T0_MS}
     assert body["spot_tail"] == [[T0_MS, "53056.10"]]
     assert sorted(body["markets"]) == [WINDOW, HOURLY], "the newly watched market has no data yet"
     assert {key: body["markets"][HOURLY][key] for key in ("yes_bid_cents", "yes_bid_dollars", "strike_type", "cap",
-                                                          "ts_ms")} == {
-        "yes_bid_cents": 52, "yes_bid_dollars": "0.5200", "strike_type": "greater", "cap": None, "ts_ms": T0_MS}
+                                                          "ts_ms", "quote_source", "quote_ts_ms")} == {
+        "yes_bid_cents": 52, "yes_bid_dollars": "0.5200", "strike_type": "greater", "cap": None, "ts_ms": T0_MS,
+        "quote_source": "book", "quote_ts_ms": T0_MS}
+    assert body["markets"][WINDOW]["quote_source"] == "list"
     assert body["book"] == {"ticker": HOURLY, "ts_ms": T0_MS, "yes_bids": [[52, "0.5200", 140.0]],
                             "no_bids": [[46, "0.4600", 75.0]]}
+    assert body["books"] == {}
 
     feed.read_quotes_once()
     assert split(http.urls[-1]) == ("/markets", {"tickers": f"{HOURLY},{WINDOW},{HOURLY_2}"}), \
@@ -642,7 +648,7 @@ def test_market_history_of_a_closed_market_ends_at_its_close_and_starts_no_earli
         "end_ts": str(int(datetime(2026, 12, 3, 15, 0, tzinfo=UTC).timestamp())),
         "period_interval": "1",
     }
-    assert (shot["rows"], shot["rows_error"]) == ([], None), "paper off: no rows, nothing wrong"
+    assert (shot["rows"], shot["rows_error"]) == ([], None), "no ledger yet: no rows, nothing wrong"
 
 
 def test_market_history_refuses_a_bad_ticker_or_too_many_minutes(api, monkeypatch):
@@ -655,3 +661,192 @@ def test_market_history_refuses_a_bad_ticker_or_too_many_minutes(api, monkeypatc
     assert (bad.status_code, bad.json()["detail"]) == (400, "ticker is not a Kalshi ticker: 'KX/../portfolio'")
     assert client.get(PREFIX + "/market/history").status_code == 422
     assert http.urls == []
+
+
+# ---- /live books, /paper from the book, /mode, read addresses ----------------------------------------------------
+
+def test_live_takes_a_books_query_and_returns_each_book_it_holds(api, monkeypatch):
+    module, client = api
+    monkeypatch.setattr(module, "config_reader", no_config)
+    feed, _clock, http, _threads, _dials = fake_feed(module, monkeypatch, kalshi_answer)
+    first = client.get(PREFIX + "/live", params={"ticker": HOURLY, "books": f"{WINDOW}, {HOURLY_2},{WINDOW}"})
+    assert first.status_code == 200, first.text
+    assert first.json()["books"] == {}, "asked for, not read yet"
+    feed.read_book_once()
+    assert sorted(split(url)[0] for url in http.urls) == sorted(
+        f"/markets/{name}/orderbook" for name in (HOURLY, WINDOW, HOURLY_2))
+    body = client.get(PREFIX + "/live", params={"ticker": HOURLY, "books": f"{WINDOW},{HOURLY_2}"}).json()
+    assert sorted(body["books"]) == sorted([WINDOW, HOURLY_2])
+    assert body["book"]["ticker"] == HOURLY
+
+    many = client.get(PREFIX + "/live", params={"books": ",".join(f"KXBTCD-26DEC0310-T{n}" for n in range(9))})
+    assert (many.status_code, many.json()["detail"]) == (400, "books takes at most 8 markets; got 9")
+    bad = client.get(PREFIX + "/live", params={"books": "../portfolio/balance"})
+    assert (bad.status_code, bad.json()["detail"]) == (400, "books is not a Kalshi ticker: '../portfolio/balance'")
+
+
+def buy(client, **extra):
+    body = {"ticker": HOURLY, "side": "yes", "action": "buy", "limit_cents": 60, "contracts": 5}
+    body.update(extra)
+    return client.post(PREFIX + "/paper", json=body)
+
+
+def use_urllib(module, monkeypatch, answer):
+    http = Http(answer)
+    monkeypatch.setattr(module._part("public"), "urllib_get", http)
+    return http
+
+
+def test_a_paper_buy_with_every_setting_null_fills_at_the_feeds_fresh_book_ask_on_the_starting_values(
+        api, monkeypatch):
+    module, client = api
+    monkeypatch.setattr(module, "config_reader", dict)
+    feed, clock, _http, _threads, _dials = fake_feed(module, monkeypatch, kalshi_answer)
+    request_reads = use_urllib(module, monkeypatch, lambda url: AssertionError(f"unexpected read {url}"))
+    feed.touch(HOURLY, [])
+    feed.read_book_once()
+    clock.now = T0 + 2
+    ledger = Path(module._part("paper").ledger_path({}))
+    assert not ledger.exists()
+
+    response = buy(client)
+
+    assert response.status_code == 200, response.text
+    row = response.json()["placement"]
+    assert (row["status"], row["filled"], row["cost_cents"], row["fills"][0]["price_cents"]) == ("filled", 5, 270, 54)
+    assert (row["quote_source"], row["fill_dollars"], row["fill_level_size"]) == ("book", "0.5400", 75.0)
+    assert row["fee_rate"] == str(module._part("fees").SCHEDULE_TAKER_RATE)
+    assert request_reads.urls == [], "the feed's book was 2 s old: no read of its own"
+    assert ledger.is_file(), "the ledger is made on the first fill"
+    too_many = buy(client, contracts=51)
+    assert (too_many.status_code, too_many.json()["detail"]) == (409, "kalshi.paper_max_contracts is 50. This limit is "
+                                                                      "not resized.")
+
+
+def test_a_paper_buy_reads_the_book_itself_once_when_the_feeds_is_older_than_2_s(api, monkeypatch):
+    module, client = api
+    monkeypatch.setattr(module, "config_reader", dict)
+    feed, clock, _http, _threads, _dials = fake_feed(module, monkeypatch, kalshi_answer)
+    request_reads = use_urllib(module, monkeypatch, lambda url: {
+        "orderbook_fp": {"yes_dollars": [["0.5500", "20.00"]], "no_dollars": [["0.4000", "10.00"]]}})
+    feed.touch(HOURLY, [])
+    feed.read_book_once()
+    clock.now = T0 + 2.5
+
+    row = buy(client).json()["placement"]
+
+    assert [split(url) for url in request_reads.urls] == [(f"/markets/{HOURLY}/orderbook", {"depth": "5"})]
+    assert request_reads.timeouts == [5]
+    assert (row["fills"][0]["price_cents"], row["fill_dollars"], row["fill_level_size"]) == (60, "0.6000", 10.0)
+
+
+def test_a_paper_buy_with_no_book_that_cannot_be_read_is_refused_in_a_sentence(api, monkeypatch):
+    module, client = api
+    monkeypatch.setattr(module, "config_reader", dict)
+    fake_feed(module, monkeypatch, kalshi_answer)
+    use_urllib(module, monkeypatch, lambda url: HTTPError(url, 429, "Too Many Requests", None, None))
+    response = buy(client)
+    assert (response.status_code, response.json()["detail"]) == (
+        502, f"The order book for {HOURLY} could not be read (public read failed: HTTP Error 429: Too Many Requests); "
+             "nothing filled.")
+    assert not Path(module._part("paper").ledger_path({})).exists()
+
+
+def test_a_paper_close_sells_at_the_feeds_book_bid(api, monkeypatch):
+    module, client = api
+    monkeypatch.setattr(module, "config_reader", dict)
+    feed, _clock, _http, _threads, _dials = fake_feed(module, monkeypatch, kalshi_answer)
+    request_reads = use_urllib(module, monkeypatch, lambda url: {
+        "market": market_row(HOURLY, yes_bid="0.9000", close_time="2099-01-01T00:00:00Z")})
+    feed.touch(HOURLY, [])
+    feed.read_book_once()
+    buy(client, contracts=2)
+
+    response = client.post(PREFIX + "/paper/close", json={"id": "paper-1"})
+
+    assert response.status_code == 200, response.text
+    closed = response.json()["placement"]
+    assert (closed["close"]["price_cents"], closed["close"]["dollars"], closed["close"]["level_size"]) == (
+        52, "0.5200", 140.0), "the book bid, not the 90c listed bid"
+    assert (closed["mark_source"], closed["status"]) == ("book", "closed")
+    assert [split(url)[0] for url in request_reads.urls] == [f"/markets/{HOURLY}"]
+
+
+def test_a_fill_while_the_desk_reads_test_data_is_flagged_on_the_ledger_row(api, monkeypatch):
+    module, client = api
+    monkeypatch.setattr(module, "config_reader", dict)
+    local = {"public_base": "http://127.0.0.1:8765/trade-api/v2", "spot_rest": "http://127.0.0.1:8765/spot",
+             "spot_stream": "ws://127.0.0.1:8765/stream", "test_data": True}
+    feed, _clock, _http, _threads, _dials = fake_feed(module, monkeypatch, kalshi_answer, endpoints=local)
+    request_reads = use_urllib(module, monkeypatch, lambda url: AssertionError(f"unexpected read {url}"))
+    feed.touch(HOURLY, [])
+    feed.read_book_once()
+    assert module.public_client().base == local["public_base"], "a request reads from the same addresses as the feed"
+    row = buy(client).json()["placement"]
+    assert (row["test_data"], row["status"]) == (True, "filled")
+    assert request_reads.urls == []
+    assert client.get(PREFIX + "/live").json()["endpoints"] == local
+
+
+def snapshot_answer(url):
+    path, query = split(url)
+    if url == SPOT_URL:
+        return {"data": {"amount": "53056.10"}}
+    if path == "/markets" and query.get("series_ticker") == "KXBTC15M":
+        return {"markets": []}
+    return AssertionError(f"unexpected read {url}")
+
+
+def test_the_snapshot_says_the_mode_the_modes_and_where_it_reads_from_and_writes_nothing(api, monkeypatch):
+    module, client = api
+    monkeypatch.setattr(module, "config_reader", dict)
+    fake_feed(module, monkeypatch, kalshi_answer)
+    use_urllib(module, monkeypatch, snapshot_answer)
+    body = client.get(PREFIX + "/snapshot").json()
+    assert (body["mode"], body["notes"]) == ("paper", [])
+    assert body["modes"] == {"paper": {"available": True, "reason": None},
+                             "live": {"available": False, "reason": "Live trading is not installed in this build."}}
+    assert body["endpoints"]["test_data"] is False
+    paper = body["paper"]
+    assert (paper["on"], paper["cash_cents"], paper["in_use"]["max_contracts"], paper["in_use"]["starting"]) == (
+        True, 10000, 50, ["kalshi.paper_cash_usd", "kalshi.paper_max_contracts", "kalshi.fee_rate"])
+    assert paper["placements"] == []
+    assert not Path(module._part("paper").ledger_path({})).exists(), "opening the desk writes nothing"
+
+
+def test_the_snapshot_names_a_refused_address_and_a_saved_one_that_waits_for_a_restart(api, monkeypatch):
+    module, client = api
+    saved = {"kalshi": {"public_base_url": "http://192.168.1.5:8765/trade-api/v2",
+                        "spot_rest_url": "http://127.0.0.1:9/spot", "mode": "live"}}
+    monkeypatch.setattr(module, "config_reader", lambda: saved)
+    fake_feed(module, monkeypatch, kalshi_answer)
+    use_urllib(module, monkeypatch, snapshot_answer)
+    body = client.get(PREFIX + "/snapshot").json()
+    assert body["mode"] == "paper"
+    assert body["notes"] == [
+        "kalshi.mode is live, but Live trading is not installed in this build. The desk is on paper.",
+        "kalshi.public_base_url is 'http://192.168.1.5:8765/trade-api/v2': only https:// addresses, or http:// on "
+        "127.0.0.1 or localhost, are read from; the desk reads from https://external-api.kalshi.com/trade-api/v2.",
+        "kalshi.spot_rest_url is saved as http://127.0.0.1:9/spot, but the desk reads from " + SPOT_URL
+        + " until the gateway restarts.",
+    ]
+
+
+def test_post_mode_keeps_paper_refuses_live_in_words_and_writes_only_a_change(api, monkeypatch):
+    module, client = api
+    written = []
+    monkeypatch.setattr(module, "settings_writers", lambda: (lambda name, text: written.append((name, text)), None))
+    monkeypatch.setattr(module, "config_reader", dict)
+    assert client.post(PREFIX + "/mode", json={"mode": "paper"}).json() == {"mode": "paper", "written": []}
+    live = client.post(PREFIX + "/mode", json={"mode": "live"})
+    assert (live.status_code, live.json()["detail"]) == (
+        409, "Live trading is not installed in this build. The desk stays on paper.")
+    bad = client.post(PREFIX + "/mode", json={"mode": "off"})
+    assert (bad.status_code, bad.json()["detail"]) == (400, "mode must be paper or live")
+    assert written == []
+    monkeypatch.setattr(module, "config_reader", lambda: {"kalshi": {"mode": "live"}})
+    assert client.post(PREFIX + "/mode", json={"mode": "paper"}).json() == {"mode": "paper",
+                                                                           "written": ["kalshi.mode"]}
+    assert written == [("kalshi.mode", "paper")]
+    refused = client.post(PREFIX + "/mode", json={"mode": "paper", "private_key": "x"})
+    assert refused.status_code == 400

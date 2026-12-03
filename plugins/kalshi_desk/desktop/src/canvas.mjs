@@ -1,22 +1,80 @@
 // The canvas: a 12-column grid of widgets (one column under about 720 px of pane), each with a header to drag,
-// expand or close it, and docked widgets in a right column (first, under 720 px). "+ Widget" brings a closed one
-// back and "Reset layout" restores the default. Drag by the grip or move it with the arrow keys; every move, close,
+// expand or close it and a corner handle to resize it, and docked widgets in a right column (first, under 720 px).
+// "+ Widget" brings a closed one back and "Reset layout" restores the default, sizes included. Drag by the grip or
+// move it with the arrow keys; drag the corner or press the arrow keys on it to resize. Every move, resize, close,
 // add and reset is said in a polite live region. The same Desk draws in the right-dock pane and on the /kalshi page,
 // both on the one store, so every id is made unique per mount.
 import { useEffect, useId, useRef, useState } from 'react'
 import { h } from './jsx.mjs'
 import { DESK_CSS } from './desk-theme.mjs'
 import { CANVAS_CSS } from './canvas-css.mjs'
-import { addWidget, arrange, closeWidget, defaultLayout, moveWidget, nudgeWidget, toggleExpand } from './layout.mjs'
+import { GRID_COLUMNS, ROW_GAP_PX, addWidget, arrange, closeWidget, defaultLayout, moveWidget, nudgeWidget, resizeWidget, rowsFor, rowsHeight, sizeOf, sizeWords, stepSize, toggleExpand } from './layout.mjs'
 import { widgetList } from './registry.mjs'
 import { TopBar } from './topbar.mjs'
 import { useDesk } from './ui.mjs'
 
 const KEY_MOVES = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }
 
-function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focusToken, onDragId, onDrop, onNudge, onClose, onExpand }) {
+// The corner handle: drag it to a new size, or press the arrow keys on it (left/right one column, up/down one row).
+// A drag shows the size it would take as it goes and saves it once, on release.
+function ResizeHandle({ widget, size, frame, onSize, onPreview }) {
+  const drag = useRef(null)
+  const measure = () => {
+    const box = frame.current
+    const grid = box && box.parentNode
+    const width = grid && grid.clientWidth ? grid.clientWidth : 0
+    return {
+      column: width ? (width - ROW_GAP_PX * (GRID_COLUMNS - 1)) / GRID_COLUMNS : 0,
+      height: box ? box.offsetHeight : 0,
+      width: box ? box.offsetWidth : 0,
+    }
+  }
+  const sizeAt = event => {
+    const start = drag.current
+    const dx = event.clientX - start.x
+    const dy = event.clientY - start.y
+    const w = start.column ? Math.round((start.width + dx + ROW_GAP_PX) / (start.column + ROW_GAP_PX)) : size.w
+    return { w, h: rowsFor(start.height + dy) }
+  }
+  return h('button', {
+    type: 'button',
+    className: 'kd-resize',
+    'aria-label': `Resize ${widget.title}`,
+    title: 'Drag to resize, or use the arrow keys: left and right change the width, up and down the height.',
+    onKeyDown: event => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
+      event.preventDefault()
+      onSize(layout => stepSize(layout, widget, event.key, rowsFor(measure().height)))
+    },
+    onPointerDown: event => {
+      if (event.button != null && event.button !== 0) return
+      event.preventDefault()
+      drag.current = { x: event.clientX, y: event.clientY, ...measure() }
+      if (event.currentTarget.setPointerCapture && event.pointerId != null) event.currentTarget.setPointerCapture(event.pointerId)
+    },
+    onPointerMove: event => {
+      if (!drag.current) return
+      onPreview(sizeAt(event))
+    },
+    onPointerUp: event => {
+      if (!drag.current) return
+      const next = sizeAt(event)
+      drag.current = null
+      onPreview(null)
+      onSize(layout => resizeWidget(layout, widget, next))
+    },
+    onPointerCancel: () => {
+      drag.current = null
+      onPreview(null)
+    },
+  }, h('span', { 'aria-hidden': 'true' }, '◢'))
+}
+
+function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focusToken, size = null, onDragId, onDrop, onNudge, onClose, onExpand, onSize }) {
   const [over, setOver] = useState(false)
+  const [preview, setPreview] = useState(null)
   const grip = useRef(null)
+  const frame = useRef(null)
   // a keyboard move re-orders the DOM and an added widget mounts below the fold: the grip takes focus and comes into view
   useEffect(() => {
     if (focusToken == null || !grip.current) return
@@ -27,11 +85,16 @@ function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focu
   const canDrop = !docked && dragId && dragId !== widget.id
   const titleId = `kd-title-${widget.id}${uid}`
   const note = widget.note ? widget.note(state) : null
+  const shown = preview ? { w: Math.min(widget.maxSpan, Math.max(widget.minSpan, preview.w)), h: preview.h } : size
+  const style = { '--kd-span': String(shown ? shown.w : widget.span) }
+  if (shown && shown.h != null) style['--kd-h'] = `${rowsHeight(shown.h)}px`
   return h('article', {
-    className: `kd-w${expanded ? ' expanded' : ''}${docked ? ' docked' : ''}${over ? ' drop' : ''}${dragId === widget.id ? ' dragging' : ''}`,
+    ref: frame,
+    className: `kd-w${expanded ? ' expanded' : ''}${docked ? ' docked' : ''}${over ? ' drop' : ''}${dragId === widget.id ? ' dragging' : ''}${shown && shown.h != null ? ' sized' : ''}${preview ? ' resizing' : ''}`,
     'data-widget': widget.id,
+    'data-size': shown ? `${shown.w}x${shown.h ?? 'auto'}` : undefined,
     'aria-labelledby': titleId,
-    style: { '--kd-span': String(widget.span) },
+    style,
     onDragOver: event => {
       if (!canDrop) return
       event.preventDefault()
@@ -73,7 +136,8 @@ function WidgetFrame({ widget, state, store, uid, docked, expanded, dragId, focu
     note ? h('span', { className: 'kd-w-note' }, note) : null,
     docked ? null : h('button', { type: 'button', className: 'kd-wbtn kd-expand', 'aria-pressed': expanded ? 'true' : 'false', 'aria-label': `Expand ${widget.title}`, onClick: onExpand }, expanded ? '⤡' : '⤢'),
     docked ? null : h('button', { type: 'button', className: 'kd-wbtn', 'aria-label': `Close ${widget.title} widget`, onClick: onClose }, '✕')),
-  h('div', { className: 'kd-w-body' }, h(Body, { state, store })))
+  h('div', { className: 'kd-w-body' }, h(Body, { state, store })),
+  docked ? null : h(ResizeHandle, { widget, size, frame, onSize, onPreview: setPreview }))
 }
 
 export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
@@ -139,6 +203,7 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
           store,
           uid,
           expanded: layout.expanded === widget.id,
+          size: sizeOf(layout, widget),
           dragId,
           focusToken: focus.id === widget.id ? focus.n : null,
           onDragId: setDragId,
@@ -162,6 +227,11 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
           onExpand: () => {
             save(toggleExpand(layout, widget.id))
             setSaid(layout.expanded === widget.id ? `${widget.title} back to its size` : `${widget.title} expanded`)
+          },
+          onSize: change => {
+            const next = change(store.state.layout)
+            save(next)
+            setSaid(sizeWords(widget.title, sizeOf(next, widget)))
           },
         })),
         canvas.length ? null : h('p', { className: 'fdesk-fine kd-empty' }, 'Every widget is closed. + Widget brings one back.')),

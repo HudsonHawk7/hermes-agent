@@ -69,4 +69,4 @@ function ResearchWidget({ state, store }) {
   return h(Research, { shot: state.shot, onRefresh: store.refreshNow })
 }
 
-registerWidget({ id: 'research', title: 'Research', defaultOn: false, span: 12, dock: null, render: ResearchWidget })
+registerWidget({ id: 'research', title: 'Research', defaultOn: false, span: 12, minSpan: 3, dock: null, render: ResearchWidget })
