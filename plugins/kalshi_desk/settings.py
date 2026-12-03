@@ -32,6 +32,8 @@ OPENING_MAX_MARKETS = "opening_max_markets_per_day"
 OPENING_DAILY_CAP = "opening_daily_dollar_cap"
 LIVE_ORDER_CAP = "live_order_cap_usd"
 LIVE_DAILY_CAP = "live_daily_cap_usd"
+LIVE_ENVIRONMENT = "live_environment"
+ENVIRONMENTS = ("production", "demo")  # Kalshi's two hosts (openapi.yaml ``servers``); NULL is production
 
 # API_KEY_ID / PRIVATE_KEY stay named only so the desk can refuse to write them to config.yaml and can say a
 # leftover value there is ignored. The key itself lives in the encrypted key store (keystore.py), nowhere else.
@@ -57,6 +59,7 @@ NAMED = {
     OPENING_DAILY_CAP: f"{SECTION}.{OPENING_DAILY_CAP}",
     LIVE_ORDER_CAP: f"{SECTION}.{LIVE_ORDER_CAP}",
     LIVE_DAILY_CAP: f"{SECTION}.{LIVE_DAILY_CAP}",
+    LIVE_ENVIRONMENT: f"{SECTION}.{LIVE_ENVIRONMENT}",
 }
 
 
@@ -104,6 +107,18 @@ def live_orders_on(cfg):
     if value is True:
         return True
     return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def live_environment(cfg):
+    """Which Kalshi the live desk talks to: "production" (NULL too) or "demo". Anything else is refused by name,
+    never guessed: a typo must not land a demo order on production or the other way round."""
+    value = raw(cfg, LIVE_ENVIRONMENT)
+    if value is None:
+        return "production"
+    text = value.strip().lower() if isinstance(value, str) else ""
+    if text not in ENVIRONMENTS:
+        raise ValueError(f"{setting_name(LIVE_ENVIRONMENT)} is production or demo; {str(value)[:40]!r} is not")
+    return text
 
 
 LIVE_CAP_MAX_DOLLARS = 1_000_000_000  # far past any real cap; keeps every figure exact in cents, JSON and the seal

@@ -9,7 +9,11 @@ Contract: https://docs.kalshi.com/openapi.yaml (Trade API v3.39.0) and its order
 - A 408, any 5xx, a timeout or a dropped connection does not say whether Kalshi acted. That is reported as
   UNKNOWN and never re-sent; ``reconcile`` looks the order up by its client order id with reads only.
 
+A connector is made for one Kalshi environment (production, or demo at the demo host) and uses only that
+environment's folder: its key, journal, confirms and seal. A demo key is never used for production or the reverse.
+
 Send is refused, inside this module, unless ALL hold at the moment of sending: this is the owner's default home,
+``kalshi.live_environment`` still names this connector's environment,
 ``kalshi.live_orders_enabled`` is on, a key is stored, ``kalshi.live_order_cap_usd`` and
 ``kalshi.live_daily_cap_usd`` are both set (there are no default caps), the desk seal (``seal.py``) matches that
 switch and those caps exactly (so a config edit cannot arm the desk or raise a cap), the order fits both, and its
@@ -17,7 +21,8 @@ client order id has never been journaled. A cap counts contract cost plus the wo
 standard schedule, multiplier 1, rounded up) of orders sent from this desk; a series with a non-standard fee
 multiplier, and orders placed anywhere else, are not counted. Cancel needs only the owner's home and the key.
 
-Only the owner's desk routes construct a ``Connector``; no agent tool imports this module (a test holds that).
+Only the owner's desk routes (``live_desk.py``, behind the dashboard session guard) construct a ``Connector``; no
+agent tool imports this module (test_kalshi_tools_boundary.py and test_kalshi_write_boundary.py hold that).
 """
 from __future__ import annotations
 
@@ -37,7 +42,7 @@ from . import fees, keystore, seal, settings, signing
 from .confirms import Confirms
 from .errors import KalshiError
 from .journal import Journal
-from .keystore import SUBDIR, KeyStore
+from .keystore import KeyStore
 from .owner import require_owner_home
 
 ENVIRONMENTS = {
@@ -150,9 +155,10 @@ class Connector:
         if environment not in ENVIRONMENTS:
             raise KalshiError(400, f"the Kalshi environment is one of {', '.join(ENVIRONMENTS)}", field="environment")
         self._home = require_owner_home(get_hermes_home())
-        self._store = KeyStore(self._home)
-        self._journal = Journal(self._home / SUBDIR)
-        self._confirms = Confirms(self._home / SUBDIR)
+        folder = self._home / keystore.subdir(environment)  # one environment's key, journal and confirms only
+        self._store = KeyStore(self._home, environment)
+        self._journal = Journal(folder)
+        self._confirms = Confirms(folder)
         self._transport = transport or urllib_transport
         self._now = now or (lambda: datetime.now(UTC))
         self._environment = environment
@@ -363,7 +369,15 @@ class Connector:
         counted = (f"${_price_text(row['contract_cents'])} contract cost + ${_price_text(row['fee_cents'])} "
                    f"worst-case taker fee = ${_price_text(cost)}")
         # one locked step: read config, and revoke an armed seal that config no longer matches
-        cfg, revoked = seal.settle(self._home, self._config)
+        cfg, revoked = seal.settle(self._home, self._config, environment=self._environment)
+        env_name = settings.setting_name(settings.LIVE_ENVIRONMENT)
+        try:
+            configured = settings.live_environment(cfg)
+        except ValueError as exc:
+            raise KalshiError(400, f"{exc}. Nothing was sent.", field=env_name) from None
+        if configured != self._environment:
+            raise KalshiError(409, f"{env_name} now says {configured}, but this desk was opened for Kalshi "
+                                   f"{self._environment}. Nothing was sent.", field=env_name)
         if not settings.live_orders_on(cfg):
             raise KalshiError(403, f"{settings.setting_name(settings.LIVE_ORDERS)} is off. Nothing was sent.",
                               field=settings.setting_name(settings.LIVE_ORDERS))
@@ -378,7 +392,8 @@ class Connector:
                 raise KalshiError(403, f"{name} is not set. There is no default cap; nothing was sent.", field=name)
         if revoked:
             raise KalshiError(403, revoked, field="seal")
-        seal.verify(self._home, caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP])
+        seal.verify(self._home, caps[settings.LIVE_ORDER_CAP], caps[settings.LIVE_DAILY_CAP],
+                    environment=self._environment)
         presence = self._store.presence()["private_key"]
         if presence == keystore.NOT_SET:
             raise KalshiError(403, "no Kalshi key is saved on this desk. Nothing was sent.", field="api_key_id")

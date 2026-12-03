@@ -1,6 +1,7 @@
 """The Kalshi API key, encrypted at rest under the owner's default home.
 
-``<home>/kalshi_desk/live/credentials.json`` holds a Fernet ciphertext of the key id and private key, plus a
+``<home>/kalshi_desk/live/credentials.json`` (``kalshi_desk/demo/`` for Kalshi's demo environment, a separate key
+that never mixes with the production one) holds a Fernet ciphertext of the key id and private key, plus a
 non-secret pointer to an OS keychain entry (``agent.vault_keychain``) holding the Fernet key. Only that 44-byte
 key goes to the keychain: an RSA private key PEM is larger than a Windows Credential Manager entry allows.
 
@@ -26,6 +27,9 @@ from .owner import require_owner_home
 
 SERVICE = "Hermes Kalshi desk key"
 SUBDIR = Path("kalshi_desk", "live")
+# Each Kalshi environment keeps its own folder: key, keychain pointer, seal, journal and confirms. A demo key is
+# never read by the production connector (its keychain pointer is bound to the demo folder) and the reverse.
+SUBDIRS = {"production": SUBDIR, "demo": Path("kalshi_desk", "demo")}
 FILENAME = "credentials.json"
 SET, NOT_SET, DAMAGED = "set", "not set", "damaged"
 _KEY_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -64,10 +68,17 @@ def _check_key_id(api_key_id):
     return text
 
 
+def subdir(environment):
+    """The folder (under the owner's home) for one Kalshi environment. An unknown name is refused, never mapped."""
+    if not isinstance(environment, str) or environment not in SUBDIRS:
+        raise KalshiError(400, f"the Kalshi environment is one of {', '.join(SUBDIRS)}", field="environment")
+    return SUBDIRS[environment]
+
+
 class KeyStore:
-    def __init__(self, home):
+    def __init__(self, home, environment="production"):
         self._home = require_owner_home(home)
-        self._dir = self._home / SUBDIR
+        self._dir = self._home / subdir(environment)
         self._path = self._dir / FILENAME
 
     def __repr__(self):

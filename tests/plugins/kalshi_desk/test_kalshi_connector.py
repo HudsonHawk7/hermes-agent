@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from plugins.kalshi_desk import keystore, live
 from plugins.kalshi_desk.errors import KalshiError
@@ -107,12 +109,19 @@ def test_balance_is_a_signed_get_to_the_production_trade_api(desk, key_id):
     assert call["body"] is None
 
 
-def test_demo_environment_uses_the_demo_server(desk, homes):
+def test_demo_environment_uses_the_demo_server_with_the_demo_key_only(desk, homes, key_id):
     transport = FakeTransport((200, {"balance": 1, "balance_dollars": "0.01", "portfolio_value": 0,
                                      "updated_ts": 1}))
     conn = live.Connector(transport=transport, now=lambda: T0, environment="demo")
+    with pytest.raises(KalshiError) as exc:  # only the production key is saved: demo never borrows it
+        conn.balance()
+    assert exc.value.status == 409 and transport.calls == []
+    demo_key = ed25519.Ed25519PrivateKey.generate()
+    keystore.KeyStore(homes[0], "demo").save(key_id, demo_key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode("ascii"))
     conn.balance()
     assert transport.calls[0]["url"] == "https://external-api.demo.kalshi.co/trade-api/v2/portfolio/balance"
+    _verify_signature(demo_key.public_key(), transport.calls[0], "/trade-api/v2/portfolio/balance")
 
 
 def test_an_unknown_environment_is_refused(desk, homes):
