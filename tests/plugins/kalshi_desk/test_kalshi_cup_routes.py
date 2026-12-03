@@ -293,8 +293,13 @@ def test_a_half_written_standings_file_is_never_served(api, tmp_path):
 
 def test_cup_now_is_now_json_with_its_age_and_stale_past_10_s(api, tmp_path):
     _module, client, folder, clock = api
-    assert client.get(PREFIX + "/cup/now").status_code == 404
-    assert client.get(PREFIX + "/cup/now").json() == {"detail": "The cup runner has not written what it is doing yet."}
+    before = client.get(PREFIX + "/cup/now")
+    assert before.status_code == 200, "11: a contest not started yet is a normal state, not a 404"
+    assert before.json() == {"status": "not started", "ts_ms": None, "age_ms": None, "stale": False, "paused": False,
+                             "scored": 0, "in_flight": 0, "closed": 0, "target": 100, "feed": None, "problems": [],
+                             "windows": []}
+    assert client.get(PREFIX + "/cup").json()["cup"]["status"] == "not started"
+    assert client.get(PREFIX + "/cup/rules").status_code == 200
     build(folder, tmp_path, clock)
 
     fresh = client.get(PREFIX + "/cup/now").json()
@@ -302,6 +307,14 @@ def test_cup_now_is_now_json_with_its_age_and_stale_past_10_s(api, tmp_path):
     clock.now += 9 * SECOND + 1
     assert client.get(PREFIX + "/cup/now").json() == dict(_now_body(T0 + 20 * MINUTE - SECOND), age_ms=10_001,
                                                           stale=True)
+
+
+def test_a_started_contest_whose_runner_has_not_written_yet_says_so(api, tmp_path):
+    _module, client, folder, clock = api
+    build(folder, tmp_path, clock)
+    (folder / "now.json").unlink()
+    response = client.get(PREFIX + "/cup/now")
+    assert (response.status_code, response.json()) == (404, {"detail": "The cup runner has not written what it is doing yet."})
 
 
 def test_an_unreadable_now_json_is_a_sentence_not_a_trace(api, tmp_path):

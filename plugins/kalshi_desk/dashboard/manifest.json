@@ -1,7 +1,7 @@
 {
   "name": "kalshi_desk",
   "label": "Kalshi desk",
-  "description": "Public KXBTC15M read, a local paper book, opening limits, and a locked real ticket.",
+  "description": "Kalshi markets every second, priced from the order book; a local paper book with opening limits and the contest; and, on the owner's desk, a connected Kalshi account that sends live orders within its caps once armed.",
   "icon": "BarChart3",
   "version": "0.1.0",
   "tab": {"path": "/kalshi", "position": "end"},

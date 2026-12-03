@@ -99,7 +99,7 @@ export function mount(ctx, hooks) {
 export default {
   id: PLUGIN_ID,
   name: 'Kalshi desk',
-  description: 'Kalshi public markets every second, a local paper book, opening limits, and a locked real ticket. No live send.',
+  description: 'Kalshi markets every second, priced from the order book; a local paper book with opening limits and the contest; and, on the owner\'s desk, a connected Kalshi account that sends live orders within its caps once armed.',
   register(ctx) {
     const visibleAtom = host && typeof host.paneVisibility === 'function'
       ? host.paneVisibility(`${PLUGIN_ID}:${PANE_ID}`)

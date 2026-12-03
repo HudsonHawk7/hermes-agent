@@ -548,6 +548,9 @@ test('the shipped bundle passes the host HermesPlugin check', async () => {
     assert.ok(plugin.name.length > 0)
     assert.equal(typeof plugin.description, 'string')
     assert.ok(plugin.description.length > 0)
+    assert.doesNotMatch(plugin.description, /No live send|locked real ticket/, '10: the description says what the desk is now')
+    assert.match(plugin.description, /order book/)
+    assert.match(plugin.description, /sends live orders within its caps once armed/)
     assert.equal(typeof plugin.register, 'function')
     assert.equal(plugin.setup, undefined)
   } finally {

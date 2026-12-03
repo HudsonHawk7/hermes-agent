@@ -719,8 +719,14 @@ def cup_status():
 @router.get("/cup/now")
 @_cup_route
 def cup_now():
+    """now.json with its age. Before a contest is started there is nothing to report and that is not a fault: the
+    answer is the same shape saying ``not started``. A started contest whose runner has not written yet is one."""
     body, age = _cup_now()
     if body is None:
+        if _cup_store().load_cup() is None:
+            return {"status": "not started", "ts_ms": None, "age_ms": None, "stale": False, "paused": False,
+                    "scored": 0, "in_flight": 0, "closed": 0, "target": _part("cup.runner").TARGET, "feed": None,
+                    "problems": [], "windows": []}
         raise _CupRefused(404, "The cup runner has not written what it is doing yet.")
     return dict(body, age_ms=age, stale=age > CUP_NOW_STALE_MS)
 

@@ -394,6 +394,9 @@ function leaderCells(id) {
   return row ? [...row.querySelectorAll('td')].map(cell => cell.textContent) : null
 }
 
+// What GET /cup/now answers before a contest is started (11: a 200, not a 404).
+const NOT_STARTED_NOW = { status: 'not started', ts_ms: null, age_ms: null, stale: false, paused: false, scored: 0, in_flight: 0, closed: 0, target: 100, feed: null, problems: [], windows: [] }
+
 // ---- not started -----------------------------------------------------------------------------------------------------
 
 test('the clock under test is Chicago time', () => {
@@ -404,7 +407,7 @@ test('not started: one paragraph explains the contest, every rule is listed in i
   let started = false
   const desk = await openDesk({
     '/cup': () => notStartedBoard(),
-    '/cup/now': () => { throw refused(404, 'The cup runner has not written what it is doing yet.') },
+    '/cup/now': () => NOT_STARTED_NOW,
     '/cup/rules': rulesBody(),
     '/cup/start': (_path, opts) => {
       started = true
@@ -416,6 +419,8 @@ test('not started: one paragraph explains the contest, every rule is listed in i
     assert.deepEqual(desk.cupReads(), ['/cup/now', '/cup', '/cup/rules'], 'mounted and on screen: the three cup reads at once')
     assert.equal(paragraphs()[0], 'The Kalshi Cup plays 6 strategies, luck controls included, against the same Bitcoin markets, side by side, on paper, for 100 windows (15-minute and hourly), about 20 hours. Each strategy bets by its own written rule. The luck controls show what chance alone makes, so a strategy only counts as better when it beats the best of them by more than luck could explain. Money is paper money; Kalshi is only read for prices.')
     assert.ok(has('No contest runner is running on this machine right now.'))
+    assert.equal(widget().querySelector('.kd-cup-red'), null, '11: not started is a normal state, not a red line')
+    assert.ok(!has('The cup runner has not written what it is doing yet.'))
     assert.deepEqual(texts('.kd-cup-group h3'), ['Your double-down strategy (2)', 'Other strategies (2)', 'Luck (controls) (2)'])
     assert.deepEqual(texts('.kd-cup-group li'), [
       `Double downYour strategy: ${SAYS[PRIMARY]}`,
@@ -447,7 +452,7 @@ test('not started: a refused start is said in the backend\'s own sentence, and t
   let answer
   const desk = await openDesk({
     '/cup': () => notStartedBoard(),
-    '/cup/now': () => { throw refused(404, 'The cup runner has not written what it is doing yet.') },
+    '/cup/now': () => NOT_STARTED_NOW,
     '/cup/rules': () => { throw refused(500, "The cup's files could not be read: rules_default.json is missing") },
     '/cup/start': () => new Promise((resolve, reject) => { answer = { resolve, reject } }),
   })

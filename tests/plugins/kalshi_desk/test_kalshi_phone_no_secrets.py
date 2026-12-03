@@ -309,7 +309,7 @@ def test_no_route_the_phone_page_uses_answers_with_a_key_or_the_dashboard_passwo
     # the Contest widget's reads and its three posts, on an empty cup folder in tmp_path
     assert call("GET", "/cup", 200)["cup"]["status"] == "not started"
     assert call("GET", "/cup/rules", 200)["rules"]
-    call("GET", "/cup/now", 404)
+    assert call("GET", "/cup/now", 200)["status"] == "not started"
     call("GET", "/cup/window", 404, params={"id": "m15-none"})
     call("GET", "/cup/strategy", 404, params={"id": "rule-none"})
     assert call("POST", "/cup/start", 200, json={"confirm": True})["posted"]["command"] == "start"
