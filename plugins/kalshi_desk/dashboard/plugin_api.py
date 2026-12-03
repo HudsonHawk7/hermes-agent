@@ -83,8 +83,8 @@ def require_dashboard_session(request: Request):
     _require_token(request)
 
 
-def _key_store():
-    return _part("keystore").KeyStore(profile_home())
+def _key_store(home=None):
+    return _part("keystore").KeyStore(home if home is not None else profile_home())
 
 
 def _owner_key_presence():
@@ -125,7 +125,8 @@ async def live_key_save(request: Request):
         raise HTTPException(status_code=400, detail="the key body must be a JSON object")
     if set(body) != KEY_BODY_KEYS:
         raise HTTPException(status_code=400, detail="the key body takes exactly api_key_id and private_key")
-    return await run_in_threadpool(_key_answer, lambda: _key_store().save(body["api_key_id"], body["private_key"]))
+    home = profile_home()  # resolved on the request's own scope, before the save moves to a worker thread
+    return await run_in_threadpool(_key_answer, lambda: _key_store(home).save(body["api_key_id"], body["private_key"]))
 
 
 @router.post("/live/key/clear", dependencies=[Depends(require_dashboard_session)])
