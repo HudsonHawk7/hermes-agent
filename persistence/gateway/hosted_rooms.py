@@ -439,6 +439,14 @@ class RoomChangeRows:
     tasks: tuple[tuple[str, str, int, int], ...]
 
 
+@dataclass(frozen=True, slots=True, order=True)
+class RoomIdleFingerprint:
+    """What one live room's store holds, as one comparable value: its ``RoomChangeRows`` (log cursor, revision and the tasks in the shown statuses) plus the count of its tasks in each terminal status, sorted. A room whose whole answer equals the answer it gave on its last clean pass has nothing new to plan, so a worker may skip it; a terminal transition made by another process still moves the counts."""
+
+    rows: RoomChangeRows
+    terminal_counts: tuple[tuple[str, int], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class PolicySnapshot:
     """Bounded active policy input at one durable room-log cursor; watermark keys are ``(thread_id, member_id)``."""
@@ -813,6 +821,10 @@ class HostedRoomDriverRepository(Protocol):
 
     def room_change_rows(self, *, placement: HostedPlacement, statuses: Collection[str] = SHOWN_TASK_STATUSES) -> Mapping[str, RoomChangeRows]:
         """Each live room of the placement by ``room_id``, with its ``RoomChangeRows`` over the tasks in ``statuses``; disbanded rooms are left out, and a placement holding no rooms answers no rows."""
+        ...
+
+    def room_idle_fingerprint(self, *, placement: HostedPlacement, statuses: Collection[str] = SHOWN_TASK_STATUSES) -> Mapping[str, RoomIdleFingerprint]:
+        """Each live room of the placement by ``room_id``, with its ``RoomIdleFingerprint``: the ``room_change_rows`` rows over ``statuses`` plus the count of tasks in each terminal status. Both read once for the placement, so a worker holding a dozen idle rooms pays one call, not one pass per room."""
         ...
 
     def get_task_for_turn(self, identity: HostedTaskIdentity, *, placement: HostedPlacement) -> Mapping[str, JsonValue] | None:
