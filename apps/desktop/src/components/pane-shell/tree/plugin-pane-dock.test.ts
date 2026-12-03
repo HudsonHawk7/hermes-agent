@@ -42,6 +42,8 @@ const savedTree = ({ chats, files = ['files'], workspace = ['workspace', 'sessio
 describe('a plugin pane with an edge dock is never a tab of a chat zone', () => {
   beforeEach(() => {
     window.localStorage.clear()
+    // Pins the classic shell, whose layout keeps the keys asserted here.
+    window.localStorage.setItem('hermes.desktop.agentShell.v1', 'false')
     vi.resetModules()
   })
 

@@ -31,7 +31,7 @@ from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from hermes_cli.kanban_db_project_link import project_from_source_task
-from toolsets import get_toolset_names
+from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
@@ -94,7 +94,7 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, check=False,
         )
     except Exception:
@@ -1996,7 +1996,7 @@ def _forget_stale_quota_stamp(conn: sqlite3.Connection, task_id: str, outcome: s
     pathology cleared; only ``complete_task`` resets that counter. The stamp
     is different: it must not park the next spawn after the work moved on.
     """
-    from hermes_cli.kanban_db_dispatch import _NON_FAILURE_RUN_OUTCOMES
+    from hermes_cli.kanban_db_respawn_guard import _NON_FAILURE_RUN_OUTCOMES
 
     if outcome not in _NON_FAILURE_RUN_OUTCOMES:
         return
