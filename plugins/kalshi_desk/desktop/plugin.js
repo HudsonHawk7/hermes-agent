@@ -2475,6 +2475,8 @@ function feeEvents(history) {
 // The canvas's own stylesheet, laid over the shared desk theme on the host's --ui-* tokens. Text never uses the
 // tertiary or quaternary ink: on the host's light card those fall under WCAG AA, so labels take the secondary ink
 // and coloured words are mixed toward the primary ink (darker in light, lighter in dark) to keep their contrast.
+// The sticky top bar lays the card tint over the host's opaque editor surface: --ui-bg-card alone is nearly
+// transparent, and rows scrolling under the bar would show through its text.
 const CANVAS_CSS = `
 .fdesk.kd{font-size:14px;line-height:1.45;--kd-up:color-mix(in srgb,var(--ui-green) 72%,var(--ui-text-primary));--kd-down:color-mix(in srgb,var(--ui-red) 78%,var(--ui-text-primary));--kd-amber:color-mix(in srgb,var(--ui-yellow) 70%,var(--ui-text-primary));--kd-accent:color-mix(in srgb,var(--ui-cyan) 72%,var(--ui-text-primary))}
 .kd .kd-num{font-variant-numeric:tabular-nums}
@@ -2482,13 +2484,14 @@ const CANVAS_CSS = `
 .kd .up{color:var(--kd-up)}
 .kd .down{color:var(--kd-down)}
 .kd .fdesk-null{color:var(--kd-down)}
-.kd-head{position:sticky;top:0;z-index:3;background:var(--ui-bg-card);border-bottom:1px solid var(--ui-stroke-secondary)}
+.kd-head{position:sticky;top:0;z-index:3;background-color:var(--ui-bg-editor,var(--ui-bg-elevated));background-image:linear-gradient(var(--ui-bg-card),var(--ui-bg-card));border-bottom:1px solid var(--ui-stroke-secondary)}
 .kd-top{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 12px 6px}
+.kd-top > *{min-width:0}
 .kd-top h1{font-size:18px;font-weight:650;margin:0}
 .kd-label{font-size:13px;color:var(--ui-text-secondary)}
 .kd-owner{display:inline-flex;align-items:baseline;gap:6px}
 .kd-owner b{font-size:15px;font-weight:650}
-.kd-src{font-size:13px;color:var(--ui-text-secondary)}
+.kd-src{font-size:13px;color:var(--ui-text-secondary);min-width:0;overflow-wrap:anywhere}
 .kd-spacer{flex:1 1 auto}
 .kd-cash{display:inline-flex;align-items:baseline;gap:6px}
 .kd-cash b{font-size:17px;font-weight:650;font-variant-numeric:tabular-nums}
@@ -2509,6 +2512,7 @@ const CANVAS_CSS = `
 .kd-lanes{font-size:13px;color:var(--ui-text-secondary)}
 .kd-lane.amber{color:var(--kd-amber);font-weight:600}
 .kd-page .kd-top{padding-left:max(12px,var(--titlebar-content-inset,0rem));padding-right:calc(var(--titlebar-tools-right,0.75rem) + var(--titlebar-tools-width,0px) + 0.75rem)}
+.kd-pane .kd-top{padding-right:calc(var(--titlebar-tools-right,0.75rem) + var(--titlebar-tools-width,0px) + 0.75rem)}
 .kd-mode{display:inline-flex;align-items:center;gap:6px}
 .kd-modes{display:inline-flex;border:1px solid var(--ui-stroke-secondary);border-radius:8px;overflow:hidden}
 .kd-mode-opt{border:0;background:transparent;padding:4px 12px;font-size:13.5px;color:var(--ui-text-secondary)}

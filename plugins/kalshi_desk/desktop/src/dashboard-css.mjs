@@ -18,7 +18,7 @@ const GROUND = 'var(--background-base,#041c1c)'
 const mix = (share, other = GROUND) => `color-mix(in srgb,${INK} ${share}%,${other})`
 
 export const DASHBOARD_CSS = `
-.kd-dash{--ui-text-primary:${INK};--ui-text-secondary:${mix(80)};--ui-text-tertiary:${mix(70)};--ui-text-quaternary:${mix(62)};--ui-bg-card:${mix(4)};--ui-bg-elevated:${mix(8)};--ui-bg-tertiary:${mix(12)};--ui-stroke-secondary:${mix(18, 'transparent')};--ui-control-hover-background:${mix(10, 'transparent')};--ui-row-hover-background:${mix(6, 'transparent')};--ui-cyan:#22d3ee;--ui-green:#4ade80;--ui-red:#fb2c36;--ui-yellow:#ffbd38;color:var(--ui-text-primary)}
+.kd-dash{--ui-text-primary:${INK};--ui-text-secondary:${mix(80)};--ui-text-tertiary:${mix(70)};--ui-text-quaternary:${mix(62)};--ui-bg-editor:${GROUND};--ui-bg-card:${mix(4)};--ui-bg-elevated:${mix(8)};--ui-bg-tertiary:${mix(12)};--ui-stroke-secondary:${mix(18, 'transparent')};--ui-control-hover-background:${mix(10, 'transparent')};--ui-row-hover-background:${mix(6, 'transparent')};--ui-cyan:#22d3ee;--ui-green:#4ade80;--ui-red:#fb2c36;--ui-yellow:#ffbd38;color:var(--ui-text-primary)}
 .kd-dash .fdesk{height:auto;overflow:visible;scrollbar-gutter:auto}
 .kd-dash .kd-page .kd-top{padding-left:12px;padding-right:12px}
 .kd-phone .kd-top{gap:8px;padding:8px 10px 6px}

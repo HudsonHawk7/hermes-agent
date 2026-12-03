@@ -193,3 +193,34 @@ test('1: every widget and the store read a failed call through restReason, never
     }
   }
 })
+
+// ---- 7 and 9: the top bar in every shipped output ----------------------------------------------------------------
+
+const SHIPPED = {
+  'desktop/plugin.js': join(HERE, '..', 'plugin.js'),
+  'dashboard/dist/index.js': join(HERE, '..', '..', 'dashboard', 'dist', 'index.js'),
+}
+const HARD_COLOUR = /#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i
+
+test('7: the sticky top bar is opaque, above the canvas, on theme tokens only, in every bundle; nothing else repaints it', () => {
+  for (const [name, path] of Object.entries(SHIPPED)) {
+    const text = readFileSync(path, 'utf8')
+    const rules = text.match(/(?:^|[}\s,])\.kd-head\{[^}]*\}/gm) || []
+    assert.equal(rules.length, 1, `${name}: one .kd-head rule`)
+    const rule = rules[0]
+    for (const part of ['position:sticky', 'top:0', 'z-index:3', 'background-color:var(--ui-bg-editor,var(--ui-bg-elevated))',
+      'background-image:linear-gradient(var(--ui-bg-card),var(--ui-bg-card))']) {
+      assert.ok(rule.includes(part), `${name}: .kd-head has ${part}`)
+    }
+    assert.doesNotMatch(rule, /background:var\(--ui-bg-card\)/, `${name}: never the near-transparent card tint alone`)
+    assert.doesNotMatch(rule, HARD_COLOUR, `${name}: a theme token, not a hardcoded colour`)
+    assert.doesNotMatch(text, /\.kd-(?:phone|pane|page|dash)[^{}]*\.kd-head\{[^}]*background/, `${name}: no layout repaints the bar`)
+    assert.match(text, /\.kd-pane \.kd-top\{padding-right:calc\(var\(--titlebar-tools-right,0\.75rem\) \+ var\(--titlebar-tools-width,0px\) \+ 0\.75rem\)\}/,
+      `${name}: 9: the docked pane's bar keeps out from under the window buttons`)
+    assert.match(text, /\.kd-src\{[^}]*overflow-wrap:anywhere[^}]*\}/, `${name}: 9: the source words wrap in a narrow bar`)
+    assert.match(text, /\.kd-top > \*\{min-width:0\}/, `${name}: 9: no item in the bar holds it wider than the pane`)
+  }
+  const style = readFileSync(join(HERE, '..', '..', 'dashboard', 'dist', 'style.css'), 'utf8')
+  assert.match(style, /\.kd-dash\{[^}]*--ui-bg-editor:var\(--background-base,#041c1c\);/, 'the dashboard gives the bar its own opaque ground, from its theme')
+  assert.doesNotMatch(style, /\.kd-head[^{]*\{[^}]*background/, 'the phone page\'s two-row bar is the same opaque bar')
+})
