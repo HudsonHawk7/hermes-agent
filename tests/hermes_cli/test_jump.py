@@ -135,11 +135,14 @@ def test_prepare_exception_is_recorded_not_raised(layout, io):
     assert jump.load_state(layout)["slots"]["B"]["ready"] is False
 
 
-def test_prepare_refuses_when_state_junction_and_active_file_disagree(layout, io):
+def test_prepare_repairs_the_active_slot_mirror_from_the_junction_and_state(layout, io):
+    # ACTIVE_SLOT is a mirror of state.json, not a third opinion: a stale one (a kill, a hand edit) is
+    # repaired from what the junction points at instead of refusing every command forever.
     jump.write_active_file(layout, "B")
     outcome = jump.run_prepare(io, layout)
-    assert outcome.exit_code == jump.EXIT_REFUSED and "refusing until they agree" in outcome.summary
-    assert io.slots_touched() == set()
+    assert outcome.exit_code == jump.EXIT_OK, outcome
+    assert jump.read_active_file(layout) == "A"
+    assert jump.load_state(layout)["active"] == "A"
 
 
 def test_prepare_refuses_when_the_junction_points_outside_the_slots(layout, io):
@@ -365,6 +368,110 @@ def test_a_successful_switch_records_outcome_ok_in_the_history(layout, io):
     prepared(layout, io)
     assert jump.run_switch(io, layout, by="t").exit_code == jump.EXIT_OK
     assert jump.load_state(layout)["history"][-1]["outcome"] == "ok"
+
+
+class Killed(BaseException):
+    """The process dying between two steps: nothing after it runs, and no rollback gets a chance."""
+
+
+def read_state(layout):
+    return json.loads(layout.state_path.read_text(encoding="utf-8"))
+
+
+def test_a_kill_between_the_link_swap_and_the_state_write_is_repaired_on_the_next_run(layout, io, monkeypatch):
+    # 12/3: a kill in the window between `mklink /J` and state.json left the link on B and the record on A,
+    # and the next command refused forever ("refusing until they agree"). The junction is the truth: it is a
+    # single directory entry, so a crash cannot leave it half written. The next run records what it says.
+    prepared(layout, io)
+    real_save = jump.save_state
+    monkeypatch.setattr(jump, "save_state", lambda *a, **k: (_ for _ in ()).throw(Killed()))
+    with pytest.raises(Killed):
+        jump.run_switch(io, layout, by="t")
+    monkeypatch.setattr(jump, "save_state", real_save)
+
+    assert io.link == "B", "the link moved before the process died"
+    assert read_state(layout)["active"] == "A" and jump.read_active_file(layout) == "A", "the crash residue"
+    assert layout.pending_switch_path.is_file(), "the intent was journalled before the link moved"
+
+    state = jump.load_state(layout)
+    assert jump.require_agreement(io, layout, state) == "B"
+    assert read_state(layout)["active"] == "B" and jump.read_active_file(layout) == "B"
+    assert not layout.pending_switch_path.exists(), "the journal is spent once it has been honoured"
+    log = [json.loads(x) for x in layout.publish_log_path.read_text(encoding="utf-8").splitlines()]
+    assert log[-1]["outcome"] == "recovered" and log[-1]["slot"] == "B"
+    assert jump.status_report(layout, io)["last_recovery"]["slot"] == "B"
+
+
+def test_a_kill_after_the_state_write_but_before_its_mirror_is_repaired_on_the_next_run(layout, io, monkeypatch):
+    prepared(layout, io)
+    real_write = jump.write_active_file
+    monkeypatch.setattr(jump, "write_active_file", lambda *a, **k: (_ for _ in ()).throw(Killed()))
+    with pytest.raises(Killed):
+        jump.run_switch(io, layout, by="t")
+    monkeypatch.setattr(jump, "write_active_file", real_write)
+
+    assert read_state(layout)["active"] == "B", "state.json is the record and it moved"
+    assert jump.read_active_file(layout) == "A", "ACTIVE_SLOT is only the mirror of state.json"
+
+    state = jump.load_state(layout)
+    assert jump.require_agreement(io, layout, state) == "B"
+    assert jump.read_active_file(layout) == "B"
+
+
+def test_a_kill_before_the_link_swap_keeps_the_old_slot_and_drops_the_journal(layout, io):
+    prepared(layout, io)
+    io.fail["repoint"] = Killed()
+    with pytest.raises(Killed):
+        jump.run_switch(io, layout, by="t")
+
+    assert io.link == "A", "the link never moved"
+    assert layout.pending_switch_path.is_file(), "the intent was written before the link moved"
+
+    state = jump.load_state(layout)
+    assert jump.require_agreement(io, layout, state) == "A"
+    assert read_state(layout)["active"] == "A" and jump.read_active_file(layout) == "A"
+    assert not layout.pending_switch_path.exists()
+
+
+def test_a_journal_that_disagrees_with_the_link_on_both_ends_refuses_rather_than_guessing(layout, io):
+    prepared(layout, io)
+    jump.atomic_write_json(layout.pending_switch_path, {"active": "A", "target": "B", "from_sha": SHA_A,
+                                                        "to_sha": SHA_B, "kind": "switch", "by": "t", "at": "t"})
+    io.link = None  # neither slot: the junction is missing
+    state = jump.load_state(layout)
+    with pytest.raises(jump.JumpRefused, match="missing or not a junction"):
+        jump.require_agreement(io, layout, state)
+
+
+def test_the_switch_clears_its_journal_on_success_and_after_a_clean_rollback(layout, io):
+    prepared(layout, io)
+    assert jump.run_switch(io, layout, by="t").exit_code == jump.EXIT_OK
+    assert not layout.pending_switch_path.exists()
+
+    io.fail["swap_desktop_plugins"] = RuntimeError("forced")
+    outcome = jump.run_switch(io, layout, by="t")
+    assert outcome.exit_code == jump.EXIT_ROLLED_BACK, outcome
+    assert not layout.pending_switch_path.exists(), "a clean rollback leaves nothing to recover"
+
+
+def test_a_state_write_lands_atomically_through_a_temp_file_in_the_slots_root(layout, io):
+    prepared(layout, io)
+    written = []
+    real_replace = jump.os.replace
+
+    def watch(src, dst):
+        written.append((str(src), str(dst)))
+        return real_replace(src, dst)
+
+    jump.os.replace = watch
+    try:
+        assert jump.run_switch(io, layout, by="t").exit_code == jump.EXIT_OK
+    finally:
+        jump.os.replace = real_replace
+    targets = [dst for _, dst in written]
+    assert str(layout.state_path) in targets and str(layout.active_slot_file) in targets
+    assert all(Path(src).parent == layout.slots_root for src, dst in written
+               if dst in (str(layout.state_path), str(layout.active_slot_file)))
 
 
 def test_a_rollback_that_fails_is_its_own_outcome_with_the_manual_recovery_line(layout, io):
