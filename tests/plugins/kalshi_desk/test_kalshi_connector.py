@@ -619,16 +619,21 @@ def test_appends_from_two_writers_never_share_or_tear_a_line(desk, monkeypatch, 
         monkeypatch.setattr(journal, "_APPEND_THREAD_LOCK", nullcontext())
     directory = desk.root / "kalshi_desk" / "live"
     pad = "x" * 300
+    errors = []
 
     def write(name):
-        writer = journal.Journal(directory)
-        for number in range(15):
-            writer.append({"kind": "cancel", "order_id": f"{name}-{number}", "state": "sending", "pad": pad})
+        try:
+            writer = journal.Journal(directory)
+            for number in range(15):
+                writer.append({"kind": "cancel", "order_id": f"{name}-{number}", "state": "sending", "pad": pad})
+        except BaseException as exc:  # a writer that dies must fail this test by name, not vanish as a warning
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
     threads = [threading.Thread(target=write, args=(name,)) for name in ("a", "b")]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(30)
+    assert errors == []
     rows = journal.Journal(directory).rows()
     assert sorted(row["order_id"] for row in rows) == sorted(f"{n}-{i}" for n in "ab" for i in range(15))
 

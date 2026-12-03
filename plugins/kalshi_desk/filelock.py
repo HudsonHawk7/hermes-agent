@@ -26,8 +26,12 @@ def exclusive(lock_path, thread_lock, busy_message, field):
     from hermes_dir_acl import make_user_dir
     with thread_lock:
         make_user_dir(lock_path.parent, mode=0o700, parents=True, exist_ok=True)
-        if msvcrt and (not lock_path.exists() or lock_path.stat().st_size == 0):
-            lock_path.write_text(" ", encoding="utf-8")  # msvcrt locks a byte range: it must exist
+        if msvcrt:
+            # msvcrt locks a byte range, so byte 0 must exist. Append mode never truncates: a "w" open here would
+            # cut the byte another process (or thread) already holds locked and fail with a raw PermissionError.
+            with open(lock_path, "a", encoding="utf-8") as seed:
+                if seed.tell() == 0:
+                    seed.write(" ")
         with open(lock_path, "r+" if msvcrt else "a+", encoding="utf-8") as fd:
             try:
                 if fcntl:
