@@ -17,7 +17,7 @@ import pytest
 
 from hermes_cli import jump
 from hermes_cli import force_live_update as flu
-from hermes_cli.jump_io import DEPS_BOOT, IMPORT_SMOKE, STAGE_BOOT, RealJumpIO, install_key
+from hermes_cli.jump_io import DEPS_BOOT, DESKTOP_BOOT, IMPORT_SMOKE, RESOLVE_BOOT, STAGE_BOOT, RealJumpIO, install_key
 from tests.hermes_cli.jump_support import drop_links_then_rmtree, git
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="junction behaviour is Windows-specific here")
@@ -185,10 +185,7 @@ def test_default_commands_name_the_slot_and_never_the_active_one(home, io):
     smoke = io.commands("check_gateway_import", "B")[0]
     assert smoke[0][1:] == ["-c", IMPORT_SMOKE] and smoke[1] == str(home.slot_path("B"))
     steps = io.commands("desktop", "B")
-    assert [a[0][0] for a in steps] == ["pnpm.cmd", "npm.cmd", "npm.cmd"]
-    assert steps[0][0][1:] == ["install", "--frozen-lockfile"] and steps[0][1] == str(home.slot_path("B"))
-    assert steps[2][0][-1] == f"-c.directories.output={home.slot_path('B') / 'apps' / 'desktop' / 'release'}"
-    assert steps[2][1] == str(home.slot_path("B") / "apps" / "desktop")
+    assert steps == [(["out line", "-c", DESKTOP_BOOT, str(home.slot_path("B"))], str(home.slot_path("B")))]
     for name in ("pause", "resume", "gateway_stop"):
         assert io.commands(name)[0][0][0] == str(io.home_launcher())
     assert io.commands("pause")[0][0][1:] == ["pause", "--reason", flu.PAUSE_REASON]
@@ -412,58 +409,72 @@ def test_every_launch_gets_the_homes_hermes_home_so_a_child_never_reads_the_wron
     assert io.run.calls[-1][1]["env"]["HERMES_HOME"] == str(home.home)
 
 
-def test_pinned_node_and_pnpm_folders_lead_the_desktop_path(home, io):
-    (home.home / "node-26.12.1-win32-x64").mkdir()
-    (home.home / "pnpm-12.15.0-win32-x64").mkdir()
+def test_the_desktop_step_is_hermes_own_update_build_run_by_the_slots_interpreter(home, io):
+    # 12/3 02:05 live: the jump's own pnpm/npm recipe skipped the Electron runtime preparation
+    # (pnpm 12 never runs Electron's install script), so prepare-packaging-tools refused the pack.
     io.install_desktop("B")
-    path = io.run.calls[0][1]["env"]["PATH"].split(";")
-    assert path[0].endswith("node-26.12.1-win32-x64") and path[1].endswith("pnpm-12.15.0-win32-x64")
+    resolve, build = io.run.calls
+    assert resolve[0][3] == RESOLVE_BOOT, "the slot's interpreter comes from the slot's own pm"
+    assert build[0] == ["out line", "-c", DESKTOP_BOOT, str(home.slot_path("B"))]
+    assert build[1]["cwd"] == str(home.slot_path("B")) and build[1]["env"]["HERMES_HOME"] == str(home.home)
 
 
-def test_a_modern_home_keeps_its_tools_under_tools_and_they_still_lead_the_desktop_path(home, io):
-    (home.home / "tools" / "node-26.12.1-win32-x64").mkdir(parents=True)
-    (home.home / "tools" / "pnpm-12.15.0-win32-x64").mkdir(parents=True)
-    io.install_desktop("B")
-    path = io.run.calls[0][1]["env"]["PATH"].split(";")
-    assert path[0].endswith("node-26.12.1-win32-x64") and path[1].endswith("pnpm-12.15.0-win32-x64")
+def test_the_desktop_boot_calls_the_update_build_api_as_it_really_is():
+    # The boot is plain text run inside the slot: pin it to the functions and parameters it calls,
+    # so an upstream rename fails here and not in a live prepare.
+    import inspect
+
+    from hermes_cli import source_build
+
+    compile(DESKTOP_BOOT, "<DESKTOP_BOOT>", "exec")
+    assert "{" not in DESKTOP_BOOT and "}" not in DESKTOP_BOOT, "every argv passes through str.format"
+    assert list(inspect.signature(source_build._build_desktop_product).parameters) == ["project_root", "env", "publish_stage"]
+    deps = inspect.signature(source_build.prepare_source_dependencies).parameters
+    assert list(deps)[:2] == ["project_root", "workspaces"] and "env" in deps and "explicit" in deps
+    assert {"explicit", "verify"} <= set(inspect.signature(source_build.source_build_env).parameters)
+    assert callable(source_build.source_frontends)
+    assert "build_update_products" not in DESKTOP_BOOT, "that one also migrates every profile home"
 
 
-def test_the_desktop_pack_starts_the_packaged_pnpm_exe_that_is_really_on_disk(home, io):
-    pnpm = home.home / "tools" / "pnpm-12.15.0-win32-x64"
-    node = home.home / "tools" / "node-26.12.1-win32-x64"
-    pnpm.mkdir(parents=True)
-    node.mkdir(parents=True)
-    (pnpm / "pnpm.exe").write_bytes(b"MZ")
-    (node / "npm.cmd").write_text("@echo off\n", encoding="utf-8")
-    steps = io.commands("desktop", "B")
-    assert steps[0][0][0] == str(pnpm / "pnpm.exe")
-    assert steps[1][0][0] == str(node / "npm.cmd") and steps[2][0][0] == str(node / "npm.cmd")
+NODE_FAILURE = (
+    "  → Preparing Node dependencies\n"
+    "file:///C:/h/slots/B/scripts/build/electron-runtime.mjs:46\n"
+    "  if (!install) throw new Error('Electron binary is missing or stale and lazy installs are disabled')\n"
+    "                ^\n\n"
+    "Error: Electron binary is missing or stale and lazy installs are disabled; run an explicit desktop build/update\n"
+    "    at prepareElectronRuntime (file:///C:/h/slots/B/scripts/build/electron-runtime.mjs:46:19)\n"
+    "    at file:///C:/h/slots/B/apps/desktop/scripts/prepare-packaging-tools.mjs:166:15\n\n"
+    "Node.js v26.12.1\n"
+)
+PYTHON_WRAPPER = (
+    "Traceback (most recent call last):\n"
+    '  File "<string>", line 1, in <module>\n'
+    "subprocess.CalledProcessError: Command '['node', 'x.mjs']' returned non-zero exit status 1.\n"
+)
 
 
-def test_the_modern_tools_node_leads_the_path_when_a_legacy_home_node_is_still_there(home, io):
-    # The live home on 12/3 had both: <home>\node (node 22, the old corepack shim folder) and
-    # <home>\tools\node-26.12.1-win32-x64. With the legacy one first, pnpm refused the pack ("wanted node >=26").
-    legacy = home.home / "node"
-    modern = home.home / "tools" / "node-26.12.1-win32-x64"
-    legacy.mkdir()
-    modern.mkdir(parents=True)
-    io.install_desktop("B")
-    path = io.run.calls[0][1]["env"]["PATH"].split(os.pathsep)
-    assert path[0] == str(modern)
-    assert path.index(str(modern)) < path.index(str(legacy))
+def test_a_failed_step_names_the_error_line_not_a_stack_frame_and_keeps_the_whole_output(home, io):
+    def failing(argv, **kwargs):
+        io.run.calls.append((list(argv), kwargs))
+        if RESOLVE_BOOT in argv:
+            return subprocess.CompletedProcess(argv, 0, "C:/slot/python.exe\n", "")
+        return subprocess.CompletedProcess(argv, 1, NODE_FAILURE, PYTHON_WRAPPER)
+
+    io.run = failing
+    io.run.calls = []
+    result = io.install_desktop("B")
+    log = home.slots_root / "logs" / "desktop-B.log"
+    assert not result.ok
+    assert result.line.startswith("desktop: python.exe exit 1: Error: Electron binary is missing or stale")
+    assert result.line.endswith(f"(full output: {log})")
+    kept = log.read_text(encoding="utf-8")
+    assert NODE_FAILURE in kept and PYTHON_WRAPPER in kept and "exit: 1" in kept
 
 
-def test_the_newest_pinned_node_leads_the_path_and_runs_npm_by_version_not_by_spelling(home, io):
-    older = home.home / "tools" / "node-9.11.2-win32-x64"
-    newer = home.home / "tools" / "node-26.12.1-win32-x64"
-    for folder in (older, newer):
-        folder.mkdir(parents=True)
-        (folder / "npm.cmd").write_text("@echo off\n", encoding="utf-8")
-    io.install_desktop("B")
-    path = io.run.calls[0][1]["env"]["PATH"].split(os.pathsep)
-    assert path.index(str(newer)) < path.index(str(older))
-    steps = io.commands("desktop", "B")
-    assert steps[1][0][0] == str(newer / "npm.cmd") and steps[2][0][0] == str(newer / "npm.cmd")
+def test_a_failure_with_no_error_words_still_names_its_last_content_line(home, io):
+    io.run.codes["--version"] = 3
+    result = io.run_check("B", "version")
+    assert "exit 3: it broke (full output:" in result.line
 
 
 def test_install_key_matches_pms(home):

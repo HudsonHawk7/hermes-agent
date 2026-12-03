@@ -53,6 +53,19 @@ STAGE_BOOT = (
     "from hermes_cli.desktop_plugin_halves import reconcile_desktop_halves; "
     "reconcile_desktop_halves(Path(sys.argv[2]), Path(sys.argv[3]))"
 )
+# The slot's own Desktop build, exactly as `hermes update` builds it (hermes_cli/source_build.py):
+# node-deps.mjs prepares the locked node_modules AND the Electron runtime (pnpm 12 skips Electron's
+# install script), then the update's desktop step stages, packs and promotes apps/desktop/release.
+# Not build_update_products: that also migrates every profile home, which must wait for the switch.
+# No braces: every argv passes through str.format in _subst.
+DESKTOP_BOOT = (
+    "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); root = Path(sys.argv[1]); "
+    "from hermes_cli.source_build import _build_desktop_product, prepare_source_dependencies, "
+    "source_build_env, source_frontends; "
+    "env = source_build_env(explicit=True, verify=False); "
+    "prepare_source_dependencies(root, source_frontends(root) + ('apps/desktop',), env=env, explicit=True); "
+    "_build_desktop_product(root, env, lambda message: None)"
+)
 IMPORT_SMOKE = "import gateway.run"
 RESOLVE_BOOT = (
     "import sys; sys.path.insert(0, sys.argv[1]); "
@@ -66,13 +79,22 @@ def install_key(project_root: Path) -> str:
     return hashlib.sha256(str(Path(project_root).resolve()).encode("utf-8")).hexdigest()[:16]
 
 
-def _newest_first(folders) -> list[Path]:
-    """Pinned tool folders, newest version first, compared as numbers (``node-26.12.1`` before ``node-9.11.2``)."""
-    def version(folder: Path) -> tuple[int, ...]:
-        found = re.search(r"-(\d+(?:\.\d+)*)", folder.name)
-        return tuple(int(part) for part in found.group(1).split(".")) if found else ()
+_NOISE_LINE = re.compile(
+    r"^(at\s|File \"|Traceback \(most recent call last\)|\^+$|~+$|Node\.js v\d"
+    r"|subprocess\.CalledProcessError\b|.*returned non-zero exit status -?\d+)"
+)
+_ERROR_LINE = re.compile(r"(?i)\b(error|exception|failed|cannot|refused|denied|missing|not found|invalid)\b|ERR_[A-Z_]+")
 
-    return sorted(folders, key=version, reverse=True)
+
+def _error_line(stdout: str, stderr: str) -> str:
+    """The line that says what went wrong: the last error-like line of the whole output that is not a
+    stack frame or a wrapper's 'returned non-zero exit status', else the last such content line. A
+    Node failure ends in stack frames and a Python one in the CalledProcessError that wrapped its
+    child, so the last line alone names neither."""
+    lines = [line.strip() for line in f"{stdout}\n{stderr}".splitlines() if line.strip()]
+    content = [line for line in lines if not _NOISE_LINE.match(line)]
+    pick = next((line for line in reversed(content) if _ERROR_LINE.search(line)), None)
+    return (pick or (content or lines or [""])[-1])[:300]
 
 
 def _default_run(argv, **kwargs):
@@ -163,37 +185,6 @@ class RealJumpIO:
         env["HERMES_HOME"] = str(self.layout.home)
         return env
 
-    def _tool_roots(self) -> tuple[Path, ...]:
-        """Where Hermes keeps its pinned tools, modern first: ``<home>\\tools``, then the ``<home>`` an older
-        install used. One home can hold both (a legacy ``<home>\\node`` outlives the move to ``tools``), and
-        the legacy node is too old for the Desktop's ``engines``, so the modern pin must lead."""
-        return (self.layout.home / "tools", self.layout.home)
-
-    def _tool_env(self) -> dict[str, str]:
-        """PATH with the pinned node and pnpm Hermes keeps under its home, when present."""
-        env = self._env()
-        extra = []
-        for root in self._tool_roots():
-            for pattern in ("node", "node-*-win32-x64", "pnpm-*-win32-x64", "npm-*-win32-x64"):
-                extra += [str(p) for p in _newest_first(root.glob(pattern)) if p.is_dir()]
-        if extra:
-            env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "")])
-        return env
-
-    def _tool_exe(self, folder_pattern: str, *names: str) -> str | None:
-        """The real executable inside a pinned tool folder, newest first, or None when absent.
-
-        A packaged pnpm ships ``pnpm.exe`` (no ``.cmd``), so naming the bare command fails with
-        ``WinError 2``; the Desktop pack must start the file that is actually on disk.
-        """
-        for root in self._tool_roots():
-            for folder in _newest_first(root.glob(folder_pattern)):
-                for name in names:
-                    exe = folder / name
-                    if exe.is_file():
-                        return str(exe)
-        return None
-
     def _subst(self, text: str, slot: str | None, sha: str | None) -> str:
         values = {
             "home": str(self.layout.home), "junction": str(self.layout.junction),
@@ -255,18 +246,8 @@ class RealJumpIO:
         if name == "complete_source":
             return [[launcher, "skills", "list"]]
         if name == "desktop":
-            npm = (self._tool_exe("node-*-win32-x64", "npm.cmd", "npm")
-                   or self._tool_exe("npm-*-win32-x64", "npm.cmd", "npm")
-                   or ("npm.cmd" if os.name == "nt" else "npm"))
-            pnpm = (self._tool_exe("pnpm-*-win32-x64", "pnpm.exe", "pnpm.cmd", "pnpm")
-                    or ("pnpm.cmd" if os.name == "nt" else "pnpm"))
-            app = str(root / "apps" / "desktop")
-            out = f"-c.directories.output={root / 'apps' / 'desktop' / 'release'}"
-            return [
-                {"argv": [pnpm, "install", "--frozen-lockfile"], "cwd": str(root)},
-                {"argv": [npm, "run", "build"], "cwd": app},
-                {"argv": [npm, "run", "builder", "--", "--dir", "--publish", "never", out], "cwd": app},
-            ]
+            # PM inside the slot picks the pinned node and pnpm; the jump keeps no second recipe.
+            return [{"argv": [str(self.slot_python(slot)), "-c", DESKTOP_BOOT, str(root)], "cwd": str(root)}]
         if name == "stage_plugins":
             return [[str(self.slot_python(slot)), "-c", STAGE_BOOT, str(root), str(self.layout.home),
                      str(self.layout.desktop_plugins_next)]]
@@ -319,10 +300,23 @@ class RealJumpIO:
                 return StepResult(False, f"{name}: cannot start {argv[0]}: {exc}")
             last = ((proc.stdout or "").strip().splitlines() or [""])[-1][:200]
             if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-                tail = detail[-1][:300] if detail else f"exit {proc.returncode}"
-                return StepResult(False, f"{name}: {Path(argv[0]).name} exit {proc.returncode}: {tail}")
+                line = _error_line(proc.stdout or "", proc.stderr or "") or f"exit {proc.returncode}"
+                kept = self._keep_failed_output(name, slot, argv, cwd, proc)
+                return StepResult(False, f"{name}: {Path(argv[0]).name} exit {proc.returncode}: {line}{kept}")
         return StepResult(True, last or f"{name} ok")
+
+    def _keep_failed_output(self, name: str, slot: str | None, argv: list, cwd: str | None, proc) -> str:
+        """Write a failed step's whole output to ``slots\\logs\\<step>-<slot>.log`` (replaced each time)
+        and return the suffix that names it, or "" when it cannot be written."""
+        log = self.layout.slots_root / "logs" / f"{name}-{slot or 'home'}.log"
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(
+                f"argv: {argv}\ncwd: {cwd}\nexit: {proc.returncode}\n\n--- stdout ---\n{proc.stdout or ''}"
+                f"\n--- stderr ---\n{proc.stderr or ''}\n", encoding="utf-8")
+        except OSError:
+            return ""
+        return f" (full output: {log})"
 
     def _git(self, path: Path, *args: str):
         return self.run(["git", *GIT_NO_DETACH, "-C", str(path), *args], env=self._env())
@@ -549,7 +543,7 @@ class RealJumpIO:
         return install_state_dir(self.layout.slot_path(slot)) / "source-completion-pending"
 
     def install_desktop(self, slot: str) -> StepResult:
-        return self._run_commands("desktop", slot, env=self._tool_env())
+        return self._run_commands("desktop", slot)
 
     def stage_desktop_plugins(self, slot: str) -> StepResult:
         """Seed ``desktop-plugins.next`` from the current folder, then let the NEW slot's code reconcile
