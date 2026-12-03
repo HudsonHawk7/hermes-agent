@@ -1262,6 +1262,63 @@ _PROMOTED_NOTE = (
 )
 
 
+def _resolve_plan_cwd(task_id: Optional[str], config: dict[str, Any],
+                      env_type: str) -> Optional[str]:
+    """The session cwd a call runs in when it names no ``workdir``.
+
+    Per-task overrides (RL/benchmark envs, ACP workspace cwd) win over the
+    global env-var config; ``resolve_task_overrides`` reads the raw task id
+    first, then the collapsed container id. ``config["cwd"]`` was sanitized for
+    container backends in ``_get_env_config`` but an override / session record
+    is raw: a host path would reach ``docker run -w`` and fail with exit 125.
+    Re-apply the guard to the resolved cwd; when the host path IS this
+    session's mounted workspace, remap to /workspace instead of discarding it.
+    Mount equality is part of the unusable check so /mnt and /srv are not left
+    as the container cwd.
+    """
+    cwd = coerce_ssh_remote_cwd(
+        resolve_task_overrides(task_id).get("cwd") or get_session_cwd(task_id) or config.get("cwd"),
+        env_type)
+    host_cwd = _resolve_task_host_cwd(config, task_id)
+    if cwd and _is_container_backend(env_type) and _is_unusable_container_cwd(
+            cwd, mounted_host=host_cwd):
+        remapped = "/workspace" if host_cwd else config["cwd"]
+        if cwd != remapped:
+            logger.info(
+                "Remapping host/relative cwd override %r for %s backend "
+                "(won't exist in sandbox). Using %r instead.",
+                cwd, env_type, remapped,
+            )
+        cwd = remapped
+    return cwd
+
+
+def resolve_call_cwd(workdir: Optional[str], task_id: Optional[str], *,
+                     config: dict[str, Any] | None = None,
+                     env_type: str | None = None) -> Optional[str]:
+    """The directory a terminal call will run in: ``workdir``, else its session cwd.
+
+    The live-install floor judges THIS directory, so every site that evaluates
+    the floor for a call — including the prepared-approval key that decides
+    whether a prepared answer may be reused — must resolve it here. Two sites
+    that resolve it differently judge different directories: a gateway/cron
+    process sits in the live install, so the process-cwd fallback refused every
+    git write in a harmless worktree, and a prepared "yes" keyed on the raw
+    workdir (None) was never matched against the call's real directory.
+
+    Reads policy only — no environment is acquired — so it is safe while
+    preparing approvals ahead of execution.
+    """
+    if isinstance(workdir, str) and workdir.strip():
+        return workdir
+    if config is None:
+        config = _get_env_config()
+    # Same final fallback as ``_plan_execution``: when nothing else yields a
+    # directory, the call runs in the configured default, never in os.getcwd().
+    return (_resolve_plan_cwd(task_id, config, config["env_type"] if env_type is None else env_type)
+            or config["cwd"])
+
+
 def _plan_execution(
     command: Any, *, task_id: Optional[str], timeout: Optional[int],
     background: bool, _host_local: bool,
@@ -1302,24 +1359,8 @@ def _plan_execution(
     overrides = resolve_task_overrides(task_id)
     image = _select_image(env_type, overrides, config)
 
-    cwd = coerce_ssh_remote_cwd(
-        overrides.get("cwd") or get_session_cwd(task_id) or config["cwd"], env_type)
+    cwd = _resolve_plan_cwd(task_id, config, env_type) or config["cwd"]
     host_cwd = _resolve_task_host_cwd(config, task_id)
-    # config["cwd"] was sanitized for container backends in _get_env_config
-    # but an override / session record is raw: a host path would reach
-    # `docker run -w` and fail with exit 125. Re-apply the guard to the
-    # resolved cwd; when the host path IS this session's mounted workspace,
-    # remap to /workspace instead of discarding it. Mount equality is part of
-    # the unusable check so /mnt and /srv are not left as the container cwd.
-    if _is_container_backend(env_type) and _is_unusable_container_cwd(cwd, mounted_host=host_cwd):
-        remapped = "/workspace" if host_cwd else config["cwd"]
-        if cwd != remapped:
-            logger.info(
-                "Remapping host/relative cwd override %r for %s backend "
-                "(won't exist in sandbox). Using %r instead.",
-                cwd, env_type, remapped,
-            )
-        cwd = remapped
     # Reject non-positive timeouts before deadline math: ``timeout or
     # default`` would silently turn 0 into the default, and a negative
     # value is truthy and would fire an immediate "-Ns" timeout.

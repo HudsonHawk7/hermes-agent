@@ -61,13 +61,17 @@ class _TerminalSlot:
                     command = ref.args["command"]
                     if not ref.args.get("background"):
                         command = tt.trailing_amp_background_command(command) or command
-                    # The workdir is part of the decision: the live-install floor judges the
-                    # directory the command runs in, and two calls with the same text but
-                    # different workdirs must never share one prepared answer. No workdir means
-                    # the session cwd, which is only resolved after this point.
+                    # The directory is part of the decision: the live-install floor judges
+                    # the directory the command runs in, and two calls with the same text
+                    # but different directories must never share one prepared answer. Resolve
+                    # it exactly as the execution path does (workdir, else this session's
+                    # cwd) so a call that names no workdir still matches its own prepared
+                    # decision — keying the raw workdir made it None and silently threw the
+                    # human's "yes" away (#t_2b71041e).
                     workdir = ref.args.get("workdir")
+                    cwd = tt.resolve_call_cwd(workdir, self.batch.task_id, config=config)
                     self.guard_key = (command, config["env_type"],
-                                      tt._docker_has_host_access(config), workdir)
+                                      tt._docker_has_host_access(config), cwd)
                     self.decision = tt._check_all_guards(*self.guard_key)
                 finally:
                     reset_current_observability_context(tokens)
