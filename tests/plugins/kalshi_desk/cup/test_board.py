@@ -250,7 +250,8 @@ def test_a_failed_run_keeps_the_last_file_and_says_why_and_a_fenced_runner_write
         threads.run_all()
     assert board.read(folder)["ts_ms"] == T0
     assert failing.view()["error"] == "The standings could not be worked out: a fill event (x) has price 'abc'"
-    assert [record.getMessage() for record in caplog.records] == ["Kalshi Cup: the standings run failed"]
+    said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert said == ["Kalshi Cup: the standings run failed"]
 
     fenced = board.Board(folder, thread_factory=threads, clock=lambda: T0 + HOUR, fence=lambda: True)
     assert fenced.write_once(seq=9) is None

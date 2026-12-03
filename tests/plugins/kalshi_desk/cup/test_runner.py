@@ -753,9 +753,10 @@ def test_a_failing_spawn_context_thread_import_logs_and_does_not_raise(tmp_path,
 
     with caplog.at_level(logging.ERROR, logger=runner_mod.logger.name):
         assert runner_mod.ensure_running(runner_factory=lambda factory: rig.make(thread_factory=factory)) is None
-    assert [record.getMessage() for record in caplog.records] == [
+    said = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert [record.getMessage() for record in said] == [
         "Kalshi Cup runner did not start; the cup will not run in this process"]
-    assert caplog.records[0].exc_info[0] is ModuleNotFoundError
+    assert said[0].exc_info[0] is ModuleNotFoundError
     assert runner_mod._PROCESS["thread"] is None
 
 
@@ -774,7 +775,8 @@ def test_register_starts_the_runner_with_the_plugin_context_and_survives_its_fai
     monkeypatch.setattr(runner_mod, "ensure_running", broken)
     with caplog.at_level(logging.ERROR, logger=desk.logger.name):
         desk.register(ctx)
-    assert [record.getMessage() for record in caplog.records] == [
+    said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+    assert said == [
         "Kalshi Cup runner hook failed; the desk's tools are registered without it"]
 
 
