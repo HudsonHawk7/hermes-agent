@@ -1,0 +1,9 @@
+{
+  "name": "scene-builder",
+  "label": "Scene builder",
+  "description": "Recipe store, quote, send, swatch-batch, and the six-screen desktop pane. Quote the Spark total first.",
+  "icon": "Clapperboard",
+  "version": "0.4.0",
+  "tab": {"hidden": true},
+  "api": "plugin_api.py"
+}

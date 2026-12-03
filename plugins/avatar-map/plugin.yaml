@@ -1,0 +1,13 @@
+name: avatar-map
+version: 0.1.0
+description: "Her clips on a call (the avatar map). Seven tools, offered only while avatar_map.library_dir is set: plan_moves, play_moves, back_to_rest, moves_status, moves_library, switch_scene, make_move. Nothing plays unless the call screen confirms the cue by op id. make_move queues a new move; it does not render."
+author: HermesForce (t_24c1d2eb)
+kind: standalone
+provides_tools:
+  - plan_moves
+  - play_moves
+  - back_to_rest
+  - moves_status
+  - moves_library
+  - switch_scene
+  - make_move

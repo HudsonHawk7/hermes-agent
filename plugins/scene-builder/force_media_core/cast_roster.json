@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "cast": [
+    { "characterId": "solara", "displayName": "Solara" },
+    { "characterId": "aura", "displayName": "Aura" },
+    { "characterId": "judson", "displayName": "Judson" }
+  ],
+  "liveBlockedProfiles": ["solara", "aura"],
+  "identityAnchor": {
+    "maxAspectRatio": 1.2,
+    "minSide": 256
+  }
+}
