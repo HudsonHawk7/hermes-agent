@@ -87,6 +87,12 @@ _LEGACY_IMAGE = "nikolaik/python-nodejs:python3.11-nodejs20"
 #: One config that triggers every registered step but :data:`_NOT_TRIGGERED_HERE`, each run alone at ``version - 1``.
 _TRIGGER_EVERYTHING = {
     "custom_providers": [{"name": "a", "base_url": "http://h/v1"}, {"name": "b", "base_url": "http://i/v1"}],
+    # A launcher duplicate beside a named provider on one URL: v56 folds it, so the one-write
+    # discipline is exercised for that step too.
+    "providers": {
+        "ollama": {"name": "Ollama (ILUM local)", "base_url": "http://127.0.0.1:11434/v1"},
+        "ollama-launch": {"name": "Ollama", "base_url": "http://127.0.0.1:11434/v1"},
+    },
     "stt": {"model": "base"},
     "display": {"tool_progress_overrides": {"telegram": "off"}, "personality": "pirate",
                 "background_process_notifications": "all"},

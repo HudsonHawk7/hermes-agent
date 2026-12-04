@@ -13,6 +13,13 @@ const DARKEYES = 'plugin-workspace:hermes-bots:group:canonical-local-darkeyes'
 
 const grp = (id: string, panes: string[], active = panes[0]) => ({ type: 'group', id, panes, active })
 
+// Pay the cold module-graph transform at collection, not inside the first test's
+// 15 s `testTimeout`: under load the first `boot()` exceeded it on 3 of 6 runs
+// (the flake always landed on this file's first test).
+await import('@/components/pane-shell/tree/store')
+await import('@/components/pane-shell/tree/model')
+await import('@/contrib/registry')
+
 interface Zones {
   chats: string[]
   files?: string[]

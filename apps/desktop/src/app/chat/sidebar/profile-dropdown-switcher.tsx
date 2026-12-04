@@ -41,6 +41,7 @@ import {
   prewarmProfilePick,
   profileLabel,
   refreshActiveProfile,
+  requestProfilesFocus,
   selectProfile,
   setShowAllProfiles,
   sortByProfileOrder
@@ -270,7 +271,16 @@ export function ProfileSwitcher({ compact = false }: { compact?: boolean }) {
             <Codicon aria-hidden="true" name="cloud-download" size="0.875rem" />
             <span className="truncate">{p.importProfile}</span>
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => navigate(PROFILES_ROUTE)}>
+          <DropdownMenuItem
+            onSelect={() => {
+              // Land on the bot the sidebar is showing, not the default.
+              if (gatewayProfile) {
+                requestProfilesFocus(gatewayProfile)
+              }
+
+              navigate(PROFILES_ROUTE)
+            }}
+          >
             <Codicon aria-hidden="true" name="settings-gear" size="0.875rem" />
             <span className="truncate">{p.manageProfiles}</span>
           </DropdownMenuItem>

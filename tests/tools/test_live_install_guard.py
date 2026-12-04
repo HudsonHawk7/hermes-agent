@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -231,3 +232,221 @@ def test_install_owner_setting_round_trips_through_ruamel(tmp_path, monkeypatch)
     from tools.live_install_guard import install_owner_name
 
     assert install_owner_name(load_config()) == "Architect_ClaudeCode"
+
+
+# --- the call's own directory, not the process cwd (t_2b71041e) --------------------------------
+#
+# A gateway/cron process runs with the live install as its cwd, so a floor that
+# falls back to os.getcwd() refuses every git write, even in a throwaway
+# worktree. The floor must judge the directory the command runs in.
+
+GIT_WRITE = "git commit -m guard-cwd"
+
+
+def _fake_hermes_root(tmp_path: Path, monkeypatch) -> Path:
+    """Hermetic root: the floor resolves the live tree from here, not the real install."""
+    root = _root(tmp_path, monkeypatch)
+    monkeypatch.setattr("tools.live_install_guard._hermes_root", lambda: root)
+    return root
+
+
+def _worktree(tmp_path: Path) -> Path:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    return worktree
+
+
+def _sitting_in_install(monkeypatch, root: Path) -> None:
+    """What a gateway/cron process looks like: the live install is its cwd."""
+    monkeypatch.setattr(os, "getcwd", lambda: str(root / "hermes-agent"))
+
+
+def _unattended(monkeypatch) -> None:
+    """No CLI/gateway/ask human is present; the gate resolves from policy."""
+    monkeypatch.setattr("tools.approval._presence", lambda callback=None: (callback, False, False, False))
+
+
+def test_worker_git_commit_in_a_worktree_is_allowed(monkeypatch, tmp_path):
+    _profile(monkeypatch, WORKER)
+    _unattended(monkeypatch)
+    _fake_hermes_root(tmp_path, monkeypatch)
+    worktree = _worktree(tmp_path)
+    from tools.approval import _floor_block
+
+    assert _floor_block(GIT_WRITE, cwd=str(worktree)) is None
+    assert check_all_command_guards(GIT_WRITE, "local", cwd=str(worktree))["approved"] is True
+
+
+def test_worker_git_commit_in_the_live_install_is_refused(monkeypatch, tmp_path):
+    _profile(monkeypatch, WORKER)
+    _unattended(monkeypatch)
+    root = _fake_hermes_root(tmp_path, monkeypatch)
+
+    _assert_refused(
+        check_all_command_guards(GIT_WRITE, "local", cwd=str(root / "hermes-agent"))
+    )
+
+
+def test_process_cwd_is_never_consulted_when_the_tool_supplied_a_workdir(monkeypatch, tmp_path):
+    _profile(monkeypatch, WORKER)
+    _unattended(monkeypatch)
+    root = _fake_hermes_root(tmp_path, monkeypatch)
+    worktree = _worktree(tmp_path)
+    _sitting_in_install(monkeypatch, root)
+    from tools.approval import _floor_block
+
+    assert _floor_block(GIT_WRITE, cwd=str(worktree)) is None
+    assert check_all_command_guards(GIT_WRITE, "local", cwd=str(worktree))["approved"] is True
+    _assert_refused(_floor_block(GIT_WRITE, cwd=str(root / "hermes-agent")))
+
+
+def test_no_cwd_still_falls_back_to_the_process_cwd(monkeypatch, tmp_path):
+    """The protection stays unconditional when the caller has no directory to offer."""
+    _profile(monkeypatch, WORKER)
+    root = _fake_hermes_root(tmp_path, monkeypatch)
+    _sitting_in_install(monkeypatch, root)
+    from tools.approval import _floor_block
+
+    _assert_refused(_floor_block(GIT_WRITE))
+
+
+def test_terminal_guard_passes_the_call_directory_to_the_floor(monkeypatch, tmp_path):
+    """terminal_tool -> _run_approval_guards -> check_all_command_guards(cwd=...)."""
+    _profile(monkeypatch, WORKER)
+    _unattended(monkeypatch)
+    root = _fake_hermes_root(tmp_path, monkeypatch)
+    worktree = _worktree(tmp_path)
+    _sitting_in_install(monkeypatch, root)
+    from tools import terminal_tool
+
+    verdict = terminal_tool._run_approval_guards(
+        GIT_WRITE, "local", {"env_type": "local"}, force=False, cwd=str(worktree),
+    )
+    assert verdict.note is None
+
+    with pytest.raises(terminal_tool._Rejected) as rejected:
+        terminal_tool._run_approval_guards(
+            GIT_WRITE, "local", {"env_type": "local"}, force=False,
+            cwd=str(root / "hermes-agent"),
+        )
+    assert '"status": "blocked"' in rejected.value.result_json
+    assert REFUSAL_MARK in rejected.value.result_json
+
+
+def test_prepared_batch_guard_key_carries_the_workdir(monkeypatch):
+    """A batched call must not consume an answer prepared for another workdir."""
+    from agent import terminal_approval_batch as batch_module
+    from tools import terminal_tool
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(terminal_tool, "_get_env_config", lambda: {"env_type": "local"})
+    monkeypatch.setattr(terminal_tool, "_docker_has_host_access", lambda config: False)
+    monkeypatch.setattr(
+        terminal_tool, "_check_all_guards",
+        lambda *args: seen.append(args) or {"approved": True},
+    )
+    batch = MagicMock()
+    batch.cancelled.is_set.return_value = False
+    batch.agent._interrupt_requested = False
+    ref = MagicMock()
+    ref.args = {"command": GIT_WRITE, "background": False, "workdir": "S:/ForceAgents/wt/guard"}
+    slot = batch_module._TerminalSlot(batch, MagicMock(), 0)
+    slot.release.set()
+
+    slot.prepare(ref)
+
+    assert slot.guard_key == (GIT_WRITE, "local", False, "S:/ForceAgents/wt/guard")
+    assert seen == [(GIT_WRITE, "local", False, "S:/ForceAgents/wt/guard")]
+
+
+# Prepare keys a decision on a directory; the call site consumes it with the
+# directory the command runs in. Both must resolve to the SAME value, or a
+# human "yes" prepared for a call that names no workdir is thrown away and
+# re-asked (#t_2b71041e round 2).
+
+PREPARED_YES = {"approved": True, "user_approved": True}
+
+
+def _prepared_slot(monkeypatch, tmp_path, *, workdir=None, session_cwd=None,
+                   config_cwd=None, task_id="t_guard_batch"):
+    """A real _TerminalSlot prepared once, with directory policy monkeypatched."""
+    from agent import terminal_approval_batch as batch_module
+    from tools import terminal_tool
+
+    config_cwd = config_cwd or str(tmp_path / "hermes" / "hermes-agent")
+    monkeypatch.setattr(terminal_tool, "_get_env_config",
+                        lambda: {"env_type": "local", "cwd": config_cwd})
+    monkeypatch.setattr(terminal_tool, "resolve_task_overrides", lambda key: {})
+    monkeypatch.setattr(terminal_tool, "get_session_cwd", lambda key: session_cwd)
+    monkeypatch.setattr(terminal_tool, "_docker_has_host_access", lambda config: False)
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        terminal_tool, "_check_all_guards",
+        lambda *args: seen.append(args) or dict(PREPARED_YES),
+    )
+    batch = MagicMock()
+    batch.task_id = task_id
+    batch.cancelled.is_set.return_value = False
+    batch.failure_seen = False
+    batch.agent._interrupt_requested = False
+    ref = MagicMock()
+    ref.args = {"command": GIT_WRITE, "background": False}
+    if workdir is not None:
+        ref.args["workdir"] = workdir
+    slot = batch_module._TerminalSlot(batch, MagicMock(), 0)
+    slot.release.set()
+    slot.prepare(ref)
+    return batch_module, slot, seen
+
+
+def _consume(slot, batch_module, **kwargs):
+    from tools.approval_context import _approval_tool_call_id
+
+    slot_token = batch_module._slot.set(slot)
+    call_token = _approval_tool_call_id.set(slot.parsed.ref(slot.batch.task_id).call_id)
+    try:
+        return batch_module.consume_prepared_guard(*slot.guard_key[:3], **kwargs)
+    finally:
+        _approval_tool_call_id.reset(call_token)
+        batch_module._slot.reset(slot_token)
+
+
+def test_prepared_batch_with_no_workdir_keys_on_the_session_cwd(monkeypatch, tmp_path):
+    """The key carries a directory, not the raw workdir: None would never match."""
+    session_cwd = str(_worktree(tmp_path))
+    _, slot, seen = _prepared_slot(monkeypatch, tmp_path, session_cwd=session_cwd)
+
+    assert slot.guard_key == (GIT_WRITE, "local", False, session_cwd)
+    assert seen == [slot.guard_key]
+
+
+def test_prepared_decision_is_consumed_by_a_call_that_names_no_workdir(monkeypatch, tmp_path):
+    """The human's batched "yes" is reused, not silently discarded and re-asked."""
+    session_cwd = str(_worktree(tmp_path))
+    batch_module, slot, _ = _prepared_slot(monkeypatch, tmp_path, session_cwd=session_cwd)
+
+    assert _consume(slot, batch_module, cwd=session_cwd) == PREPARED_YES
+
+
+def test_prepared_decision_is_never_applied_to_a_call_that_runs_elsewhere(monkeypatch, tmp_path):
+    """A verdict prepared for one directory is not authority in another."""
+    session_cwd = str(_worktree(tmp_path))
+    install = str(tmp_path / "hermes" / "hermes-agent")
+    batch_module, slot, _ = _prepared_slot(monkeypatch, tmp_path, session_cwd=session_cwd)
+
+    assert _consume(slot, batch_module, cwd=install) is None
+    # the decision was not spent by the mismatched consume
+    assert _consume(slot, batch_module, cwd=session_cwd) == PREPARED_YES
+
+
+def test_prepared_decision_never_keys_on_the_process_cwd(monkeypatch, tmp_path):
+    """No workdir and no session record: the configured default, never os.getcwd()."""
+    root = _fake_hermes_root(tmp_path, monkeypatch)
+    _sitting_in_install(monkeypatch, root)
+    config_cwd = str(tmp_path / "configured-default")
+
+    _, slot, _ = _prepared_slot(monkeypatch, tmp_path, config_cwd=config_cwd)
+
+    assert slot.guard_key[3] == config_cwd
+    assert slot.guard_key[3] != str(root / "hermes-agent")
+
