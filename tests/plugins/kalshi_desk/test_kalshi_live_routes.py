@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
 from fastapi import FastAPI
@@ -87,7 +87,11 @@ def market_row(ticker, yes_bid="0.5200", yes_ask="0.5400", no_bid="0.4600", no_a
 
 
 @pytest.fixture
-def api():
+def api(monkeypatch):
+    # loading plugin_api starts the Cup runner's thread; here it is made and never started
+    import agent.memory_provider
+    monkeypatch.setattr(agent.memory_provider, "spawn_context_thread",
+                        lambda target, name, daemon: Threads()(target, name))
     for name in [n for n in sys.modules if n.startswith("hermes_plugins_kalshi_desk_api")]:
         sys.modules.pop(name)
     spec = importlib.util.spec_from_file_location("kalshi_desk_plugin_api_under_test", API_FILE)
@@ -122,8 +126,10 @@ def kalshi_answer(url):
         return {"data": {"amount": "53056.10"}}
     if path == "/markets" and "tickers" in query:
         return {"markets": [market_row(name) for name in query["tickers"].split(",")]}
-    if path.endswith("/orderbook"):
-        return {"orderbook_fp": {"yes_dollars": [["0.5200", "140.00"]], "no_dollars": [["0.4600", "75.00"]]}}
+    if path == "/markets/orderbooks":
+        levels = {"yes_dollars": [["0.5200", "140.00"]], "no_dollars": [["0.4600", "75.00"]]}
+        return {"orderbooks": [{"ticker": name, "orderbook_fp": levels}
+                               for name in parse_qs(urlsplit(url).query)["tickers"]]}
     return AssertionError(f"unexpected read {url}")
 
 
@@ -148,7 +154,7 @@ def test_live_answers_from_memory_with_no_network_call_and_no_config_read(api, m
     assert threads.made == ["kalshi-feed-spot", "kalshi-feed-quotes", "kalshi-feed-book"]
     body = response.json()
     assert (body["server_ms"], body["seq"], body["owner"], body["boot"]) == (T0_MS + 500, 3, "default", feed.boot)
-    quiet = {"age_ms": 500, "ok": True, "note": None, "cause": None, "stale_ms": None, "last_read_ms": 0}
+    quiet = {"age_ms": 500, "ok": True, "note": None, "cause": None, "stale_ms": None, "last_read_ms": 0, "recovering": None}
     assert body["feed"] == {
         "running": True,
         "kalshi": {"mode": "poll", "every_ms": 1000, **quiet, "list_lag": {"yes_ask_gap_c": 0, "no_ask_gap_c": 0}},
@@ -361,6 +367,7 @@ def test_markets_list_names_a_failed_read_and_keeps_what_loaded(api, monkeypatch
     assert body["settled"] == []
     assert body["error"] == ("The settled markets of KXBTCD could not be read: public read failed: "
                              "HTTP Error 429: Too Many Requests.")
+    assert body["partial"] is False, "5: every open market loaded; only the settled ones failed"
 
 
 def test_markets_list_takes_its_series_from_the_setting_and_names_a_series_it_does_not_have(api, monkeypatch):
@@ -519,6 +526,7 @@ def test_markets_list_reads_at_most_five_pages_and_says_so(api, monkeypatch):
     assert len([url for url in http.urls if split(url)[1].get("event_ticker")]) == 5
     assert len(body["open"]) == 1000
     assert body["error"] == "KXBTCD-26DEC0310 lists more than 1000 markets; showing the first 1000."
+    assert body["partial"] is True
 
 
 def test_markets_list_names_an_event_that_is_not_open_and_shows_the_first_one(api, monkeypatch):
@@ -582,6 +590,7 @@ def test_markets_list_stops_reading_at_its_8_second_budget_and_returns_what_load
     assert body["spot"] == {"price": "53056.10"}
     assert (body["events"], body["open"], body["settled"]) == ([], [], [])
     assert body["error"] == "Kalshi is slow: the list stopped reading at its 8 s budget; showing what loaded."
+    assert body["partial"] is True, "5: a list cut short says so, so the pane keeps a pick it does not carry"
 
 
 # ---- /market/history ----------------------------------------------------------------------------------------------
@@ -673,8 +682,9 @@ def test_live_takes_a_books_query_and_returns_each_book_it_holds(api, monkeypatc
     assert first.status_code == 200, first.text
     assert first.json()["books"] == {}, "asked for, not read yet"
     feed.read_book_once()
-    assert sorted(split(url)[0] for url in http.urls) == sorted(
-        f"/markets/{name}/orderbook" for name in (HOURLY, WINDOW, HOURLY_2))
+    url, = http.urls
+    assert (split(url)[0], parse_qs(urlsplit(url).query)["tickers"]) == (
+        "/markets/orderbooks", [HOURLY, WINDOW, HOURLY_2]), "one read for every asked book"
     body = client.get(PREFIX + "/live", params={"ticker": HOURLY, "books": f"{WINDOW},{HOURLY_2}"}).json()
     assert sorted(body["books"]) == sorted([WINDOW, HOURLY_2])
     assert body["book"]["ticker"] == HOURLY
@@ -719,8 +729,8 @@ def test_a_paper_buy_with_every_setting_null_fills_at_the_feeds_fresh_book_ask_o
     assert request_reads.urls == [], "the feed's book was 2 s old: no read of its own"
     assert ledger.is_file(), "the ledger is made on the first fill"
     too_many = buy(client, contracts=51)
-    assert (too_many.status_code, too_many.json()["detail"]) == (409, "kalshi.paper_max_contracts is 50. This limit is "
-                                                                      "not resized.")
+    assert (too_many.status_code, too_many.json()["detail"]) == (
+        409, "At most 50 contracts a paper fill, the max set under Change; this order is for 51, so nothing was booked.")
 
 
 def test_a_paper_buy_reads_the_book_itself_once_when_the_feeds_is_older_than_2_s(api, monkeypatch):
@@ -806,7 +816,9 @@ def test_the_snapshot_says_the_mode_the_modes_and_where_it_reads_from_and_writes
     assert (body["mode"], body["notes"]) == ("paper", [])
     assert body["modes"] == {"paper": {"available": True, "reason": None},
                              "live": {"available": False, "reason": "Connect your Kalshi account first.",
-                                      "environment": "production", "order_cap_usd": None, "daily_cap_usd": None}}
+                                      "environment": "production", "order_cap_usd": None, "daily_cap_usd": None,
+                                      "send_reason": "This build cannot send a real order: it has no Send screen.",
+                                      "caps_note": None}}
     assert body["endpoints"]["test_data"] is False
     paper = body["paper"]
     assert (paper["on"], paper["cash_cents"], paper["in_use"]["max_contracts"], paper["in_use"]["starting"]) == (
@@ -851,7 +863,7 @@ def test_post_mode_on_a_bot_desk_keeps_paper_refuses_live_in_words_and_writes_on
     live = client.post(PREFIX + "/mode", json={"mode": "live", "environment": "production", "order_cap_usd": None,
                                                "daily_cap_usd": None}, headers=session)
     assert (live.status_code, live.json()["detail"]) == (
-        403, "Live trading is only on the owner's desk. The desk stays on paper.")
+        403, f"Live trading is on the default profile's desk. You are on {bot.name}'s. The desk stays on paper.")
     bad = client.post(PREFIX + "/mode", json={"mode": "off"}, headers=session)
     assert (bad.status_code, bad.json()["detail"]) == (400, "mode must be paper or live")
     assert written == []

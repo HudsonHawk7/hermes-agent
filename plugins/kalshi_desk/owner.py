@@ -19,6 +19,15 @@ REFUSAL = ("Live trading and the Kalshi key belong to the owner's own desk (the 
            "This desk is served for another profile, so it gets neither.")
 
 
+def owner_desk_name():
+    """What the owner's desk is called: the default profile's display name, else its Bot Mode title, else "the
+    default profile". A bot's desk names it when it says where Live trading is."""
+    from hermes_cli.profiles import read_profile_meta
+    from hermes_constants import get_default_hermes_root
+    meta = read_profile_meta(get_default_hermes_root())
+    return meta.get("display_name") or meta.get("bot_title") or "the default profile"
+
+
 def require_owner_home(home):
     from hermes_constants import profile_name_for_home
     if home is None or not str(home).strip():

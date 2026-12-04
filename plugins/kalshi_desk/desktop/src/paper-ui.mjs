@@ -1,4 +1,4 @@
-// Pieces the Paper ticket and the Paper book share: the line of paper values in use with its Change form, and the
+// Pieces the Paper ticket and the Portfolio share: the line of paper values in use with its Change form, and the
 // Close button of a held row. Paper works out of the box on its starting values. Nothing here sends anything to
 // Kalshi.
 import { useEffect, useState } from 'react'

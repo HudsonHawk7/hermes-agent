@@ -214,7 +214,12 @@ function Account({ state, store }) {
     said ? h('p', { className: said.ok ? 'kd-acct-ok' : 'kd-acct-said', role: 'status', 'data-test-result': said.ok ? 'ok' : 'failed' }, said.text) : null,
     error ? h('p', { className: 'kalshi-null fdesk-null kd-acct-error', role: 'alert' }, error) : null,
     status.mode === 'live'
-      ? h('p', { className: 'kd-acct-send', 'data-send': status.send_ready ? 'ready' : 'off' }, status.send_ready ? 'Send is ready.' : `Send is off: ${status.send_reason}`)
+      ? h('p', { className: 'kd-acct-send', 'data-armed': status.armed ? 'yes' : 'no' }, status.armed
+        ? `Armed: caps $${capText(status.order_cap_cents)} per order, $${capText(status.daily_cap_cents)} per day.`
+        : `Not armed: ${status.armed_reason}`)
+      : null,
+    status.mode === 'live' && status.send_reason
+      ? h('p', { className: 'kd-acct-send', 'data-send': status.send_ready ? 'ready' : 'off' }, status.send_reason)
       : null)
 }
 

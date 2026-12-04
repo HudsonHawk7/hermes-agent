@@ -4,6 +4,7 @@ import { PANE_ID, PLUGIN_ID } from './pane.mjs'
 import { widgetList } from './registry.mjs'
 import { createDesk } from './store.mjs'
 import { DeskPage, DeskPane } from './canvas.mjs'
+import { bindCup, createCup } from './cup.mjs'
 
 export const PAGE_PATH = '/kalshi'
 
@@ -40,9 +41,18 @@ export function mount(ctx, hooks) {
     storage: ctx && ctx.storage && typeof ctx.storage.get === 'function' && typeof ctx.storage.set === 'function' ? ctx.storage : null,
     widgets: widgetList(),
   })
+  // the Contest widget reads the cup's own routes through the same door, only while it is mounted and on screen
+  const cup = bindCup(desk, createCup({
+    rest: (path, opts) => hostRest(ctx, path, opts),
+    visible,
+    schedule: hooks.schedule,
+    clear: hooks.clear,
+    now: hooks.now || (() => Date.now()),
+  }))
   const follow = () => {
     if (visible()) desk.arm()
     else desk.stop()
+    cup.follow()
   }
   const paneId = `${PLUGIN_ID}:${PANE_ID}`
   let unsubscribe = null
@@ -79,6 +89,7 @@ export function mount(ctx, hooks) {
     ctx.onDispose(() => {
       if (unsubscribe) unsubscribe()
       desk.dispose()
+      cup.dispose()
     })
   }
   if (visible()) desk.arm()
@@ -88,7 +99,7 @@ export function mount(ctx, hooks) {
 export default {
   id: PLUGIN_ID,
   name: 'Kalshi desk',
-  description: 'Kalshi public markets every second, a local paper book, opening limits, and a locked real ticket. No live send.',
+  description: 'Kalshi markets every second, priced from the order book; a local paper book with opening limits and the contest; and, on the owner\'s desk, a connected Kalshi account that sends live orders within its caps once armed.',
   register(ctx) {
     const visibleAtom = host && typeof host.paneVisibility === 'function'
       ? host.paneVisibility(`${PLUGIN_ID}:${PANE_ID}`)

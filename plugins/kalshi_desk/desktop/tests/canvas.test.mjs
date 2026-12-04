@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRegistry } from '../src/registry.mjs'
 import {
-  LAYOUT_KEY, MAX_ROWS, MIN_ROWS, ROW_GAP_PX, ROW_PX, addWidget, arrange, cleanLayout, closeWidget, defaultLayout, moveWidget,
+  FIRST_DEFAULTS, LAYOUT_KEY, MAX_ROWS, MIN_ROWS, ROW_GAP_PX, ROW_PX, addWidget, arrange, cleanLayout, closeWidget, defaultLayout, moveWidget,
   nudgeWidget, readLayout, resizeWidget, rowsFor, rowsHeight, sizeOf, sizeWords, stepSize, toggleExpand, writeLayout,
 } from '../src/layout.mjs'
 import {
@@ -29,18 +29,25 @@ function widget(id, extra = {}) {
   return { id, title: id.toUpperCase(), defaultOn: false, span: 6, dock: null, render: noop, ...extra }
 }
 
-// The eight widgets the desk ships, in their load order (build.mjs ORDER); mount.test.mjs checks the real registry
+// The nine widgets the desk ships, in their load order (build.mjs ORDER); mount.test.mjs checks the real registry
 // against this list.
 const DESK = [
   widget('market', { defaultOn: true, span: 6 }),
   widget('orderbook', { defaultOn: true, span: 3 }),
   widget('review', { defaultOn: true, span: 3 }),
+  widget('watchlist', { defaultOn: true, span: 3 }),
   widget('ticket', { defaultOn: true, span: 4, dock: 'right' }),
-  widget('paperbook', { defaultOn: true, span: 12 }),
+  widget('portfolio', { defaultOn: true, span: 9 }),
   widget('research', { span: 12 }),
   widget('opening', { span: 12 }),
   widget('realticket', { span: 6 }),
 ]
+
+const PORTFOLIO_EMPTY = {
+  mode: 'paper', source: 'paper', as_of_ms: 0,
+  summary: { value_cents: 10000, cash_cents: 10000, positions_value_cents: 0, reserved_cents: 0, change_today_cents: null, change_today_pct: null, unrealized_cents: 0, unrealized_pct: null, realized_cents: 0, fees_paid_cents: 0 },
+  positions: [], orders: [], history: [], notes: [],
+}
 
 function memoryStorage(seed = {}) {
   const data = new Map(Object.entries(seed))
@@ -97,14 +104,17 @@ test('K: a widget may declare the span it can be resized between; none declared 
 
 // ---- layout ------------------------------------------------------------------------------------------------
 
+// Every canvas widget of DESK in load order: what a layout written by this build knows.
+const KNOWN = ['market', 'orderbook', 'review', 'watchlist', 'portfolio', 'research', 'opening', 'realticket']
+
 test('the default layout is the default-on canvas widgets in load order; the docked ticket is never in it', () => {
-  assert.deepEqual(defaultLayout(DESK), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook'], expanded: null })
+  assert.deepEqual(defaultLayout(DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null, known: KNOWN })
   const split = arrange(DESK, defaultLayout(DESK))
-  assert.deepEqual(split.canvas.map(item => item.id), ['market', 'orderbook', 'review', 'paperbook'])
+  assert.deepEqual(split.canvas.map(item => item.id), ['market', 'orderbook', 'review', 'watchlist', 'portfolio'])
   assert.deepEqual(split.dock.map(item => item.id), ['ticket'])
   assert.deepEqual(split.closed.map(item => item.id), ['research', 'opening', 'realticket'])
   assert.deepEqual(arrange(DESK, { v: 1, order: [], expanded: null }).dock.map(item => item.id), ['ticket'], 'closing every canvas widget leaves the ticket')
-  assert.deepEqual(cleanLayout({ v: 1, order: ['ticket', 'market'], expanded: 'ticket' }, DESK), { v: 1, order: ['market'], expanded: null }, 'a saved layout cannot put the ticket on the canvas')
+  assert.deepEqual(cleanLayout({ v: 1, order: ['ticket', 'market'], expanded: 'ticket', known: KNOWN }, DESK), { v: 1, order: ['market'], expanded: null, known: KNOWN }, 'a saved layout cannot put the ticket on the canvas')
 })
 
 test('a layout is saved under its versioned key and the same layout comes back on the next read', () => {
@@ -115,11 +125,11 @@ test('a layout is saved under its versioned key and the same layout comes back o
   layout = closeWidget(layout, 'orderbook')
   layout = addWidget(layout, 'research')
   layout = moveWidget(layout, 'research', 'market')
-  layout = toggleExpand(layout, 'paperbook')
+  layout = toggleExpand(layout, 'portfolio')
   writeLayout(storage, layout)
   assert.deepEqual([...storage.data.keys()], ['layout.v1'])
-  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['research', 'market', 'review', 'paperbook'], expanded: 'paperbook' })
-  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['research', 'market', 'review', 'paperbook'], expanded: 'paperbook' })
+  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['research', 'market', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio', known: KNOWN })
+  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['research', 'market', 'review', 'watchlist', 'portfolio'], expanded: 'portfolio', known: KNOWN })
   assert.deepEqual(readLayout(null, DESK), defaultLayout(DESK), 'no storage: the default every time')
 })
 
@@ -128,10 +138,50 @@ test('a saved layout from another version, or naming widgets this build lacks, i
   assert.deepEqual(readLayout(memoryStorage({ 'layout.v1': 'garbage' }), DESK), defaultLayout(DESK))
   assert.deepEqual(readLayout(memoryStorage({ 'layout.v1': { v: 1, order: 'market', expanded: null } }), DESK), defaultLayout(DESK))
   assert.deepEqual(
-    cleanLayout({ v: 1, order: ['gone', 'opening', 'market', 'opening'], expanded: 'gone' }, DESK),
-    { v: 1, order: ['opening', 'market'], expanded: null },
+    cleanLayout({ v: 1, order: ['gone', 'opening', 'market', 'opening'], expanded: 'gone', known: [...KNOWN, 'gone'] }, DESK),
+    { v: 1, order: ['opening', 'market'], expanded: null, known: [...KNOWN, 'gone'] },
+    'an id this build lacks leaves the order but stays known',
   )
-  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null }, DESK), { v: 1, order: [], expanded: null }, 'every widget closed is a real layout')
+  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null, known: KNOWN }, DESK), { v: 1, order: [], expanded: null, known: KNOWN }, 'every widget closed is a real layout')
+})
+
+test('a layout saved with the old paperbook id opens the Portfolio in its place, the rail joined just before it', () => {
+  assert.deepEqual(
+    cleanLayout({ v: 1, order: ['market', 'paperbook', 'research'], expanded: 'paperbook', sizes: { paperbook: { w: 8, h: 4 } } }, DESK),
+    { v: 1, order: ['market', 'watchlist', 'portfolio', 'research'], expanded: 'portfolio', sizes: { portfolio: { w: 8, h: 4 } }, known: ['market', 'watchlist', 'portfolio', 'research', 'orderbook', 'review', 'opening', 'realticket'] },
+  )
+  assert.deepEqual(
+    cleanLayout({ v: 1, order: ['watchlist', 'paperbook'], expanded: null }, DESK),
+    { v: 1, order: ['watchlist', 'portfolio'], expanded: null, known: ['watchlist', 'portfolio', 'market', 'orderbook', 'review', 'research', 'opening', 'realticket'] },
+    'a layout that already holds the rail keeps it where it was',
+  )
+  assert.deepEqual(
+    cleanLayout({ v: 1, order: ['paperbook', 'portfolio'], expanded: null }, DESK),
+    { v: 1, order: ['watchlist', 'portfolio'], expanded: null, known: ['watchlist', 'portfolio', 'market', 'orderbook', 'review', 'research', 'opening', 'realticket'] },
+    'the old and new ids together are one Portfolio',
+  )
+})
+
+test('known: a default-on widget a saved layout has not seen joins it once at the end; one it has seen and lacks stays closed', () => {
+  assert.deepEqual(
+    cleanLayout({ v: 1, order: ['review', 'market'], expanded: null }, DESK),
+    { v: 1, order: ['review', 'market', 'watchlist'], expanded: null, known: ['review', 'market', 'orderbook', 'portfolio', 'watchlist', 'research', 'opening', 'realticket'] },
+    'an old layout with no record has seen its own widgets and the first four defaults: the Paper book it closed is the Portfolio, still closed; the rail is new',
+  )
+  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null }, DESK).order, ['watchlist'], 'an old layout with every widget closed gains only what is new')
+  const once = cleanLayout({ v: 1, order: ['market'], expanded: null }, DESK)
+  assert.deepEqual(once.order, ['market', 'watchlist'])
+  assert.deepEqual(cleanLayout(once, DESK), once, 'read again, nothing more joins')
+  const closed = closeWidget(once, 'watchlist')
+  assert.deepEqual(cleanLayout(closed, DESK), { v: 1, order: ['market'], expanded: null, known: once.known }, 'closed after it joined, it stays closed')
+  const newer = [...DESK, widget('scanner', { defaultOn: true, span: 4 }), widget('notes', { span: 4 })]
+  assert.deepEqual(
+    cleanLayout(closed, newer),
+    { v: 1, order: ['market', 'scanner'], expanded: null, known: [...once.known, 'scanner', 'notes'] },
+    'a later build\'s default-on widget joins; its default-off one only becomes known',
+  )
+  assert.deepEqual(cleanLayout({ v: 1, order: ['market'], expanded: null, known: ['market', 'paperbook'] }, DESK).order, ['market', 'orderbook', 'review', 'watchlist'],
+    'a recorded known list is read as written, its old ids renamed: a known Paper book is a known Portfolio')
 })
 
 test('reset, move, nudge, close, add and expand each change exactly what they name', () => {
@@ -153,10 +203,46 @@ test('reset, move, nudge, close, add and expand each change exactly what they na
   const storage = memoryStorage()
   writeLayout(storage, start)
   writeLayout(storage, defaultLayout(DESK))
-  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook'], expanded: null })
+  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null, known: KNOWN })
 })
 
-const MARKET = { ...DESK[0], minSpan: 3, maxSpan: 12 }
+// A later build: one new default-on widget and one new widget that is off by default.
+const LATER = [...DESK, widget('contest', { defaultOn: true, span: 12 }), widget('notes', { span: 6 })]
+
+test('a default-on widget the saved layout has never seen is added once at the end and recorded in known', () => {
+  const saved = { v: 1, order: ['review', 'market'], expanded: null, known: KNOWN }
+  const opened = cleanLayout(saved, LATER)
+  assert.deepEqual(opened, { v: 1, order: ['review', 'market', 'contest'], expanded: null, known: [...KNOWN, 'contest', 'notes'] })
+  assert.deepEqual(cleanLayout(opened, LATER), opened, 'read again: added once, never twice')
+  assert.deepEqual(arrange(LATER, opened).closed.map(item => item.id), ['orderbook', 'watchlist', 'portfolio', 'research', 'opening', 'realticket', 'notes'],
+    'a widget off by default is recorded as seen and stays closed')
+})
+
+test('a new widget the person closed stays closed on every later read', () => {
+  const closed = closeWidget(cleanLayout({ v: 1, order: ['market'], expanded: null, known: KNOWN }, LATER), 'contest')
+  assert.deepEqual(closed.order, ['market'])
+  const storage = memoryStorage()
+  writeLayout(storage, closed)
+  assert.deepEqual(readLayout(storage, LATER), { v: 1, order: ['market'], expanded: null, known: [...KNOWN, 'contest', 'notes'] })
+  assert.deepEqual(readLayout(storage, LATER), readLayout(storage, LATER))
+})
+
+test('an old saved layout without known knows its own widgets and the four first defaults, so only new ones open', () => {
+  assert.deepEqual(FIRST_DEFAULTS, ['market', 'orderbook', 'review', 'paperbook'])
+  const old = { v: 1, order: ['market', 'research', 'paperbook'], expanded: 'research' }
+  assert.deepEqual(readLayout(memoryStorage({ 'layout.v1': old }), LATER), {
+    v: 1, order: ['market', 'research', 'watchlist', 'portfolio', 'contest'], expanded: 'research',
+    known: ['market', 'research', 'watchlist', 'portfolio', 'orderbook', 'review', 'opening', 'realticket', 'contest', 'notes'],
+  }, 'the Paper book is the Portfolio with the rail before it; the closed Order book and Market review stay closed; the new Contest opens; Opening limits and Real ticket stay off')
+  assert.deepEqual(cleanLayout({ v: 1, order: [], expanded: null }, LATER).order, ['watchlist', 'contest'], 'every first widget closed: only the new ones open')
+})
+
+test('the default layout knows every canvas widget of its build, so a reset never reopens anything later', () => {
+  assert.deepEqual(defaultLayout(LATER), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio', 'contest'], expanded: null, known: [...KNOWN, 'contest', 'notes'] })
+  assert.deepEqual(cleanLayout(closeWidget(defaultLayout(LATER), 'contest'), LATER).order, ['market', 'orderbook', 'review', 'watchlist', 'portfolio'])
+})
+
+const MARKET ={ ...DESK[0], minSpan: 3, maxSpan: 12 }
 
 test('K: a resize is clamped to the widget\'s span limits and the grid\'s rows, and back to the default it is no size at all', () => {
   const start = defaultLayout(DESK)
@@ -194,14 +280,14 @@ test('K: sizes are saved with the positions, cleaned on read, and Reset layout c
   const storage = memoryStorage()
   let layout = resizeWidget(moveWidget(defaultLayout(DESK), 'review', 'market'), DESK[0], { w: 8, h: 2 })
   writeLayout(storage, layout)
-  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['review', 'market', 'orderbook', 'paperbook'], expanded: null, sizes: { market: { w: 8, h: 2 } } })
+  assert.deepEqual(storage.data.get('layout.v1'), { v: 1, order: ['review', 'market', 'orderbook', 'watchlist', 'portfolio'], expanded: null, known: KNOWN, sizes: { market: { w: 8, h: 2 } } })
   assert.deepEqual(readLayout(storage, DESK), layout)
-  const dirty = { v: 1, order: ['market'], expanded: null, sizes: { market: { w: 30, h: 2 }, ticket: { w: 4, h: 2 }, gone: { w: 2, h: 2 }, review: { w: 'x' }, orderbook: { w: 3, h: 1.5 } } }
+  const dirty = { v: 1, order: ['market'], expanded: null, known: KNOWN, sizes: { market: { w: 30, h: 2 }, ticket: { w: 4, h: 2 }, gone: { w: 2, h: 2 }, review: { w: 'x' }, orderbook: { w: 3, h: 1.5 } } }
   assert.deepEqual(cleanLayout(dirty, DESK).sizes, { market: { w: 12, h: 2 } }, 'a docked, unknown or malformed size is dropped; a too-wide one is clamped')
-  assert.deepEqual(cleanLayout({ ...dirty, sizes: 'nope' }, DESK), { v: 1, order: ['market'], expanded: null })
+  assert.deepEqual(cleanLayout({ ...dirty, sizes: 'nope' }, DESK), { v: 1, order: ['market'], expanded: null, known: KNOWN })
   layout = defaultLayout(DESK)
   writeLayout(storage, layout)
-  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'paperbook'], expanded: null }, 'the default has no sizes')
+  assert.deepEqual(readLayout(storage, DESK), { v: 1, order: ['market', 'orderbook', 'review', 'watchlist', 'portfolio'], expanded: null, known: KNOWN }, 'the default has no sizes')
 })
 
 // ---- the store's timers --------------------------------------------------------------------------------------
@@ -245,8 +331,10 @@ function harness({
   history = () => ({ bars: [], rows: [] }),
   storage = null,
 } = {}) {
-  const world = { visible: true, clock: 1000, shot, live, list, history, load: null, write: () => ({ placement: { id: 'paper-1' } }) }
+  const world = { visible: true, clock: 1000, shot, live, list, history, load: null, write: () => ({ placement: { id: 'paper-1' } }), portfolio: () => PORTFOLIO_EMPTY }
   const calls = []
+  // /portfolio rides every snapshot read and write; it is logged apart so the read-order checks stay about the feed
+  const portfolioReads = []
   const timers = []
   const laters = []
   const desk = createDesk({
@@ -254,6 +342,10 @@ function harness({
       if (opts && opts.method) {
         calls.push(`${opts.method} ${path}`)
         return world.write(path, opts.body)
+      }
+      if (path === '/portfolio') {
+        portfolioReads.push(world.clock)
+        return world.portfolio(path)
       }
       calls.push(path)
       if (path.startsWith('/live')) return world.live(path)
@@ -285,7 +377,7 @@ function harness({
   }
   const armed = () => timers.filter(item => !item.cleared)
   return {
-    world, calls, timers, laters, desk, settle, armed,
+    world, calls, portfolioReads, timers, laters, desk, settle, armed,
     live: () => armed().find(item => item.ms === 1000),
     list: () => armed().find(item => item.ms === 30000),
     snapshot: () => armed().find(item => item.ms !== 1000 && item.ms !== 30000),
@@ -438,11 +530,15 @@ test('I: setMode posts the one mode and re-reads; Live echoes the environment an
   assert.equal(run.calls.filter(path => path === '/snapshot').length, reads + 1, 'a saved mode re-reads the desk')
 })
 
-test('E: the pane asks for the selected market\'s book first, then the held markets newest first, 8 at most; a stale book says why buying waits', () => {
+test('E: the pane asks for the held markets\' books first, newest first, then the selected market, 8 at most; a stale book says why buying waits', () => {
   const held = Array.from({ length: 9 }, (_, index) => ({ id: `p${index}`, ticker: `H-${index}`, side: 'yes', action: 'buy', status: 'filled', contracts: 1, filled: 1, opened_at: `2026-12-03T15:0${index}:00Z` }))
   const state = { shot: { paper: { placements: [...held, { ...held[2], id: 'again' }] } } }
-  assert.deepEqual(booksAsked(state, 'SEL'), ['SEL', 'H-8', 'H-7', 'H-6', 'H-5', 'H-4', 'H-3', 'H-2'])
-  assert.deepEqual(booksAsked(state, 'H-3'), ['H-3', 'H-8', 'H-7', 'H-6', 'H-5', 'H-4', 'H-2', 'H-1'], 'a market held and selected is asked for once, first')
+  assert.deepEqual(booksAsked(state, 'SEL'), ['H-8', 'H-7', 'H-6', 'H-5', 'H-4', 'H-3', 'H-2', 'H-1'], 'positions fill the 8; the backend reads the selected market\'s own book whatever this list holds')
+  assert.deepEqual(booksAsked(state, 'H-3'), ['H-8', 'H-7', 'H-6', 'H-5', 'H-4', 'H-3', 'H-2', 'H-1'], 'a market held and selected is asked for once')
+  const two = { shot: { paper: { placements: held.slice(0, 2) } } }
+  assert.deepEqual(booksAsked(two, 'SEL'), ['H-1', 'H-0', 'SEL'], 'with room, the selected market follows the positions')
+  const read = { shot: two.shot, portfolio: { positions: [{ ticker: 'P-2', opened_at: '2026-12-03T16:00:00Z' }, { ticker: 'P-1', opened_at: '2026-12-03T15:00:00Z' }] } }
+  assert.deepEqual(booksAsked(read, 'SEL'), ['P-2', 'P-1', 'SEL'], 'once the portfolio is read, its positions are the ones asked for')
   assert.deepEqual(booksAsked({ shot: {} }, null), [])
   const live = { server_ms: 10000, book: { ticker: 'SEL', stale: true, age_ms: 4200 }, books: { 'H-1': { ticker: 'H-1', ts_ms: 9800 } } }
   assert.equal(staleBookReason({ live, liveAt: 1000 }, 'SEL', 1300), 'The order book for this market is 5 s old; buying and closing wait for a fresh one.')
@@ -652,18 +748,56 @@ test('the history read keeps the backend\'s market row, so a paper row on a mark
   assert.equal(tickerName(run.desk.state, SERVER_MS, 'OLD-1'), 'BTC above $52,000 at 9:30 AM')
 })
 
-test('P10: a pinned window that left the list unpins to the opening market; a pinned settled one stays', async () => {
-  const run = harness()
+test('P10 and 5: a picked window is let go only when Kalshi says it ended; a partial or slow list keeps it, and a settled one stays', async () => {
+  const closes = '1970-01-01T00:00:05.000Z'
+  const run = harness({ list: () => ({ open: [{ ticker: 'T-1', title: 'Window one', status: 'active', close_time: closes }, { ticker: 'T-2' }], settled: [] }) })
   run.desk.arm()
   await run.settle()
   run.desk.selectMarket('T-1')
+  run.desk.setTicket({ contracts: 3 })
   await run.settle()
+  const ticket = run.desk.state.ticket
+  // Kalshi slow: the list ran out of time and came back without the picked window
+  run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [], partial: true, error: 'Kalshi is slow: showing what loaded.' })
+  run.list().fn()
+  await run.settle()
+  assert.equal(selectedTicker(run.desk.state), 'T-1', '5: a market missing from a partial list has not ended, so it stays picked')
+  assert.equal(run.desk.state.ticket, ticket, '5: the ticket is not retargeted under him')
+  assert.equal(selectedMarket(run.desk.state).title, 'Window one', 'the kept pick keeps its last row, so it stays named')
+  // a full list that lacks it while Kalshi still says it is open: still kept
   run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  assert.equal(selectedTicker(run.desk.state), 'T-1')
+  assert.equal(run.desk.state.ticket, ticket)
+  // back in the list: an ordinary pick again
+  run.world.list = () => ({ open: [{ ticker: 'T-1', title: 'Window one', status: 'active', close_time: closes }, { ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  assert.deepEqual([run.desk.state.selection.ticker, run.desk.state.selection.kept, run.desk.state.selection.outside], ['T-1', false, null])
+  // the window's close time passes and the list no longer carries it: Kalshi says it ended, so the desk moves on
+  run.world.clock = 6000
+  run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [], partial: true })
   run.list().fn()
   await run.settle()
   assert.equal(run.desk.state.selection.ticker, null)
   assert.equal(selectedTicker(run.desk.state), 'T-2')
+  assert.notEqual(run.desk.state.ticket, ticket, 'the ticket starts over on the real close')
   assert.match(run.calls.at(-1), /^\/live\?ticker=T-2/, 'the next /live asks for the new market')
+  // a status of closed on /live says it too, whatever the clock
+  run.world.clock = 1000
+  run.world.list = () => ({ open: [{ ticker: 'T-3', status: 'active', close_time: closes }, { ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  run.desk.selectMarket('T-3')
+  await run.settle()
+  run.world.live = () => liveAnswer({ seq: 6, markets: { 'T-3': { status: 'closed', yes_bid_dollars: '0.9900' } } })
+  run.live().fn()
+  await run.settle()
+  run.world.list = () => ({ open: [{ ticker: 'T-2' }], settled: [] })
+  run.list().fn()
+  await run.settle()
+  assert.equal(selectedTicker(run.desk.state), 'T-2', 'Kalshi said closed on /live')
   run.world.list = () => ({ open: [{ ticker: 'T-3' }], settled: [{ ticker: 'T-2', status: 'settled', result: 'yes' }] })
   run.desk.selectMarket('T-2')
   run.list().fn()
@@ -697,7 +831,7 @@ test('P26: a storage whose read throws opens on the default layout; one whose wr
   assert.equal(run.desk.state.layoutKept, true, 'nothing refused yet')
   const moved = nudgeWidget(run.desk.state.layout, 'market', 1)
   run.desk.setLayout(moved)
-  assert.deepEqual(run.desk.state.layout.order, ['orderbook', 'market', 'review', 'paperbook'], 'the move applies in memory')
+  assert.deepEqual(run.desk.state.layout.order, ['orderbook', 'market', 'review', 'watchlist', 'portfolio'], 'the move applies in memory')
   assert.equal(run.desk.state.layoutKept, false, 'the pane says the layout resets on reload')
 })
 
@@ -765,6 +899,26 @@ test('one banner line, the worst lane wins; a lane that fails without an age say
   assert.equal(chip(liveAnswer({ feed: failing })).banner, 'Coinbase did not answer.')
   assert.equal(chip(liveAnswer({ feed: { running: false, kalshi: { ok: false }, book: { ok: false }, spot: { ok: true, age_ms: 200 } } })).banner, 'The live feed is not running.')
   assert.equal(chip(liveAnswer({ feed: { running: true } })).banner, 'No Kalshi quote has arrived yet.')
+})
+
+// 3: the e2e run measured 57 s of "Kalshi did not answer" on clean reads, while the lane stepped back from 5 s.
+test('3: once reads succeed the banner says Kalshi is answering again and when reads are back to every second, never a blame', () => {
+  const recovering = {
+    running: true,
+    kalshi: { ok: true, age_ms: 400, every_ms: 1000 },
+    book: { ok: false, age_ms: 4200, every_ms: 5000, stale_ms: 4200, cause: null, note: 'Kalshi is answering again; reads are back to every 1 s in 54 s; the book is 4 s old; showing the one last read', recovering: { every_ms: 5000, back_to_ms: 1000, in_ms: 54000, source: 'Kalshi' } },
+    spot: { ok: true, age_ms: 200 },
+  }
+  const status = chip(liveAnswer({ feed: recovering }))
+  assert.equal(status.banner, 'Kalshi is answering again; reads are back to every 1 s in 54 s.')
+  assert.doesNotMatch(status.banner, /did not answer|answered slowly|turning reads away/)
+  assert.equal(status.word, 'Delayed', 'the prices are still 4 s old, and the chip says so')
+  const later = chip(liveAnswer({ feed: recovering }), { liveAt: 1000, now: 3200 })
+  assert.equal(later.banner, 'Kalshi is answering again; reads are back to every 1 s in 52 s.', 'the count follows the answer\'s age')
+  const stillFailing = { ...recovering, book: { ...recovering.book, cause: 'Kalshi answered 429; slowed to every 5 s', recovering: null } }
+  assert.equal(chip(liveAnswer({ feed: stillFailing })).banner, 'Prices are 4 s behind: Kalshi is turning reads away (429). Showing the last ones.', 'while it still fails, the cause is said')
+  const atTwo = { ...recovering, book: { ok: true, age_ms: 1900, every_ms: 2000, stale_ms: null, cause: null, recovering: { every_ms: 2000, back_to_ms: 1000, in_ms: 20000, source: 'Kalshi' } } }
+  assert.equal(chip(liveAnswer({ feed: atTwo })).banner, null, 'prices in time while it steps down: nothing to say')
 })
 
 test('a lane with no read yet says "starting", never a dash or an age', () => {

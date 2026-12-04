@@ -1,0 +1,248 @@
+/* Kalshi desk, web dashboard page. Built by plugins/kalshi_desk/desktop/build.mjs; do not edit. */
+.kd-phone .fdesk{font-size:14px}
+.kd-phone .fdesk button,.kd-phone .fdesk input,.kd-phone .fdesk select{font-size:inherit}
+.kd-phone .fdesk-top h1{font-size:15px}
+.kd-phone .fdesk-tag{font-size:14px}
+.kd-phone .fdesk-status{font-size:14px}
+.kd-phone .fdesk-tabs button{font-size:14px}
+.kd-phone .fdesk-card h2{font-size:14px}
+.kd-phone .fdesk-card h3{font-size:15px}
+.kd-phone .fdesk-search{font-size:14px}
+.kd-phone .fdesk-row .title{font-size:14px}
+.kd-phone .fdesk-row .meta{font-size:14px}
+.kd-phone .fdesk-px .yes{font-size:14px}
+.kd-phone .fdesk-px .no{font-size:14px}
+.kd-phone .fdesk-badge{font-size:14px}
+.kd-phone .fdesk-q .l{font-size:14px}
+.kd-phone .fdesk-q .v{font-size:26px}
+.kd-phone .fdesk-q .s{font-size:14px}
+.kd-phone .fdesk-facts{font-size:14px}
+.kd-phone .fdesk-btn{font-size:14px}
+.kd-phone .fdesk-fine{font-size:14px}
+.kd-phone .fdesk-fine code{font-size:14px}
+.kd-phone .fdesk-read{font-size:14px}
+.kd-phone .fdesk-not-pick{font-size:14px}
+.kd-phone .fdesk-chip{font-size:14px}
+.kd-phone .fdesk-chip b{font-size:14px}
+.kd-phone .fdesk-kpi .l{font-size:14px}
+.kd-phone .fdesk-kpi .v{font-size:20px}
+.kd-phone .fdesk-kpis.two .v{font-size:18px}
+.kd-phone .fdesk-table{font-size:14px}
+.kd-phone .fdesk-table th{font-size:14px}
+.kd-phone .fdesk-kpis.five .v{font-size:18px}
+.kd-phone .fdesk-form label{font-size:14px}
+.kd-phone .fdesk-form input,.kd-phone .fdesk-form select{font-size:14px}
+.kd-phone .fdesk-setrow{font-size:14px}
+.kd-phone .fdesk-gate h3{font-size:14px}
+.kd-phone .fdesk-gate p{font-size:14px}
+.kd-phone .fdesk-rule-grid label,.kd-phone .fdesk-static{font-size:14px}
+.kd-phone .fdesk-rule-grid input,.kd-phone .fdesk-rule-grid select{font-size:14px}
+.kd-phone .fdesk-static-value{font-size:14px}
+.kd-phone .fdesk-switch{font-size:14px}
+.kd-phone .fdesk-switch button{font-size:14px}
+.kd-phone .fdesk-lockbox h3{font-size:14px}
+.kd-phone .fdesk-amount{font-size:28px}
+.kd-phone .fdesk-modal h3{font-size:16px}
+.kd-phone .fdesk-src{font-size:14px}
+@container fdesk (min-width: 640px){
+.kd-phone .fdesk-kpis.five .v{font-size:20px}
+}
+@container fdesk (min-width: 640px){
+.kd-phone .fdesk-tabs button{font-size:14px}
+}
+.kd-phone .fdesk.kd{font-size:14px}
+.kd-phone .kd-top h1{font-size:18px}
+.kd-phone .kd-label{font-size:14px}
+.kd-phone .kd-owner b{font-size:15px}
+.kd-phone .kd-src{font-size:14px}
+.kd-phone .kd-cash b{font-size:17px}
+.kd-phone .kd .fdesk-tag{font-size:14px}
+.kd-phone .kd-live{font-size:14px}
+.kd-phone .kd-live b{font-size:14px}
+.kd-phone .kd-live .kd-clock{font-size:15px}
+.kd-phone .kd-lanes{font-size:14px}
+.kd-phone .kd-mode-opt{font-size:14px}
+.kd-phone .kd-mode-error{font-size:14px}
+.kd-phone .kd-mode-why{font-size:14px}
+.kd-phone .kd-testdata{font-size:14px}
+.kd-phone .kd-note{font-size:14px}
+.kd-phone .kd .kd-old{font-size:14px}
+.kd-phone .kd-srcline{font-size:14px}
+.kd-phone .kd-lag{font-size:14px}
+.kd-phone .kd-wait{font-size:14px}
+.kd-phone .kd-inuse{font-size:14px}
+.kd-phone .kd-tdtag{font-size:14px}
+.kd-phone .kd-amber{font-size:14px}
+.kd-phone .kd-status{font-size:14px}
+.kd-phone .kd-setting{font-size:14px}
+.kd-phone .kd-bar-label{font-size:14px}
+.kd-phone .kd-said{font-size:14px}
+.kd-phone .kd-ghost{font-size:14px}
+.kd-phone .kd-link{font-size:inherit}
+.kd-phone .kd-w-head h2{font-size:14.5px}
+.kd-phone .kd-grip,.kd-phone .kd-wbtn{font-size:15px}
+.kd-phone .kd-resize{font-size:14px}
+.kd-phone .kd-w-note{font-size:14px}
+.kd-phone .kd-switching{font-size:14px}
+.kd-phone .kd .fdesk-card h2{font-size:14px}
+.kd-phone .kd .fdesk-fine{font-size:14px}
+.kd-phone .kd .fdesk-fine code{font-size:14px}
+.kd-phone .kd .fdesk-read{font-size:14.5px}
+.kd-phone .kd .fdesk-q .l,.kd-phone .kd .fdesk-kpi .l{font-size:14px}
+.kd-phone .kd .fdesk-q .s{font-size:14px}
+.kd-phone .kd .fdesk-kpi .v{font-size:20px}
+.kd-phone .kd .fdesk-kpi .s{font-size:14px}
+.kd-phone .kd .kd-kpis .v{font-size:18px}
+.kd-phone .kd .fdesk-table{font-size:14px}
+.kd-phone .kd .fdesk-table th{font-size:14px}
+.kd-phone .kd .fdesk-gate h3,.kd-phone .kd .fdesk-lockbox h3{font-size:14px}
+.kd-phone .kd .fdesk-gate p,.kd-phone .kd .fdesk-facts,.kd-phone .kd .fdesk-setrow{font-size:14px}
+.kd-phone .kd .fdesk-src{font-size:14px}
+.kd-phone .kd .fdesk-badge{font-size:14px}
+.kd-phone .kd .fdesk-not-pick{font-size:14px}
+.kd-phone .kd .fdesk-form label,.kd-phone .kd .fdesk-rule-grid label,.kd-phone .kd .fdesk-static{font-size:14px}
+.kd-phone .kd .fdesk-form input,.kd-phone .kd .fdesk-form select,.kd-phone .kd .fdesk-rule-grid input,.kd-phone .kd .fdesk-rule-grid select,.kd-phone .kd .fdesk-search{font-size:15px}
+.kd-phone .kd .fdesk-btn{font-size:14px}
+.kd-phone .kd .fdesk-chip{font-size:14px}
+.kd-phone .kd .fdesk-px .no,.kd-phone .kd .fdesk-row .meta,.kd-phone .kd .fdesk-status,.kd-phone .kd .fdesk-tabs button{font-size:14px}
+.kd-phone .kd .fdesk-switch button{font-size:14px}
+.kd-phone .kd-open-market{font-size:14px}
+.kd-phone .kd-live-missing{font-size:14px}
+.kd-phone .kd-mticker{font-size:14px}
+.kd-phone .kd-ticket .kd-tk-market{font-size:16px}
+.kd-phone .kd-tk-side .l{font-size:14px}
+.kd-phone .kd-tk-side .v{font-size:22px}
+.kd-phone .kd-tk-fields label{font-size:14px}
+.kd-phone .kd-tk-fields input{font-size:15px}
+.kd-phone .kd-money{font-size:14.5px}
+.kd-phone .kd-ticket .kd-add{font-size:15px}
+.kd-phone .kd-tk-pos-title,.kd-phone .kd-even h3,.kd-phone .kd-last5 h3{font-size:14px}
+.kd-phone .kd-position p{font-size:14px}
+.kd-phone .kd-position-rows li{font-size:14px}
+.kd-phone .kd-row-error{font-size:14px}
+.kd-phone .kd-book-note{font-size:14px}
+.kd-phone .kd-book-set{font-size:14px}
+.kd-phone .kd-nofresh{font-size:14px}
+.kd-phone .kd-book-tabs button{font-size:14px}
+.kd-phone .kd-count{font-size:14px}
+.kd-phone .kd-totals{font-size:14px}
+.kd-phone .kd-about summary{font-size:14px}
+.kd-phone .kd-review-name{font-size:15px}
+.kd-phone .kd-facts dt{font-size:14px}
+.kd-phone .kd-facts dd{font-size:14.5px}
+.kd-phone .kd-even p{font-size:14px}
+.kd-phone .kd-last5-list li{font-size:14px}
+.kd-phone .kd-event{font-size:14px}
+.kd-phone .kd-event select{font-size:14px}
+.kd-phone .kd-mtitle{font-size:16px}
+.kd-phone .kd-msub{font-size:14px}
+.kd-phone .kd-mtick{font-size:14px}
+.kd-phone .kd-beat .l{font-size:14px}
+.kd-phone .kd-beat .l b{font-size:14px}
+.kd-phone .kd-beat .spot{font-size:24px}
+.kd-phone .kd-beat .diff{font-size:14px}
+.kd-phone .kd-qbtn .l{font-size:14px}
+.kd-phone .kd-qbtn .v{font-size:26px}
+.kd-phone .kd-qbtn .s{font-size:14px}
+.kd-phone .kd-ranges button{font-size:14px}
+.kd-phone .kd-ranges .note{font-size:14px}
+.kd-phone .kd-list-head{font-size:14px}
+.kd-phone .kd .fdesk-row.kd-strike .title{font-size:14.5px}
+.kd-phone .kd .fdesk-row.kd-strike .meta{font-size:14px}
+.kd-phone .kd-px{font-size:15.5px}
+.kd-phone .kd-settled h3{font-size:14.5px}
+.kd-phone .kd-side button{font-size:14px}
+.kd-phone .kd-lad-head{font-size:14px}
+.kd-phone .kd-lev{font-size:14.5px}
+.kd-phone .kd-spread{font-size:14px}
+.kd-phone .kd-spread b{font-size:14px}
+.kd-phone .kd-pin{font-size:16px}
+.kd-phone .kd-pin-error{font-size:14px}
+.kd-phone .kd-search-error{font-size:14px}
+.kd-phone .kd-found-open .title{font-size:14.5px}
+.kd-phone .kd-found-open .meta{font-size:14px}
+.kd-phone .kd-found-px{font-size:14px}
+.kd-phone .kd-oversold{font-size:14px}
+.kd-phone .kd-pf-mode{font-size:14px}
+.kd-phone .kd-pf-label{font-size:15px}
+.kd-phone .kd-order-what b{font-size:14px}
+.kd-phone .kd-edit{font-size:14.5px}
+.kd-phone .kd-confirm{font-size:14px}
+.kd-phone .kd-rail-title{font-size:14px}
+.kd-phone .kd-rail-name{font-size:14px}
+.kd-phone .kd-rail-meta{font-size:14px}
+.kd-phone .kd-rail-move{font-size:14px}
+.kd-phone .kd-acct h4{font-size:14.5px}
+.kd-phone .kd-acct-confirm p{font-size:14px}
+.kd-phone .kd .kd-acct-btn,.kd-phone .kd-acct-env,.kd-phone .kd-acct-link{font-size:14px}
+.kd-phone .kd-acct-label{font-size:14px}
+.kd-phone .kd-acct-input{font-size:15px}
+.kd-phone .kd-acct-pem{font-size:14px}
+.kd-phone .kd-acct-fp{font-size:14px}
+.kd-phone .kd-acct-paste{font-size:14px}
+.kd-phone .kd-acct-ok{font-size:14px}
+.kd-phone .kd-acct-said{font-size:14px}
+.kd-phone .kd-acct-send{font-size:14px}
+.kd-phone .kd-cup{font-size:14px}
+.kd-phone .kd-cup h3{font-size:14px}
+.kd-phone .kd-cup .kd-cup-fine{font-size:14px}
+.kd-phone .kd-cup-clock{font-size:16px}
+.kd-phone .kd-cup-tabs button{font-size:14px}
+.kd-phone .kd-cup-table{font-size:14px}
+.kd-phone .kd-cup-table th{font-size:14px}
+.kd-phone .kd-cup-table th button{font-size:14px}
+.kd-phone .kd-cup-tag{font-size:14px}
+.kd-phone .kd-cup-name{font-size:14px}
+.kd-phone .kd-cup-live{font-size:14px}
+.kd-phone .kd-cup-facts dt{font-size:14px}
+.kd-phone .kd-cup-short{font-size:14px}
+.kd-phone .kd-cup-row{font-size:14px}
+.kd-phone .kd-cup-says{font-size:14px}
+.kd-phone .kd-cup-events{font-size:14px}
+@container (max-width:640px){
+.kd-phone .kd-cup-table tbody td[data-label]::before{font-size:14px}
+}
+
+.kd-dash{--ui-text-primary:var(--midground-base,#ffe6cb);--ui-text-secondary:color-mix(in srgb,var(--midground-base,#ffe6cb) 80%,var(--background-base,#041c1c));--ui-text-tertiary:color-mix(in srgb,var(--midground-base,#ffe6cb) 70%,var(--background-base,#041c1c));--ui-text-quaternary:color-mix(in srgb,var(--midground-base,#ffe6cb) 62%,var(--background-base,#041c1c));--ui-bg-editor:var(--background-base,#041c1c);--ui-bg-card:color-mix(in srgb,var(--midground-base,#ffe6cb) 4%,var(--background-base,#041c1c));--ui-bg-elevated:color-mix(in srgb,var(--midground-base,#ffe6cb) 8%,var(--background-base,#041c1c));--ui-bg-tertiary:color-mix(in srgb,var(--midground-base,#ffe6cb) 12%,var(--background-base,#041c1c));--ui-stroke-secondary:color-mix(in srgb,var(--midground-base,#ffe6cb) 18%,transparent);--ui-control-hover-background:color-mix(in srgb,var(--midground-base,#ffe6cb) 10%,transparent);--ui-row-hover-background:color-mix(in srgb,var(--midground-base,#ffe6cb) 6%,transparent);--ui-cyan:#22d3ee;--ui-green:#4ade80;--ui-red:#fb2c36;--ui-yellow:#ffbd38;color:var(--ui-text-primary)}
+.kd-dash .fdesk{height:auto;overflow:visible;scrollbar-gutter:auto}
+.kd-dash .kd-page .kd-top{padding-left:12px;padding-right:12px}
+.kd-phone .kd-top{gap:8px;padding:8px 10px 6px}
+.kd-phone .kd-top::before{content:"";order:1;flex:0 0 100%;height:0}
+.kd-phone .kd-top > *{order:2}
+.kd-phone .kd-top > .kd-mode,.kd-phone .kd-top > .kd-live{order:0}
+.kd-phone .kd-spacer{display:none}
+.kd-phone .kd-live{white-space:normal;flex-wrap:wrap;row-gap:2px}
+.kd-phone .kd-mode{flex-wrap:wrap}
+.kd-phone .kd-mode-opt{padding:0 16px}
+.kd-phone .kd-bar{padding:8px 0}
+.kd-phone .kd-menu{margin:0 0 8px}
+.kd-phone .kd-stage{padding:0 0 14px}
+.kd-phone .kd-pw-head{flex-wrap:wrap;padding:2px 2px 2px 12px}
+.kd-phone .kd-w-head h2{white-space:normal;overflow:visible;font-size:16px}
+.kd-pw-tools{display:inline-flex;gap:2px;margin-left:auto}
+.kd-phone .kd-pw-tools .kd-wbtn{font-size:18px}
+.kd-phone .kd-wbtn:disabled{opacity:.4}
+.kd-phone button,.kd-phone input,.kd-phone select,.kd-phone summary{min-height:44px}
+.kd-phone button{min-width:44px}
+.kd-phone summary{padding:12px 0}
+.kd-phone .kd-link,.kd-phone .kd-open-market{display:inline-flex;align-items:center}
+.kd-phone .kd-open-market{flex-direction:column;align-items:flex-start;justify-content:center}
+.kd-phone .kd.fdesk input,.kd-phone .kd.fdesk select,.kd-phone .kd.fdesk textarea{font-size:16px}
+.kd-phone .fdesk-table-wrap{overflow-x:auto;max-width:100%}
+.kd-phone .fdesk-table th:first-child,.kd-phone .fdesk-table td:first-child{position:sticky;left:0;z-index:1;background:var(--ui-bg-card)}
+.kd-phone svg text{font-size:14px}
+.kd-phone [title]:not(button):not(input):not(select){text-decoration:underline dotted;text-underline-offset:3px}
+.kd-phone .kd .kd-pf-summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+.kd-phone .kd-book-tabs{flex:1 1 100%;min-width:0;flex-wrap:nowrap;overflow-x:auto}
+.kd-phone .kd-book-tabs button{flex:0 0 auto;white-space:nowrap}
+.kd-phone .kd-order-groups{grid-template-columns:minmax(0,1fr)}
+.kd-phone .kd-order-group{min-width:0}
+.kd-phone .kd-rail-row{min-height:44px}
+.kd-phone .kd-cup-wrap{overflow-x:auto;max-width:100%}
+.kd-phone .kd-cup-table{width:max-content;min-width:100%}
+.kd-phone .kd-cup-table thead tr,.kd-phone .kd-cup-table tbody tr{display:table-row}
+.kd-phone .kd-cup-table thead th,.kd-phone .kd-cup-table tbody td{padding:5px 8px;border-bottom:1px solid var(--ui-stroke-secondary)}
+.kd-phone .kd-cup-table tbody td[data-label]::before{content:none}
+.kd-phone .kd-cup-table th:first-child,.kd-phone .kd-cup-table td:first-child{position:sticky;left:0;z-index:1;background:var(--ui-bg-card)}
+.kd-tip{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:6px 6px 6px 12px;border:1px solid var(--ui-stroke-secondary);border-radius:10px;background:var(--ui-bg-card)}
+.kd-tip p{flex:1;min-width:0;font-size:14px;overflow-wrap:anywhere}

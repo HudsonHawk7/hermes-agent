@@ -41,6 +41,27 @@ def no_real_keychain(monkeypatch):
     monkeypatch.setattr(vault_keychain, "os_keyring", unreachable)
 
 
+class _NeverStarted:
+    def start(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def no_cup_runner_thread(monkeypatch):
+    """Loading ``plugin_api.py`` starts the Kalshi Cup runner's thread (``cup.runner.ensure_running``). In tests that
+    thread is made and never started, so no route test leaves a runner ticking on the feed or holding the cup lock.
+    Only the runner's thread, by its name: every other context thread (the feed's) is the real one, and the runner's
+    own tests pass their own thread factories. The plugin loads under a fresh package alias per test, so the patch
+    sits on the helper it imports, not on a module attribute."""
+    from agent import memory_provider
+    from plugins.kalshi_desk.cup.runner import THREAD_NAME
+    real = memory_provider.spawn_context_thread
+
+    def spawn(target, *, name, **kwargs):
+        return _NeverStarted() if name == THREAD_NAME else real(target, name=name, **kwargs)
+    monkeypatch.setattr(memory_provider, "spawn_context_thread", spawn)
+
+
 @pytest.fixture
 def keychain(monkeypatch):
     from agent import vault_keychain

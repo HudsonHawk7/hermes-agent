@@ -1,5 +1,5 @@
-// Real ticket: what a real order on the ticket draft would cost, and that live trading is not installed in this
-// build. It has no control: nothing here can send an order.
+// Real ticket: what a real order on the ticket draft would cost, and the desk's own sentence on sending one. It has
+// no control: nothing here can send an order.
 import { useId } from 'react'
 import { h } from '../jsx.mjs'
 import { askFor, dollars } from '../pane.mjs'
@@ -8,10 +8,12 @@ import { LIVE_NOT_INSTALLED, setrow } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
 import { namer, selectedMarket } from '../store.mjs'
 
-// The snapshot's own reason when it sends one, so the words match the top bar's disabled Live.
+// The snapshot's own sentence: why Live cannot be chosen when it cannot, else what the desk says about sending a
+// real order (the same words the top bar and the Account widget draw). Before the first read, LIVE_NOT_INSTALLED.
 function liveReason(shot) {
   const live = shot && shot.modes && shot.modes.live
-  return live && live.available !== true && live.reason ? live.reason : LIVE_NOT_INSTALLED
+  if (live && live.available !== true && live.reason) return live.reason
+  return (live && live.send_reason) || LIVE_NOT_INSTALLED
 }
 
 function RealTicket({ shot, ticket, market, words }) {
@@ -34,7 +36,7 @@ function RealTicket({ shot, ticket, market, words }) {
       : 'No open market in this read.'),
     h('p', { className: 'fdesk-fine' }, amount == null
       ? 'Nothing to price without a market.'
-      : `A real order like this would cost ${dollars(amount)}${fee == null ? '' : `, plus about ${dollars(fee)} in taker fees at the schedule`}. This build cannot place it.`),
+      : `A real order like this would cost ${dollars(amount)}${fee == null ? '' : `, plus about ${dollars(fee)} in taker fees at the schedule`}.`),
     h('div', { style: { margin: '12px 0' } },
       setrow('kalshi.api_key_id', `${keys.api_key_id || 'NULL'} · secret, never shown`, keys.api_key_id === 'set' ? undefined : 'kalshi-null fdesk-null'),
       setrow('kalshi.private_key', `${keys.private_key || 'NULL'} · secret, never shown`, keys.private_key === 'set' ? undefined : 'kalshi-null fdesk-null')),

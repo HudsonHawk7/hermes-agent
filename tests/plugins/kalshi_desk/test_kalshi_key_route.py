@@ -144,10 +144,10 @@ def test_replacing_a_connected_key_needs_replace_and_revokes_the_seal_first(desk
     assert not desk.root.joinpath(*SEAL).exists()
     status = _account(desk, token)
     assert (status["armed"], status["send_ready"], status["account"]["state"]) == (False, False, "key_made")
-    assert status["send_reason"] == "Connect your Kalshi account first."
+    assert status["armed_reason"] == "Connect your Kalshi account first."
     desk.answers(NO_POSITION)
     refused = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token)
-    assert refused.status_code == 403 and desk.state["transport"].calls == []
+    assert refused.status_code == 410 and desk.state["transport"].calls == []
 
 
 @pytest.mark.parametrize("body", [{"environment": "staging", "replace": False}, {**PROD, "replace": "yes"},
@@ -201,10 +201,11 @@ def test_a_read_only_key_keeps_live_mode_but_the_send_says_so(desk, token):
     armed = _call(desk.client, "post", "/live/arm", ARM, token)
     assert armed.status_code == 200, armed.text
     status = armed.json()
-    assert (status["armed"], status["send_ready"], status["send_reason"]) == (False, False, "This key is read-only.")
+    assert (status["armed"], status["send_ready"], status["armed_reason"]) == (False, False, "This key is read-only.")
+    # the send gate's own read-only refusal is held in test_kalshi_connector; the route refuses before it here
     desk.answers(NO_POSITION)
     prepare = _call(desk.client, "post", "/live/ticket/prepare", TICKET, token)
-    assert prepare.status_code == 403 and prepare.json()["detail"] == "This key is read-only. Nothing was sent."
+    assert prepare.status_code == 410 and desk.state["transport"].calls == []
 
 
 @pytest.mark.parametrize("answers,message", [
@@ -245,8 +246,8 @@ def test_disconnect_removes_the_key_and_the_seal(desk, token, keychain):
     assert not desk.root.joinpath(*SEAL).exists()
     assert not desk.root.joinpath("kalshi_desk", "live", "credentials.json").exists()
     status = _account(desk, token)
-    assert (status["mode"], status["armed"], status["send_reason"]) == ("live", False,
-                                                                        "Connect your Kalshi account first.")
+    assert (status["mode"], status["armed"], status["armed_reason"]) == ("live", False,
+                                                                         "Connect your Kalshi account first.")
     transport = desk.answers(created())
     read = _call(desk.client, "get", "/live/balance", headers=token)
     assert read.status_code == 409 and transport.calls == []
