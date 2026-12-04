@@ -126,6 +126,8 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     _update_fallback_context_compressor(agent)
     _reresolve_fallback_reasoning_config(agent)
     _rescope_fallback_extra_body(agent, old_model, old_provider, old_base_url)
+    from agent.fast_mode import rescope_fast_overrides
+    rescope_fast_overrides(agent)  # the old model's speed / service_tier must not ride into this route
     if commit_pool_choice and choice is not None:
         choice.commit()
     return old_model, old_provider
@@ -172,6 +174,10 @@ def reinstall_runtime_snapshot(agent: Any, rt: dict[str, Any]) -> None:
     # Undo the identity rewrite so the prompt is byte-identical to the stored copy again
     # (prefix cache match).
     rewrite_prompt_model_identity(agent, rt["model"], rt["provider"])
+    # The snapshot's overrides are from when it was taken; the session's fast setting may have
+    # changed since (the pill toggled mid-fallback). Re-derive for the route reinstalled now.
+    from agent.fast_mode import rescope_fast_overrides
+    rescope_fast_overrides(agent)
 
 
 def reinstall_primary_runtime(
