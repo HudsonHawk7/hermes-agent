@@ -1219,6 +1219,9 @@ DEFAULT_CONFIG = {
         # an explicit number applies everywhere; 0 = unlimited.
         "max_calls_per_image": None,
         "replay_recent_images": 3,  # newest user images re-sent on turns rebuilt from state.db; 0 = off
+        # Earlier user turns whose pictures/videos still go to the model. null = 0: this turn's
+        # media only; older media goes as a text stand-in ("[picture the user sent at 18:42]").
+        "media_past_turns": None,
     },
     # "Hey Hermes" hands-free wake word: always-on, on-device hotword detection that starts a fresh
     # voice session. Off by default; toggle with /wake.
