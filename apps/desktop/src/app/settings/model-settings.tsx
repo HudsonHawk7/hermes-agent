@@ -64,6 +64,9 @@ import { SettingsDisclosure } from './settings-card'
 import { useSettingsEditsActiveAgent } from './settings-owner-request'
 import { dismissStaleAux, readStaleAuxDismissal, staleAuxFingerprint } from './stale-aux-dismissal'
 
+// How long the Model page waits on a silent backend before it says so (a notice, not a timeout).
+const MODEL_SETTINGS_SLOW_NOTICE_MS = 8_000
+
 // Skeleton mirror of the Model settings DOM so the page keeps its shape while
 // the provider/model catalog loads, instead of collapsing to a centered
 // spinner. Same containers/rhythm as the real render below.
@@ -581,6 +584,22 @@ export function ModelSettings({
     void refresh()
   }, [refresh])
 
+  // A backend that is still booting (or wedged) leaves every read pending; flip to a visible "not answered
+  // yet" after a short delay instead of a skeleton with no end.
+  const [slowLoad, setSlowLoad] = useState(false)
+
+  useEffect(() => {
+    if (!loading) {
+      setSlowLoad(false)
+
+      return
+    }
+
+    const timer = window.setTimeout(() => setSlowLoad(true), MODEL_SETTINGS_SLOW_NOTICE_MS)
+
+    return () => window.clearTimeout(timer)
+  }, [loading])
+
   // A profile switch swaps the backend under the mounted panel — reload for the
   // new profile (bumping the epoch first so any in-flight A request is discarded).
   useOnProfileSwitch(() => {
@@ -1089,7 +1108,14 @@ export function ModelSettings({
   }
 
   if (loading && !mainModel) {
-    return <ModelSettingsSkeleton subpage={subpage} />
+    // Never an endless skeleton: once the backend is slow past the notice delay, say so in plain words
+    // while the reads keep running (t_fd3d8f08 R6).
+    return (
+      <>
+        {slowLoad && <p className="px-1 pb-2 text-xs text-muted-foreground">{m.stillLoading}</p>}
+        <ModelSettingsSkeleton subpage={subpage} />
+      </>
+    )
   }
 
   const errorNotice = error && (
