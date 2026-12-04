@@ -17,7 +17,7 @@
  *    and the future seam for per-plugin capability grants.
  *  - `ui.*` — the design language, so plugin UI looks native by default.
  */
-import { computed, type ReadableAtom } from 'nanostores'
+import { atom, computed, type ReadableAtom } from 'nanostores'
 
 import { capabilityScoped, getApiRequestConnection } from '@/api/client'
 import { mutateSessionFenced } from '@/api/sessions'
@@ -260,6 +260,59 @@ const $focusedChatOwnerState = computed(
 $focusedChatOwnerState.subscribe(state => {
   setPluginRestOwner(state.owner, state.sessionId)
 })
+
+/**
+ * Who is speaking in the group room the user has open, or null.
+ *
+ * A room has several owners, so the focused-chat ladder above answers
+ * `unresolved` there and the call and scene panes would sit behind "pick who
+ * this pane is for" — the user would pick a girl by hand every turn (GM 12/1).
+ * The room surface knows the turn order, so it publishes the member whose turn
+ * is running and keeps her until the next member speaks; the panes and the
+ * companion chooser read this instead of guessing. Cleared when the room
+ * closes, when the user opens a bot, and when the room is disbanded.
+ */
+export interface PluginRoomSpeaker {
+  /** Connection the speaking bot's gateway is reached on. */
+  connectionId: string
+  /** Profile (bot key) whose turn is running. */
+  profile: string
+  /** Room key (the group chat's name) this speaker belongs to. */
+  room: string
+}
+
+const $roomSpeaker = atom<PluginRoomSpeaker | null>(null)
+
+/**
+ * Publish the room's current speaker, or clear it with null. Idempotent: a
+ * repeat of the same speaker does not touch subscribers, and a speaker without
+ * a profile or room clears instead of publishing half a scope.
+ */
+export function publishRoomSpeaker(speaker: null | PluginRoomSpeaker): void {
+  const profile = String(speaker?.profile ?? '').trim()
+  const room = String(speaker?.room ?? '').trim()
+
+  if (!speaker || !profile || !room) {
+    if ($roomSpeaker.get() !== null) {
+      $roomSpeaker.set(null)
+    }
+
+    return
+  }
+
+  const next: PluginRoomSpeaker = {
+    connectionId: String(speaker.connectionId || '').trim(),
+    profile,
+    room
+  }
+  const current = $roomSpeaker.get()
+
+  if (current && current.connectionId === next.connectionId && current.profile === next.profile && current.room === next.room) {
+    return
+  }
+
+  $roomSpeaker.set(next)
+}
 
 /** Runtime session id → mid-turn. Not gateway socket state. */
 const $busyBySession = computed($sessionStates, states => {
@@ -629,6 +682,14 @@ const hostBase = {
      * home). `focusedSessionOwner` stays the two-way projection.
      */
     focusedChatOwnerState: readonlyAtom<PluginFocusedChatOwnerState>($focusedChatOwnerState),
+    /**
+     * Who is speaking in the group room on screen, or null. A room has several
+     * owners, so `focusedChatOwnerState` answers `unresolved` there; the room
+     * surface publishes the member whose turn is running instead, and the call
+     * and scene panes follow her each turn with no manual pick. Null whenever
+     * no room is open, so a 1:1 chat keeps the focused owner.
+     */
+    roomSpeaker: readonlyAtom<PluginRoomSpeaker | null>($roomSpeaker),
     /** Owner profile of the focused chat, from its stored owner. Answers ''
      *  when a chat is on screen and its owner cannot be resolved — treat that
      *  as "unknown", never as the ambient profile. Compatibility projection of

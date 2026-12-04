@@ -28,6 +28,9 @@ import {
 } from './group-membership'
 import { normalizeGroupPictureSettings } from './group-picture-settings'
 import {
+  noteGroupSpeaker
+} from './group-speaker'
+import {
   addFreshThreadRoomContext,
   formatFreshThreadRoomContext,
   GROUP_PROMPT_HEADER_PREFIX
@@ -1280,6 +1283,10 @@ async function runGroupChatMemberTurnLeased(
       member: groupMemberKey(member),
       thread
     })
+
+    // Her turn is the one on screen now: the call and scene panes follow her
+    // until the next member speaks (GM 12/1), with no "pick who this pane is for".
+    noteGroupSpeaker(group, member)
 
     const { before, leftover, runtimeIds, snapshot } = await prepareGroupTurnBaseline(member, runtime, stored)
 
