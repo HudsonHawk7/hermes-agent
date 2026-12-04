@@ -24,6 +24,12 @@ from tui_gateway.transport import serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
 
 _log = logging.getLogger(__name__)
+# tui_gateway.* is the gui component (gui.log). The operator reads this stall in gateway.log.
+_loop_lag_log = logging.getLogger("gateway.loop_lag")
+
+# A Desktop frame the GM can feel is past ~100 ms. 75 ms leaves margin so the log names
+# the method before that frame is late, without warning on a normal short handler.
+_LOOP_LAG_WARN_S = 0.075
 
 # Scale-to-zero: tell the (separate) gateway process a dashboard/desktop/TUI client is attached via
 # the mtime of a marker file it reads in its idle predicate (gateway/scale_to_zero.py). Clients ping
@@ -161,6 +167,13 @@ class WSTransport:
         #: The served profile home whose skin this peer follows (None = the launch home); see change_watcher.
         self.skin_home: str | None = None
         self._closed = False
+        #: RPC method this socket is inside, or None between frames. The loop-lag watchdog reads it.
+        self._inflight: str | None = None
+        #: Method that left during the watchdog's current tick, and that tick's number. A stall
+        #: ends before the watchdog wakes, so the name has to outlive the clear or every log says none.
+        self._left_method: str | None = None
+        self._left_probe: int = 0
+        self._lag_probe: int = 0
         # Token-coalescing buffer. The lock guards the buffer + "armed" flag against worker threads
         # calling write(); the timer handle is only ever touched on the loop thread.
         self._token_lock = threading.Lock()
@@ -436,6 +449,30 @@ class _SendFailed(Exception):
     """Raised by handle_ws._reply when a reply could not be written: ends the read loop."""
 
 
+async def _watch_loop_lag(peer: str, transport: WSTransport) -> None:
+    """Log which method stalls this socket's dispatch thread. Log only: no drop, no timeout, no reorder."""
+    loop = asyncio.get_running_loop()
+    while True:
+        # A new tick each probe. A handler that leaves during this sleep stamps the tick, so the
+        # wake still names that method. The first stall of a method is never dropped.
+        probe = transport._lag_probe + 1
+        transport._lag_probe = probe
+        t0 = loop.time()
+        await asyncio.sleep(0.02)
+        lag = loop.time() - t0 - 0.02
+        if lag <= _LOOP_LAG_WARN_S:
+            continue
+        method = transport._inflight
+        if method is None and transport._left_probe == probe:
+            method = transport._left_method
+        _loop_lag_log.warning(
+            "ws loop lag peer=%s method=%s lag_ms=%s",
+            peer,
+            method if method else "none",
+            round(lag * 1000),
+        )
+
+
 async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: str | None = None,
                     operator: bool = False) -> None:
     """Run one WebSocket session. Wire-compatible with ``tui_gateway.entry``. *auth_identity* is the server-minted
@@ -460,6 +497,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
 
     pending: asyncio.Queue = asyncio.Queue(maxsize=_WS_DISPATCH_QUEUE_MAX)
     dispatcher: asyncio.Task | None = None
+    lag_watch: asyncio.Task | None = None
     concurrent_reads: set[asyncio.Task] = set()
     started_reads: set[asyncio.Task] = set()
     concurrent_read_slots = asyncio.Semaphore(_WS_CONCURRENT_READ_LIMIT)
@@ -612,7 +650,16 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 continue
             if await _hold_for_profile_start(req):
                 continue
-            await _dispatch_one(req)
+            # Name the frame before the handler, and keep that name across the clear so the
+            # watchdog can still read it. No logging and no clock read on this path.
+            assert transport is not None
+            transport._inflight = req_method
+            try:
+                await _dispatch_one(req)
+            finally:
+                transport._left_method = req_method
+                transport._left_probe = transport._lag_probe
+                transport._inflight = None
 
     async def _queue_request(req: Any) -> None:
         if _answers_open_request(req):
@@ -688,6 +735,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
             return
 
         dispatcher = asyncio.create_task(_dispatch_loop())
+        lag_watch = asyncio.create_task(_watch_loop_lag(peer, transport))
         while True:
             try:
                 raw = await _unless_dispatch_failed(ws.receive_text())
@@ -723,6 +771,14 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         pass
     finally:
         _client_left()
+        if lag_watch is not None:
+            lag_watch.cancel()
+            try:
+                await lag_watch
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                _log.debug("loop-lag watchdog failed peer=%s", peer, exc_info=True)
         if dispatcher is not None:
             # Finish the in-flight handler and the frames read before the disconnect (as the serial read loop
             # did) before the teardown below parks this transport's sessions. A cancelled connection (server
