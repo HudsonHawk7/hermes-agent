@@ -82,6 +82,8 @@ export const GROUP_SURFACE_ES = {
   },
   roster: {
     ...ROSTER_CHROME.es,
+    chatOwnerUnknown: chatId =>
+      `Este chat (${chatId}) no dice a qué bot pertenece, así que Bot Mode permanece cerrado para él. Ábrelo desde su bot para restaurar el propietario.`,
     search: "Buscar bots y chats de grupo",
     searchPlaceholder: "Buscar bots y chats de grupo…",
     newBotOrGroup: "Nuevo bot o chat de grupo",

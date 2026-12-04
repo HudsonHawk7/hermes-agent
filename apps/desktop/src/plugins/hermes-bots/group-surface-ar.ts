@@ -82,6 +82,8 @@ export const GROUP_SURFACE_AR = {
   },
   roster: {
     ...ROSTER_CHROME.ar,
+    chatOwnerUnknown: chatId =>
+      `هذه المحادثة (${chatId}) لا تحدد الروبوت الذي تنتمي إليه، لذا يبقى Bot Mode مغلقًا لها. افتحها من روبوتها لاستعادة المالك.`,
     search: "البحث عن روبوتات ومحادثات مجموعات",
     searchPlaceholder: "ابحث عن روبوتات ومحادثات مجموعات…",
     newBotOrGroup: "روبوت أو محادثة مجموعة جديدة",
