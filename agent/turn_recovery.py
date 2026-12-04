@@ -18,9 +18,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.conversation_compression import COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE
-from agent.fast_mode import (
-    FAST_STATUS_KIND, FAST_UNAVAILABLE_NOTICE, fast_mode_unprovisioned, mark_fast_mode_unavailable,
-)
+from agent.credential_auth_recovery import key_was_judged, refresh_after_401
+from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
 from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, classify_api_error
@@ -258,15 +257,12 @@ def recover_before_classification(
         if _recovered:
             return True, active_system_prompt
 
-    # Fast mode the account cannot serve (fast limit header 0, or "Usage credits are required for
-    # fast mode"): it can never succeed at fast speed and says nothing about standard-speed limits.
-    # Stop sending the fast key to this model and retry it once now, before credential rotation
-    # benches the key or a fallback moves the turn to another model. A second refusal on the same
-    # model is not caught here (already marked), so normal classification and fallback take it.
+    # Anthropic fast mode with no capacity: a 429 whose fast-mode limit header is 0 can never
+    # succeed at fast speed, and it says nothing about the key's standard-speed limits. Stop
+    # sending ``speed`` to this model and retry now, before credential rotation benches the key.
     if fast_mode_unprovisioned(api_error, api_kwargs) and mark_fast_mode_unavailable(agent):
-        from gateway.warning_notifications import DiagnosticText
-        agent._emit_status_kind(FAST_STATUS_KIND, DiagnosticText(FAST_UNAVAILABLE_NOTICE), origin="fast_mode_unavailable")
-        logger.warning("%sFast mode: %s refused fast for this account; standard speed for this session", agent.log_prefix, agent.model)
+        _vlines(agent, f"⚠️  Fast mode isn't available for {agent.model} on this Anthropic organization — using standard speed for this session, retrying...")
+        logger.warning("%sFast mode: %s has a fast-mode limit of 0; standard speed for this session", agent.log_prefix, agent.model)
         return True, active_system_prompt
 
     # Some providers 4xx on image_url content: record the (provider, model) and retry;
@@ -413,59 +409,20 @@ def _print_anthropic_401_diagnostics(agent: Any, key: Any) -> None:
 def _refresh_credentials_after_401(
     agent: Any, api_error: Exception, _retry: TurnRetryState, status_code: Optional[int]
 ) -> bool:
-    """Per-provider one-shot credential refresh on 401 (codex/xai, vertex, nous, a profile's
-    ``refresh_runtime_credentials``, anthropic) and xAI's stale-token 403, printing diagnostics when the
-    nous/anthropic refresh fails. Returns True when a refresh succeeded and the call should be retried."""
-    from agent.conversation_loop import _credential_refresh_profile
+    """The one-shot credential refresh on a 401 (``credential_auth_recovery.refresh_after_401``), with its
+    status lines and the nous/anthropic diagnostics shown to the user. True: retry the call."""
+    outcome = refresh_after_401(agent, api_error, _retry, status_code)
+    for kind, text in outcome.notes:
+        _AUTH_REFRESH_NOTES[kind](agent, api_error, text)
+    return outcome.refreshed
 
-    if status_code != 401 and not _is_xai_bad_credentials_403(agent.provider, status_code, api_error):
-        return False
-    if (
-        agent.api_mode == "codex_responses"
-        and agent.provider in {"openai-codex", "xai-oauth"}
-        and not _retry.codex_auth_retry_attempted
-    ):
-        _retry.codex_auth_retry_attempted = True
-        if agent._try_refresh_codex_client_credentials(force=True):
-            _label = "xAI OAuth" if agent.provider == "xai-oauth" else "Codex"
-            agent._buffer_vprint(f"🔐 {_label} auth refreshed after {status_code}. Retrying request...")
-            return True
-    if agent.api_mode == "chat_completions" and agent.provider == "vertex" and not _retry.vertex_auth_retry_attempted:
-        _retry.vertex_auth_retry_attempted = True
-        if agent._try_refresh_vertex_client_credentials():
-            agent._buffer_vprint("🔐 Vertex AI token refreshed after 401. Retrying request...")
-            return True
-    if (
-        agent.api_mode in ("chat_completions", "anthropic_messages")
-        and agent.provider == "nous"
-        and not _retry.nous_auth_retry_attempted
-    ):
-        _retry.nous_auth_retry_attempted = True
-        from agent.credential_auth_recovery import nous_pool_refreshed_this_turn
-        # The pool already spent this episode's one forced refresh (and its backoff retries):
-        # a second force here would redeem the rotating grant again for a server-side 401.
-        if not nous_pool_refreshed_this_turn(agent) and agent._try_refresh_nous_client_credentials(force=True):
-            agent._buffer_vprint("🔐 Nous agent key refreshed after 401. Retrying request...")
-            return True
-        _print_nous_401_diagnostics(agent, api_error)
-    if not _retry.provider_auth_refresh_attempted and (profile := _credential_refresh_profile(agent)) is not None:
-        _retry.provider_auth_refresh_attempted = True
-        if agent._try_refresh_provider_runtime_credentials(reason="unauthorized"):
-            from agent.provider_route_hooks import ask_on_error_path
-            agent._buffer_vprint("🔐 " + (ask_on_error_path(profile, "credential_refresh_notice", "", reason="unauthorized") or (
-                f"{profile.display_name or profile.name} credentials refreshed after 401. Retrying request...")))
-            return True
-    if (
-        agent.api_mode == "anthropic_messages"
-        and hasattr(agent, '_anthropic_api_key')
-        and not _retry.anthropic_auth_retry_attempted
-    ):
-        _retry.anthropic_auth_retry_attempted = True
-        if agent._try_refresh_anthropic_client_credentials() or agent._refresh_anthropic_after_401():
-            _plines(agent, "🔐 Anthropic credentials refreshed after 401. Retrying request...")
-            return True
-        _print_anthropic_401_diagnostics(agent, agent._anthropic_api_key)
-    return False
+
+_AUTH_REFRESH_NOTES = {
+    "status": lambda agent, api_error, text: agent._buffer_vprint(text),
+    "print": lambda agent, api_error, text: _plines(agent, text),
+    "nous_401": lambda agent, api_error, text: _print_nous_401_diagnostics(agent, api_error),
+    "anthropic_401": lambda agent, api_error, text: _print_anthropic_401_diagnostics(agent, agent._anthropic_api_key),
+}
 
 
 def _recover_format_errors(
@@ -812,14 +769,14 @@ def recover_after_classification(
 
     # A 401 relaying a connect failure is classified timeout: the key was never judged (#154682),
     # so neither credential recovery below runs for it.
-    key_was_judged = classified.reason is not FailoverReason.timeout
+    judged = key_was_judged(classified)
     # A long-running OAuth client can hold a token the auth store has already
     # rotated. Re-read once, then refresh once, before the 401 path or exit 78.
     from agent.oauth_stale_recovery import recover_oauth_stale_credentials
-    stale = recover_oauth_stale_credentials(agent, api_error, status_code, _retry) if key_was_judged else None
+    stale = recover_oauth_stale_credentials(agent, api_error, status_code, _retry) if judged else None
     if stale == "retry":
         return True, recovered_with_pool
-    if key_was_judged and stale != "terminal" and _refresh_credentials_after_401(agent, api_error, _retry, status_code):
+    if judged and stale != "terminal" and _refresh_credentials_after_401(agent, api_error, _retry, status_code):
         return True, recovered_with_pool
 
     if _recover_format_errors(agent, api_error, classified, _retry, messages, api_messages):
