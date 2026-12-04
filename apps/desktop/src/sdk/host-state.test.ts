@@ -147,9 +147,11 @@ describe('host.state.focusedSessionProfile', () => {
     // stored record is still owned, by the source that listed it.
     expect(host.state.focusedSessionOwner.get()).toEqual({ connectionId: 'local', profile: 'newsanalyst' })
 
-    // An uncached/unstamped id inherits the gateway profile (the old ladder).
+    // An id that no row and no record knows is an unknown owner: the pane
+    // says so ('') instead of naming the socket home as the chat's bot.
     session.$selectedStoredSessionId.set('unknown-id')
-    expect(host.state.focusedSessionProfile.get()).toBe('default')
+    expect(host.state.focusedSessionProfile.get()).toBe('')
+    expect(host.state.focusedSessionOwner.get()).toBeNull()
 
     session.$sessions.set([])
     session.$selectedStoredSessionId.set(null)

@@ -33,7 +33,18 @@ describe('call pane tab profile', () => {
       expect(host.prompt.attachImage).toBeTypeOf('function')
       expect('setCallPaneProfile' in host).toBe(false)
 
+      // One record is an answer even when the chat lives on another
+      // connection: the pane follows the chat, not this window's socket.
       setSessionOwner(CHAT, { connectionId: 'other', mode: 'local', profile: 'solara' })
+      $selectedStoredSessionId.set(null)
+      $selectedStoredSessionId.set(CHAT)
+
+      expect(host.state.focusedSessionOwner.get()).toEqual({ connectionId: 'other', profile: 'solara' })
+      expect(callPaneProfile()).toBe('solara')
+
+      // No record and no row is an unknown owner: refused, never guessed from
+      // the socket home.
+      _resetSessionOwnersForTests({ storage: true })
       $selectedStoredSessionId.set(null)
       $selectedStoredSessionId.set(CHAT)
 

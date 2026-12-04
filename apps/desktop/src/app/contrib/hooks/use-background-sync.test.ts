@@ -1024,25 +1024,29 @@ describe('reconcileActiveTranscript', () => {
     })
   })
 
-  it('fails closed when a hidden session id has multiple owner hints', async () => {
-    const ambiguousStoredSessionId = 'ambiguous-hidden-chat'
-    setSessionOwner(ambiguousStoredSessionId, {
+  it('follows the newest owner when a hidden chat is re-opened from another source', async () => {
+    const reopenedStoredSessionId = 'reopened-hidden-chat'
+    setSessionOwner(reopenedStoredSessionId, {
       connectionId: 'owner-a',
       mode: 'remote',
       profile: 'bot'
     })
-    setSessionOwner(ambiguousStoredSessionId, {
+    // A second open replaces the record instead of adding a rival one: the
+    // chat stays readable, and it reads through its newest owner (owner-b).
+    setSessionOwner(reopenedStoredSessionId, {
       connectionId: 'owner-b',
       mode: 'remote',
       profile: 'bot'
     })
     const fixture = makeRefresh(resolveActiveTranscriptSession)
-    fixture.selectedStoredSessionIdRef.current = ambiguousStoredSessionId
+    fixture.selectedStoredSessionIdRef.current = reopenedStoredSessionId
 
     await fixture.refresh()
 
-    expect(getLatestSessionMessages).not.toHaveBeenCalled()
-    expect(fixture.updateSessionState).not.toHaveBeenCalled()
+    expect(getLatestSessionMessages).toHaveBeenCalledWith(
+      reopenedStoredSessionId,
+      expect.objectContaining({ connectionId: 'owner-b', profile: 'bot' })
+    )
   })
 
   it('keeps the active named-profile owner when a visible default duplicate shares the stored id', async () => {
