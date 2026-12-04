@@ -1867,9 +1867,15 @@ def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
     return until is None or until - time.time() > 600
 
 
-def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set) -> bool:
+def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set,
+                                    said: list | None = None) -> bool:
     """True when the entry is already unavailable, malformed, locally unusable, or resolves
-    to the backend that just failed (falling back to it would loop the failure)."""
+    to the backend that just failed (falling back to it would loop the failure).
+
+    ``said`` collects ``(provider/model, plain reason)`` for skips the user must be told about
+    (out of credits, unentitled, not usable here); the caller puts them in the user-facing notice.
+    Same-backend and malformed skips are chain plumbing, not news, and stay in the log."""
+    route = f"{fb_provider}/{fb_model}"
     if fb_key in unavailable:
         logger.debug("Fallback skip: %s previously marked unavailable", fb_key)
         return True
@@ -1878,14 +1884,20 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
     from agent.fallback_cooldown import _is_entitlement_rejected
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
         logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
+        if said is not None:
+            said.append((route, "this account is not entitled to it"))
         return True
     if _candidate_pool_exhausted(agent, fb_provider, fb_model):
         logger.warning("Fallback skip: %s/%s credential pool is exhausted (every entry in cooldown)", fb_provider, fb_model)
+        if said is not None:
+            said.append((route, "every key is benched: out of credits or rate-limited"))
         return True
     local_skip_reason = _fallback_entry_unavailable_without_network(agent, fb)
     if local_skip_reason:
         unavailable.add(fb_key)
         logger.warning("Fallback skip: %s/%s is not locally usable (%s); suppressing for this session", fb_provider, fb_model, local_skip_reason)
+        if said is not None:
+            said.append((route, f"not usable here: {local_skip_reason}"))
         return True
     # Identity semantics (axes, shim aliases, credential surfaces, multi-endpoint pools)
     # are owned by agent.backend_identity — do not re-implement comparisons here.
@@ -1974,12 +1986,16 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
     from agent.fallback_cooldown import (
         _arm_rate_limit_cooldown, _fallback_chain_exhausted, switch_deferred_by_reset,
     )
-    from agent.fallback_notice import announce_fallback_switch, fallback_trigger_text
+    from agent.fallback_notice import (
+        announce_fallback_switch, announce_no_backup_left, fallback_trigger_text, skipped_backups_text,
+    )
     if switch_deferred_by_reset(agent, reason, reset_at):
         return False
     cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
+    skipped: list[tuple[str, str]] = []  # backups passed over in THIS walk, said to the user
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
+            announce_no_backup_left(agent, skipped)
             return _fallback_chain_exhausted(agent, reason)
         fb = agent._fallback_chain[agent._fallback_index]
         agent._fallback_index += 1
@@ -1989,7 +2005,7 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         unavailable = agent._unavailable_fallback_keys
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
-        if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
+        if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable, skipped):
             continue
 
         try:
@@ -2006,6 +2022,10 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             notice = (
                 f"⚠️ Model fallback: {old_model} via {old_provider} could not respond "
                 f"({fallback_trigger_text(agent, reason)}); using {fb_model} via {fb_provider}.")
+            if skipped:
+                # One line, same kind: messaging adapters edit one status message per kind per turn,
+                # so a separate skip line would be overwritten by this switch notice.
+                notice += f" Skipped: {skipped_backups_text(skipped)}."
             if cooldown_seconds is not None:
                 remaining = max(0, math.ceil(agent._rate_limited_until - hermes_time.deadline_clock()))
                 notice += f" Primary retry eligible in ~{remaining} s; recovery is not guaranteed."

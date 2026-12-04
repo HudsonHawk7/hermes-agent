@@ -38,15 +38,22 @@ class _OutOfCredits(BaseHTTPRequestHandler):
         pass
 
 
-@pytest.fixture()
-def backup_url():
-    _OutOfCredits.calls = 0
+@pytest.fixture(scope="module")
+def _backup_server():
+    # One server for the module: the resolved runtime of an earlier test can outlive it in process
+    # caches, and a per-test port would leave a later turn retrying a closed port (connection refused).
     srv = HTTPServer(("127.0.0.1", 0), _OutOfCredits)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}/v1"
     finally:
         srv.shutdown()
+
+
+@pytest.fixture()
+def backup_url(_backup_server):
+    _OutOfCredits.calls = 0
+    return _backup_server
 
 
 @pytest.fixture()

@@ -547,6 +547,14 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
                 logging.getLogger(__name__).warning(
                     "Primary %s (%s), falling back to %s model %s",
                     primary_failure_wording(primary_exc)[0], primary_exc, fb_provider, fb_model)
+                # Carry the primary's failed login forward, as resolve_runtime_with_fallback does for the
+                # CLI and messaging gateway: if the backup then fails, the turn leads with the real cause.
+                from agent.primary_auth_fallback import RUNTIME_KEY, primary_auth_failure_from_exc
+                from hermes_cli.runtime_provider import resolve_requested_provider
+                if failure := primary_auth_failure_from_exc(
+                        primary_exc, resolve_requested_provider((resolve_kwargs or {}).get("requested")),
+                        runtime["provider"]):
+                    runtime[RUNTIME_KEY] = failure
                 return _RuntimeFallbackResolution(runtime, fb_model, True)
             except Exception:
                 continue
@@ -678,6 +686,8 @@ def _make_agent(
     system_prompt = _startup_system_prompt(cfg, session_id or key)
     model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
     fallback_notice = runtime.pop("_fallback_notice", None)
+    from agent.primary_auth_fallback import RUNTIME_KEY, attach_primary_auth_failure
+    primary_auth_failure = runtime.pop(RUNTIME_KEY, None)
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
@@ -719,6 +729,7 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    attach_primary_auth_failure(agent, primary_auth_failure)
     if fallback_notice:
         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice
