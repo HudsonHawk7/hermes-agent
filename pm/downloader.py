@@ -358,7 +358,14 @@ class Download:
 
         # Probe the whole plan before reporting a denominator. A missing
         # Content-Length keeps the bar indeterminate until that file ends.
-        from pm.download_state import partial_lock
+        from pm.download_state import collect_partials, partial_lock
+
+        try:
+            # A killed process never reaches a failure path, so a store about to
+            # download is the cheapest place to clear what it left behind.
+            collect_partials(self.partials_dir)
+        except OSError:
+            pass
 
         totals: dict[str, int] = {}
         unknown: set[str] = set()
@@ -452,8 +459,13 @@ class Download:
                 size = retry_network(fetch, wait=self._wait_retry,
                                      progress=(lambda: self._durable_done) if self.resume and resumable else None,
                                      fallback_available=bool(source.fallbacks))
-            except (OSError, http.client.HTTPException) as exc:
-                if isinstance(exc, urllib.error.URLError) or is_transient(exc):
+            except BaseException as exc:
+                # A partial that saved no range is a reservation, not work. A failed
+                # attempt must not leave the whole file size behind it (t_ee200b0e).
+                self._discard_progressless(source, remote)
+                if isinstance(exc, (OSError, http.client.HTTPException)) and (
+                    isinstance(exc, urllib.error.URLError) or is_transient(exc)
+                ):
                     raise DownloadTransportError(source.url, exc) from exc
                 raise
             finally:
@@ -462,6 +474,19 @@ class Download:
             self._finalize(source, self.partials_dir / f"{partial_key}.part",
                            self.partials_dir / f"{partial_key}.ranges")
             return size
+
+    def _discard_progressless(self, source: Source, remote: _Remote) -> None:
+        """Drop this source's partial when it saved no completed range."""
+        key = self._key(source.url)
+        part = self.partials_dir / f"{key}.part"
+        side = self.partials_dir / f"{key}.ranges"
+        try:
+            if self._load_sidecar(side, part, remote, source.sha256):
+                return
+            for path in (part, side):
+                path.unlink(missing_ok=True)
+        except OSError:
+            return  # An unremovable partial is the collector's problem, not a second failure.
 
     # ── internals ─────────────────────────────────────────────
 
@@ -541,11 +566,32 @@ class Download:
         record = {"total": remote.total, "etag": remote.etag, "sha256": sha256, "ranges": covered}
         retry_held(lambda: durable_write_bytes(side, json.dumps(record).encode("utf-8")))
 
+    def _reserve(self, part: Path, total: int) -> None:
+        """Refuse a preallocation the volume cannot hold, before the file grows.
+
+        A ranged download grows its .part to the whole size before the first
+        byte. That is honest while the bytes are there to give, and a hole in
+        the drive's free space when they are not: the file takes the size of a
+        download that has not happened. Name the shortfall instead (t_ee200b0e).
+        """
+        try:
+            held = part.stat().st_size if part.exists() else 0
+            free = shutil.disk_usage(part.parent).free
+        except OSError:
+            return  # No measurement is not a reason to refuse a download.
+        needed = max(0, total - held)
+        if needed > free:
+            raise DownloadError(
+                f"not enough free space for a {total / 1e9:.1f} GB download in {part.parent}: "
+                f"needs {needed / 1e9:.1f} GB, {free / 1e9:.1f} GB free",
+            )
+
     def _fetch_ranged(self, source: Source, remote: _Remote, tick) -> int:
         key = self._key(source.url)
         part = self.partials_dir / f"{key}.part"
         side = self.partials_dir / f"{key}.ranges"
         covered = self._load_sidecar(side, part, remote, source.sha256)
+        self._reserve(part, remote.total)
         with part.open("r+b" if covered else "w+b") as stream:
             stream.truncate(remote.total)
         while True:
