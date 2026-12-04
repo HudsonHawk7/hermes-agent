@@ -2,6 +2,8 @@ import type { Translations } from './types'
 
 export const enModelMenu: Translations['shell']['modelMenu'] = {
   pickDeferred: (model: string) => `${model} applies from your next message`,
+  pickNotConnected: (provider: string, keyEnv?: string) =>
+    keyEnv ? `${provider} isn't connected: set ${keyEnv}, or pick another model` : `${provider} isn't connected: log in, or pick another model`,
   search: 'Search models',
   noModels: 'No models found',
   editModels: 'Edit models…',

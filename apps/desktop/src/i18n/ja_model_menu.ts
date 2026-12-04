@@ -1,5 +1,7 @@
 export const jaModelMenu = {
   pickDeferred: (model: string) => `${model} は次のメッセージから適用されます`,
+  pickNotConnected: (provider: string, keyEnv?: string) =>
+    keyEnv ? `${provider} は未接続です: ${keyEnv} を設定するか、別のモデルを選んでください` : `${provider} は未接続です: ログインするか、別のモデルを選んでください`,
   search: 'モデルを検索',
   noModels: 'モデルが見つかりません',
   editModels: 'モデルを編集…',

@@ -1153,6 +1153,7 @@ export const zhHantSettings = {
       model: '模型',
       applying: '套用中...',
       loadFailed: '無法載入模型',
+      stillLoading: '此機器人的後端尚未回應。它可能仍在啟動；請確認機器人正在執行，或重新開啟此頁面。',
       restartRequired: '更新後此後端仍在執行舊程式碼。請重新啟動以載入新程式碼。',
       restartBackend: '重新啟動後端',
       restartingBackend: '正在重新啟動後端...',

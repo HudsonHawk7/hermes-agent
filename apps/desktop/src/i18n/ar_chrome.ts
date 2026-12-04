@@ -374,6 +374,8 @@ export const arChrome = {
     appControls: 'تحكم التطبيق',
     modelMenu: {
       pickDeferred: (model: string) => `سيُطبَّق ${model} بدءًا من رسالتك التالية`,
+      pickNotConnected: (provider: string, keyEnv?: string) =>
+        keyEnv ? `${provider} غير متصل: اضبط ${keyEnv} أو اختر نموذجًا آخر` : `${provider} غير متصل: سجّل الدخول أو اختر نموذجًا آخر`,
       search: 'البحث عن نموذج...',
       noModels: 'لا توجد نماذج',
       editModels: 'تحرير النماذج',

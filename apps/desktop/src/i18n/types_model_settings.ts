@@ -33,6 +33,7 @@ export interface ModelSettingsTranslations {
   speedStandard: string
   defaultsFailed: string
   loadFailed: string
+  stillLoading: string
   restartRequired: string
   restartBackend: string
   restartingBackend: string

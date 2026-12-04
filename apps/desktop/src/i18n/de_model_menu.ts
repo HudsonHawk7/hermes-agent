@@ -1,5 +1,7 @@
 export const deModelMenu = {
   pickDeferred: (model: string) => `${model} gilt ab deiner nächsten Nachricht`,
+  pickNotConnected: (provider: string, keyEnv?: string) =>
+    keyEnv ? `${provider} ist nicht verbunden: setze ${keyEnv} oder wähle ein anderes Modell` : `${provider} ist nicht verbunden: melde dich an oder wähle ein anderes Modell`,
   search: 'Modelle durchsuchen',
   noModels: 'Keine Modelle gefunden',
   editModels: 'Modelle bearbeiten…',

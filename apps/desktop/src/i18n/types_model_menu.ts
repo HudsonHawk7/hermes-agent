@@ -1,6 +1,7 @@
 export interface ModelMenuTranslations {
   /** A pick made while a turn runs: the owner records it for the next turn. */
   pickDeferred: (model: string) => string
+  pickNotConnected: (provider: string, keyEnv?: string) => string
   search: string
   noModels: string
   editModels: string

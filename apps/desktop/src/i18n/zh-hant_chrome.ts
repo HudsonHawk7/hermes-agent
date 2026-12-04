@@ -271,6 +271,8 @@ export const zhHantChrome = {
     appControls: '應用程式控制項',
     modelMenu: {
       pickDeferred: (model: string) => `${model} 將從你的下一則訊息開始生效`,
+      pickNotConnected: (provider: string, keyEnv?: string) =>
+        keyEnv ? `${provider} 未連線：請設定 ${keyEnv}，或選擇其他模型` : `${provider} 未連線：請登入，或選擇其他模型`,
       search: '搜尋模型',
       noModels: '找不到模型',
       editModels: '編輯模型…',

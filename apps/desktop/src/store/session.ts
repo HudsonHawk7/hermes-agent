@@ -69,7 +69,12 @@ function composerScopeForConnection(connection: HermesConnection | null): string
   // descriptor. That remains the legacy single-backend path: only an explicit
   // registry-scoped route earns a new namespace.
   if (connection.mode !== 'remote' && !connection.registryScoped) {
-    return ''
+    // A local pool backend belongs to one bot: its pick must not follow the user
+    // onto another bot ("Fable 5.2" carried across bots, t_fd3d8f08 R2). The launch
+    // home (no profile on the descriptor) keeps the historical bare keys.
+    const profile = connection.profile?.trim()
+
+    return profile && profile !== 'default' ? `.profile.${encodeURIComponent(profile)}` : ''
   }
 
   if (connection.connectionId) {

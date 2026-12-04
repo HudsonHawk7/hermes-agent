@@ -189,15 +189,28 @@ def _scoped_session_provider(agent, session: dict) -> str:
         return _runtime_model_config(agent).get("provider") or "custom"
 
 
+_RESOLUTION_PICK_KEY = "_resolution_pick"
+
+
 def _session_route_view(agent):
     """The agent as the SESSION's own route: a voice turn's route and a turn-scoped provider fallback both
     leave the live fields on another model until the next turn restores the primary, so a settings save in
-    between must persist the primary snapshot, never the route standing in for it."""
+    between must persist the primary snapshot, never the route standing in for it. A fallback applied while
+    RESOLVING the route built the agent on the backup (its ``_primary_runtime`` IS the backup), so while the
+    agent still runs that backup the session's route is the user's pick, never the backup."""
     from agent.voice_turn_route import _SessionRuntimeView, session_runtime_view
     view = session_runtime_view(agent)
+    reasoning = lambda: getattr(view, "reasoning_config", None)
     primary = getattr(agent, "_primary_runtime", None)
     if getattr(agent, "_provider_fallback_active", False) is True and isinstance(primary, dict) and primary.get("model"):
-        view = _SessionRuntimeView(view, {"snapshot": primary, "reasoning_config": getattr(view, "reasoning_config", None)})
+        view = _SessionRuntimeView(view, {"snapshot": primary, "reasoning_config": reasoning()})
+    pick = getattr(agent, "_resolution_pick", None)
+    if isinstance(pick, dict) and pick.get("model") and pick.get("backup") == (
+            str(getattr(view, "model", "") or ""), str(getattr(view, "provider", "") or "")):
+        provider = pick.get("provider") or ""
+        view = _SessionRuntimeView(view, {"snapshot": {
+            "model": pick["model"], "provider": provider, "requested_provider": provider,
+            "base_url": "", "api_mode": ""}, "reasoning_config": reasoning()})
     return view
 
 
@@ -547,6 +560,14 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
                 logging.getLogger(__name__).warning(
                     "Primary %s (%s), falling back to %s model %s",
                     primary_failure_wording(primary_exc)[0], primary_exc, fb_provider, fb_model)
+                # Carry the primary's failed login forward, as resolve_runtime_with_fallback does for the
+                # CLI and messaging gateway: if the backup then fails, the turn leads with the real cause.
+                from agent.primary_auth_fallback import RUNTIME_KEY, primary_auth_failure_from_exc
+                from hermes_cli.runtime_provider import resolve_requested_provider
+                if failure := primary_auth_failure_from_exc(
+                        primary_exc, resolve_requested_provider((resolve_kwargs or {}).get("requested")),
+                        runtime["provider"]):
+                    runtime[RUNTIME_KEY] = failure
                 return _RuntimeFallbackResolution(runtime, fb_model, True)
             except Exception:
                 continue
@@ -601,6 +622,9 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         primary_provider = requested_provider or (cfg_model.get("provider") if isinstance(cfg_model, dict) else None)
         resolution.runtime["_fallback_notice"] = pre_agent_fallback_notice(
             primary_provider, model, resolution.runtime.get("provider"), resolution.selected_model)
+        # The pick the backup stands in for: the session row keeps it, so a reopen re-resolves the picked
+        # provider (and re-attaches its real failure) instead of pinning the backup as the chat's own route.
+        resolution.runtime[_RESOLUTION_PICK_KEY] = {"model": model, "provider": primary_provider or ""}
         return resolution.selected_model, resolution.runtime
     from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
     alias = str(requested_provider or "").strip().lower() in LLAMACPP_ALIASES
@@ -678,6 +702,9 @@ def _make_agent(
     system_prompt = _startup_system_prompt(cfg, session_id or key)
     model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
     fallback_notice = runtime.pop("_fallback_notice", None)
+    from agent.primary_auth_fallback import RUNTIME_KEY, attach_primary_auth_failure
+    primary_auth_failure = runtime.pop(RUNTIME_KEY, None)
+    resolution_pick = runtime.pop(_RESOLUTION_PICK_KEY, None)
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
@@ -719,6 +746,11 @@ def _make_agent(
     if context_cwd_is_launch_artifact is None:
         context_cwd_is_launch_artifact = _context_cwd_is_launch_artifact(session)
     agent._context_cwd_is_launch_artifact = bool(context_cwd_is_launch_artifact)
+    attach_primary_auth_failure(agent, primary_auth_failure)
+    # Keyed to the backup's live (model, provider): a later /model switch moves the agent off it and the
+    # pick stops applying on its own.
+    backup = (str(getattr(agent, "model", "") or ""), str(getattr(agent, "provider", "") or ""))
+    agent._resolution_pick = dict(resolution_pick, backup=backup) if isinstance(resolution_pick, dict) else None  # pyright: ignore[reportAttributeAccessIssue]
     if fallback_notice:
         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice
