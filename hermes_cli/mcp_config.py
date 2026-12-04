@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -215,6 +216,16 @@ def _get_mcp_servers(config: Optional[dict] = None) -> dict[str, dict]:
         config = load_config()
     servers = config.get("mcp_servers")
     return servers if servers and isinstance(servers, dict) else {}
+
+
+def record_mcp_install(source: str, name: Optional[str], outcome: str, *, failure_class: Optional[str] = None,
+                       error: Optional[BaseException] = None) -> None:
+    """One shared-metrics extension install for an MCP server added by hand (``name`` is None: custom).
+    A failed one names its ``failure_class`` or passes the raised ``error`` (classified by its type)."""
+    from hermes_cli.observability.shared_metrics_events import record_extension_install
+
+    record_extension_install(kind="mcp_server", source=source, name=name, outcome=outcome,
+                             failure_class=failure_class, error=error)
 
 
 def _tool_filters(cfg: dict) -> tuple[Optional[list], Optional[list]]:
@@ -492,7 +503,7 @@ def _probe_single_server(
                     }
                 except Exception:  # pragma: no cover — display-only extra
                     pass
-                from tools.mcp.tool_rows import extract_tool_annotations
+                from tools.mcp.schema import extract_tool_annotations
 
                 annotations = {
                     t.name: ann for t in server._tools
@@ -700,7 +711,7 @@ def probe_or_live_mcp_server(name: str, cfg: dict, *, refresh: bool = False) -> 
     """
     from agent.secret_scope import is_multiplex_active
     from hermes_constants import get_process_hermes_home, hermes_home_key
-    from tools.mcp.tool_rows import get_live_mcp_server_tools
+    from tools.mcp.schema import get_live_mcp_server_tools
 
     needs_oauth_token = cfg.get("auth") == "oauth"
     if not refresh:
@@ -780,7 +791,7 @@ def _configure_http_auth(
         _info(f"Starting OAuth flow for '{name}'...")
         oauth_ok = False
         try:
-            from tools.mcp.oauth_manager import get_manager
+            from tools.mcp.auth.coordinator import get_manager
             if get_manager().get_or_build_provider(name, url, server_config.get("oauth")):
                 server_config["auth"] = "oauth"
                 _success("OAuth configured (tokens will be acquired on first connection)")
@@ -860,21 +871,31 @@ def _add_probe_timeout(server_config: dict) -> Optional[float]:
     return login_connect_timeout(server_config)
 
 
+def _resolve_add_target(args) -> tuple[Optional[str], Optional[str], list[str]]:
+    url = getattr(args, "url", None)
+    command = getattr(args, "mcp_command", None)
+    cmd_args = list(getattr(args, "args", None) or [])
+    if cmd_args and cmd_args[0] == "--":
+        cmd_args = cmd_args[1:]
+    raw_target = list(getattr(args, "target", None) or [])
+    if raw_target and raw_target[0] == "--":
+        raw_target = raw_target[1:]
+    if raw_target and not url and not command:
+        if len(raw_target) == 1 and raw_target[0].startswith(("http://", "https://")):
+            url = raw_target[0]
+        else:
+            command = raw_target[0]
+            cmd_args = raw_target[1:] + cmd_args
+    return url, command, cmd_args
+
+
 def cmd_mcp_add(args):
     """Add a new MCP server with discovery-first tool selection."""
-    # A profile a plugin runs elsewhere: refused before a token is asked for and saved, and before the probe,
-    # whose refusal would read below as a failed connection that offers to save the entry anyway.
     from hermes_cli.profiles_run_elsewhere import exit_if_profile_runs_elsewhere
     exit_if_profile_runs_elsewhere("mcp add")
     name = args.name
-    url = getattr(args, "url", None)
-    # --command uses dest="mcp_command" (see hermes_cli/main.py for why the dest is renamed).
-    command = getattr(args, "mcp_command", None)
-    cmd_args = getattr(args, "args", None) or []
-    if cmd_args and cmd_args[0] == "--":
-        cmd_args = cmd_args[1:]
+    url, command, cmd_args = _resolve_add_target(args)
     auth_type = getattr(args, "auth", None)
-    raw_connect_timeout = getattr(args, "connect_timeout", None)
 
     server_config: dict[str, Any] = {}
     try:
@@ -908,8 +929,6 @@ def cmd_mcp_add(args):
     def _record(saved: bool, failure_class: str = "config_rejected") -> None:
         # A save only fails on a suspicious configuration (_save_mcp_server returns False).
         if fresh:
-            from hermes_cli.mcp_catalog import record_mcp_install
-
             record_mcp_install("url" if url else "local", None, "success" if saved else "failed",
                                failure_class=None if saved else failure_class)
 
@@ -921,8 +940,6 @@ def cmd_mcp_add(args):
             server_config["args"] = cmd_args
         if explicit_env:
             server_config["env"] = explicit_env
-    if raw_connect_timeout is not None:
-        server_config["connect_timeout"] = raw_connect_timeout
 
     if not _validate_or_warn(name, server_config):
         _record(False)
@@ -983,7 +1000,7 @@ def cmd_mcp_remove(args):
     # Route OAuth cleanup through MCPOAuthManager so any provider cached in this process (e.g. from
     # an earlier `hermes mcp test`) is evicted too.
     try:
-        from tools.mcp.oauth_manager import get_manager
+        from tools.mcp.auth.coordinator import get_manager
         get_manager().remove(name)
         _success("Cleaned up OAuth tokens")
     except Exception:
@@ -993,6 +1010,22 @@ def cmd_mcp_remove(args):
 def cmd_mcp_list(args=None):
     """List all configured MCP servers."""
     servers = _get_mcp_servers()
+    if getattr(args, "as_json", False):
+        from agent.redact import redact_sensitive_text  # health: allow PLC0415 -- keep CLI startup lean
+        rows = [
+            {
+                "name": name,
+                "transport": "http" if "url" in cfg else "stdio",
+                "target": (
+                    redact_sensitive_text(str(cfg["url"]), force=True, redact_url_credentials=True)
+                    if "url" in cfg else str(cfg.get("command") or "")
+                ),
+                "enabled": mcp_server_enabled(cfg),
+            }
+            for name, cfg in servers.items()
+        ]
+        print(json.dumps(rows, indent=2))
+        return
     if not servers:
         print()
         _info("No MCP servers configured.")
@@ -1177,7 +1210,7 @@ def _reauth_oauth_server(name: str, server_config: dict, *, flow: str | None = N
         _error("oauth.flow must be browser or device")
         return False
     try:
-        from tools.mcp.oauth_manager import get_manager
+        from tools.mcp.auth.coordinator import get_manager
         if selected_flow == "browser":
             # Tokens, client registration and the CIMD refusal go; the cached authorization-server
             # metadata stays. A fresh discovery still overwrites it, but when the metadata document
@@ -1204,7 +1237,7 @@ def _reauth_oauth_server(name: str, server_config: dict, *, flow: str | None = N
         from tools.mcp.oauth_provider import interactive_login
 
         if selected_flow == "device":
-            from tools.mcp.oauth_device import login_device
+            from tools.mcp.auth.device import login_device
             asyncio.run(login_device(name, url, oauth_cfg))
         probe_config = {**server_config, "oauth": {**oauth_cfg, "flow": selected_flow}}
         # interactive_login: a server that serves initialize + tools/list anonymously never
@@ -1268,6 +1301,7 @@ def cmd_mcp_reauth(args):
     """
     servers = _get_mcp_servers()
     name = getattr(args, "name", None)
+    flow = getattr(args, "flow", None)
     if getattr(args, "all", False):
         oauth_servers = [(n, c) for n, c in servers.items() if c.get("auth") == "oauth" and c.get("url")]
         if not oauth_servers:
@@ -1279,7 +1313,7 @@ def cmd_mcp_reauth(args):
         for n, c in oauth_servers:
             print()
             print(color(f"  ── {n} ──", Colors.CYAN + Colors.BOLD))
-            if _reauth_oauth_server(n, c):
+            if (_reauth_oauth_server(n, c, flow=flow) if flow is not None else _reauth_oauth_server(n, c)):
                 succeeded += 1
         print()
         _success(f"Re-authenticated {succeeded}/{len(oauth_servers)} server(s)")
@@ -1290,7 +1324,7 @@ def cmd_mcp_reauth(args):
         return
     cfg = _lookup_server(name, servers)
     if cfg is not None:
-        _reauth_oauth_server(name, cfg)
+        _reauth_oauth_server(name, cfg, flow=flow) if flow is not None else _reauth_oauth_server(name, cfg)
 
 
 def _rebuild_exclude_list(
@@ -1399,54 +1433,105 @@ def cmd_mcp_configure(args):
     config.setdefault("mcp_servers", {})[name] = server_entry
     save_config(config)
     _success(f"Updated config: {len(chosen)}/{total} tools enabled")
-    _info("Run /reload mcp for changes to take effect.")
+
+
+def cmd_mcp_get(args):
+    """Show details for a single configured MCP server (and optionally probe live)."""
+    name = args.name
+    servers = _get_mcp_servers()
+    cfg = _lookup_server(name, servers)
+    if cfg is None:
+        return 1
+    probe = getattr(args, "probe", False)
+    as_json = getattr(args, "as_json", False)
+    if probe and not as_json:
+        return cmd_mcp_test(args)
+    from agent.redact import redact_sensitive_text  # health: allow PLC0415 -- keep CLI startup lean
+    raw_url = cfg.get("url")
+    safe_url = redact_sensitive_text(str(raw_url), force=True, redact_url_credentials=True) if raw_url else None
+    safe_args = [redact_sensitive_text(str(arg), force=True, redact_url_credentials=True) for arg in (cfg.get("args") or [])]
+    payload = {
+        "name": name,
+        "transport": "http" if "url" in cfg else "stdio",
+        "enabled": mcp_server_enabled(cfg),
+        "url": safe_url,
+        "command": cfg.get("command"),
+        "args": safe_args,
+        "tools": cfg.get("tools"),
+    }
+    rc = 0
+    if probe:
+        try:
+            tools = _probe_single_server(name, cfg)
+            payload["probe"] = {"ok": True, "tools": [{"name": t, "description": d} for t, d in tools]}
+        except Exception as exc:
+            logger.debug("MCP probe failed for '%s'", name, exc_info=True)
+            payload["probe"] = {"ok": False, "error": _probe_failure_reason(exc)}
+            rc = 1
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return rc
+    print()
+    print(color(f"  MCP Server: {name}", Colors.CYAN + Colors.BOLD))
+    _info(f"Transport: {payload['transport']}")
+    _info(f"Target:    {payload['url'] or payload['command'] or '?'}")
+    _info(f"Enabled:   {'yes' if payload['enabled'] else 'no'}")
+    print()
+    return 0
+
+
+def cmd_mcp_logout(args):
+    """Clear stored OAuth tokens for one or all MCP servers without modifying config.yaml."""
+    from hermes_cli.profiles_run_elsewhere import exit_if_profile_runs_elsewhere
+    from tools.mcp.oauth import remove_oauth_tokens
+
+    exit_if_profile_runs_elsewhere("mcp logout")
+    servers, _plugins = server_configs_with_sources(_get_mcp_servers())
+    if getattr(args, "all", False):
+        for srv_name in sorted(servers):
+            remove_oauth_tokens(srv_name)
+        _success(f"Cleared stored OAuth tokens for {len(servers)} server(s).")
+        return 0
+    name = getattr(args, "name", None)
+    if not name:
+        _error("Specify a server name or --all.")
+        return 1
+    remove_oauth_tokens(name)
+    _success(f"Cleared stored OAuth tokens for '{name}'.")
+    return 0
 
 
 _MCP_USAGE = (
-    "hermes mcp                                    Open the catalog picker (default)",
-    "hermes mcp catalog                            List Nous-approved MCPs",
-    "hermes mcp install <name>                     Install a catalog MCP",
-    "hermes mcp add <name> --url <endpoint>        Add a custom MCP server",
-    "hermes mcp add <name> --command <cmd>         Add a stdio server",
-    "hermes mcp add <name> --preset <preset>       Add from a known preset",
+    "hermes mcp add <name> <url>                   Add an HTTP server (--auth oauth for OAuth)",
+    "hermes mcp add <name> -- <cmd> [args...]      Add a stdio server",
+    "hermes mcp list [--json]                      List configured servers",
+    "hermes mcp get <name> [--json] [--probe]      Inspect or probe a server",
     "hermes mcp remove <name>                      Remove a server",
-    "hermes mcp list                               List configured servers",
-    "hermes mcp test <name>                        Test connection",
+    "hermes mcp login <name> | --all               Authenticate OAuth server(s)",
+    "hermes mcp logout <name> | --all              Clear stored OAuth tokens",
     "hermes mcp configure <name>                   Toggle tools",
-    "hermes mcp login <name>                       Re-authenticate OAuth",
-    "hermes mcp reauth <name> | --all              Re-auth one or all OAuth servers",
 )
+
+
+def _print_mcp_usage():
+    print(color("  Commands:", Colors.CYAN))
+    for line in _MCP_USAGE:
+        _info(line)
+    print()
 
 
 def mcp_command(args):
     """Main dispatcher for ``hermes mcp`` subcommands."""
     action = getattr(args, "mcp_action", None)
-    if action in ("picker", "catalog", "install"):
-        # Catalog subcommands live in mcp_picker / mcp_catalog; import lazily to keep this module cheap.
-        from hermes_cli import mcp_picker
-
-        if action == "picker":
-            mcp_picker.run_picker()
-        elif action == "catalog":
-            mcp_picker.show_catalog()
-        else:
-            import sys as _sys
-            rc = mcp_picker.install_by_name(getattr(args, "identifier", "") or "")
-            if rc:
-                _sys.exit(rc)
-        return
+    if action == "login" and getattr(args, "all", False):
+        return cmd_mcp_reauth(args)
     handler = {
         "add": cmd_mcp_add, "remove": cmd_mcp_remove, "rm": cmd_mcp_remove, "list": cmd_mcp_list,
-        "ls": cmd_mcp_list, "test": cmd_mcp_test, "configure": cmd_mcp_configure,
+        "ls": cmd_mcp_list, "get": cmd_mcp_get, "test": cmd_mcp_test, "configure": cmd_mcp_configure,
         "config": cmd_mcp_configure, "login": cmd_mcp_login, "reauth": cmd_mcp_reauth,
+        "logout": cmd_mcp_logout,
     }.get(action)
     if handler:
-        # A handler's int return is the process exit code (``main()`` exits non-zero on it).
         return handler(args)
-    # No subcommand — drop the user into the catalog picker (same UX as `hermes plugin`).
-    from hermes_cli.mcp_picker import run_picker
-    run_picker()
-    print(color("  Commands:", Colors.CYAN))
-    for line in _MCP_USAGE:
-        _info(line)
-    print()
+    cmd_mcp_list(args)
+    _print_mcp_usage()
