@@ -1978,6 +1978,21 @@ export function setSessionTileWorkspaceScope(storedSessionId: string, scope: Ses
   return true
 }
 
+/** The workspace scope a stored session was opened under: its tile's recorded
+ *  scope, else the one Bot Mode remembered when it opened the chat (a
+ *  canonical Bot Chat usually has no tile — it is the main strip's own chat).
+ *  ONE answer for every surface that captions or gates that session, so the
+ *  tab strip and the chat header can never disagree about what it is. */
+export function sessionWorkspaceScope(
+  storedSessionId: string
+): { workspaceMode?: WorkspaceMode; workspaceTabTitle?: string } | undefined {
+  const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
+
+  return tile
+    ? { workspaceMode: tile.workspaceMode, workspaceTabTitle: tile.workspaceTabTitle }
+    : ($botChatScopes.get()[storedSessionId] ?? undefined)
+}
+
 /** Drop live runtime bindings so every tile re-resumes — used on gateway
  *  reconnect, where a respawned backend re-mints (recycles) runtime ids.
  *  Also invalidates the wiring cache's stored→runtime map: clearing only the

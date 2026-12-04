@@ -16,6 +16,7 @@ import { useSetupChatView } from '@/components/onboarding/first-run/assembly'
 import { IntroCopy } from '@/components/onboarding/first-run/intro-copy'
 import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $hoveredTreeGroup, $sessionTileDragging, $sessionTileEdgeHover } from '@/components/pane-shell/tree/store'
+import { workspaceIsCanonicalBotChat, workspaceOwnerTitle } from '@/components/pane-shell/workspace-scope'
 import { PromptOverlays } from '@/components/prompt-overlays'
 import { TitleMenuTrigger } from '@/components/ui/title-menu-trigger'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
@@ -48,7 +49,7 @@ import {
   shouldMigrateComposerScope
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
-import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
+import { $botChatScopes, $sessionStates, sessionTileDelegate, sessionWorkspaceScope } from '@/store/session-states'
 import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
 import { isAuxiliaryWindow } from '@/store/windows'
 
@@ -150,12 +151,27 @@ function ChatHeader({
   const pinnedSessionIds = useStore($pinnedSessionIds)
   const profiles = useStore($profiles)
 
-  const activeStoredSession =
-    ((selectedSessionId || activeSessionId) &&
-      sessions.find(session => sessionMatchesStoredId(session, selectedSessionId || activeSessionId || ''))) ||
-    null
+  const selectedStoredId = selectedSessionId || activeSessionId || ''
 
-  const title = activeStoredSession ? sessionTitle(activeStoredSession) : NEW_SESSION_TITLE
+  const activeStoredSession =
+    (selectedStoredId && sessions.find(session => sessionMatchesStoredId(session, selectedStoredId))) || null
+
+  // A bot's canonical Bot Chat is a HIDDEN row, so it never reaches `$sessions`
+  // and the lookup above answers null for it. The tab strip already asks the
+  // shared workspace scope whether this chat is that identity chat
+  // (`workspaceSessionRenameable`); the header asks the SAME question, so the
+  // two surfaces cannot disagree (#124857 fixed the tab only, and the header
+  // kept offering Rename against a title the backend refuses — #95397).
+  useStore($botChatScopes) // re-resolve when a bot workspace records or drops this chat's scope
+  const workspaceScope = selectedStoredId ? sessionWorkspaceScope(selectedStoredId) : undefined
+  const canonicalBotChat = workspaceIsCanonicalBotChat(workspaceScope)
+
+  // The owner's display name over the shared "Bot Chat" placeholder (#99152);
+  // every other chat keeps its own title.
+  const title = workspaceOwnerTitle(
+    activeStoredSession ? sessionTitle(activeStoredSession) : (workspaceScope?.workspaceTabTitle ?? NEW_SESSION_TITLE),
+    workspaceScope
+  )
 
   // Which agent/persona owns this chat — glanceable in the header once a
   // second profile exists, so the open session's ownership is never ambiguous
@@ -201,10 +217,12 @@ function ChatHeader({
         {showProfileTag && <ProfileTag className="pointer-events-auto mr-1.5" profile={activeStoredSession?.profile} />}
         <SessionActionsMenu
           align="start"
+          canonicalBot={canonicalBotChat ? title : undefined}
           onDelete={selectedSessionId ? onDeleteSelectedSession : undefined}
           onPin={selectedSessionId ? onToggleSelectedPin : undefined}
           pinned={selectedIsPinned}
           profile={activeStoredSession?.profile}
+          renameable={!canonicalBotChat}
           sessionId={selectedSessionId || activeSessionId || ''}
           sideOffset={8}
           title={title}

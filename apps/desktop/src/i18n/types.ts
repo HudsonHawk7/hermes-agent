@@ -2949,6 +2949,8 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       export: string
       branchFrom: string
       rename: string
+      canonicalBotHint: (bot: string) => string
+      newSession: string
       archive: string
       unarchive: string
       newWindow: string
