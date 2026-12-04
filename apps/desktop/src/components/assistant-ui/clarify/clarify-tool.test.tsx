@@ -12,7 +12,7 @@ import { $settledClarifyResults, clearClarifyRequest, setClarifyRequest } from '
 import { $gateway } from '@/store/gateway'
 import { $profiles } from '@/store/profile'
 import { hasOpenServerRequest, rememberServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
-import { $activeSessionId, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $activeSessionId, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 import { readClarifyResult } from './parse'
 
@@ -1149,7 +1149,7 @@ function armCrossProfileOwner() {
   // Two profiles exist → the ambient gateway is not provably the sole backend,
   // so the legacy single-backend escape hatch stays shut.
   $profiles.set([{ name: OWNER_PROFILE }, { name: 'profile-b' }] as never)
-  setSessionOwnerHint('session-a', { connectionId: OWNER_CONNECTION_ID, profile: OWNER_PROFILE })
+  setSessionOwner('session-a', { connectionId: OWNER_CONNECTION_ID, profile: OWNER_PROFILE })
 
   const ambient = vi.fn().mockResolvedValue({ ok: true })
 
@@ -1172,7 +1172,7 @@ function expectOwnerLock(nth: number, params: Record<string, unknown>) {
 describe('ClarifyTool owner routing', () => {
   afterEach(() => {
     $profiles.set([])
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
     gatewayMocks.requestGatewayForAgent.mockClear()
   })
 

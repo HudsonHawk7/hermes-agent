@@ -63,8 +63,8 @@ import {
   $sessions,
   $sessionStartedAt,
   $turnStartedAt,
-  _resetSessionOwnerHintsForTests,
-  getSessionOwnerHint,
+  _resetSessionOwnersForTests,
+  getSessionOwner,
   knownSessionOwner,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
@@ -86,7 +86,7 @@ import {
   setNewChatWorkspaceTarget,
   setResumeFailedSessionId,
   setSelectedStoredSessionId,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions,
   setSessionStartedAt,
   setTurnStartedAt,
@@ -1860,7 +1860,7 @@ describe('resumeSession failure recovery', () => {
     // below write them and must not leak into later describes' resumes.
     // storage: true also clears the persisted copy (cf. the integrations test
     // file) — this suite's hint writes must not survive into a fresh suite run.
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
     // Same for this describe's source-override: mockReset() restores the
     // default-preserving spy (the real registry read), unlike
     // restoreAllMocks() below, which is a no-op for factory-created vi.fn().
@@ -2757,8 +2757,8 @@ describe('resumeSession failure recovery', () => {
   // honored — repaired in the map too, so the poison does not survive into
   // the next resume or any session-scoped RPC dispatch.
   it('drops a legacy local owner hint when the row is untagged (#97809)', async () => {
-    _resetSessionOwnerHintsForTests({ storage: true })
-    setSessionOwnerHint('stored-1', { connectionId: 'local', profile: 'default' })
+    _resetSessionOwnersForTests({ storage: true })
+    setSessionOwner('stored-1', { connectionId: 'local', profile: 'default' })
     // The row carries no connection tag: the session belongs to whichever
     // backend served the list, so an explicit `local` hint is stale.
     setSessions([storedSession({ id: 'stored-1', profile: 'default' })])
@@ -2785,12 +2785,12 @@ describe('resumeSession failure recovery', () => {
     // The poisoned hint is repaired, not just ignored: a stale route left
     // in the map re-poisons the next resume and every session-scoped RPC
     // dispatch that consults the hint rung.
-    expect(getSessionOwnerHint('stored-1')).toBeUndefined()
+    expect(getSessionOwner('stored-1')).toBeUndefined()
   })
 
   it("keeps a current owner hint that agrees with the row's connection tag", async () => {
-    _resetSessionOwnerHintsForTests({ storage: true })
-    setSessionOwnerHint('stored-1', { connectionId: 'ssh-proxmox', profile: 'default' })
+    _resetSessionOwnersForTests({ storage: true })
+    setSessionOwner('stored-1', { connectionId: 'ssh-proxmox', profile: 'default' })
     // A connection-tagged row is the authority: the hint naming the same
     // connection is current and must survive the resume. This is the case
     // the foreground-socket predicate got wrong — the hint legitimately
@@ -2816,13 +2816,13 @@ describe('resumeSession failure recovery', () => {
 
     await runResume(requestGateway)
 
-    expect(getSessionOwnerHint('stored-1')).toMatchObject({ connectionId: 'ssh-proxmox' })
+    expect(getSessionOwner('stored-1')).toMatchObject({ connectionId: 'ssh-proxmox' })
   })
 
   it("drops a remembered hint whose connection disagrees with the row's tag", async () => {
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
     // The hint names a different connection than the row: the row wins.
-    setSessionOwnerHint('stored-1', { connectionId: 'ssh-proxmox', profile: 'default' })
+    setSessionOwner('stored-1', { connectionId: 'ssh-proxmox', profile: 'default' })
     setSessions([storedSession({ connection_id: 'ssh-vps', id: 'stored-1', profile: 'default' })])
 
     const requestGateway = vi.fn(async (method: string) => {
@@ -2844,7 +2844,7 @@ describe('resumeSession failure recovery', () => {
 
     await runResume(requestGateway)
 
-    expect(getSessionOwnerHint('stored-1')).toBeUndefined()
+    expect(getSessionOwner('stored-1')).toBeUndefined()
   })
 })
 
@@ -6573,7 +6573,7 @@ describe('openNewSessionTile workspace target', () => {
       undefined,
       expect.anything()
     )
-    expect(getSessionOwnerHint(storedSessionId)).toMatchObject({ connectionId: 'ssh-vps', profile: 'work' })
+    expect(getSessionOwner(storedSessionId)).toMatchObject({ connectionId: 'ssh-vps', profile: 'work' })
   })
 })
 
@@ -6607,7 +6607,7 @@ describe('openNewSessionTile unlisted owner (#102792)', () => {
     setMessagingSessions([])
     setCronSessions([])
     setUnlistedSessionOwnerRows([])
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     $profiles.set(profiles('default', 'omar'))
     $activeGatewayProfile.set('omar')
     $sessionTiles.set([])
@@ -6619,7 +6619,7 @@ describe('openNewSessionTile unlisted owner (#102792)', () => {
     setMessagingSessions([])
     setCronSessions([])
     setUnlistedSessionOwnerRows([])
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     $profiles.set([])
     $activeGatewayProfile.set('default')
     $sessionTiles.set([])
@@ -6963,7 +6963,7 @@ describe('routed fresh chat keeps its exact owner across turns', () => {
   const ownerFor = (storedSessionId: string) =>
     resolveSessionRpcOwner({
       routingSessionId: storedSessionId,
-      sessionOwnerHint: id => getSessionOwnerHint(id),
+      sessionOwner: id => getSessionOwner(id),
       sessionRowOwner: (id: string) => knownSessionOwner($sessions.get(), id),
       tileOwnerRoute: sessionTileOwnerRoute
     })
@@ -7035,7 +7035,7 @@ describe('routed fresh chat keeps its exact owner across turns', () => {
     })
 
     // Both owner records carry the route, and the ambient profile never moved.
-    expect(getSessionOwnerHint(STORED)).toEqual(route)
+    expect(getSessionOwner(STORED)).toEqual(route)
     expect($sessions.get().find(session => sessionMatchesStoredId(session, STORED))).toMatchObject({
       connection_id: 'local',
       is_default_profile: false,
@@ -7071,7 +7071,7 @@ describe('routed fresh chat keeps its exact owner across turns', () => {
     // minted on omar — no session.close on any route, the binding stands.
     expect(vi.mocked(requestGatewayForAgent).mock.calls.filter(call => call[2] === 'session.close')).toEqual([])
     expect(ambientRequest).not.toHaveBeenCalledWith('session.close', expect.anything())
-    expect(getSessionOwnerHint(STORED)).toEqual(route)
+    expect(getSessionOwner(STORED)).toEqual(route)
   })
 
   it('can preserve the current fresh draft key when explicitly requested', async () => {

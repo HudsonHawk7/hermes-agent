@@ -6,8 +6,8 @@ import { createClientSessionState } from '@/lib/chat-runtime'
 import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
 import {
   $sessionResumeRequest,
-  _resetSessionOwnerHintsForTests,
-  setSessionOwnerHint,
+  _resetSessionOwnersForTests,
+  setSessionOwner,
   setSessions
 } from '@/store/session'
 import {
@@ -44,7 +44,7 @@ describe('session.replay_gap recovery', () => {
     $sessionResumeRequest.set(null)
     $sessionTiles.set([])
     setSessions([])
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     setSessionTileDelegate(inertDelegate() as never)
   })
 
@@ -55,7 +55,7 @@ describe('session.replay_gap recovery', () => {
     $sessionResumeRequest.set(null)
     $sessionTiles.set([])
     setSessions([])
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
   })
 
   it('requests an authoritative resume for the affected active route without losing owner scope or its draft', () => {
@@ -68,7 +68,7 @@ describe('session.replay_gap recovery', () => {
 
     const state = createClientSessionState('stored-active')
 
-    setSessionOwnerHint('stored-active', ownerRoute)
+    setSessionOwner('stored-active', ownerRoute)
     stashSessionDraft('stored-active', 'keep typing', [])
 
     const stream = renderMessageStream('runtime-active', {

@@ -10,7 +10,7 @@ import { $activeGatewayProfile } from '@/store/profile'
 import {
   $currentModel,
   $currentProvider,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   setActiveSessionId,
   setAwaitingResponse,
   setBusy,
@@ -137,7 +137,7 @@ beforeEach(() => {
   localStorage.clear()
   clearAllSessionStates()
   resetInFlightTurnJournalStateForTests()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $activeGatewayProfile.set('default')
   setMessages([])
   setActiveSessionId(null)

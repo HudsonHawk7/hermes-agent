@@ -15,7 +15,7 @@ import {
 } from '@/store/connection-request'
 import { $gateway, setPrimaryGateway, setPrimaryGatewayConnectionId } from '@/store/gateway'
 import { $notifications } from '@/store/notifications'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 const SESSION_ID = 'session-1'
 const OWNER = { connectionId: 'connection-1', profile: 'default' }
@@ -97,7 +97,7 @@ function renderOffer(request = REQUEST) {
 }
 
 function renderConnector(request = REQUEST) {
-  setSessionOwnerHint(SESSION_ID, OWNER)
+  setSessionOwner(SESSION_ID, OWNER)
   setConnectionRequest(request)
 
   return render(
@@ -115,7 +115,7 @@ afterEach(() => {
   $gateway.set(null)
   setPrimaryGateway(null)
   $notifications.set([])
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   vi.useRealTimers()
   vi.clearAllMocks()
 })

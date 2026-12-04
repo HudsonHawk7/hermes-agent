@@ -2,14 +2,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { setSessionOwnerHint } from '@/store/session'
+import { setSessionOwner } from '@/store/session'
 
 import { type ForeignImportResult, foreignRequest } from './api'
 
 import { SessionImportView } from './index'
 
 vi.mock('./api', () => ({ foreignRequest: vi.fn() }))
-vi.mock('@/store/session', () => ({ setSessionOwnerHint: vi.fn() }))
+vi.mock('@/store/session', () => ({ setSessionOwner: vi.fn() }))
 vi.mock('@/components/assistant-ui/markdown-text', () => ({
   MarkdownTextContent: ({ text }: { text: string }) => <p>{text}</p>
 }))
@@ -72,7 +72,7 @@ it('browses without importing, then retries a failed import on the captured owne
   expect(onOpenSession).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Continue in Hermes' }))
   await waitFor(() => expect(onOpenSession).toHaveBeenCalledWith('durable-one'))
-  expect(setSessionOwnerHint).toHaveBeenCalledWith('durable-one', owner)
+  expect(setSessionOwner).toHaveBeenCalledWith('durable-one', owner)
   expect(foreignRequest).toHaveBeenCalledWith(owner, 'import', { id: 'foreign-one' }, expect.any(AbortSignal))
 })
 
@@ -97,6 +97,6 @@ it('does not navigate when an import finishes after the view has closed', async 
   await waitFor(() => expect(finish).toBeDefined())
   unmount()
   finish({ session_id: 'existing', already_imported: true })
-  await waitFor(() => expect(setSessionOwnerHint).toHaveBeenCalledWith('existing', owner))
+  await waitFor(() => expect(setSessionOwner).toHaveBeenCalledWith('existing', owner))
   expect(onOpenSession).not.toHaveBeenCalled()
 })

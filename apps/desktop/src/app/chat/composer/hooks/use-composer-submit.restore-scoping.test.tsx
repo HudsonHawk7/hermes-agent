@@ -21,7 +21,7 @@ import { $newChatRoute } from '@/store/profile'
 import {
   $activeSessionId,
   $selectedStoredSessionId,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   setActiveSessionId,
   setAwaitingResponse,
   setBusy,
@@ -267,7 +267,7 @@ afterEach(() => {
   clearSessionDraft('stored-A')
   clearSessionDraft('stored-B')
   clearSessionDraft(null)
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   _resetSessionOwnerHoldsForTests()
   setYoloActive(false)
   announceNewSessionDraftKey(null)

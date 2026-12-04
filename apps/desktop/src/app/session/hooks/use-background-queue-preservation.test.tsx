@@ -9,7 +9,7 @@ import {
   MAX_AUTO_DRAIN_ATTEMPTS
 } from '@/store/composer-queue'
 import { clearNotifications } from '@/store/notifications'
-import { $sessions, forgetSessionOwnerHintsForSession, setSessionOwnerHint, setSessionsLoading } from '@/store/session'
+import { $sessions, forgetSessionOwnerForSession, setSessionOwner, setSessionsLoading } from '@/store/session'
 import { clearAllSessionStates } from '@/store/session-states'
 
 import { useBackgroundQueueDrain } from './use-background-queue-drain'
@@ -23,7 +23,7 @@ afterEach(() => {
   $parkedQueueSessions.set({})
   $sessions.set([])
   setSessionsLoading(true)
-  forgetSessionOwnerHintsForSession('hidden-bot-chat')
+  forgetSessionOwnerForSession('hidden-bot-chat')
   clearNotifications()
   clearAllSessionStates()
 })
@@ -35,7 +35,7 @@ it.each(['rejection', 'transport error'])(
     $sessions.set([])
     setSessionsLoading(false)
     clearAllSessionStates()
-    setSessionOwnerHint('hidden-bot-chat', { connectionId: 'remote-a', profile: 'bot' })
+    setSessionOwner('hidden-bot-chat', { connectionId: 'remote-a', profile: 'bot' })
     const first = enqueueQueuedPrompt('hidden-bot-chat', { text: 'retry this later', attachments: [] })!
     const second = enqueueQueuedPrompt('hidden-bot-chat', { text: 'not attempted yet', attachments: [] })!
     const submitText = vi.fn<(text: string) => Promise<boolean>>()

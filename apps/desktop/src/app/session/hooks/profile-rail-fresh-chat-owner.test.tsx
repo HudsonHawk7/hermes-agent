@@ -33,8 +33,8 @@ import {
   $connection,
   $selectedStoredSessionId,
   $sessions,
-  _resetSessionOwnerHintsForTests,
-  getSessionOwnerHint,
+  _resetSessionOwnersForTests,
+  getSessionOwner,
   mergeSessionPage,
   sessionMatchesStoredId,
   setActiveSessionId,
@@ -406,7 +406,7 @@ describe('profile rail: a fresh Omar chat keeps its exact registry owner across 
     $newChatRoute.set(null)
     captureNewChatSource(null)
     $defaultProfileRoute.set(null)
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
   })
 
   afterEach(() => {
@@ -569,11 +569,11 @@ describe('profile rail: a fresh Omar chat keeps its exact registry owner across 
         expect(desktop.getConnection).toHaveBeenCalledWith('omar')
         expect(desktop.getConnectionFor).not.toHaveBeenCalledWith({ connectionId: 'local', profile: 'omar' })
         expect($connection.get()?.mode).toBe('remote')
-        expect(getSessionOwnerHint(mintedStoredId)).toBeUndefined()
+        expect(getSessionOwner(mintedStoredId)).toBeUndefined()
       } else {
         expect(desktop.getConnectionFor).toHaveBeenCalledWith({ connectionId: 'local', profile: 'omar' })
         expect(desktop.getConnection).not.toHaveBeenCalledWith('omar')
-        expect(getSessionOwnerHint(mintedStoredId)).toEqual({ connectionId, profile: 'omar' })
+        expect(getSessionOwner(mintedStoredId)).toEqual({ connectionId, profile: 'omar' })
       }
 
       for (const socket of [primary, ...sockets]) {
@@ -722,7 +722,7 @@ describe('profile rail: a fresh Omar chat keeps its exact registry owner across 
 
     expect(omarCalls.filter(method => method === 'session.create')).toHaveLength(1)
     expectUninterruptedOwner({ ambientRequest: ambientRequest as GatewayRequestMock, omarSocket, primary })
-    expect(getSessionOwnerHint(STORED_ID)).toEqual({ connectionId: SOURCE_ID, profile: 'omar' })
+    expect(getSessionOwner(STORED_ID)).toEqual({ connectionId: SOURCE_ID, profile: 'omar' })
     expect($sessions.get().find(session => sessionMatchesStoredId(session, STORED_ID))).toMatchObject({
       connection_id: SOURCE_ID,
       profile: 'omar'
@@ -742,8 +742,8 @@ describe('profile rail: a fresh Omar chat keeps its exact registry owner across 
     //  2. the sidebar refresh comes back with the row untagged (the primary
     //     aggregate serves a source's rows as plain profile rows whenever the
     //     unified-list splice did not tag them).
-    _resetSessionOwnerHintsForTests()
-    expect(getSessionOwnerHint(STORED_ID)).toBeUndefined()
+    _resetSessionOwnersForTests()
+    expect(getSessionOwner(STORED_ID)).toBeUndefined()
 
     const untagged: SessionInfo = {
       ...$sessions.get().find(session => sessionMatchesStoredId(session, STORED_ID))!,
@@ -875,7 +875,7 @@ describe('profile rail: a fresh Omar chat keeps its exact registry owner across 
     }
 
     expect(registryOnEvent.mock.calls.filter(([event]) => event.type === 'session.reclaimed')).toEqual([])
-    expect(getSessionOwnerHint(LEGACY_STORED_ID)).toBeUndefined()
+    expect(getSessionOwner(LEGACY_STORED_ID)).toBeUndefined()
     expect($sessions.get().find(session => sessionMatchesStoredId(session, LEGACY_STORED_ID))).toMatchObject({
       profile: 'omar'
     })

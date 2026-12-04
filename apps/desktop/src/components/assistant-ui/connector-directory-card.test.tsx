@@ -11,7 +11,7 @@ import { ConnectorTool } from '@/components/assistant-ui/connector-tool'
 import { I18nProvider } from '@/i18n'
 import { $connectionRequests } from '@/store/connection-request'
 import { setPrimaryGateway, setPrimaryGatewayConnectionId } from '@/store/gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 const SESSION_ID = 'session-1'
 
@@ -39,7 +39,7 @@ const REPLIES = new Map<string, object>([
 
 function gateway() {
   const request = vi.fn(async (method: string) => REPLIES.get(method) ?? {})
-  setSessionOwnerHint(SESSION_ID, { connectionId: 'connection-1', profile: 'default' })
+  setSessionOwner(SESSION_ID, { connectionId: 'connection-1', profile: 'default' })
   // SAFETY: the card and its queries call only `request` on the primary socket.
   setPrimaryGateway({ request } as never)
   setPrimaryGatewayConnectionId('connection-1')
@@ -86,7 +86,7 @@ afterEach(() => {
   cleanup()
   $connectionRequests.set({})
   setPrimaryGateway(null)
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   vi.clearAllMocks()
 })
 

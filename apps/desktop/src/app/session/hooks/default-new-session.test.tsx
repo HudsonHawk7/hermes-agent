@@ -19,9 +19,9 @@ import { $projectScope, ALL_PROJECTS } from '@/store/project-scope'
 import {
   $activeSessionId,
   $sessions,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   applyConfiguredDefaultProjectDir,
-  getSessionOwnerHint,
+  getSessionOwner,
   setActiveSessionId,
   setConnection,
   setSessions
@@ -93,7 +93,7 @@ function mountSlashCommand(startFreshSessionDraft: () => void) {
 }
 
 beforeEach(() => {
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $defaultProfileRoute.set(null)
   $newChatRoute.set({ connectionId: 'previous', profile: 'other' })
   $newChatProfile.set('other')
@@ -174,7 +174,7 @@ describe('generic new session default routing', () => {
       expect.objectContaining({ profile: selected.profile }),
       ...FOREGROUND_CREATE_DIAL
     )
-    expect(getSessionOwnerHint('created-stored')).toEqual(selected)
+    expect(getSessionOwner('created-stored')).toEqual(selected)
   })
 
   it.each(['draft', 'tile'])('keeps a legacy default on the profile-only creation path for a %s', async action => {
@@ -275,7 +275,7 @@ describe('generic new session default routing', () => {
         expect.objectContaining({ profile }),
         ...FOREGROUND_CREATE_DIAL
       )
-      expect(getSessionOwnerHint('created-stored')).toEqual({ connectionId, profile })
+      expect(getSessionOwner('created-stored')).toEqual({ connectionId, profile })
     }
   )
 
@@ -299,7 +299,7 @@ describe('generic new session default routing', () => {
       expect.objectContaining({ profile: expected.profile }),
       ...FOREGROUND_CREATE_DIAL
     )
-    expect(getSessionOwnerHint('created-stored')).toEqual(expected)
+    expect(getSessionOwner('created-stored')).toEqual(expected)
     expect($sessions.get().find(row => row.id === 'created-stored')).toMatchObject({
       connection_id: expected.connectionId,
       profile: expected.profile

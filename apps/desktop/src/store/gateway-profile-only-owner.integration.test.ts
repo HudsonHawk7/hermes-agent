@@ -60,7 +60,7 @@ const {
 
 const { $profiles } = await import('./profile')
 
-const { $activeSessionId, _resetSessionOwnerHintsForTests, setSessionOwnerHint, setSessions } =
+const { $activeSessionId, _resetSessionOwnersForTests, setSessionOwner, setSessions } =
   await import('./session')
 
 const { $gateway } = await import('./gateway')
@@ -100,7 +100,7 @@ beforeEach(() => {
   clearAllSessionStates()
   clearAllPrompts()
   $activeSessionId.set(null)
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
 
   // This is the exact event fan-in installed by useGatewayBoot: the secondary
   // producer calls config.onEvent, which records scope before UI dispatch.
@@ -121,7 +121,7 @@ afterEach(() => {
   $sessionTiles.set([])
   $profiles.set([])
   setSessions([])
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   clearAllPrompts()
   $activeSessionId.set(null)
   $gateway.set(null)
@@ -177,7 +177,7 @@ describe('profile-only secondary approval ownership', () => {
     secondary.emit({ session_id: 'rt-durable', type: 'status.update' })
     expect(knownOwnerForSession('rt-retired')).toBe('research')
     const exact = { connectionId: 'remote-same-name', profile: 'research' }
-    setSessionOwnerHint('rt-durable', exact)
+    setSessionOwner('rt-durable', exact)
     recordSessionEventScope({ ...exact, session_id: 'rt-remote' })
     expect(knownOwnerForSession('rt-durable')).toEqual(exact)
     retireLocalProfileGateways('research')

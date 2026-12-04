@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { I18nProvider } from '@/i18n'
 import * as gateway from '@/store/gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 import { $subagentsBySession } from '@/store/subagents'
 
 import { SubagentTranscript } from './subagent-transcript'
@@ -60,7 +60,7 @@ describe('hidden-pane subagent polls', () => {
     vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
     request.mockClear()
     vi.spyOn(gateway, 'requestGatewayForAgent').mockImplementation(request as never)
-    setSessionOwnerHint(SID, { connectionId: 'remote-owner', profile: 'research' })
+    setSessionOwner(SID, { connectionId: 'remote-owner', profile: 'research' })
   })
 
   afterEach(() => {
@@ -68,7 +68,7 @@ describe('hidden-pane subagent polls', () => {
     vi.useRealTimers()
     vi.restoreAllMocks()
     $subagentsBySession.set({})
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
   })
 
   it('hidden snapshot tile issues no subagent.list; reveal seeds once and polls every 5s; hiding again stops it', async () => {

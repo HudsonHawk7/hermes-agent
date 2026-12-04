@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 import type { SessionTile } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -12,7 +12,7 @@ const tile = (over: Partial<SessionTile> & Pick<SessionTile, 'storedSessionId'>)
 
 describe('tileOwnerRoute', () => {
   beforeEach(() => {
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
   })
 
   it('prefers the tile own explicit route', () => {
@@ -39,7 +39,7 @@ describe('tileOwnerRoute', () => {
   })
 
   it('falls back to the owner hint when neither tile nor row is tagged', () => {
-    setSessionOwnerHint('s1', { connectionId: 'pandora', profile: 'work' })
+    setSessionOwner('s1', { connectionId: 'pandora', profile: 'work' })
 
     expect(tileOwnerRoute([tile({ storedSessionId: 's1' })], [], 's1')).toMatchObject({ connectionId: 'pandora' })
   })

@@ -94,7 +94,7 @@ import {
   setResumeFailedSessionId,
   setResumeReattachSessionId,
   setSelectedStoredSessionId,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessionStartedAt,
   setTurnStartedAt,
   setWorkspaceCwdOwner,
@@ -663,7 +663,7 @@ export function useSessionActions({
           // turn ran on omar and every later session-scoped RPC resolved the row
           // as `default` and 4001'd "session not found".
           if (stored && capturedRoute) {
-            setSessionOwnerHint(stored, capturedRoute)
+            setSessionOwner(stored, capturedRoute)
             // Pin the owner socket until the foreground publication (route →
             // $selectedStoredSessionId) covers it, so a prune or lease release
             // in that gap cannot close the runtime before the first prompt.
@@ -1074,7 +1074,7 @@ export function useSessionActions({
             // Same ownership transition as createBackendSessionForSend: the
             // route that minted the session is its exact owner from this
             // moment on, and its socket stays pinned until the tile mounts.
-            setSessionOwnerHint(stored, capturedRoute)
+            setSessionOwner(stored, capturedRoute)
             holdSessionOwnerUntilForeground(stored, capturedRoute)
           } else if (stored && legacyOwnerProfile) {
             // The tile below persists this bare owner as the stored-id hint;
@@ -2695,7 +2695,7 @@ export function useSessionActions({
         // resume→reclaim flicker loop (#93892 shape). Mirrors the two routed
         // creates at the top of this file.
         if (ownerRoute) {
-          setSessionOwnerHint(routedSessionId, ownerRoute)
+          setSessionOwner(routedSessionId, ownerRoute)
           holdSessionOwnerUntilForeground(routedSessionId, ownerRoute)
         }
 

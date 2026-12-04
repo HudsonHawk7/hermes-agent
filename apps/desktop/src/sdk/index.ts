@@ -86,12 +86,12 @@ import {
   $messages,
   $selectedStoredSessionId,
   $sessions,
-  getSessionOwnerHints,
+  getSessionOwner,
   rememberedSessionProfile,
   requestSessionResume,
   sessionMatchesStoredId,
   setResumeExhaustedSessionId,
-  setSessionOwnerHint
+  setSessionOwner
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import {
@@ -199,31 +199,58 @@ const $focusedSessionOwner = computed(
       return fallback
     }
 
-    const hints = getSessionOwnerHints(focused)
+    const recorded = getSessionOwner(focused)
 
-    if (hints.length === 1) {
+    // One record per chat: an owner that exists is the owner. (The old map
+    // could hold several routes for one id and read back as "ambiguous", which
+    // turned a chat that had merely been opened twice into "owner unknown".)
+    if (recorded) {
       return {
-        connectionId: hints[0].connectionId,
-        profile: normalizeProfileKey(hints[0].profile)
+        connectionId: recorded.connectionId,
+        profile: normalizeProfileKey(recorded.profile)
       }
-    }
-
-    if (hints.length > 1) {
-      return null
     }
 
     const owners = new Map<string, PluginFocusedSessionOwner>()
+    // A row that names a profile but no connection came from the source that
+    // served it — the active one. It is still evidence: the chat's bot is named,
+    // only its connection is implicit. Rows with neither are ignored, and a bare
+    // row that disagrees with the connection-qualified one fails closed below.
+    const profileOnly = new Set<string>()
 
     for (const row of sessions.filter(session => sessionMatchesStoredId(session, focused))) {
       const connectionId = String(row.connection_id || '').trim()
-      const profile = normalizeProfileKey(row.profile)
+      const named = typeof row.profile === 'string' ? row.profile.trim() : ''
+
+      if (!named) {
+        continue
+      }
+
+      const profile = normalizeProfileKey(named)
 
       if (connectionId) {
         owners.set(`${connectionId}::${profile}`, { connectionId, profile })
+      } else {
+        profileOnly.add(profile)
       }
     }
 
-    return owners.size === 1 ? [...owners.values()][0] : null
+    if (owners.size > 1) {
+      return null
+    }
+
+    const tagged = [...owners.values()][0]
+
+    if (tagged) {
+      // Same chat, two different answers: fail closed rather than pick one.
+      return profileOnly.size > 0 && !profileOnly.has(tagged.profile) ? null : tagged
+    }
+
+    if (profileOnly.size === 1 && activeConnectionId) {
+      return { connectionId: activeConnectionId, profile: [...profileOnly][0] }
+    }
+
+    return null
   }
 )
 
@@ -650,7 +677,11 @@ const hostBase = {
     gateway: readonlyAtom<string>($gatewayState),
     /** Current main model slug. */
     model: readonlyAtom<string>($currentModel),
-    /** Profile the live gateway is routed to. */
+    /** Profile the live gateway socket is HOMED to — the socket home, not the
+     *  chat's owner. Bot Mode opens another profile's chat without moving this
+     *  socket, so a pane that names/mutates a bot must read
+     *  `focusedSessionOwner` (or `focusedSessionProfile` when only a profile
+     *  name is needed) and must never treat this as the chat's bot. */
     profile: readonlyAtom<string>($activeGatewayProfile),
     /** Window geometry ({ width, height, narrow }). */
     viewport: readonlyAtom<ViewportRect>($viewport),
@@ -961,7 +992,7 @@ const hostBase = {
     let wakePhase: 'activation' | 'hydration' = 'activation'
 
     if (ownerRoute) {
-      setSessionOwnerHint(storedSessionId, ownerRoute)
+      setSessionOwner(storedSessionId, ownerRoute)
     } else if (profile) {
       // Plugin-owned opens without a cross-connection route still carry an
       // explicit owning profile. Record it: hidden sessions have no sidebar
@@ -970,7 +1001,7 @@ const hostBase = {
       // is remote — that hint persists and the next open resolves the profile
       // against this machine (#90477).
       if (ambientConnectionId) {
-        setSessionOwnerHint(storedSessionId, {
+        setSessionOwner(storedSessionId, {
           connectionId: ambientConnectionId,
           mode: ambientMode,
           profile: targetProfile

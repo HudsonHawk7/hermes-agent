@@ -45,7 +45,7 @@ import {
   $introSeed,
   $resumeExhaustedSessionId,
   $sessions,
-  getSessionOwnerHint,
+  getSessionOwner,
   resolveComposerSessionKey,
   sessionMatchesStoredId,
   sessionPinId,
@@ -284,7 +284,7 @@ export function ChatRuntimeBoundary({
   const connectionId = connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')
 
   const ownerRoute = storedId
-    ? getSessionOwnerHint(storedId, connectionId ? { connectionId, profile: activeProfile } : undefined)
+    ? getSessionOwner(storedId, connectionId ? { connectionId, profile: activeProfile } : undefined)
     : undefined
 
   const ownerConnection = ownerRoute?.connectionId

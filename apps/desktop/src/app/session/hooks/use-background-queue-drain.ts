@@ -24,7 +24,7 @@ import {
   $sessions,
   $sessionsLoadError,
   $sessionsLoading,
-  getSessionOwnerHints,
+  getSessionOwners,
   idsShareLineage,
   sessionMatchesStoredId
 } from '@/store/session'
@@ -49,7 +49,7 @@ const BACKGROUND_DRAIN_RETRY_MS = 750
 function queuedChatProfile(sessionKey: string, sessions: SessionInfo[]): null | string {
   const row = sessions.find(session => sessionMatchesStoredId(session, sessionKey))
 
-  return row ? (row.profile ?? 'default') : (getSessionOwnerHints(sessionKey)[0]?.profile ?? null)
+  return row ? (row.profile ?? 'default') : (getSessionOwners(sessionKey)[0]?.profile ?? null)
 }
 
 /**
@@ -129,7 +129,7 @@ export function useBackgroundQueueDrain({
           // (the effect gates on it), so the loaded list plus owner hints are
           // authoritative — but only when they can actually PROVE absence.
           // "Maybe" must never mean delete:
-          // - getSessionOwnerHint is undefined both for "no route" AND for
+          // - getSessionOwner is undefined both for "no route" AND for
           //   "two or more routes" (a cloud gateway plus a local backend);
           //   the plural accessor keeps those apart, and ≥1 route is alive.
           // - $sessions is one PAGE of the sidebar list. A session that fell
@@ -144,7 +144,7 @@ export function useBackgroundQueueDrain({
           // quietly. An unprovable one keeps its entry for a manual send.
           const sessionKnown =
             $sessions.get().some(session => sessionMatchesStoredId(session, sessionKey)) ||
-            getSessionOwnerHints(sessionKey).length > 0
+            getSessionOwners(sessionKey).length > 0
 
           const listIncomplete =
             $sessionsLoadError.get() || Object.values($sessionProfilesTruncated.get()).some(Boolean)

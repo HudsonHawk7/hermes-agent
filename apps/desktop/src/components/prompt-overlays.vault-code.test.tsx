@@ -11,7 +11,7 @@ import { $gateway } from '@/store/gateway'
 import { $profiles } from '@/store/profile'
 import { clearAllPrompts, sessionVaultCodeRequest, setVaultCodeRequest } from '@/store/prompts'
 import { hasOpenServerRequest, rememberServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
-import { $activeSessionId, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $activeSessionId, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 stubResizeObserver()
 
@@ -23,7 +23,7 @@ afterEach(() => {
   cleanup()
   clearAllPrompts()
   resetServerRequestsForTests()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $gateway.set(null)
   vi.clearAllMocks()
 })
@@ -33,7 +33,7 @@ afterEach(() => {
 // "246 810" from an SMS); Skip answers "".
 it('answers the vault.code server request with the trimmed code, never the ambient gateway', async () => {
   $profiles.set([{ name: 'owner' }, { name: 'profile-b' }] as never)
-  setSessionOwnerHint('session-a', { connectionId: 'conn-1', profile: 'owner' })
+  setSessionOwner('session-a', { connectionId: 'conn-1', profile: 'owner' })
   const ambient = vi.fn().mockResolvedValue({ status: 'ok' })
   const respond = vi.fn()
   $activeSessionId.set('session-b')
@@ -58,7 +58,7 @@ it('answers the vault.code server request with the trimmed code, never the ambie
 
 it('Skip answers an empty code and clears the card', async () => {
   $profiles.set([{ name: 'owner' }] as never)
-  setSessionOwnerHint('session-a', { connectionId: 'conn-1', profile: 'owner' })
+  setSessionOwner('session-a', { connectionId: 'conn-1', profile: 'owner' })
   const respond = vi.fn()
   $gateway.set({ request: vi.fn() } as never)
   rememberServerRequest({ fail: vi.fn(), id: 'req-d', method: 'vault.code', params: {}, respond })

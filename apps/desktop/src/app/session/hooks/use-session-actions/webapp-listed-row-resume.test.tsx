@@ -7,7 +7,7 @@ import { installBrowserDesktopBridge } from '@/lib/browser-desktop-bridge'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import * as gateways from '@/store/gateway'
 import { $activeGatewayProfile, $showAllProfiles } from '@/store/profile'
-import { _resetSessionOwnerHintsForTests, setConnection, setSessions } from '@/store/session'
+import { _resetSessionOwnersForTests, setConnection, setSessions } from '@/store/session'
 import { clearAllSessionStates, publishSessionState } from '@/store/session-states'
 import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
 
@@ -110,7 +110,7 @@ function Harness({ onReady }: { onReady: (resume: Resume) => void }) {
 describe('a Webapp tab resuming a row its sidebar listed', () => {
   beforeEach(() => {
     clearAllSessionStates()
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     $showAllProfiles.set(false)
     $activeGatewayProfile.set('default')
     gateways.configureGatewayRegistry({ onEvent: vi.fn(), onActiveRouteChanged: p => $activeGatewayProfile.set(p) })
@@ -123,7 +123,7 @@ describe('a Webapp tab resuming a row its sidebar listed', () => {
     setConnection(null)
     setSessions([])
     clearAllSessionStates()
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     delete win.__HERMES_DASHBOARD_PROFILE__
     clearWebappSession()
     Reflect.deleteProperty(win, 'hermesDesktop')

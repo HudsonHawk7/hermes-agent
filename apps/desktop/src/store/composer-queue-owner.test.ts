@@ -4,7 +4,7 @@ import type { HermesConnection } from '@/global'
 
 import { serverOwnsComposerQueue } from './composer-queue'
 import { $connectionWires, recordConnectionWire } from './connection-wire'
-import { $connection, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from './session'
+import { $connection, _resetSessionOwnersForTests, setSessionOwner } from './session'
 
 const browser = (wsUrl: string) => ({ mode: 'remote', wsUrl }) as HermesConnection
 
@@ -33,7 +33,7 @@ describe('composer queue ownership for the browser-hosted Desktop', () => {
 describe('composer queue ownership follows the negotiated wire', () => {
   afterEach(() => {
     $connectionWires.set({})
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
   })
 
   const remote = { connectionId: 'vps', mode: 'remote', wsUrl: 'wss://vps.example/api/ws?ticket=public' } as HermesConnection
@@ -47,7 +47,7 @@ describe('composer queue ownership follows the negotiated wire', () => {
 
   it('reads a remote owner route\'s own connection, not the early mode', () => {
     $connection.set(remote)
-    setSessionOwnerHint('chat', { connectionId: 'vps', mode: 'remote', profile: 'default' })
+    setSessionOwner('chat', { connectionId: 'vps', mode: 'remote', profile: 'default' })
     recordConnectionWire('vps', 'canonical')
     expect(serverOwnsComposerQueue('chat')).toBe(true)
     recordConnectionWire('vps', 'legacy')
@@ -56,7 +56,7 @@ describe('composer queue ownership follows the negotiated wire', () => {
 
   it('keeps a background connection\'s wire apart from the foreground one', () => {
     $connection.set(remote)
-    setSessionOwnerHint('chat', { connectionId: 'other', mode: 'remote', profile: 'default' })
+    setSessionOwner('chat', { connectionId: 'other', mode: 'remote', profile: 'default' })
     recordConnectionWire('vps', 'canonical')
     expect(serverOwnsComposerQueue('chat')).toBe(false)
     recordConnectionWire('other', 'canonical')
@@ -66,7 +66,7 @@ describe('composer queue ownership follows the negotiated wire', () => {
   // Pre-existing on main: the webapp stamps Bot Chat owners `mode: 'remote'` on its own native dial.
   it('follows a native dial for a remote-stamped owner of the same connection before ready', () => {
     $connection.set({ connectionId: 'served', mode: 'remote', wsUrl: 'wss://host.example/api/ws?native_dial=browser' } as HermesConnection)
-    setSessionOwnerHint('chat', { connectionId: 'served', mode: 'remote', profile: 'bot' })
+    setSessionOwner('chat', { connectionId: 'served', mode: 'remote', profile: 'bot' })
     expect(serverOwnsComposerQueue('chat')).toBe(true)
   })
 })

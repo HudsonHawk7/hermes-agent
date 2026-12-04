@@ -49,7 +49,8 @@ vi.mock('@/store/session', async () => {
     $selectedStoredSessionId: atom(null),
     $sessions: atom([]),
     $unreadFinishedSessionIds: atom([]),
-    getSessionOwnerHints: () => [],
+    getSessionOwner: () => undefined,
+    getSessionOwners: () => [],
     lineageAliases: (storedId: string) => [storedId],
     rememberedSessionProfile: (_sessions: unknown, _sessionId: null | string, activeProfile: null | string) =>
       (activeProfile ?? '').trim() || 'default',
@@ -57,7 +58,7 @@ vi.mock('@/store/session', async () => {
     sessionMatchesStoredId: (session: LineageRow, storedSessionId: string) =>
       session.id === storedSessionId || session._lineage_root_id === storedSessionId,
     sessionPinId: (session: LineageRow) => session._lineage_root_id ?? session.id,
-    setSessionOwnerHint: vi.fn(),
+    setSessionOwner: vi.fn(),
     setResumeExhaustedSessionId: vi.fn()
   }
 })
@@ -184,7 +185,7 @@ const {
   $messages,
   $selectedStoredSessionId,
   requestSessionResume,
-  setSessionOwnerHint,
+  setSessionOwner,
   setResumeExhaustedSessionId
 } = await import('@/store/session')
 
@@ -605,11 +606,11 @@ describe('profile-aware plugin session opens', () => {
 
     await host.openSession('remote-session', { profile: 'publisher' })
 
-    expect(setSessionOwnerHint).toHaveBeenCalledWith(
+    expect(setSessionOwner).toHaveBeenCalledWith(
       'remote-session',
       expect.objectContaining({ connectionId: 'ssh-vps', mode: 'remote', profile: 'publisher' })
     )
-    expect(vi.mocked(setSessionOwnerHint).mock.calls.some(call => call[1]?.mode === 'local')).toBe(false)
+    expect(vi.mocked(setSessionOwner).mock.calls.some(call => call[1]?.mode === 'local')).toBe(false)
   })
 
   it('still stamps mode local when a profile open has no owner route and the live connection is local', async () => {
@@ -628,7 +629,7 @@ describe('profile-aware plugin session opens', () => {
 
     await host.openSession('local-session', { profile: 'worker' })
 
-    expect(setSessionOwnerHint).toHaveBeenCalledWith(
+    expect(setSessionOwner).toHaveBeenCalledWith(
       'local-session',
       expect.objectContaining({ connectionId: 'local', mode: 'local', profile: 'worker' })
     )
@@ -652,7 +653,7 @@ describe('profile-aware plugin session opens', () => {
     expect(ensureGatewayProfile).not.toHaveBeenCalled()
     expect(setShowAllProfiles).toHaveBeenCalledWith(true)
     expect($activeGatewayProfile.get()).toBe('remote-worker')
-    expect(setSessionOwnerHint).toHaveBeenCalledWith('remote-chat', route)
+    expect(setSessionOwner).toHaveBeenCalledWith('remote-chat', route)
     expect(openSessionCore).toHaveBeenCalledWith('remote-chat', expect.any(Function), 'in-place')
   })
 

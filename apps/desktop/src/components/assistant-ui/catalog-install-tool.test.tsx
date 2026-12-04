@@ -15,7 +15,7 @@ import {
 } from '@/store/connection-request'
 import { $gateway, setPrimaryGateway, setPrimaryGatewayConnectionId } from '@/store/gateway'
 import { $profiles } from '@/store/profile'
-import { setSessionOwnerHint } from '@/store/session'
+import { setSessionOwner } from '@/store/session'
 
 const SESSION_ID = 'session-1'
 const SHA = '5023f3a4ea5023f3a4ea5023f3a4ea5023f3a4ea'
@@ -143,7 +143,7 @@ beforeEach(() => {
   // Radix Select scrolls the chosen option into view; jsdom has no layout.
   Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
   rpc = vi.fn().mockResolvedValue({ settled: false, status: 'ok' })
-  setSessionOwnerHint(SESSION_ID, { connectionId: 'local', profile: 'default' })
+  setSessionOwner(SESSION_ID, { connectionId: 'local', profile: 'default' })
   // SAFETY: the card calls only `request`; the rest of the client is never touched in this test.
   setPrimaryGateway({ request: rpc } as never)
   setPrimaryGatewayConnectionId('local')

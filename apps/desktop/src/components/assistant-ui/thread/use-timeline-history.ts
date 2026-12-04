@@ -4,7 +4,7 @@ import { useSessionView } from '@/app/chat/session-view'
 import { sessionCreatedThisRun } from '@/app/session/hooks/use-session-actions/created-this-run'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $connection, getSessionOwnerHint } from '@/store/session'
+import { $connection, getSessionOwner } from '@/store/session'
 import { transcriptTailState } from '@/store/transcript-tail'
 
 import { cachedTimelineIndex, fetchTimelineIndex, type TimelineIndex, timelineIndexKey } from './timeline-index'
@@ -23,7 +23,7 @@ export function useTimelineHistory() {
   const activeProfile = useStoreSelector($activeGatewayProfile, profile => profile)
 
   const owner = storedId
-    ? getSessionOwnerHint(storedId, connectionId ? { connectionId, profile: activeProfile } : undefined)
+    ? getSessionOwner(storedId, connectionId ? { connectionId, profile: activeProfile } : undefined)
     : undefined
 
   const scope = owner

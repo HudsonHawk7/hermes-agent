@@ -12,7 +12,7 @@ import type { HermesGateway } from '@/hermes'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
 import { queryClient } from '@/lib/query-client'
 import type * as GatewayStore from '@/store/gateway'
-import { $sessions, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $sessions, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 import { assistantMessage, stubThreadEnvironment, stubThreadViewportSize, userMessage } from '../test-utils'
 
@@ -57,13 +57,13 @@ function Harness({ gateway }: { gateway: HermesGateway }) {
 
 beforeEach(() => {
   routed.requestGatewayForAgent.mockResolvedValue(CATALOG)
-  setSessionOwnerHint(SESSION, OWNER)
+  setSessionOwner(SESSION, OWNER)
 })
 
 afterEach(() => {
   cleanup()
   queryClient.clear()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $sessions.set([])
   routed.requestGatewayForAgent.mockReset()
   routed.requestGatewayForProfile.mockReset()
@@ -92,7 +92,7 @@ describe('message-edit composer attachment drops', () => {
   // A session row that names only its profile is a bare-string owner. Its
   // upload still belongs on that profile's socket, never the ambient one.
   it('stage a dropped image on a bare-profile owner, not the ambient socket', async () => {
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     $sessions.set([{ id: SESSION, profile: 'research' }] as never)
     routed.requestGatewayForProfile.mockImplementation(async (_profile: string, method: string) =>
       method === 'image.attach' ? { attached: true, path: '/research/cache/shot.png' } : CATALOG

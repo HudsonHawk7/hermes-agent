@@ -31,21 +31,21 @@ import {
   $sessions,
   $unreadFinishedSessionIds,
   _resetLegacyDiscardForTests,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   applyConfiguredDefaultProjectDir,
   applySessionTitle,
   carryForwardFailedProfileSessions,
   commitWorkspaceCwdForSelectedSession,
   ensureDefaultWorkspaceCwd,
-  forgetSessionOwnerHintsForConnection,
-  forgetSessionOwnerHintsForSession,
+  forgetSessionOwnerForSession,
+  forgetSessionOwnersForConnection,
   getConfiguredDefaultProjectDir,
   getRememberedRoute,
   getRememberedSessionId,
   getRememberedWorkspaceCwd,
-  getSessionOwnerHint,
-  getSessionOwnerHints,
-  hydrateSessionOwnerHints,
+  getSessionOwner,
+  getSessionOwners,
+  hydrateSessionOwners,
   keepFailedProfileMeta,
   knownSessionOwner,
   knownSessionProfile,
@@ -70,7 +70,7 @@ import {
   setRememberedRoute,
   setRememberedSessionId,
   setSelectedStoredSessionId,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions,
   shouldMigrateComposerScope,
   touchSessionActivity,
@@ -165,7 +165,7 @@ describe('composer model persistence scope', () => {
 
 describe('session owner hints', () => {
   afterEach(() => {
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
   })
 
   it('preserves the registry owner recorded on a discovered session row', () => {
@@ -185,26 +185,29 @@ describe('session owner hints', () => {
       targetProfile: 'default'
     }
 
-    setSessionOwnerHint('remote-session', route)
+    setSessionOwner('remote-session', route)
 
     expect(knownSessionOwner([session({ id: 'remote-session', profile: 'default' })], 'remote-session')).toEqual(route)
   })
 
-  it('keeps identical session ids separate across connection and profile owners', () => {
+  it('stores one owner per chat, so the newest route is the one every read answers', () => {
     const sourceA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker', targetProfile: 'backend-a' }
     const sourceB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker', targetProfile: 'backend-b' }
 
-    setSessionOwnerHint('same-session', sourceA)
-    setSessionOwnerHint('same-session', sourceB)
+    setSessionOwner('same-session', sourceA)
+    setSessionOwner('same-session', sourceB)
 
-    expect(getSessionOwnerHint('same-session', sourceA)).toEqual(sourceA)
-    expect(getSessionOwnerHint('same-session', sourceB)).toEqual(sourceB)
-    expect(getSessionOwnerHint('same-session')).toBeUndefined()
+    // A session id belongs to one backend. The second write replaces the first
+    // instead of leaving two routes behind, which used to read back as "no
+    // owner" and made the chat look unresolvable.
+    expect(getSessionOwner('same-session')).toEqual(sourceB)
+    expect(getSessionOwner('same-session', sourceB)).toEqual(sourceB)
+    expect(getSessionOwner('same-session', sourceA)).toBeUndefined()
   })
 
   it('bounds owner hints and evicts the oldest scoped identity', () => {
     for (let index = 0; index < 257; index += 1) {
-      setSessionOwnerHint(`bounded-${index}`, {
+      setSessionOwner(`bounded-${index}`, {
         connectionId: 'bounded-source',
         mode: 'remote',
         profile: 'worker',
@@ -213,33 +216,33 @@ describe('session owner hints', () => {
     }
 
     const scope = { connectionId: 'bounded-source', profile: 'worker' }
-    expect(getSessionOwnerHint('bounded-0', scope)).toBeUndefined()
-    expect(getSessionOwnerHint('bounded-256', scope)).toMatchObject({ connectionId: 'bounded-source' })
+    expect(getSessionOwner('bounded-0', scope)).toBeUndefined()
+    expect(getSessionOwner('bounded-256', scope)).toMatchObject({ connectionId: 'bounded-source' })
   })
 
   it('survives a relaunch: hints are persisted and rehydrated in LRU order', () => {
     const omar = { connectionId: 'local', mode: 'local' as const, profile: 'omar' }
     const remote = { connectionId: 'homelab', mode: 'remote' as const, profile: 'worker', targetProfile: 'w' }
 
-    setSessionOwnerHint('stored-omar', omar)
-    setSessionOwnerHint('stored-remote', remote)
+    setSessionOwner('stored-omar', omar)
+    setSessionOwner('stored-remote', remote)
 
     // "Relaunch": the in-memory map is gone, storage is not.
-    _resetSessionOwnerHintsForTests()
-    expect(getSessionOwnerHint('stored-omar')).toBeUndefined()
+    _resetSessionOwnersForTests()
+    expect(getSessionOwner('stored-omar')).toBeUndefined()
 
-    hydrateSessionOwnerHints()
+    hydrateSessionOwners()
 
-    expect(getSessionOwnerHint('stored-omar')).toEqual(omar)
-    expect(getSessionOwnerHint('stored-remote')).toEqual(remote)
+    expect(getSessionOwner('stored-omar')).toEqual(omar)
+    expect(getSessionOwner('stored-remote')).toEqual(remote)
 
     // LRU order survives: the oldest persisted entry is the first evicted.
     for (let index = 0; index < 255; index += 1) {
-      setSessionOwnerHint(`filler-${index}`, { connectionId: 'filler', profile: 'p' })
+      setSessionOwner(`filler-${index}`, { connectionId: 'filler', profile: 'p' })
     }
 
-    expect(getSessionOwnerHint('stored-omar')).toBeUndefined()
-    expect(getSessionOwnerHint('stored-remote')).toEqual(remote)
+    expect(getSessionOwner('stored-omar')).toBeUndefined()
+    expect(getSessionOwner('stored-remote')).toEqual(remote)
   })
 
   it('ignores malformed persisted entries and never throws on hydrate', () => {
@@ -253,44 +256,44 @@ describe('session owner hints', () => {
       ])
     )
 
-    _resetSessionOwnerHintsForTests()
-    expect(() => hydrateSessionOwnerHints()).not.toThrow()
-    expect(getSessionOwnerHint('good')).toEqual({ connectionId: 'local', profile: 'omar' })
-    expect(getSessionOwnerHint('no-route')).toBeUndefined()
-    expect(getSessionOwnerHint('bad-shape')).toBeUndefined()
+    _resetSessionOwnersForTests()
+    expect(() => hydrateSessionOwners()).not.toThrow()
+    expect(getSessionOwner('good')).toEqual({ connectionId: 'local', profile: 'omar' })
+    expect(getSessionOwner('no-route')).toBeUndefined()
+    expect(getSessionOwner('bad-shape')).toBeUndefined()
   })
 
   it('forgets every hint naming a removed connection, in memory and on disk', () => {
-    setSessionOwnerHint('stored-a', { connectionId: 'gone', profile: 'omar' })
-    setSessionOwnerHint('stored-b', { connectionId: 'gone', profile: 'default' })
-    setSessionOwnerHint('stored-c', { connectionId: 'local', profile: 'omar' })
+    setSessionOwner('stored-a', { connectionId: 'gone', profile: 'omar' })
+    setSessionOwner('stored-b', { connectionId: 'gone', profile: 'default' })
+    setSessionOwner('stored-c', { connectionId: 'local', profile: 'omar' })
 
-    forgetSessionOwnerHintsForConnection('gone')
+    forgetSessionOwnersForConnection('gone')
 
-    expect(getSessionOwnerHint('stored-a')).toBeUndefined()
-    expect(getSessionOwnerHint('stored-b')).toBeUndefined()
-    expect(getSessionOwnerHint('stored-c')).toEqual({ connectionId: 'local', profile: 'omar' })
+    expect(getSessionOwner('stored-a')).toBeUndefined()
+    expect(getSessionOwner('stored-b')).toBeUndefined()
+    expect(getSessionOwner('stored-c')).toEqual({ connectionId: 'local', profile: 'omar' })
 
-    _resetSessionOwnerHintsForTests()
-    hydrateSessionOwnerHints()
-    expect(getSessionOwnerHint('stored-a')).toBeUndefined()
-    expect(getSessionOwnerHint('stored-c')).toEqual({ connectionId: 'local', profile: 'omar' })
+    _resetSessionOwnersForTests()
+    hydrateSessionOwners()
+    expect(getSessionOwner('stored-a')).toBeUndefined()
+    expect(getSessionOwner('stored-c')).toEqual({ connectionId: 'local', profile: 'omar' })
   })
 
   it('forgets every route for one session without disturbing other sessions', () => {
-    setSessionOwnerHint('poisoned', { connectionId: 'local', mode: 'local', profile: 'default' })
-    setSessionOwnerHint('poisoned', { connectionId: 'remote-a', mode: 'remote', profile: 'default' })
-    setSessionOwnerHint('healthy', { connectionId: 'remote-a', mode: 'remote', profile: 'default' })
+    setSessionOwner('poisoned', { connectionId: 'local', mode: 'local', profile: 'default' })
+    setSessionOwner('poisoned', { connectionId: 'remote-a', mode: 'remote', profile: 'default' })
+    setSessionOwner('healthy', { connectionId: 'remote-a', mode: 'remote', profile: 'default' })
 
-    forgetSessionOwnerHintsForSession('poisoned')
+    forgetSessionOwnerForSession('poisoned')
 
-    expect(getSessionOwnerHints('poisoned')).toEqual([])
-    expect(getSessionOwnerHint('healthy')).toMatchObject({ connectionId: 'remote-a' })
+    expect(getSessionOwners('poisoned')).toEqual([])
+    expect(getSessionOwner('healthy')).toMatchObject({ connectionId: 'remote-a' })
 
-    _resetSessionOwnerHintsForTests()
-    hydrateSessionOwnerHints()
-    expect(getSessionOwnerHints('poisoned')).toEqual([])
-    expect(getSessionOwnerHint('healthy')).toMatchObject({ connectionId: 'remote-a' })
+    _resetSessionOwnersForTests()
+    hydrateSessionOwners()
+    expect(getSessionOwners('poisoned')).toEqual([])
+    expect(getSessionOwner('healthy')).toMatchObject({ connectionId: 'remote-a' })
   })
 
   it('pins only connection-tagged rows and leaves primary SSH rows ambient', () => {
@@ -306,7 +309,7 @@ describe('session owner hints', () => {
 
 describe('knownSessionOwner', () => {
   afterEach(() => {
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
   })
 
   it('returns the EXACT route for a connection-tagged row, the bare profile otherwise', () => {
@@ -325,7 +328,7 @@ describe('knownSessionOwner', () => {
   it('falls through to the EXACT hint route for an unlisted session', () => {
     const route = { connectionId: 'homelab', profile: 'worker', targetProfile: 'w' }
 
-    setSessionOwnerHint('hidden', route)
+    setSessionOwner('hidden', route)
 
     expect(knownSessionOwner([], 'hidden')).toEqual(route)
   })
@@ -1724,13 +1727,13 @@ describe('rememberedSessionProfile', () => {
     // Bot Mode's canonical chats are born hidden: no sidebar row ever exists,
     // so without the hint the router would fall back to the ACTIVE profile and
     // land prompt.submit on a backend that never owned the session.
-    setSessionOwnerHint('hidden-bot-chat', { connectionId: 'local', mode: 'local', profile: 'developer' })
+    setSessionOwner('hidden-bot-chat', { connectionId: 'local', mode: 'local', profile: 'developer' })
 
     expect(rememberedSessionProfile([], 'hidden-bot-chat', 'default')).toBe('developer')
   })
 
   it('prefers the routed targetProfile over the route profile in the hint fallback', () => {
-    setSessionOwnerHint('hidden-remote-chat', {
+    setSessionOwner('hidden-remote-chat', {
       connectionId: 'ssh-1',
       profile: 'default',
       targetProfile: 'clippy'
@@ -1740,7 +1743,7 @@ describe('rememberedSessionProfile', () => {
   })
 
   it('still prefers a real session row over the hint', () => {
-    setSessionOwnerHint('rowed-session', { connectionId: 'local', profile: 'wrong-hint' })
+    setSessionOwner('rowed-session', { connectionId: 'local', profile: 'wrong-hint' })
     const sessions = [session({ id: 'rowed-session', profile: 'right-owner' })]
 
     expect(rememberedSessionProfile(sessions, 'rowed-session', 'default')).toBe('right-owner')
@@ -1760,7 +1763,7 @@ describe('knownSessionProfile', () => {
   })
 
   it('returns the owner hint for a hidden session absent from the list', () => {
-    setSessionOwnerHint('hidden-bot-chat', { connectionId: 'local', mode: 'local', profile: 'developer' })
+    setSessionOwner('hidden-bot-chat', { connectionId: 'local', mode: 'local', profile: 'developer' })
 
     expect(knownSessionProfile([], 'hidden-bot-chat')).toBe('developer')
   })
@@ -1786,7 +1789,7 @@ describe('knownSessionOwner', () => {
 
   it('preserves a composite owner hint when the row is not listed', () => {
     const owner = { connectionId: 'source-a', profile: 'default', targetProfile: 'backend-default' }
-    setSessionOwnerHint('hidden-session', owner)
+    setSessionOwner('hidden-session', owner)
 
     expect(knownSessionOwner([], 'hidden-session')).toEqual(owner)
   })

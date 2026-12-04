@@ -1,7 +1,7 @@
 import type { SessionInfo } from '@/hermes'
 import { isActivePrimary, openGatewayForAgent, openGatewayForProfile } from '@/store/gateway'
 import { $showAllProfiles, ensureGatewayAgent, ensureGatewayProfile, normalizeProfileKey } from '@/store/profile'
-import { $connection, setSessionOwnerHint } from '@/store/session'
+import { $connection, setSessionOwner } from '@/store/session'
 import type { SessionOwnerScope, SessionProfileRoute } from '@/store/session-request-router'
 
 /**
@@ -74,7 +74,7 @@ export function rememberResolvedResumeOwner(
     sessionOwner &&
     typeof sessionOwner === 'object'
   ) {
-    setSessionOwnerHint(storedSessionId, sessionOwner)
+    setSessionOwner(storedSessionId, sessionOwner)
   }
 }
 

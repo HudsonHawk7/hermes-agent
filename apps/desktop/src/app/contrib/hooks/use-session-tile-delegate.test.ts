@@ -9,7 +9,7 @@ import { createClientSessionState } from '@/lib/chat-runtime'
 import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
 import { $notifications } from '@/store/notifications'
 import { $cronRunReadOnlyVerdicts, recordCronRunVerdict } from '@/store/read-only-transcript'
-import { $activeSessionId, setSessionOwnerHint, setSessions } from '@/store/session'
+import { $activeSessionId, setSessionOwner, setSessions } from '@/store/session'
 import { $sessionTiles, sessionTileDelegate } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -179,7 +179,7 @@ describe('useSessionTileDelegate resumeTile', () => {
       targetProfile: 'backend-oxcoder'
     }
 
-    setSessionOwnerHint('stored-remote', route)
+    setSessionOwner('stored-remote', route)
     vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({ session_id: 'runtime-remote' } as never)
     const ambientRequest = vi.fn(async () => ({}) as never)
 

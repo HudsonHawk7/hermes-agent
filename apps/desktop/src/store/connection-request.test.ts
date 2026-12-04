@@ -15,7 +15,7 @@ import {
   updateConnectionRequest
 } from './connection-request'
 import { $gateway, setPrimaryGateway, setPrimaryGatewayConnectionId } from './gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from './session'
+import { _resetSessionOwnersForTests, setSessionOwner } from './session'
 
 const WIRE = {
   deadline_at: 1_800_000_000,
@@ -78,11 +78,11 @@ describe('connection-request store', () => {
     $connectionRequests.set({})
     $gateway.set(null)
     setPrimaryGateway(null)
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
   })
 
   function setOwnerGateway(rpc: Gateway['request']): void {
-    setSessionOwnerHint('a', { connectionId: 'local', profile: 'default' })
+    setSessionOwner('a', { connectionId: 'local', profile: 'default' })
     setPrimaryGateway(fakeGateway(rpc))
     setPrimaryGatewayConnectionId('local')
   }

@@ -4,19 +4,19 @@ import type { HermesConnection } from '@/global'
 
 import { serverOwnsComposerQueue } from './composer-queue'
 import { $connectionWires, connectionWire, primaryWireSource, recordConnectionWire, recordSecondaryWire, UNNAMED_REMOTE_WIRE_KEY } from './connection-wire'
-import { $connection, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from './session'
+import { $connection, _resetSessionOwnersForTests, setSessionOwner } from './session'
 
 afterEach(() => {
   $connectionWires.set({})
   $connection.set(null)
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
 })
 
 // A foregrounded secondary keeps `$connection` while the primary reconnects in the background. An
 // anonymous (local) primary's ready frame must not overwrite the foreground connection's wire.
 it('records an anonymous primary under the local source, not the foreground connection', () => {
   $connection.set({ connectionId: 'vps', mode: 'remote', wsUrl: 'wss://vps.example/api/ws?ticket=public' } as HermesConnection)
-  setSessionOwnerHint('chat', { connectionId: 'vps', mode: 'remote', profile: 'default' })
+  setSessionOwner('chat', { connectionId: 'vps', mode: 'remote', profile: 'default' })
   recordConnectionWire('vps', 'legacy')
 
   recordConnectionWire(primaryWireSource({ connectionId: null, mode: 'local' }, $connection.get()), 'canonical')
@@ -41,7 +41,7 @@ it('keeps an unnamed remote primary apart from the local source', () => {
 
   expect(connectionWire('local')).toBe('canonical')
   expect($connectionWires.get()[UNNAMED_REMOTE_WIRE_KEY]).toBe('legacy')
-  setSessionOwnerHint('native', { connectionId: 'local', mode: 'local', profile: 'default' })
+  setSessionOwner('native', { connectionId: 'local', mode: 'local', profile: 'default' })
   expect(serverOwnsComposerQueue('native')).toBe(true)
 
   // A chat with no recorded owner on the unnamed remote window reads that remote's wire.

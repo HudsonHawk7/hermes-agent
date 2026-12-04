@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { HermesGateway } from '@/hermes'
 import { queryClient } from '@/lib/query-client'
 import type * as GatewayStore from '@/store/gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 import { useAtCompletions } from './use-at-completions'
 import { useSlashCompletions } from './use-slash-completions'
@@ -70,13 +70,13 @@ beforeEach(() => {
     async (_connectionId: string, _profile: string, method: string, params: Record<string, unknown>) =>
       ownerAnswers(method, params)
   )
-  setSessionOwnerHint(SESSION, OWNER)
+  setSessionOwner(SESSION, OWNER)
 })
 
 afterEach(() => {
   cleanup()
   queryClient.clear()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   routed.requestGatewayForAgent.mockReset()
 })
 
@@ -116,7 +116,7 @@ describe('composer completions route to the session owner', () => {
     // Before the owner hint lands the lookup rides the ambient socket (completions
     // are advisory). That answer is the launch profile's catalog; it must not be
     // served from cache for the same session once its real owner is known.
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
 
     const gateway = {
       request: vi.fn(async () => ({
@@ -140,7 +140,7 @@ describe('composer completions route to the session owner', () => {
 
     expect(commands(await settle(api, ''))).toContain('/launch-only')
 
-    setSessionOwnerHint(SESSION, OWNER)
+    setSessionOwner(SESSION, OWNER)
     // A fresh composer (next popover open, a pane remount) asks the shared
     // completion cache again; only the owner-scoped key keeps it honest.
     view.unmount()

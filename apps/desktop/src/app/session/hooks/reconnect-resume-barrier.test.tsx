@@ -9,7 +9,7 @@ import { resetInFlightTurnJournalStateForTests } from '@/lib/inflight-turn-journ
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $messages,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   setActiveSessionId,
   setAwaitingResponse,
   setBusy,
@@ -178,7 +178,7 @@ beforeEach(() => {
   localStorage.clear()
   clearAllSessionStates()
   resetInFlightTurnJournalStateForTests()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $activeGatewayProfile.set('default')
   setActiveSessionId(null)
   setSelectedStoredSessionId(storedId)

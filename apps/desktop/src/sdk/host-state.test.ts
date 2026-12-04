@@ -138,14 +138,38 @@ describe('host.state.focusedSessionProfile', () => {
     // The gateway socket is homed on default (e.g. cold start), but the chat
     // on screen belongs to newsanalyst — the readout must say newsanalyst.
     profile.$activeGatewayProfile.set('default')
+    session.$connection.set({ mode: 'local' } as never)
     session.$sessions.set([{ id: 'news-1', profile: 'newsanalyst' } as never])
     session.$selectedStoredSessionId.set('news-1')
 
     expect(host.state.focusedSessionProfile.get()).toBe('newsanalyst')
+    // The row names the bot, the socket names the connection: a chat with no
+    // stored record is still owned, by the source that listed it.
+    expect(host.state.focusedSessionOwner.get()).toEqual({ connectionId: 'local', profile: 'newsanalyst' })
 
-    // An uncached/unstamped id inherits the gateway profile (the old ladder).
+    // An id that no row and no record knows is an unknown owner: the pane
+    // says so ('') instead of naming the socket home as the chat's bot.
     session.$selectedStoredSessionId.set('unknown-id')
-    expect(host.state.focusedSessionProfile.get()).toBe('default')
+    expect(host.state.focusedSessionProfile.get()).toBe('')
+    expect(host.state.focusedSessionOwner.get()).toBeNull()
+
+    session.$sessions.set([])
+    session.$selectedStoredSessionId.set(null)
+  })
+
+  it('fails closed when a bare row and a connection-tagged row name different bots', async () => {
+    const { host, profile, session } = await setup()
+
+    profile.$activeGatewayProfile.set('default')
+    session.$sessions.set([
+      { connection_id: 'source-a', id: 'split-1', profile: 'worker' },
+      { id: 'split-1', profile: 'newsanalyst' }
+    ] as never)
+    session.$selectedStoredSessionId.set('split-1')
+
+    // Two answers for one chat: the pane must say unknown, not pick a side.
+    expect(host.state.focusedSessionOwner.get()).toBeNull()
+    expect(host.state.focusedSessionProfile.get()).toBe('')
 
     session.$sessions.set([])
     session.$selectedStoredSessionId.set(null)
@@ -175,16 +199,18 @@ describe('host.state.focusedSessionProfile', () => {
     session.$selectedStoredSessionId.set(null)
   })
 
-  it('fails closed when the same focused id has ambiguous owner hints', async () => {
+  it('names the chat owner after a second open, instead of calling the chat ambiguous', async () => {
     const { host, session } = await setup()
 
-    session.setSessionOwnerHint('ambiguous-hint', {
+    // A chat opened once from each of two sources: the newest route is the
+    // chat's owner, so the pane must name that bot rather than fail closed.
+    session.setSessionOwner('opened-twice', {
       connectionId: 'source-a',
       mode: 'remote',
       profile: 'worker',
       targetProfile: 'backend-worker-a'
     })
-    session.setSessionOwnerHint('ambiguous-hint', {
+    session.setSessionOwner('opened-twice', {
       connectionId: 'source-b',
       mode: 'remote',
       profile: 'worker',
@@ -193,13 +219,14 @@ describe('host.state.focusedSessionProfile', () => {
     session.$sessions.set([
       {
         connection_id: 'source-a',
-        id: 'ambiguous-hint',
+        id: 'opened-twice',
         profile: 'worker'
       } as never
     ])
-    session.$selectedStoredSessionId.set('ambiguous-hint')
+    session.$selectedStoredSessionId.set('opened-twice')
 
-    expect(host.state.focusedSessionOwner.get()).toBeNull()
+    expect(host.state.focusedSessionOwner.get()).toEqual({ connectionId: 'source-b', profile: 'worker' })
+    expect(host.state.focusedChatOwnerState.get()).toMatchObject({ status: 'owner' })
 
     session.$sessions.set([])
     session.$selectedStoredSessionId.set(null)

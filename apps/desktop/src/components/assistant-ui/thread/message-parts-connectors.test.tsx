@@ -8,7 +8,7 @@ import { MESSAGE_PARTS_COMPONENTS } from '@/components/assistant-ui/thread/messa
 import { I18nProvider } from '@/i18n'
 import { $connectionRequests, type ConnectionRequest, setConnectionRequest } from '@/store/connection-request'
 import { $gateway } from '@/store/gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 // Runtime id (events, operation store) and stored id (owner hints) differ in the app.
 const SESSION_ID = 'runtime-1'
@@ -96,14 +96,14 @@ afterEach(() => {
   cleanup()
   $connectionRequests.set({})
   $gateway.set(null)
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   vi.clearAllMocks()
 })
 
 describe('manage_connections routing outside guided onboarding', () => {
   it('renders the operation card for a plain chat session', async () => {
     const Fallback = MESSAGE_PARTS_COMPONENTS.tools.Fallback
-    setSessionOwnerHint(STORED_ID, OWNER)
+    setSessionOwner(STORED_ID, OWNER)
     setConnectionRequest(REQUEST)
     // SAFETY: the card reads only `request` off the client in this test.
     $gateway.set({ request: vi.fn().mockResolvedValue({ status: 'ok' }) } as never)

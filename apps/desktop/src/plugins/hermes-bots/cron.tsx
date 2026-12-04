@@ -1192,7 +1192,7 @@ export function resolveRoutineOwner(
 ): RosterRow | null {
   // A null focused owner is NOT a failure: the SDK fails closed to null
   // whenever the focused session has no unique bot owner (a normal chat,
-  // ambiguous owner hints) — the common case while the user browses the
+  // or a chat whose owner cannot be resolved) — the common case while the user browses the
   // Bots pane. Fall through to the roster-clicked bot (the previously
   // working scope) instead of dead-ending the pane on the unavailable
   // placeholder for every agent (#94516).

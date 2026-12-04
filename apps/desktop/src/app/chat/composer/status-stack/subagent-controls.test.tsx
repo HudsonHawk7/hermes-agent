@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, expect, it, vi } from 'vitest'
 
 import * as gateway from '@/store/gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 
 import { SubagentSection } from './subagent-section'
@@ -19,13 +19,13 @@ Element.prototype.animate = vi.fn(() => ({ cancel() {} }) as Animation)
 afterEach(() => {
   cleanup()
   $subagentsBySession.set({})
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   vi.restoreAllMocks()
 })
 
 it('sends steer and stop to the child parent owner, never the active gateway or child transcript', async () => {
   const request = vi.spyOn(gateway, 'requestGatewayForAgent').mockResolvedValue({ status: 'queued', found: true })
-  setSessionOwnerHint('parent', { connectionId: 'remote-owner', profile: 'research' })
+  setSessionOwner('parent', { connectionId: 'remote-owner', profile: 'research' })
   upsertSubagent('parent', { subagent_id: 'worker', child_session_id: 'child-transcript', goal: 'Owned work' })
   render(<SubagentSection sessionId="parent" />)
   fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))

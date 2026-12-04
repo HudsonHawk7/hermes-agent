@@ -13,7 +13,7 @@ import {
   setConnectionRequest
 } from '@/store/connection-request'
 import { $gateway, setPrimaryGateway, setPrimaryGatewayConnectionId } from '@/store/gateway'
-import { setSessionOwnerHint } from '@/store/session'
+import { setSessionOwner } from '@/store/session'
 
 const SESSION_ID = 'session-1'
 
@@ -118,7 +118,7 @@ describe('the MCP setup card', () => {
       requiredEnv: [{ default: 'workspace', name: 'LINEAR_TEAM', prompt: 'Team', required: true, secret: false }]
     }
 
-    setSessionOwnerHint(SESSION_ID, { connectionId: 'local', profile: 'default' })
+    setSessionOwner(SESSION_ID, { connectionId: 'local', profile: 'default' })
     // SAFETY: the card calls only `request`; the rest of the client is never touched in this test.
     setPrimaryGateway({ request: rpc } as never)
     setPrimaryGatewayConnectionId('local')
