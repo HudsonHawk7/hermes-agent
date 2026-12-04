@@ -2698,7 +2698,7 @@ DEFAULT_CONFIG = {
     # Config version for backward-compatible migrations. Bump this when adding
     # a new migration step to _apply_config_migrations() in config.py, and add
     # the corresponding migration logic there. See issue #735.
-    "_config_version": 55,
+    "_config_version": 56,
 }
 
 

@@ -828,6 +828,23 @@ def _migrate_to_55(results: dict[str, Any], quiet: bool) -> None:
         _persist_migration(config)
 
 
+def _migrate_to_56(results: dict[str, Any], quiet: bool) -> None:
+    # 55 → 56: one provider per endpoint. `ollama launch hermes` re-adds `providers.ollama-launch`
+    # (and its desktop variant `ollama-launch-claude`) next to the endpoint the user already named,
+    # so the same server shows twice in Settings > Endpoints. Fold a provider whose URL and
+    # credentials match an existing one into that named provider; different URLs or credentials
+    # are different endpoints and stay.
+    config = read_raw_config()
+    from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+
+    folded = fold_duplicate_providers(config)
+    if not folded:
+        return
+    added = "; ".join(folded)
+    _commit(config, results, quiet, added,
+            "  ✓ Folded duplicate endpoint provider(s):\n" + "\n".join(f"    - {line}" for line in folded))
+
+
 def disable_suspicious_mcp_servers(results: dict[str, Any], quiet: bool) -> None:
     """Post-migration: disable exfiltration-shaped MCP stdio entries (hand-edited or from older
     installs). The stanza is preserved for auditability but marked disabled."""
@@ -1005,6 +1022,9 @@ MIGRATIONS: tuple[tuple[int, Callable[[dict[str, Any], bool], None]], ...] = (
     (54, _migrate_to_54),
     # 54 → 55: record a home's core-era use of the Labs platforms leaving core (see _migrate_to_55).
     (55, _migrate_to_55),
+    # 55 → 56: fold a launcher-written duplicate provider into the endpoint the user named
+    # (see _migrate_to_56).
+    (56, _migrate_to_56),
 )
 
 #: Steps triggered by a legacy key or identifier (a renamed or retired key, a removed plugin or

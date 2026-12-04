@@ -1435,6 +1435,11 @@ writeKey('hermes.desktop.paneDockHeals.v1', null)
 // until the next launch, so there is never a tug-of-war.
 const enforcedDocksThisBoot = new Set<string>()
 
+// Panes already lifted out of a chat zone this boot. A user-placed pane is
+// repaired once per boot (their drag within the session sticks); one the app
+// placed is repaired every time it is found stranded.
+const unstrandedThisBoot = new Set<string>()
+
 /**
  * Reopen the enforcement window. The ledger protects a user's mid-session
  * drags, but a wholesale tree replacement has no drags left to protect — and
@@ -1447,6 +1452,7 @@ const enforcedDocksThisBoot = new Set<string>()
  */
 export function resetEnforcedDocks(): void {
   enforcedDocksThisBoot.clear()
+  unstrandedThisBoot.clear()
 }
 
 /**
@@ -1525,6 +1531,55 @@ function enforceDockedPanes(
   return next
 }
 
+const isChatTabPane = (paneId: string, placementOf: (id: string) => string | undefined) =>
+  isSessionStripPane(paneId) || paneId.startsWith('plugin-workspace:') || placementOf(paneId) === 'main'
+
+/**
+ * A pane that declares an EDGE dock (`dock.pos` other than `center`) lives in a
+ * zone of its own beside its anchor. When it is found stacked into a zone that
+ * carries chat tabs (the workspace, a session tile, a group chat), it is lifted
+ * back out to its declared edge: a chat opening fronts its own tab, so a
+ * stranded pane is buried the moment any chat opens. Covers layouts saved in
+ * that shape and any later app-driven stacking.
+ */
+function unstrandEdgeDockedPanes(
+  tree: LayoutNode,
+  dataOf: (paneId: string) => { dock?: PaneDockHint; placement?: string } | undefined
+): LayoutNode {
+  const placementOf = (paneId: string) => dataOf(paneId)?.placement
+  let next = tree
+
+  for (const pane of registry.getArea('panes')) {
+    const data = dataOf(pane.id)
+    const dock = data?.dock
+
+    if (!dock || dock.pos === 'center' || data?.placement === 'main' || data?.placement === FLOATING_PLACEMENT) {
+      continue
+    }
+
+    if ($userPlacedPanes.get().has(pane.id) && unstrandedThisBoot.has(pane.id)) {
+      continue
+    }
+
+    const from = findGroupOfPane(next, pane.id)
+
+    if (!from || from.panes.length < 2 || !from.panes.some(id => isChatTabPane(id, placementOf))) {
+      continue
+    }
+
+    const anchor = findGroupOfPane(next, dock.pane)
+
+    if (!anchor) {
+      continue
+    }
+
+    unstrandedThisBoot.add(pane.id)
+    next = movePaneOp(next, pane.id, { groupId: anchor.id, pos: dock.pos, before: dock.before })
+  }
+
+  return next
+}
+
 export function adoptContributedPanes(): void {
   const tree = $layoutTree.get()
 
@@ -1545,7 +1600,7 @@ export function adoptContributedPanes(): void {
 
   // Enforced dock invariants run FIRST: they re-home panes that are ALREADY
   // in the tree, so the missing-pane adoption below never sees them.
-  const healed = enforceDockedPanes(tree, dataOf)
+  const healed = unstrandEdgeDockedPanes(enforceDockedPanes(tree, dataOf), dataOf)
 
   // `placement: 'floating'` opts OUT of the tree entirely — those panes render
   // as fixed cards above it (renderer/floating-panes.tsx). Adopting one would
@@ -1755,7 +1810,12 @@ export function applyTree(tree: LayoutNode, presetId: string, resting: readonly 
   // a layout hands pane placement back to the app (auto-docking resumes).
   clearAllPaneSizeOverrides()
   $userPlacedPanes.set(new Set())
-  commit(previous ? adoptMissingPanes(tree, previous) : tree)
+  // A deck saved with an edge-docked plugin pane stacked behind a chat tab brings that shape back on apply.
+  commit(
+    unstrandEdgeDockedPanes(previous ? adoptMissingPanes(tree, previous) : tree, paneId =>
+      registry.getArea('panes').find(c => c.id === paneId)?.data as { dock?: PaneDockHint; placement?: string } | undefined
+    )
+  )
   markActivePreset(presetId)
 
   // A preset says what is ON SCREEN. Every toggle-gated pane it places opens
