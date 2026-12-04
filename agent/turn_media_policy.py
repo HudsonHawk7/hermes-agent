@@ -108,9 +108,15 @@ def _has_media(msg: Any) -> bool:
 
 
 def _media_signature(msg: dict[str, Any]) -> Optional[tuple[str, str]]:
-    """Identify a wire row by role + content bytes, so a clone of it is recognisable later."""
+    """Identify a wire row by role + content bytes, so a clone of it is recognisable later.
+
+    The legacy ``_anthropic_content_blocks`` stash is part of the signature: it is media too, and
+    a signature over ``content`` alone would let an older stashed picture match a text-identical
+    current row.
+    """
     try:
-        blob = json.dumps(msg.get("content"), sort_keys=True, default=str)
+        blob = json.dumps({"content": msg.get("content"),
+                           "blocks": msg.get("_anthropic_content_blocks")}, sort_keys=True, default=str)
     except (TypeError, ValueError):  # pragma: no cover - defensive
         return None
     return str(msg.get("role") or ""), hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
@@ -183,7 +189,7 @@ def strip_for_agent(agent: Any, api_messages: list[dict[str, Any]], source_messa
     """``build_api_messages`` hook: earlier turns' media leaves the wire copy."""
     timestamps = [m.get("timestamp") if isinstance(m, dict) else None for m in source_messages]
     if n := strip_past_turn_media(api_messages, timestamps, split, _turn_media_window(agent)):
-        logger.info("turn_media: sent this turn's media only; %d earlier image(s)/video(s) as text", n)
+        logger.info("turn_media: %d earlier image(s)/video(s) went as text stand-ins", n)
     # Remember which rows may keep media, so a later per-request hook that hands back a fresh
     # clone of canonical history can be held to the same rule (see enforce_after_replacement_hook).
     agent._turn_media_allowed = _allowed_signatures(api_messages)
@@ -209,6 +215,10 @@ def enforce_after_replacement_hook(agent: Any, api_messages: list[dict[str, Any]
     if allowed is None:
         anchor = _last_user_row(api_messages)
         allowed = _allowed_signatures(api_messages[anchor:])
+    else:
+        # Consume it: a request built without the build step must not be judged against the
+        # previous turn's list, whose rows are old rows by then.
+        agent._turn_media_allowed = None
     stripped = 0
     for msg in api_messages:
         if not isinstance(msg, dict) or not _has_media(msg):

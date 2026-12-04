@@ -228,3 +228,59 @@ def test_no_current_turn_anchor_still_drops_earlier_media():
     users = [m for m in request if m["role"] == "user"]
     assert not _media_parts(users[0])
     assert len(_media_parts(users[1])) == 1
+
+
+def test_stash_only_media_from_a_hook_is_stripped_even_when_the_text_matches(tmp_path):
+    """The signature covers the legacy stash: an old stashed picture cannot pass as a current row."""
+    from agent.turn_media_policy import enforce_after_replacement_hook
+
+    _config()
+    earlier, _ = _turn(tmp_path, "old.png", "look at this")
+    now, _ = _turn(tmp_path, "now.png", "and now?")
+    agent = _Agent()
+    request = _request([earlier, now], agent=agent)
+    current = request[-1]
+    assert current["role"] == "user" and len(_media_parts(current)) == 1
+
+    # A hook puts back a row with this turn's exact text but an older stashed picture: with a
+    # signature over ``content`` alone it would have matched and kept that picture.
+    request.insert(1, {"role": "user", "content": current["content"],
+                       "_anthropic_content_blocks": [{"type": "image", "source": {"data": "AA"}}]})
+
+    assert enforce_after_replacement_hook(agent, request) >= 1
+    assert not request[1]["_anthropic_content_blocks"]
+    assert not _media_parts(request[1])
+    assert len(_media_parts(current)) == 1
+
+
+def test_the_allowlist_does_not_survive_into_the_next_turn(tmp_path):
+    """Turn 2 treats turn 1's picture as history, even on the same agent object."""
+    _config()
+    first, _ = _turn(tmp_path, "one.png", "look")
+    second, _ = _turn(tmp_path, "two.png", "and now?")
+    agent = _Agent()
+
+    turn_one = _request([first], agent=agent)
+    assert len(_media_parts(turn_one[-1])) == 1
+
+    turn_two = _request([first, second], agent=agent)
+    old_user = turn_two[0]
+    assert old_user["role"] == "user" and "look" in _text_of(old_user)
+    assert not _media_parts(old_user)
+    assert sum(len(_media_parts(m)) for m in turn_two) == 1
+
+
+def test_a_hook_that_returns_the_current_turn_keeps_its_media(tmp_path):
+    """The fail-closed direction: a clone of this turn's own row still carries its picture."""
+    from agent.turn_media_policy import enforce_after_replacement_hook
+
+    _config()
+    earlier, _ = _turn(tmp_path, "old.png", "look")
+    now, _ = _turn(tmp_path, "now.png", "and now?")
+    agent = _Agent()
+    request = _request([earlier, now], agent=agent)
+    current = json.loads(json.dumps(request[-1]))
+
+    request[-1] = current
+    assert enforce_after_replacement_hook(agent, request) == 0
+    assert len(_media_parts(request[-1])) == 1

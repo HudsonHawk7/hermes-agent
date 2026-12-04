@@ -1551,11 +1551,11 @@ def build_api_messages(
     replay_for_agent(agent, api_messages)
     # Earlier turns' pictures/videos leave the wire copy (text stand-ins); this turn's media stays
     # (vision.media_past_turns, null = this turn only). Runs after the replay so it caps it too.
-    if has_current:
+    if has_current and isinstance(current_turn_message, dict) and current_turn_message.get("role") == "user":
         media_split = len(canonical_prefix)
     else:
-        # No anchor (compaction found no surviving user row): the last user row is still this
-        # turn's, so earlier turns' media still leaves the wire.
+        # No usable anchor (none given, or it does not sit on a user row): the last user row is
+        # this turn's, so earlier turns' media still leaves the wire.
         media_split = next(
             (i for i in range(len(canonical_messages) - 1, -1, -1)
              if isinstance(canonical_messages[i], dict) and canonical_messages[i].get("role") == "user"),
