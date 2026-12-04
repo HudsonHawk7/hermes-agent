@@ -9,9 +9,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from .errors import KalshiError
-from .paper import book, load_ledger, propose, require_paper, save_ledger
+from .paper import book, editing, ledger_lock, ledger_path, load_ledger, propose, require_paper
 from .settings import (
-    LEDGER_PATH,
     OPENING_CONTRACTS,
     OPENING_DAILY_CAP,
     OPENING_ENABLED,
@@ -24,6 +23,7 @@ from .settings import (
     raw,
     setting_name,
 )
+from .settings import opening_side
 
 SOURCE = "opening"
 
@@ -43,9 +43,7 @@ def _parse_time(text):
 
 
 def _saved(cfg):
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip():
-        return {}
+    path = ledger_path(cfg)
     try:
         ledger = load_ledger(path)
     except Exception:
@@ -97,7 +95,7 @@ def rule_view(cfg):
             f"{missing[0]} is NULL. Opening limits are off.",
             live, missing, within,
         )
-    side = str(raw(cfg, OPENING_SIDE)).lower()
+    side = opening_side(raw(cfg, OPENING_SIDE))
     price = int(str(raw(cfg, OPENING_MAX_PRICE_CENTS)))
     contracts = int(str(raw(cfg, OPENING_CONTRACTS)))
     markets_per_day = int(str(raw(cfg, OPENING_MAX_MARKETS)))
@@ -206,6 +204,12 @@ def tick(cfg, markets, now=None):
         path, _cash = require_paper(cfg)
     except KalshiError as exc:
         return {"placed": [], "skipped": [{"reason": str(exc)}], "rule": view, "sends": False}
+    # the whole pass holds the ledger: two snapshots at once must not both place for the same window
+    with ledger_lock(path):
+        return _place(cfg, view, path, markets, now)
+
+
+def _place(cfg, view, path, markets, now):
     ledger = load_ledger(path)
     moment = _moment(now)
     placed = []
@@ -287,39 +291,36 @@ def _cap(view, ledger, moment):
 
 def _note_off(cfg, markets, now):
     """An explicit off skips this open once. NULL is not a skip, so a later save can still place."""
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip() or not markets:
+    path = ledger_path(cfg)
+    if not markets:
         return []
-    ledger = load_ledger(path)
     moment = _moment(now)
     skipped = []
-    for market in markets:
-        ticker = market.get("ticker")
-        if not ticker:
-            continue
-        if _already(ledger, ticker):
-            skipped.append({"ticker": ticker, "reason": "already recorded"})
-            continue
-        opened = _parse_time(market.get("open_time"))
-        if opened is not None and (moment - opened).total_seconds() < 0:
-            skipped.append({"ticker": ticker, "reason": "not open yet"})
-            continue
-        _remember_skip(ledger, path, ticker, "rule off", moment)
+    with ledger_lock(path):
         ledger = load_ledger(path)
-        skipped.append({"ticker": ticker, "reason": "rule off"})
+        for market in markets:
+            ticker = market.get("ticker")
+            if not ticker:
+                continue
+            if _already(ledger, ticker):
+                skipped.append({"ticker": ticker, "reason": "already recorded"})
+                continue
+            opened = _parse_time(market.get("open_time"))
+            if opened is not None and (moment - opened).total_seconds() < 0:
+                skipped.append({"ticker": ticker, "reason": "not open yet"})
+                continue
+            _remember_skip(ledger, path, ticker, "rule off", moment)
+            ledger = load_ledger(path)
+            skipped.append({"ticker": ticker, "reason": "rule off"})
     return skipped
 
 
 def _remember_skip(ledger, path, ticker, reason, moment):
-    from .paper import save_ledger
-    ledger.setdefault("opening_skips", [])
-    ledger["opening_skips"].append({
-        "ticker": ticker,
-        "reason": reason,
-        "at": moment.isoformat(),
-        "source": SOURCE,
-    })
-    save_ledger(path, ledger)
+    """Note the skip on the caller's copy and write it onto the ledger as it is on disk, under the lock."""
+    entry = {"ticker": ticker, "reason": reason, "at": moment.isoformat(), "source": SOURCE}
+    ledger.setdefault("opening_skips", []).append(entry)
+    with editing(path) as fresh:
+        fresh.setdefault("opening_skips", []).append(entry)
 
 
 def status(cfg, now=None):
@@ -414,19 +415,16 @@ def save_rule(cfg, body):
     within = body.get("place_within_seconds")
     if within is not None and (isinstance(within, bool) or not isinstance(within, int) or not 1 <= within <= 300):
         raise KalshiError(400, "place within must be a whole number of seconds from 1 to 300", field=OPENING_WITHIN)
-    path = raw(cfg, LEDGER_PATH)
-    if not isinstance(path, str) or not path.strip():
-        raise KalshiError(409, f"{setting_name(LEDGER_PATH)} is NULL. The rule has nowhere to save.", field=setting_name(LEDGER_PATH))
-    ledger = load_ledger(path)
-    ledger["opening_rule"] = {
-        OPENING_ENABLED: enabled,
-        OPENING_SERIES: series,
-        OPENING_SIDE: side,
-        OPENING_MAX_PRICE_CENTS: price,
-        OPENING_CONTRACTS: contracts,
-        OPENING_MAX_MARKETS: markets_cap,
-        OPENING_DAILY_CAP: cap,
-        OPENING_WITHIN: within,
-    }
-    save_ledger(path, ledger)
+    path = ledger_path(cfg)
+    with editing(path) as ledger:
+        ledger["opening_rule"] = {
+            OPENING_ENABLED: enabled,
+            OPENING_SERIES: series,
+            OPENING_SIDE: side,
+            OPENING_MAX_PRICE_CENTS: price,
+            OPENING_CONTRACTS: contracts,
+            OPENING_MAX_MARKETS: markets_cap,
+            OPENING_DAILY_CAP: cap,
+            OPENING_WITHIN: within,
+        }
     return {"saved": True, "sent": False, "rule": rule_view(cfg)}

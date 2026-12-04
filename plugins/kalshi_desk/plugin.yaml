@@ -1,6 +1,6 @@
 name: kalshi_desk
 version: 0.1.0
-description: "Kalshi desk v1. Public KXBTC15M read, a local paper book, opening limits, and a locked real ticket. No live send."
+description: "Kalshi markets every second, priced from the order book; a local paper book with opening limits and the contest; and, on the owner's desk, a connected Kalshi account that sends live orders within its caps once armed."
 author: HermesForce (t_05e36018)
 kind: standalone
 provides_tools:

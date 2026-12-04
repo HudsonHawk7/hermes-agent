@@ -64,6 +64,14 @@ export interface AudioSttLeaseResponse {
   warmed?: boolean
   provider?: string
   error?: string
+  /**
+   * The live voice listener this lease claimed (t_c5a41e71). Every spoken line
+   * stamps it, and the gateway refuses a line whose id is not the live listener
+   * of the chat it names. `null` once the mic is released.
+   */
+  listener_id?: string | null
+  /** The chat that owns the mic, when the claim knew it (see `listener_id`). */
+  listener_session_id?: string | null
 }
 
 export interface ElevenLabsVoice {

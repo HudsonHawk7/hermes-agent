@@ -56,6 +56,70 @@ def _clean_stt_state():
     transcription_tools._local_model, transcription_tools._local_model_name = saved_model, saved_name
 
 
+@pytest.fixture(autouse=True)
+def _clean_voice_listener():
+    """The live listener is process state (t_c5a41e71): no test inherits another's claim."""
+    from gateway.voice_listener import reset_for_tests
+
+    reset_for_tests()
+    yield
+    reset_for_tests()
+
+
+def test_an_active_lease_claims_the_live_listener_for_its_chat(client):
+    """Opening the mic names the listener, bound to the chat it was armed in."""
+    body = client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:a", "active": True, "session_id": "local-a"}).json()
+
+    assert body["listener_id"].startswith("desktop:voice-input:a:")
+    assert body["listener_session_id"] == "local-a"
+
+    from gateway.voice_listener import live
+    assert live().listener_id == body["listener_id"]
+
+
+def test_a_second_lease_takes_the_mic_over_from_the_first(client):
+    from gateway.voice_listener import is_live
+
+    first = client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:a", "active": True, "session_id": "local-a"}).json()["listener_id"]
+    second = client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:b", "active": True, "session_id": "local-b"}).json()["listener_id"]
+
+    assert second != first
+    assert is_live(first) is False
+    assert is_live(second) is True
+
+
+def test_releasing_the_lease_ends_the_claim(client):
+    from gateway.voice_listener import is_live
+
+    listener_id = client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:a", "active": True, "session_id": "local-a"}).json()["listener_id"]
+
+    body = client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:a", "active": False, "listener_id": listener_id,
+        "session_id": "local-a"}).json()
+
+    assert body["listener_id"] is None
+    assert is_live(listener_id) is False
+
+
+def test_a_closing_window_cannot_release_the_listener_that_replaced_it(client):
+    """A stale window's release names its own id, so the newer claim keeps the mic."""
+    from gateway.voice_listener import is_live
+
+    old = client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:a", "active": True, "session_id": "local-a"}).json()["listener_id"]
+    new = client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:b", "active": True, "session_id": "local-b"}).json()["listener_id"]
+
+    client.post("/api/audio/stt-lease", json={
+        "lease": "desktop:voice-input:a", "active": False, "listener_id": old, "session_id": "local-a"})
+
+    assert is_live(new) is True
+
+
 def _local_cfg(monkeypatch, model="tiny"):
     from speech.transcription import transcriber as transcription_tools
 
@@ -108,9 +172,13 @@ def test_inactive_releases_without_unloading(client, monkeypatch):
     for name in ("desktop:voice-input:a", "desktop:voice-input:b"):
         resp = client.post("/api/audio/stt-lease", json={"lease": name, "active": False})
         assert resp.status_code == 200
-        assert resp.json() == {"ok": True, "lease": name, "active": False}
+        body = resp.json()
+        assert body["ok"] is True and body["lease"] == name and body["active"] is False
         assert transcription_tools._local_model is sentinel
     assert warmed == [1, 1]
+    # t_c5a41e71: the window that closes last ends the claim; the first had already
+    # lost the mic to the second, and a losing window must not release the winner.
+    assert body["listener_id"] is None and body["listener_session_id"] is None
 
 
 def test_warm_failure_is_reported_not_an_http_error(client, monkeypatch):

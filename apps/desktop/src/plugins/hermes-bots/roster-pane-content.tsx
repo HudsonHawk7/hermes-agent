@@ -12,6 +12,8 @@ import type { RosterRow } from './types'
 interface RosterContentProps {
   b: ReturnType<typeof useBots>
   staleNotice: string | number | null
+  /** Said when a chat is on screen and this app cannot name its bot. */
+  ownerUnknownNotice: null | string
   isLoading: boolean
   initialRosterLoading: boolean
   /** Bots plus gateway rooms: either kind alone is a list to show. */
@@ -44,6 +46,7 @@ interface RosterContentProps {
 export function renderRosterContent({
   b,
   staleNotice,
+  ownerUnknownNotice,
   isLoading,
   initialRosterLoading,
   listedCount,
@@ -73,6 +76,14 @@ export function renderRosterContent({
 }: RosterContentProps) {
   return (
     <>
+      {ownerUnknownNotice ? (
+        <div
+          className="mx-2.5 mb-1 rounded-md bg-(--chrome-action-hover) px-2 py-1.5 text-[0.6875rem] text-(--ui-text-secondary)"
+          role="status"
+        >
+          {ownerUnknownNotice}
+        </div>
+      ) : null}
       {staleNotice ? (
         <div className="mx-2.5 mb-1 rounded-md bg-(--chrome-action-hover) px-2 py-1.5 text-[0.6875rem] text-(--ui-text-tertiary)">
           {staleNotice}

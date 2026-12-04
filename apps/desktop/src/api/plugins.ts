@@ -11,14 +11,37 @@ export interface PluginRestOwner {
   profile?: null | string
 }
 
+/**
+ * A chat is on screen and this app cannot name the bot that owns it. Thrown
+ * LOUDLY: the previous behaviour was to fall back to the ambient profile (the
+ * socket's home), which silently pointed a chat's pane at a different bot.
+ * A pane that catches this shows the message; nothing is guessed.
+ */
+export class PluginChatOwnerUnknownError extends Error {
+  readonly chatId: string
+
+  constructor(chatId: string) {
+    super(
+      `Hermes cannot tell which bot the open chat (${chatId}) belongs to, so the plugin stays closed. ` +
+        'Open the chat from its bot in the roster to restore the owner.'
+    )
+    this.name = 'PluginChatOwnerUnknownError'
+    this.chatId = chatId
+  }
+}
+
 // The chat on screen. A primary-shared route serves that chat without moving
 // the socket, so plugin REST that follows the socket home hits a profile
 // where a user plugin is not enabled and the pane 404s "Plugin not found".
 let pluginRestOwner: PluginRestOwner | null = null
+// The stored id of the chat those calls are FOR. Empty means "no chat on
+// screen" (a draft), where the socket home is genuinely the create route.
+let pluginRestChatId = ''
 
-export function setPluginRestOwner(owner: PluginRestOwner | null): void {
+export function setPluginRestOwner(owner: PluginRestOwner | null, chatId: null | string = null): void {
   const profile = owner?.profile?.trim()
   pluginRestOwner = profile ? { connectionId: owner?.connectionId ?? null, profile } : null
+  pluginRestChatId = String(chatId ?? '').trim()
 }
 
 export function getPluginRestOwner(): PluginRestOwner | null {
@@ -29,7 +52,13 @@ function pluginRestScope(): { connectionId?: string; priority?: 'foreground'; pr
   const profile = pluginRestOwner?.profile?.trim()
 
   if (!profile) {
-    return profileScoped()
+    // No chat on screen: the socket home is where a new chat will be created.
+    if (!pluginRestChatId) {
+      return profileScoped()
+    }
+
+    // A chat IS on screen and its owner is unknown. Never the ambient profile.
+    throw new PluginChatOwnerUnknownError(pluginRestChatId)
   }
 
   const ambientConnection = getApiRequestConnection()

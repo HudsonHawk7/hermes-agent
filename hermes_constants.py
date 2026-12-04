@@ -215,12 +215,54 @@ def get_hermes_home() -> Path:
     return get_process_hermes_home()
 
 
-# Resolved keys, keyed by the path string that was handed in. Path.resolve()
-# is a filesystem call, and this function sits under every ToolRegistry
-# lookup through current_scope_key(), so without this the registry pays a
-# syscall per lookup. A process only ever sees a handful of home paths, so
-# the dict stays tiny. Only paths that really exist are stored, see below.
-_HOME_KEY_CACHE: dict[str, str] = {}
+# Canonical paths, keyed by the path string that was handed in. Path.resolve() is a filesystem call
+# (ntpath.realpath: a chain of opens), and this sits under every ToolRegistry lookup through
+# current_scope_key(), under every served-profile name and every "is this the process home?" decision,
+# so the gateway paid thousands of resolves a second while it sat idle. A process only ever sees a
+# handful of home paths, so the dict stays tiny; a wholesale clear at the bound keeps a pathological
+# caller from growing it without end.
+#
+# Entry: the canonical path plus the stat signature of the path handed in. A hit is served ONLY while
+# os.stat still matches, because nothing tells this process when another process repoints a profile
+# symlink, deletes a profile and recreates it, or swaps a mount (profile create/delete/rename run in
+# a CLI process). A TTL or an invalidate() would be a guess; the stat is the answer. Only paths that
+# really exist are stored: a missing path is resolved leniently every time and never remembered, so
+# the real answer is picked up once the directory appears.
+_HOME_KEY_CACHE: dict[str, tuple[str, int, int, int]] = {}
+_HOME_KEY_CACHE_LIMIT = 256
+
+
+def _stat_signature(path: str) -> tuple[int, int, int]:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns)
+
+
+def canonical_home_path(path: str | Path | None = None) -> Path:
+    """The real path behind *path*, remembered only while it is provably the same directory.
+
+    A missing or vanished path is resolved leniently and never remembered.
+    """
+    candidate = Path(path) if path is not None else get_hermes_home()
+    raw = str(candidate)
+    remembered = _HOME_KEY_CACHE.get(raw)
+    if remembered is not None:
+        try:
+            if _stat_signature(raw) == remembered[1:]:
+                return Path(remembered[0])
+        except OSError:
+            pass  # gone or unreadable since it was remembered: answer it again
+    expanded = candidate.expanduser()
+    try:
+        resolved = expanded.resolve(strict=True)
+    except OSError:
+        return expanded.resolve(strict=False)
+    if len(_HOME_KEY_CACHE) >= _HOME_KEY_CACHE_LIMIT:
+        _HOME_KEY_CACHE.clear()
+    try:
+        _HOME_KEY_CACHE[raw] = (str(resolved), *_stat_signature(raw))
+    except OSError:
+        pass  # vanished between the resolve and the stat: answered, not remembered
+    return resolved
 
 
 def hermes_home_key(path: str | Path | None = None) -> str:
@@ -228,25 +270,12 @@ def hermes_home_key(path: str | Path | None = None) -> str:
 
     ``strict=False`` so profiles whose directories don't exist yet still get a key.
 
-    The resolved value is remembered per input path. A directory that does
-    not exist yet is resolved without touching the cache, because the answer
-    can change once it is created (e.g. part of the path turns out to be a symlink).
+    The resolved value is remembered per input path, re-checked with one stat per call (see
+    ``_HOME_KEY_CACHE``). A directory that does not exist yet is resolved without touching the
+    cache, because the answer can change once it is created (e.g. part of the path turns out to
+    be a symlink).
     """
-    candidate = Path(path) if path is not None else get_hermes_home()
-    raw = str(candidate)
-    cached = _HOME_KEY_CACHE.get(raw)
-    if cached is not None:
-        return cached
-    expanded = candidate.expanduser()
-    try:
-        resolved = expanded.resolve(strict=True)
-    except OSError:
-        # Not on disk yet: lenient resolve, not stored, so the real answer is
-        # picked up once the directory appears.
-        return os.path.normcase(str(expanded.resolve(strict=False)))
-    key = os.path.normcase(str(resolved))
-    _HOME_KEY_CACHE[raw] = key
-    return key
+    return os.path.normcase(str(canonical_home_path(path)))
 
 
 def reset_hermes_home_key_cache() -> None:
@@ -351,7 +380,7 @@ def _is_hermes_profiles_root(profiles_dir: Path) -> bool:
     except OSError:
         pass
     try:
-        return root.resolve(strict=False) == get_default_hermes_root().resolve(strict=False)
+        return hermes_home_key(root) == hermes_home_key(get_default_hermes_root())
     except OSError:
         return False
 
@@ -382,15 +411,15 @@ def profile_name_for_home(path: str | Path | None) -> str | None:
         return None
     current = Path(path).expanduser()
     try:
-        default_root = get_default_hermes_root()
-        for candidate in (current, current.resolve(strict=False)):
-            if candidate == default_root or candidate == default_root.resolve(strict=False):
-                return "default"
+        canonical = canonical_home_path(current)
+        if os.path.normcase(str(canonical)) == hermes_home_key(get_default_hermes_root()):
+            return "default"
+        # A stored profile home is authoritative: its owner already resolved it, so the
+        # <root>/profiles/<name> shape names the profile even when <root> carries no markers.
+        for candidate in dict.fromkeys((current, canonical)):
             named = named_profile_home(candidate)
             if named is not None:
                 return named.name
-            # A stored profile home is authoritative: its owner already resolved it, so the
-            # <root>/profiles/<name> shape names the profile even when <root> carries no markers.
             if candidate.parent.name == "profiles" and not candidate.name.startswith("."):
                 return candidate.name
     except (OSError, RuntimeError, ValueError):

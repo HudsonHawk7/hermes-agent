@@ -3353,6 +3353,10 @@ export const en: Translations = {
       export: 'Export',
       branchFrom: 'Branch',
       rename: 'Rename…',
+      /** Shown at the top of a canonical Bot Chat's menu: its title is the
+       *  bot's identity, so named chats are new sessions. */
+      canonicalBotHint: (bot: string) => `${bot}'s main chat — start a New session to make a chat you can name`,
+      newSession: 'New session',
       archive: 'Archive',
       unarchive: 'Unarchive',
       newWindow: 'New window',

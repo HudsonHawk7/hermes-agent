@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator, Optional
 from agent.deadline import poll_until
 from agent.redact import redact_sensitive_text
 from cron.executions import _owner_is_live, _process_start_time
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, canonical_home_path
 from hermes_time import now as _hermes_now
 
 logger = logging.getLogger(__name__)
@@ -79,7 +79,7 @@ def queue_path(home: Optional[Path] = None) -> Path:
     if DELIVERY_DB is not None:
         return DELIVERY_DB
     root = Path(home) if home is not None else get_hermes_home()
-    return root.resolve() / "cron" / "deliveries.db"
+    return canonical_home_path(root) / "cron" / "deliveries.db"
 
 
 def _path() -> Path:

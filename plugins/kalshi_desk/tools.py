@@ -90,10 +90,10 @@ def hermes_config():
     return load_config_readonly()
 
 
-def handle(name, args, config_reader=None, client=None, now=None, secret_reader=None):
+def handle(name, args, config_reader=None, client=None, now=None):
     try:
         cfg = (config_reader or hermes_config)()
-        data = {"ok": True, **_run(name, args or {}, cfg, client, now, secret_reader)}
+        data = {"ok": True, **_run(name, args or {}, cfg, client, now)}
     except KalshiError as exc:
         data = {"ok": False, "error": str(exc), "status": exc.status}
         if exc.field:
@@ -101,7 +101,7 @@ def handle(name, args, config_reader=None, client=None, now=None, secret_reader=
     return json.dumps(data, ensure_ascii=False)
 
 
-def _run(name, args, cfg, client, now, secret_reader):
+def _run(name, args, cfg, client, now):
     from . import desk, opening, paper
     reader = client or PublicClient()
     if name == "kalshi_markets":
@@ -129,7 +129,7 @@ def _run(name, args, cfg, client, now, secret_reader):
             market = market_view(found.get("market") or found)
         return {"bars": desk.load_bars(reader, market, moment), "invented": False}
     if name == "kalshi_read":
-        shot = desk.snapshot(cfg, client=reader, now=now, secret_reader=secret_reader, run_opening=False)
+        shot = desk.snapshot(cfg, client=reader, now=now, run_opening=False)
         return {"read": shot["read"], "spot": shot["spot"], "bars": len(shot["bars"])}
     if name == "kalshi_paper_book":
         return paper.book(cfg)
@@ -149,5 +149,5 @@ def _run(name, args, cfg, client, now, secret_reader):
             raise KalshiError(400, "an agent cannot time or arm opening limits", field="tool")
         return opening.status(cfg, now=now)
     if name == "kalshi_ticket":
-        return desk.ticket(cfg, secret_reader)
+        return desk.ticket(cfg)
     raise KalshiError(400, "unknown tool", field="tool")

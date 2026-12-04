@@ -32,6 +32,15 @@ from tests.hermes_cli.test_gateway_migrate_backends_apply import (
 )
 
 
+# Windows keeps no owner, group and other bits (stat answers 0o666, or 0o444 for a read-only file), so a
+# mode can only be compared on POSIX. Everything else these tests check runs on both.
+_HAS_MODE_BITS = os.name != "nt"
+
+
+def _mode_is(path, expected: int) -> bool:
+    return not _HAS_MODE_BITS or stat.S_IMODE(os.stat(path).st_mode) == expected
+
+
 def test_a_run_from_inside_the_old_unit_is_blocked_and_pointed_at_detach(home, capsys, monkeypatch):
     monkeypatch.setattr("hermes_cli.update_cmd_posix_pause._pid_cgroup",
                         lambda pid="self": "cgroup/hermes-dashboard.service/shell")
@@ -93,7 +102,7 @@ def test_never_prints_a_secret_and_carries_credentials_into_a_private_env(home, 
         assert secret not in out.out and secret not in out.err and secret not in manifest
     env = (home / ".env").read_text(encoding="utf-8")
     assert _PASSWORD in env and _SECRET in env
-    assert stat.S_IMODE((home / ".env").stat().st_mode) == 0o600
+    assert _mode_is(home / ".env", 0o600)
     assert "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD" in out.out  # the NAME is reported
 
 
@@ -106,7 +115,7 @@ def test_manifest_exists_before_the_first_change(home):
     manifest = json.loads(engine.manifest_path(home).read_text(encoding="utf-8"))
     for key in ("config", "env"):
         backup = manifest["backups"][key]
-        assert stat.S_IMODE(os.stat(backup).st_mode) == 0o600
+        assert _mode_is(backup, 0o600)
     assert manifest["old_backend"]["unit"] == "hermes-dashboard.service"
     assert manifest["gateway"]["installed"] is False and manifest["state"] == "done"
 
@@ -171,9 +180,10 @@ def test_the_engines_own_steps_pin_a_hermes_root_that_is_not_the_standard_one(ho
     assert engine.cmd_apply(host, _args()) == engine.EXIT_ROLLBACK_INCOMPLETE
 
     steps = engine.status_payload(host)["manual_steps"]
-    assert steps[0].startswith("HERMES_HOME=") and steps[0].endswith(" gateway stop")
+    pin = "$env:HERMES_HOME=" if os.name == "nt" else "HERMES_HOME="  # the shell the step is typed into
+    assert steps[0].startswith(pin) and steps[0].endswith(" gateway stop")
     from hermes_cli.gateway_migrate_backends_lock import status_command
-    assert status_command(home).startswith("HERMES_HOME=")
+    assert status_command(home).startswith(pin)
 
 
 def test_the_gateway_install_output_is_shown_only_when_it_fails(capfd):
@@ -705,8 +715,8 @@ def test_secret_files_are_private_from_creation(home, monkeypatch):
         os.umask(old_umask)
     manifest = engine.read_manifest(home)
     for path in (manifest["backups"]["config"], manifest["backups"]["env"], engine.manifest_path(home)):
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, path
-    assert manifest["backups"]["env_mode"] == 0o640
+        assert _mode_is(path, 0o600), path
+    assert not _HAS_MODE_BITS or manifest["backups"]["env_mode"] == 0o640
 
 
 def test_a_rollback_puts_env_back_with_its_own_mode(home):
@@ -716,7 +726,7 @@ def test_a_rollback_puts_env_back_with_its_own_mode(home):
 
     assert engine.cmd_apply(host, _args()) == engine.EXIT_ROLLED_BACK
 
-    assert stat.S_IMODE((home / ".env").stat().st_mode) == 0o640
+    assert _mode_is(home / ".env", 0o640)
 
 
 # --------------------------------------------------------------------------- where the run itself lives
@@ -1047,7 +1057,7 @@ def test_a_symlinked_env_or_config_is_refused_before_any_change(home, tmp_path, 
 
     assert host.calls == [] and not engine.manifest_path(home).exists()
     assert "is a symbolic link" in capsys.readouterr().out
-    assert (home / name).is_symlink() and stat.S_IMODE(shared.stat().st_mode) == 0o644
+    assert (home / name).is_symlink() and _mode_is(shared, 0o644)
 
 
 def test_restore_refuses_when_a_file_became_a_symlink(home, tmp_path):

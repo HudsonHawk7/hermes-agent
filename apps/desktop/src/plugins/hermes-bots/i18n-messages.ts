@@ -118,6 +118,8 @@ export type BotsMessages = {
     retryNow: string
     rosterUnavailable: (reason: string) => string
     waitingForGateway: string
+    /** Said when a chat is on screen and this app cannot name its bot. */
+    chatOwnerUnknown: (chatId: string) => string
   }
   /** User-made roster sections (folders the user files bots into). */
   sections: {

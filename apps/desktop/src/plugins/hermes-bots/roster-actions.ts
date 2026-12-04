@@ -29,7 +29,7 @@ import { displayName } from './labels'
 import { botRosterMeta, botWorkspaceOwnerKey, setBotsWorkspaceOwner } from './routing'
 import { botCanonicalSessionId } from './row-helpers'
 import { bumpBotOpenGeneration, getBotOpenGeneration, getPluginCtx } from './shared'
-import type { RosterRow } from './types'
+import type { BotMeta, RosterRow } from './types'
 
 // last_active watermark per source-qualified bot, seeded on first poll so a
 // fresh mount doesn't mark ancient history unread.
@@ -315,6 +315,18 @@ export async function openRosterBot(
   // Highlight, routing, drafts, and running turns are unchanged.
   $pendingBotOpen.set({ generation, key })
 
+  // From here the window is MOVING, and it cannot finish moving until her chat
+  // exists: `prepareBotSource` may start a cold backend, and `session.create`
+  // mints her "Bot Chat" on it — seconds on a cold one (12/2: owner hint in
+  // 4 ms, her row in her state.db ~2.8 s later, the window bound after that).
+  // A send typed in that gap is meant for HER, but it used to leave as an
+  // ordinary new chat on the backend the composer was still pointed at: the
+  // tab said her name and the turn was stored under the previous bot. Claim
+  // the window's sends for the whole move and release them at the instant the
+  // window is actually on the chat this open produced — a person who clicks a
+  // bot and types in the same breath gets her, every time.
+  const releaseSendHold = beginBotOpenSendHold(bot, meta)
+
   try {
     // Activation selects this row's source only. Canonical identity is resolved
     // after that by the owner profile's "Bot Chat" title registry.
@@ -327,12 +339,14 @@ export async function openRosterBot(
     }
 
     settlePendingBotOpen(generation)
+    releaseSendHold()
 
     return false
   }
 
   if (generation !== getBotOpenGeneration()) {
     settlePendingBotOpen(generation)
+    releaseSendHold()
 
     return false
   }
@@ -345,6 +359,7 @@ export async function openRosterBot(
 
     if (generation !== getBotOpenGeneration()) {
       settlePendingBotOpen(generation)
+      releaseSendHold()
 
       return false
     }
@@ -364,6 +379,15 @@ export async function openRosterBot(
       })
       settlePendingBotOpen(generation)
 
+      // `openBotCanonicalChat` resolves when the chat EXISTS on her backend,
+      // which is not yet when the window is ON it: the route has to land and
+      // the pane has to re-render against her runtime. Releasing here would
+      // hand a held send back one step too early and it would read the old
+      // chat again. So release at the bind itself — focus reaching the chat
+      // this open produced — and give up (sending anyway, which is the old
+      // best-effort behaviour) only if that never arrives.
+      await settleSendHoldOnBind(releaseSendHold, opened.openedId, opened.registryId)
+
       return true
     }
 
@@ -379,8 +403,54 @@ export async function openRosterBot(
     }
 
     settlePendingBotOpen(generation)
+    releaseSendHold()
 
     return false
+  }
+}
+
+/** How long a bot open may hold the window's sends while it waits for the
+ *  bind. The mint itself is already bounded by the registry request; this is
+ *  the extra step between "her chat exists" and "the window is on it". */
+const SEND_HOLD_BIND_TIMEOUT_MS = 15_000
+const SEND_HOLD_BIND_POLL_MS = 50
+
+/** Claim the window's sends for one bot open. The label is what the composer
+ *  shows while the send is held, so it names the bot rather than the race.
+ *  Feature-detected: a host from before this fix has no `holdSends`, and a
+ *  click that cannot claim a hold simply behaves as it always did. */
+function beginBotOpenSendHold(bot: RosterRow, meta: BotMeta | null): () => void {
+  const hold = host.holdSends
+
+  if (typeof hold !== 'function') {
+    return () => {}
+  }
+
+  return hold(`Opening ${displayName(bot, meta)}'s chat…`)
+}
+
+/** Release the hold at the moment the window is bound to `openedId` (or to
+ *  the registry id it was opened from). `openedId` is the focus identity —
+ *  the compression-lineage tip — so both ids are accepted for the same reason
+ *  `$openBotChat` tracks both. Bounded: a bind that never reports focus falls
+ *  through to the release in the caller's `finally`-style paths, and the send
+ *  proceeds as it did before rather than being swallowed. */
+async function settleSendHoldOnBind(release: () => void, openedId: string, registryId: string) {
+  const wanted = [openedId, registryId].filter(Boolean).map(String)
+  const deadline = Date.now() + SEND_HOLD_BIND_TIMEOUT_MS
+
+  try {
+    while (Date.now() < deadline) {
+      const focused = String(host.state.focusedStoredSessionId?.get?.() || '')
+
+      if (focused && wanted.includes(focused)) {
+        return
+      }
+
+      await new Promise(resolve => setTimeout(resolve, SEND_HOLD_BIND_POLL_MS))
+    }
+  } finally {
+    release()
   }
 }
 

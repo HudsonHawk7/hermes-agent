@@ -2,13 +2,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ResolvedOwner } from '@/hermes'
 
-const setSttLease = vi.fn(async (_lease: string, _active: boolean, _owner: ResolvedOwner) => ({ ok: true }))
+const setSttLease = vi.fn(
+  async (_lease: string, _active: boolean, _owner: ResolvedOwner): Promise<Record<string, unknown>> => ({
+    ok: true
+  })
+)
 
 vi.mock('@/hermes', () => ({
   setSttLease: (lease: string, active: boolean, owner: ResolvedOwner) => setSttLease(lease, active, owner)
 }))
 
 import { anySttLeaseActive, resetSttLeasesForTests, syncSttLease, VOICE_INPUT_LEASE } from './stt-lease'
+import {
+  currentVoiceListenerId,
+  currentVoiceListenerSessionId,
+  resetVoiceListenerForTests
+} from './voice-listener'
 
 const PRIMARY: ResolvedOwner = { connectionId: null, profile: null }
 const ALPHA: ResolvedOwner = { connectionId: 'gateway-a', profile: 'worker_alpha' }
@@ -214,5 +223,47 @@ describe('anySttLeaseActive after a failed acquire', () => {
     await syncSttLease(VOICE_INPUT_LEASE, true, PRIMARY)
 
     expect(anySttLeaseActive()).toBe(false)
+  })
+})
+
+// t_c5a41e71: the mic is the chat it belongs to. The lease reply is the only
+// place a listener id can come from — the backend mints it because the backend
+// is the only side that knows a mic is live.
+describe('the lease reply names the live listener', () => {
+  beforeEach(() => {
+    resetSttLeasesForTests()
+    resetVoiceListenerForTests()
+    setSttLease.mockReset()
+  })
+
+  afterEach(() => {
+    resetSttLeasesForTests()
+    resetVoiceListenerForTests()
+  })
+
+  it('holds the minted id while the mic is open and drops it when it closes', async () => {
+    setSttLease.mockResolvedValueOnce({ ok: true, listener_id: 'desktop:voice-input:abc:1' })
+
+    await syncSttLease(VOICE_INPUT_LEASE, true, PRIMARY)
+    expect(currentVoiceListenerId()).toBe('desktop:voice-input:abc:1')
+
+    await syncSttLease(VOICE_INPUT_LEASE, false, PRIMARY)
+    expect(currentVoiceListenerId()).toBeNull()
+  })
+
+  it('keeps the chat the listener was armed in', async () => {
+    setSttLease.mockResolvedValueOnce({ ok: true, listener_id: 'l-1', listener_session_id: 'local-a' })
+
+    await syncSttLease(VOICE_INPUT_LEASE, true, PRIMARY)
+
+    expect(currentVoiceListenerSessionId()).toBe('local-a')
+  })
+
+  it('a failed acquire names no listener, so no line can claim to be it', async () => {
+    setSttLease.mockRejectedValueOnce(new Error('gateway down'))
+
+    await syncSttLease(VOICE_INPUT_LEASE, true, PRIMARY)
+
+    expect(currentVoiceListenerId()).toBeNull()
   })
 })

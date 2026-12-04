@@ -265,9 +265,15 @@ class TTSLeaseRequest(BaseModel):
 class STTLeaseRequest(BaseModel):
     """POST /api/audio/stt-lease: ``lease`` names the voice-input session
     (``desktop:voice-input:<renderer>``); ``active`` True pre-loads the local STT model,
-    False is a no-op. Unlike TTS, nothing unloads (shared engine)."""
+    False is a no-op. Unlike TTS, nothing unloads (shared engine).
+
+    ``active`` also claims the one live voice listener (t_c5a41e71): ``session_id`` is
+    the chat the mic was armed in, and the reply carries the minted ``listener_id``
+    that every spoken line then stamps."""
     lease: str
     active: bool = True
+    session_id: Optional[str] = None
+    listener_id: Optional[str] = None
 
 class OAuthSubmitBody(BaseModel):
     session_id: str

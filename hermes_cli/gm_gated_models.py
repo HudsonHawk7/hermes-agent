@@ -93,10 +93,14 @@ def _config_names_gate(config: Any) -> bool:
 
 
 def _home_is_profile() -> bool:
-    """True when this process's home is ``<root>/profiles/<name>``, not the root."""
-    from hermes_constants import get_default_hermes_root, get_hermes_home
+    """True when this process's home is ``<root>/profiles/<name>``, not the root.
 
-    return Path(get_hermes_home()).resolve() != Path(get_default_hermes_root()).resolve()
+    One stat per side: the paths are resolved through the home memo (never a remembered answer),
+    because the root gate is read on every config load.
+    """
+    from hermes_constants import get_default_hermes_root, get_hermes_home, hermes_home_key
+
+    return hermes_home_key(get_hermes_home()) != hermes_home_key(get_default_hermes_root())
 
 
 def _install_root_gate_config() -> dict:
