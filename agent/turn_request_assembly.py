@@ -164,6 +164,10 @@ def assemble_api_request(
             # Structural clone: the in-place sanitizers below must not write
             # through into agent.prefill_messages' nested containers.
             api_messages.insert(sys_offset + idx, _clone_message_for_send(pfm))
+        # Prefill rows are this turn's context, not older history: let their media through.
+        from agent.turn_media_policy import remember_allowed_media
+
+        remember_allowed_media(agent, api_messages)
 
     # Per-turn context selection hook: an engine may select/replace context for THIS
     # call only — request-only, fail-open, and independent of should_compress().
@@ -179,6 +183,12 @@ def assemble_api_request(
     from agent.anthropic_thinking_replay import apply_rejected_thinking_suppression
 
     apply_rejected_thinking_suppression(agent, api_messages)
+
+    # ...and hold those clones to the media rule: only this turn's pictures and videos
+    # (vision.media_past_turns) may be on the wire, whatever an engine selected.
+    from agent.turn_media_policy import enforce_after_replacement_hook
+
+    enforce_after_replacement_hook(agent, api_messages)
 
     # Runs unconditionally (not gated on context_compressor) so orphaned tool
     # results from session loading or manual message edits are always caught.

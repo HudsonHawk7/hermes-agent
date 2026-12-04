@@ -78,9 +78,9 @@ def _seed_turns(db, turns):
         seed_messages(db, "s", {"role": "assistant", "content": f"reply {i}", "timestamp": 1001.0 + 2 * i})
 
 
-def _request(history):
+def _request(history, agent=None):
     request, _ = build_api_messages(
-        _Agent(), history, current_turn_user_idx=len(history) - 1,
+        agent or _Agent(), history, current_turn_user_idx=len(history) - 1,
         ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
     return request
 
@@ -154,3 +154,77 @@ def test_her_own_earlier_picture_is_not_re_read():
     assert not _media_parts(api[0])
     assert "[picture you sent at" in _text_of(api[0])
     assert len(_media_parts(api[1])) == 1
+
+
+def test_videos_and_tool_rows_follow_the_same_rule():
+    """A video part and an earlier tool screenshot go as stand-ins too."""
+    from agent.turn_media_policy import strip_past_turn_media
+
+    api = [{"role": "user", "content": [{"type": "text", "text": "watch"},
+                                        {"type": "video_url", "video_url": {"url": "https://x/y.mp4"}}]},
+           {"role": "tool", "content": [{"type": "text", "text": "page"},
+                                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,CC"}}]},
+           {"role": "user", "content": "and now?"}]
+
+    assert strip_past_turn_media(api, [n for n in (1000.0, 1001.0, 10_000.0)], 2, 0) == 2
+    assert "[video the user sent" in _text_of(api[0])
+    assert "[picture a tool returned" in _text_of(api[1])
+    assert "page" in _text_of(api[1])
+
+
+def test_a_tool_envelope_without_a_summary_keeps_its_text():
+    from agent.turn_media_policy import strip_past_turn_media
+
+    envelope = {"_multimodal": True, "content": [{"type": "text", "text": "row 12 of 30"},
+                                                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,DD"}}]}
+    api = [{"role": "tool", "content": envelope}]
+
+    assert strip_past_turn_media(api, [1000.0], 1, 0) == 1
+    assert "row 12 of 30" in api[0]["content"]
+
+
+def test_legacy_anthropic_blocks_lose_their_media():
+    """Old rows stash image blocks that the converter re-emits after the build; they go too."""
+    from agent.turn_media_policy import strip_past_turn_media
+
+    api = [{"role": "tool", "content": "done",
+            "_anthropic_content_blocks": [{"type": "text", "text": "done"},
+                                          {"type": "image", "source": {"data": "AA"}}]}]
+
+    assert strip_past_turn_media(api, [1000.0], 1, 0) == 1
+    assert [b["type"] for b in api[0]["_anthropic_content_blocks"]] == ["text"]
+
+
+def test_a_request_hook_that_puts_history_back_is_stripped_again(tmp_path):
+    """select_context() may hand back clones of canonical history after the build; they lose media."""
+    from agent.turn_media_policy import enforce_after_replacement_hook
+
+    _config()
+    earlier, _ = _turn(tmp_path, "old.png", "look at this")
+    now, _ = _turn(tmp_path, "now.png", "and now?")
+    agent = _Agent()
+    request = _request([earlier, now], agent=agent)
+    assert sum(len(_media_parts(m)) for m in request) == 1
+
+    # What a context engine may return: the earlier row as it looked before the strip.
+    request[0]["content"] = earlier["content"]
+    assert enforce_after_replacement_hook(agent, request) == 1
+    assert not _media_parts(request[0])
+    assert len(_media_parts(request[1])) == 1
+
+
+def test_no_current_turn_anchor_still_drops_earlier_media():
+    """A rebuilt request with no anchor: the last user row is still this turn's."""
+    earlier = {"role": "user", "timestamp": 1000.0,
+               "content": [{"type": "text", "text": "look"},
+                           {"type": "image_url", "image_url": {"url": "data:image/png;base64,EE"}}]}
+    now = {"role": "user", "content": [{"type": "text", "text": "and now?"},
+                                       {"type": "image_url", "image_url": {"url": "data:image/png;base64,FF"}}]}
+
+    request, _ = build_api_messages(
+        _Agent(), [earlier, now], current_turn_user_idx=None,
+        ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
+
+    users = [m for m in request if m["role"] == "user"]
+    assert not _media_parts(users[0])
+    assert len(_media_parts(users[1])) == 1

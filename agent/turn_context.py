@@ -1552,8 +1552,17 @@ def build_api_messages(
     # Earlier turns' pictures/videos leave the wire copy (text stand-ins); this turn's media stays
     # (vision.media_past_turns, null = this turn only). Runs after the replay so it caps it too.
     if has_current:
-        from agent.turn_media_policy import strip_for_agent
-        strip_for_agent(agent, api_messages, canonical_messages, len(canonical_prefix))
+        media_split = len(canonical_prefix)
+    else:
+        # No anchor (compaction found no surviving user row): the last user row is still this
+        # turn's, so earlier turns' media still leaves the wire.
+        media_split = next(
+            (i for i in range(len(canonical_messages) - 1, -1, -1)
+             if isinstance(canonical_messages[i], dict) and canonical_messages[i].get("role") == "user"),
+            0,
+        )
+    from agent.turn_media_policy import strip_for_agent
+    strip_for_agent(agent, api_messages, canonical_messages, media_split)
 
     # A provider-rejected Anthropic signature is suppressed outside canonical history and
     # survives fresh request construction / process resume via session model_config.
