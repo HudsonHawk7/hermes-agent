@@ -450,13 +450,29 @@ export function useModelControls({
 
       // A provider the catalog marks as not connected can't answer: refuse the pick by name before
       // it paints or sticks, instead of letting every turn fail somewhere else (t_fd3d8f08 R1).
-      // Reads the picker's own cached catalog only (discovery never starts inference); no row
-      // or no cache keeps the old path and the backend switch still refuses by name.
-      const catalogRow = (
+      // Reads the picker's own catalog (discovery never starts inference). With nothing cached it
+      // fetches once, deduped with the UI query, so "unknown" is never read as "connected". Only a
+      // catalog that fails to load keeps the old path, and the backend switch still refuses by name.
+      const catalogKey = modelOptionsQueryKey(liveGatewayProfile, null, cacheOwnerConnectionId)
+
+      let catalog =
         queryClient.getQueryData<ModelOptionsResult>(
           modelOptionsQueryKey(liveGatewayProfile, liveSessionId, cacheOwnerConnectionId)
-        ) ?? queryClient.getQueryData<ModelOptionsResult>(modelOptionsQueryKey(liveGatewayProfile, null, cacheOwnerConnectionId))
-      )?.providers?.find(row => row.slug === selection.provider)
+        ) ?? queryClient.getQueryData<ModelOptionsResult>(catalogKey)
+
+      if (!catalog) {
+        try {
+          catalog = await queryClient.fetchQuery({
+            queryKey: catalogKey,
+            queryFn: (): Promise<ModelOptionsResult> =>
+              requestModelOptions({ profile: liveGatewayProfile, request: requestGateway })
+          })
+        } catch {
+          catalog = undefined
+        }
+      }
+
+      const catalogRow = catalog?.providers?.find(row => row.slug === selection.provider)
 
       if (catalogRow?.authenticated === false) {
         notify({
