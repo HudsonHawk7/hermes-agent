@@ -258,3 +258,18 @@ vision:
 - Replay reaches only images whose kept copy still exists. On the gateway, the kept copy of an image attached in chat is removed once it is older than the media-cache age (24 hours), so a follow-up more than a day later sees `[screenshot]` again. The removal can also happen in the middle of a session, which changes the request once. Images sent to the API server stay with the API request record that carried them and are not removed by that 24-hour cleanup.
 - Images outside the window, images sent as remote URLs (they can expire, which would fail every later turn), and retained files that are missing or changed keep the `[screenshot]` text.
 - With `agent.image_input_mode: text`, or a model without native vision, nothing is re-sent. A value that is not a non-negative integer logs a warning and disables the replay.
+- The replay only reaches turns inside `vision.media_past_turns` (below). With that setting unset, no earlier image is re-sent.
+
+### Only this turn's pictures and videos: `vision.media_past_turns`
+
+Each request sends the model only the pictures and videos from the current turn: the message just sent, plus what tools return while answering it. Images and videos from earlier turns (a call's camera frame from the last reply, a photo sent an hour ago, a picture the agent sent itself, a screenshot from an earlier tool call) are replaced by a short text stand-in such as `[picture the user sent at 18:42]` or `[earlier video you sent]`. The session history and what you see in the chat keep the media; only the request to the model changes.
+
+```yaml
+vision:
+  media_past_turns: null   # default: this turn's media only; 2 = also keep the 2 previous user turns' media
+```
+
+- A call that sends one camera frame per turn stays at one image per request, so replies don't slow down as the call goes on.
+- The same rule covers 1:1 chats, calls, group rooms, the CLI and TUI, and the API server.
+- A number keeps the media of that many earlier user turns as well. A value that is not a non-negative integer logs a warning and behaves as unset.
+- An earlier message is rewritten once, when its turn leaves the window, which costs one prompt-cache miss on that request.

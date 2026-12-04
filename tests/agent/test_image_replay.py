@@ -36,6 +36,7 @@ class _Agent:
 
 def _config(**vision):
     from hermes_constants import get_hermes_home  # sandboxed per test by conftest
+    vision.setdefault("media_past_turns", 100)  # replay tests: keep earlier turns' media in the window
     cfg = {"agent": {"image_input_mode": vision.pop("mode", "native")}, "vision": vision}
     (get_hermes_home() / "config.yaml").write_text(json.dumps(cfg), encoding="utf-8")  # JSON is valid YAML
 

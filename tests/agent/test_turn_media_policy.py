@@ -1,0 +1,156 @@
+"""Only this turn's pictures and videos reach the model (vision.media_past_turns).
+
+A call sends one camera frame per turn; replaying earlier frames would make the model read 10, 20,
+50 images per reply. Each outbound request therefore carries the current turn's media and text
+stand-ins for every earlier turn's. Regression for the GM ruling of 2026-12-01.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from agent.image_routing import build_native_content_parts
+from agent.turn_context import build_api_messages
+from gateway.session_ingress_media import capture_native_media
+from session_rules.turns import _durable_content
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import storage_handle
+
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108020000009077"
+    "53de0000000c4944415408d763f8cfc0f00f00050201ff2ecf3ca10000000049454e44ae426082")
+_MEDIA = ("image_url", "input_image", "image", "video_url", "input_video", "video")
+
+
+class _Agent:
+    api_mode = "chat_completions"
+    provider, model = "custom", "fake-vision"
+    ephemeral_system_prompt = None
+    _compression_warning = None
+    _current_turn_timestamp = 10_000.0
+
+    @staticmethod
+    def _copy_reasoning_content_for_api(_source, _target):
+        return None
+
+    @staticmethod
+    def _should_sanitize_tool_calls():
+        return False
+
+
+def _config(**vision):
+    from hermes_constants import get_hermes_home  # sandboxed per test by conftest
+    cfg = {"agent": {"image_input_mode": vision.pop("mode", "native")}, "vision": vision}
+    (get_hermes_home() / "config.yaml").write_text(json.dumps(cfg), encoding="utf-8")  # JSON is valid YAML
+
+
+def _media_parts(message):
+    content = message.get("content")
+    if not isinstance(content, list):
+        return []
+    return [p for p in content if isinstance(p, dict) and p.get("type") in _MEDIA]
+
+
+def _text_of(message):
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+
+
+def _turn(tmp_path, name, text, data=_PNG):
+    staged = tmp_path / name
+    staged.write_bytes(data)
+    path = capture_native_media([staged])[0]["path"]
+    parts, skipped = build_native_content_parts(text, [path])
+    assert not skipped
+    return {"role": "user", "content": parts}, Path(path)
+
+
+def _seed_turns(db, turns):
+    for i, turn in enumerate(turns):
+        seed_messages(db, "s", {"role": "user", "content": _durable_content(turn["content"]),
+                                "timestamp": 1000.0 + 2 * i})
+        seed_messages(db, "s", {"role": "assistant", "content": f"reply {i}", "timestamp": 1001.0 + 2 * i})
+
+
+def _request(history):
+    request, _ = build_api_messages(
+        _Agent(), history, current_turn_user_idx=len(history) - 1,
+        ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="")
+    return request
+
+
+def test_earlier_turns_media_never_reaches_the_model(tmp_path):
+    """Three earlier turns each sent a picture; this turn sends one. The model gets one image."""
+    _config()
+    live = [_turn(tmp_path, f"p{i}.png", f"look at {i}")[0] for i in range(3)]
+    db = storage_handle(tmp_path)
+    seed_session(db, "s", "bot_room")
+    _seed_turns(db, live)
+    now, _ = _turn(tmp_path, "now.png", "and now?")
+    history = conversation(db, "s") + [now]
+
+    request = _request(history)
+    users = [m for m in request if m["role"] == "user"]
+
+    assert len(_media_parts(users[-1])) == 1                     # this turn's frame
+    for earlier in users[:-1]:
+        assert not _media_parts(earlier), earlier                 # no earlier picture is re-sent
+        assert "[picture the user sent at" in _text_of(earlier)   # a text stand-in instead
+    assert sum(len(_media_parts(m)) for m in request) == 1
+
+
+def test_the_visible_history_keeps_its_media(tmp_path):
+    """Only the wire copy is stripped: the rows the caller passed in are untouched."""
+    _config()
+    live, _ = _turn(tmp_path, "p.png", "look at this")
+    db = storage_handle(tmp_path)
+    seed_session(db, "s", "bot_room")
+    _seed_turns(db, [live])
+    history = conversation(db, "s") + [{"role": "user", "content": "and the expiry date?"}]
+
+    _request(history)
+
+    assert history[0]["content"] == _durable_content(live["content"])   # unchanged by the send
+    assert "[screenshot]" in history[0]["content"]
+
+
+def test_a_named_window_keeps_that_many_earlier_turns(tmp_path):
+    _config(media_past_turns=1)
+    live = [_turn(tmp_path, f"p{i}.png", f"look at {i}")[0] for i in range(3)]
+    db = storage_handle(tmp_path)
+    seed_session(db, "s", "bot_room")
+    _seed_turns(db, live)
+    history = conversation(db, "s") + [{"role": "user", "content": "and the expiry date?"}]
+
+    users = [m for m in _request(history) if m["role"] == "user"]
+
+    assert not _media_parts(users[0]) and not _media_parts(users[1])
+    assert len(_media_parts(users[2])) == 1
+
+
+@pytest.mark.parametrize("raw", [None, "3", -1, True])
+def test_a_bad_or_unset_value_means_this_turn_only(tmp_path, raw):
+    from agent.turn_media_policy import resolve_media_past_turns
+    assert resolve_media_past_turns({"vision": {"media_past_turns": raw}} if raw is not None else {}) == 0
+
+
+def test_her_own_earlier_picture_is_not_re_read():
+    """An assistant row that carried an image (a render she sent) is stripped like a user one."""
+    from agent.turn_media_policy import strip_past_turn_media
+
+    api = [{"role": "assistant", "content": [{"type": "text", "text": "here you go"},
+                                             {"type": "image_url",
+                                              "image_url": {"url": "data:image/png;base64,AA"}}]},
+           {"role": "user", "content": [{"type": "image_url",
+                                         "image_url": {"url": "data:image/png;base64,BB"}}]}]
+
+    assert strip_past_turn_media(api, [1000.0, 10_000.0], 1, 0) == 1
+    assert not _media_parts(api[0])
+    assert "[picture you sent at" in _text_of(api[0])
+    assert len(_media_parts(api[1])) == 1
