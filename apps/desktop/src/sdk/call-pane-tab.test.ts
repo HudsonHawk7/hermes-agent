@@ -7,8 +7,8 @@ import { host } from '@/sdk'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $selectedStoredSessionId,
-  _resetSessionOwnerHintsForTests,
-  setSessionOwnerHint
+  _resetSessionOwnersForTests,
+  setSessionOwner
 } from '@/store/session'
 
 import { callPaneProfile } from './pane-profile'
@@ -19,12 +19,12 @@ describe('call pane tab profile', () => {
   it('the host follows the focused chat owner, and an unknown owner stays refused', () => {
     const previous = $activeGatewayProfile.get()
 
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
     $selectedStoredSessionId.set(null)
 
     try {
       $activeGatewayProfile.set('darkeyes')
-      setSessionOwnerHint(CHAT, { connectionId: 'local', mode: 'local', profile: 'solara' })
+      setSessionOwner(CHAT, { connectionId: 'local', mode: 'local', profile: 'solara' })
       $selectedStoredSessionId.set(CHAT)
 
       expect($activeGatewayProfile.get()).toBe('darkeyes')
@@ -33,14 +33,14 @@ describe('call pane tab profile', () => {
       expect(host.prompt.attachImage).toBeTypeOf('function')
       expect('setCallPaneProfile' in host).toBe(false)
 
-      setSessionOwnerHint(CHAT, { connectionId: 'other', mode: 'local', profile: 'solara' })
+      setSessionOwner(CHAT, { connectionId: 'other', mode: 'local', profile: 'solara' })
       $selectedStoredSessionId.set(null)
       $selectedStoredSessionId.set(CHAT)
 
       expect(host.state.focusedSessionOwner.get()).toBeNull()
       expect(callPaneProfile()).toBeNull()
     } finally {
-      _resetSessionOwnerHintsForTests({ storage: true })
+      _resetSessionOwnersForTests({ storage: true })
       $selectedStoredSessionId.set(null)
       $activeGatewayProfile.set(previous)
     }

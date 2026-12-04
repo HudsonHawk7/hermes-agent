@@ -70,7 +70,7 @@ describe('migrateTilesForProfile', () => {
 
       expect(sessionStore.getRememberedSessionId('webdesign_bhp')).toBe('s-1')
       expect(sessionStore.getRememberedSessionId('hutnik-projectmanager')).toBeNull()
-      expect(sessionStore.getSessionOwnerHints('s-1')).toEqual([
+      expect(sessionStore.getSessionOwners('s-1')).toEqual([
         { connectionId: 'local', profile: 'webdesign_bhp', targetProfile: 'webdesign_bhp' }
       ])
       released.resolve()
@@ -98,15 +98,15 @@ describe('migrateTilesForProfile', () => {
 
     expect(sessionStore.getRememberedSessionId('hutnik-projectmanager')).toBe('s-1')
     expect(sessionStore.getRememberedSessionId('webdesign_bhp')).toBeNull()
-    expect(sessionStore.getSessionOwnerHints('s-1')).toEqual([
+    expect(sessionStore.getSessionOwners('s-1')).toEqual([
       { connectionId: 'local', profile: 'hutnik-projectmanager', targetProfile: 'hutnik-projectmanager' }
     ])
   })
 
-  it('leaves owner hints of a same-named profile on another connection alone', async () => {
+  it('leaves owner records of a same-named profile on another connection alone', async () => {
     const storage = await import('@/lib/storage')
     const remote = { connectionId: 'remote-1', profile: 'webdesign_bhp', targetProfile: 'webdesign_bhp' }
-    storage.writeJson('hermes.desktop.sessionOwnerHints.v1', [
+    storage.writeJson('hermes.desktop.sessionOwners.v2', [
       ['s-1', { connectionId: 'local', profile: 'webdesign_bhp', targetProfile: 'webdesign_bhp' }],
       ['s-9', remote]
     ])
@@ -115,12 +115,12 @@ describe('migrateTilesForProfile', () => {
     const { migrateTilesForProfile } = await import('@/store/session-states')
     await migrateTilesForProfile('webdesign_bhp', 'hutnik-projectmanager')
 
-    expect(sessionStore.getSessionOwnerHints('s-1')).toEqual([
+    expect(sessionStore.getSessionOwners('s-1')).toEqual([
       { connectionId: 'local', profile: 'hutnik-projectmanager', targetProfile: 'hutnik-projectmanager' }
     ])
     // The rename ran on the local backend; the remote profile still has its old name.
-    expect(sessionStore.getSessionOwnerHints('s-9')).toEqual([remote])
-    expect(storage.readJson<unknown[]>('hermes.desktop.sessionOwnerHints.v1')).toContainEqual(['s-9', remote])
+    expect(sessionStore.getSessionOwners('s-9')).toEqual([remote])
+    expect(storage.readJson<unknown>('hermes.desktop.sessionOwners.v2')).toContainEqual(['s-9', remote])
   })
 
   it.each(['rename', 'delete'] as const)('%s keeps frame journals scoped and revokes the old profile', async operation => {

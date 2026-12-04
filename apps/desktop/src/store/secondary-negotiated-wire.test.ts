@@ -8,7 +8,7 @@ import { serverOwnsComposerQueue } from './composer-queue'
 import { $connectionWires, connectionWire, recordConnectionWire } from './connection-wire'
 import { closeSecondaryGateways, configureGatewayRegistry, ensureGatewayForProfile, setPrimaryGateway, setPrimaryGatewayConnectionId } from './gateway'
 import { isStalledDialError } from './gateway-dial-failures'
-import { $connection, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from './session'
+import { $connection, _resetSessionOwnersForTests, setSessionOwner } from './session'
 
 // @donovan-yohan's reproducer from the review of #148219 on cc6ad86a, with a parking case added:
 // the registry, HermesGateway, wire publisher, composer predicate and stall classifier are real;
@@ -61,7 +61,7 @@ beforeEach(async () => {
   ReviewSocket.instances = []
   ReviewSocket.advertise = {}
   $connectionWires.set({})
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   configureGatewayRegistry({ activeConnectionId: () => 'local', foregroundScopes: () => new Set(), onEvent: vi.fn() })
   primary = new HermesGateway()
   const opening = primary.connect('wss://local.example/api/ws?ticket=synthetic')
@@ -82,7 +82,7 @@ afterEach(() => {
   setPrimaryGatewayConnectionId(null)
   $connection.set(null)
   $connectionWires.set({})
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
   vi.clearAllTimers()
   vi.useRealTimers()
@@ -94,7 +94,7 @@ test('a profile-only canonical override records its resolved backend and enables
   const opening = ensureGatewayForProfile('worker')
   await vi.advanceTimersByTimeAsync(10)
   await opening
-  setSessionOwnerHint('override-chat', { connectionId: 'override-remote', mode: 'remote', profile: 'worker' })
+  setSessionOwner('override-chat', { connectionId: 'override-remote', mode: 'remote', profile: 'worker' })
   expect($connection.get()?.connectionId).toBe('override-remote')
   expect.soft(connectionWire('override-remote')).toBe('canonical')
   expect.soft(serverOwnsComposerQueue('override-chat')).toBe(true)
@@ -102,7 +102,7 @@ test('a profile-only canonical override records its resolved backend and enables
 
 test('a profile-only legacy override does not replace the local canonical wire', async () => {
   recordConnectionWire('local', 'canonical')
-  setSessionOwnerHint('local-chat', { connectionId: 'local', mode: 'local', profile: 'default' })
+  setSessionOwner('local-chat', { connectionId: 'local', mode: 'local', profile: 'default' })
   expect(serverOwnsComposerQueue('local-chat')).toBe(true)
   ReviewSocket.advertise = {}
   const opening = ensureGatewayForProfile('worker')

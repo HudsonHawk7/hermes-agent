@@ -178,22 +178,20 @@ export function migrateRememberedNavigationForProfile(oldProfile: string, newPro
   }
 }
 
-export function migrateSessionOwnerHintsForProfile(oldProfile: string, newProfile: string): void {
+export function migrateSessionOwnersForProfile(oldProfile: string, newProfile: string): void {
   const from = oldProfile.trim() || 'default'
   const to = newProfile.trim() || 'default'
   let changed = false
 
-  for (const [key, entry] of [...sessionOwnerHints]) {
-    const { route } = entry
-
-    // Local-connection hints only, like every other rename family: a same-named
-    // profile on another connection was not renamed.
+  for (const [sessionId, route] of [...sessionOwners]) {
+    // Local-connection records only, like every other rename family: a
+    // same-named profile on another connection was not renamed.
     if (route.connectionId !== 'local' || (route.profile !== from && route.targetProfile !== from)) {
       continue
     }
 
-    sessionOwnerHints.delete(key)
-    rememberSessionOwnerHint(entry.id, {
+    sessionOwners.delete(sessionId)
+    rememberSessionOwner(sessionId, {
       ...route,
       profile: route.profile === from ? to : route.profile,
       ...(route.targetProfile === from ? { targetProfile: to } : {})
@@ -202,7 +200,7 @@ export function migrateSessionOwnerHintsForProfile(oldProfile: string, newProfil
   }
 
   if (changed) {
-    persistSessionOwnerHints()
+    persistSessionOwners()
   }
 }
 
@@ -277,7 +275,7 @@ export function knownSessionOwner(sessions: readonly SessionInfo[], sessionId: n
   const session = sessions.find(candidate => sessionMatchesStoredId(candidate, sessionId))
   const profile = session?.profile?.trim()
   const connectionId = session?.connection_id?.trim()
-  const hint = getSessionOwnerHint(sessionId)
+  const hint = getSessionOwner(sessionId)
 
   if (connectionId) {
     return { connectionId, profile: profile || 'default' }
@@ -1205,24 +1203,36 @@ export interface SessionResumeRequest {
 }
 let sessionResumeRequestSequence = 0
 export const $sessionResumeRequest = atom<SessionResumeRequest | null>(null)
-// ── Exact session owner hints ───────────────────────────────────────────────
-// The (connectionId, profile[, targetProfile, mode]) route a session was
-// created / resumed / opened on, keyed by stored id. Bounded LRU and
-// PERSISTED (best-effort, same origin storage as the tiles): the runtime a
-// routed create minted lives on one concrete socket, and after the sidebar
-// refresh replaced the optimistic row, or after a relaunch, this record is
-// how the exact owner is reconstructed for that session's next RPC instead of
-// degrading to a bare profile name that dials a different socket. Connection
-// ids are stable registry identities (`local`, registry uuids), so a hint
-// stays valid across restarts; forgetSessionOwnerHintsForConnection drops
+// ── Session owners: one record per chat ────────────────────────────────────
+// A chat lives on exactly one backend: the (connectionId, profile[,
+// targetProfile, mode]) route it was created / resumed / opened on. That route
+// is stored ONCE per stored session id, and a later write for the same chat
+// REPLACES the record instead of adding a competing one. Two routes for one
+// session id are not information, they are an ambiguity: the reader cannot say
+// which socket holds the chat, so every consumer has to fail closed ("owner
+// unknown") and the user looks at a chat whose bot nothing can name.
+//
+// Bounded LRU and PERSISTED (best-effort, same origin storage as the tiles):
+// the runtime a routed create minted lives on one concrete socket, and after
+// the sidebar refresh replaced the optimistic row, or after a relaunch, this
+// record is how the exact owner is reconstructed for that session's next RPC
+// instead of degrading to a bare profile name that dials a different socket.
+// Connection ids are stable registry identities (`local`, registry uuids), so a
+// record stays valid across restarts; forgetSessionOwnersForConnection drops
 // them when a connection is removed from the registry.
-const SESSION_OWNER_HINT_LIMIT = 256
-const SESSION_OWNER_HINTS_KEY = 'hermes.desktop.sessionOwnerHints.v1'
-const sessionOwnerHints = new Map<string, { id: string; route: SessionOwnerRoute }>()
-
-function sessionOwnerHintKey(sessionId: string, route: Pick<SessionOwnerRoute, 'connectionId' | 'profile'>): string {
-  return JSON.stringify([route.connectionId.trim(), route.profile.trim() || 'default', sessionId])
-}
+//
+// Why a ROUTE and not just the profile id: dialing a specific backend needs the
+// connection it sits behind, and a row's `profile` alone can name the ambient
+// profile that happened to stamp it (see lib/session-owner-stamp.ts). The
+// backend row carries no connection id of its own — `connection_id` is added in
+// memory by whichever listing source served the row and is never persisted — so
+// one record keyed by session id is the strongest form Desktop can hold.
+const SESSION_OWNER_LIMIT = 256
+const SESSION_OWNERS_KEY = 'hermes.desktop.sessionOwners.v2'
+/** Pre-v2 map: several routes per session id, which read back as ambiguous.
+ *  Migrated once (newest route wins) and then cleared. */
+const LEGACY_SESSION_OWNER_HINTS_KEY = 'hermes.desktop.sessionOwnerHints.v1'
+const sessionOwners = new Map<string, SessionOwnerRoute>()
 
 function normalizeOwnerRoute(route: SessionOwnerRoute): SessionOwnerRoute {
   return {
@@ -1233,14 +1243,14 @@ function normalizeOwnerRoute(route: SessionOwnerRoute): SessionOwnerRoute {
   }
 }
 
-function persistSessionOwnerHints(): void {
+function persistSessionOwners(): void {
   writeJson(
-    SESSION_OWNER_HINTS_KEY,
-    sessionOwnerHints.size === 0 ? null : [...sessionOwnerHints.values()].map(entry => [entry.id, entry.route])
+    SESSION_OWNERS_KEY,
+    sessionOwners.size === 0 ? null : [...sessionOwners.entries()].map(([id, route]) => [id, route])
   )
 }
 
-function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): boolean {
+function rememberSessionOwner(sessionId: string, route: SessionOwnerRoute): boolean {
   const id = sessionId.trim()
   const normalized = normalizeOwnerRoute(route)
 
@@ -1248,31 +1258,51 @@ function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): 
     return false
   }
 
-  const key = sessionOwnerHintKey(id, normalized)
-  sessionOwnerHints.delete(key)
-  sessionOwnerHints.set(key, { id, route: normalized })
+  // Replace, never accumulate: one chat, one owner.
+  sessionOwners.delete(id)
+  sessionOwners.set(id, normalized)
 
-  while (sessionOwnerHints.size > SESSION_OWNER_HINT_LIMIT) {
-    const oldest = sessionOwnerHints.keys().next().value
+  while (sessionOwners.size > SESSION_OWNER_LIMIT) {
+    const oldest = sessionOwners.keys().next().value
 
     if (oldest === undefined) {
       break
     }
 
-    sessionOwnerHints.delete(oldest)
+    sessionOwners.delete(oldest)
   }
 
   return true
 }
 
-/** Load persisted hints (oldest first, so LRU order survives). Malformed or
- *  foreign-shaped entries are skipped; nothing here can throw. */
-export function hydrateSessionOwnerHints(): void {
-  const raw = readJson<unknown>(SESSION_OWNER_HINTS_KEY)
 
-  if (!Array.isArray(raw)) {
-    return
+function isOwnerRoute(value: unknown): value is SessionOwnerRoute {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof (value as SessionOwnerRoute).connectionId === 'string' &&
+    typeof (value as SessionOwnerRoute).profile === 'string'
+  )
+}
+
+function storedOwnerRoute(candidate: SessionOwnerRoute): SessionOwnerRoute {
+  return {
+    connectionId: candidate.connectionId,
+    profile: candidate.profile,
+    ...(typeof candidate.targetProfile === 'string' ? { targetProfile: candidate.targetProfile } : {}),
+    ...(candidate.mode === 'local' || candidate.mode === 'remote' ? { mode: candidate.mode } : {})
   }
+}
+
+/** Read one persisted [id, route] list into the record map, oldest first so LRU
+ *  order survives. Malformed or foreign-shaped entries are skipped; nothing
+ *  here can throw. Returns the number of records read. */
+function readOwnerRecords(raw: unknown): number {
+  if (!Array.isArray(raw)) {
+    return 0
+  }
+
+  let read = 0
 
   for (const entry of raw) {
     if (!Array.isArray(entry) || entry.length !== 2) {
@@ -1281,39 +1311,74 @@ export function hydrateSessionOwnerHints(): void {
 
     const [id, route] = entry as [unknown, unknown]
 
-    if (
-      typeof id !== 'string' ||
-      !route ||
-      typeof route !== 'object' ||
-      typeof (route as SessionOwnerRoute).connectionId !== 'string' ||
-      typeof (route as SessionOwnerRoute).profile !== 'string'
-    ) {
+    if (typeof id !== 'string' || !isOwnerRoute(route)) {
       continue
     }
 
-    const candidate = route as SessionOwnerRoute
+    if (rememberSessionOwner(id, storedOwnerRoute(route))) {
+      read += 1
+    }
+  }
 
-    rememberSessionOwnerHint(id, {
-      connectionId: candidate.connectionId,
-      profile: candidate.profile,
-      ...(typeof candidate.targetProfile === 'string' ? { targetProfile: candidate.targetProfile } : {}),
-      ...(candidate.mode === 'local' || candidate.mode === 'remote' ? { mode: candidate.mode } : {})
-    })
+  return read
+}
+
+/** Load the persisted owner records. On a machine coming from the pre-v2 hint
+ *  map: collapse it once (the newest route for a chat wins, because the older
+ *  ones describe a socket the chat may already have left), report how many
+ *  chats held more than one route so a real routing divergence stays visible
+ *  instead of being dropped in silence, write v2, then clear the old map. A
+ *  present v2 map always wins; the migration never runs twice. */
+export function hydrateSessionOwners(): void {
+  const current = readJson<unknown>(SESSION_OWNERS_KEY)
+
+  if (Array.isArray(current)) {
+    readOwnerRecords(current)
+
+    return
+  }
+
+  const legacy = readJson<unknown>(LEGACY_SESSION_OWNER_HINTS_KEY)
+
+  if (!Array.isArray(legacy)) {
+    return
+  }
+
+  const perSession = new Map<string, number>()
+
+  for (const entry of legacy) {
+    if (Array.isArray(entry) && typeof entry[0] === 'string') {
+      perSession.set(entry[0], (perSession.get(entry[0]) ?? 0) + 1)
+    }
+  }
+
+  const migrated = readOwnerRecords(legacy)
+  const ambiguous = [...perSession.values()].filter(count => count > 1).length
+
+  if (migrated > 0) {
+    persistSessionOwners()
+    writeJson(LEGACY_SESSION_OWNER_HINTS_KEY, null)
+  }
+
+  if (ambiguous > 0) {
+    console.warn(
+      `[session-owners] migrated ${migrated} chats from the pre-v2 owner map; ${ambiguous} held more than one route and kept the newest`
+    )
   }
 }
 
-hydrateSessionOwnerHints()
+hydrateSessionOwners()
 
-export function setSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): void {
-  if (rememberSessionOwnerHint(sessionId, route)) {
-    persistSessionOwnerHints()
+export function setSessionOwner(sessionId: string, route: SessionOwnerRoute): void {
+  if (rememberSessionOwner(sessionId, route)) {
+    persistSessionOwners()
   }
 }
 
-/** Drop every hint naming `connectionId` — the registry no longer has it, so
+/** Drop every record naming `connectionId` — the registry no longer has it, so
  *  nothing can dial that route again (fail-closed would otherwise pin those
  *  sessions to a dead source forever). */
-export function forgetSessionOwnerHintsForConnection(connectionId: string): void {
+export function forgetSessionOwnersForConnection(connectionId: string): void {
   const id = connectionId.trim()
 
   if (!id) {
@@ -1322,39 +1387,26 @@ export function forgetSessionOwnerHintsForConnection(connectionId: string): void
 
   let changed = false
 
-  for (const [key, entry] of [...sessionOwnerHints]) {
-    if (entry.route.connectionId === id) {
-      sessionOwnerHints.delete(key)
+  for (const [sessionId, route] of [...sessionOwners]) {
+    if (route.connectionId === id) {
+      sessionOwners.delete(sessionId)
       changed = true
     }
   }
 
   if (changed) {
-    persistSessionOwnerHints()
+    persistSessionOwners()
   }
 }
 
-/** Drop every persisted route for one session. Untagged rows are owned by the
- * ambient backend that returned them, so a stale explicit hint must not force a
- * later resume onto a different connection. */
-export function forgetSessionOwnerHintsForSession(sessionId: string): void {
+/** Drop the record for one session. Untagged rows are owned by the ambient
+ *  backend that returned them, so a stale explicit owner must not force a later
+ *  resume onto a different connection. */
+export function forgetSessionOwnerForSession(sessionId: string): void {
   const id = sessionId.trim()
 
-  if (!id) {
-    return
-  }
-
-  let changed = false
-
-  for (const [key, entry] of [...sessionOwnerHints]) {
-    if (entry.id === id) {
-      sessionOwnerHints.delete(key)
-      changed = true
-    }
-  }
-
-  if (changed) {
-    persistSessionOwnerHints()
+  if (id && sessionOwners.delete(id)) {
+    persistSessionOwners()
   }
 }
 
@@ -1374,36 +1426,45 @@ export function sessionOwnerRouteFromRow(
   return { connectionId, profile, targetProfile: profile }
 }
 
-/** @internal Tests: forget every in-memory hint (storage untouched unless asked). */
-export function _resetSessionOwnerHintsForTests({ storage = false }: { storage?: boolean } = {}): void {
-  sessionOwnerHints.clear()
+/** @internal Tests: forget every in-memory owner record (storage untouched
+ *  unless asked). */
+export function _resetSessionOwnersForTests({ storage = false }: { storage?: boolean } = {}): void {
+  sessionOwners.clear()
 
   if (storage) {
-    writeJson(SESSION_OWNER_HINTS_KEY, null)
+    writeJson(SESSION_OWNERS_KEY, null)
+    writeJson(LEGACY_SESSION_OWNER_HINTS_KEY, null)
   }
 }
 
-export function getSessionOwnerHints(sessionId: string): SessionOwnerRoute[] {
-  const id = sessionId.trim()
+/** Every route recorded for a chat. At most one, because a chat is stored once
+ *  — kept as a list only for callers that count. */
+export function getSessionOwners(sessionId: string): SessionOwnerRoute[] {
+  const route = sessionOwners.get(sessionId.trim())
 
-  return [...sessionOwnerHints.values()].filter(entry => entry.id === id).map(entry => ({ ...entry.route }))
+  return route ? [{ ...route }] : []
 }
 
-export function getSessionOwnerHint(
+export function getSessionOwner(
   sessionId: string,
   scope?: Pick<SessionOwnerRoute, 'connectionId' | 'profile'>
 ): SessionOwnerRoute | undefined {
-  const id = sessionId.trim()
+  const route = sessionOwners.get(sessionId.trim())
 
-  if (scope) {
-    const entry = sessionOwnerHints.get(sessionOwnerHintKey(id, scope))
-
-    return entry ? { ...entry.route } : undefined
+  if (!route) {
+    return undefined
   }
 
-  const matches = [...sessionOwnerHints.values()].filter(entry => entry.id === id)
+  if (scope) {
+    const connectionId = scope.connectionId.trim()
+    const profile = scope.profile.trim() || 'default'
 
-  return matches.length === 1 ? { ...matches[0].route } : undefined
+    if (route.connectionId !== connectionId || route.profile !== profile) {
+      return undefined
+    }
+  }
+
+  return { ...route }
 }
 
 // Stored-session id whose resume has EXHAUSTED its bounded auto-retries (the
@@ -1680,7 +1741,7 @@ export const requestSessionResume = (
   }
 
   if (ownerRoute) {
-    setSessionOwnerHint(id, ownerRoute)
+    setSessionOwner(id, ownerRoute)
   }
 
   $sessionResumeRequest.set({

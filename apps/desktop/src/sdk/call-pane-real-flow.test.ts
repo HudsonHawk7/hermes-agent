@@ -9,7 +9,7 @@ import { resetVoiceCallScopeForTests } from '@/app/chat/composer/hooks/voice-cal
 import { $activeTreeGroup } from '@/components/pane-shell/tree/store'
 import { host } from '@/sdk'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $selectedStoredSessionId, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $selectedStoredSessionId, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 import { bindCallPaneTab, callPaneProfile, setCallPaneProfile } from './pane-profile'
 import { resetPrivacyFrames } from './prompt'
@@ -20,7 +20,7 @@ describe('call pane on the GM real flow', () => {
   const previousWindow = $activeGatewayProfile.get()
 
   afterEach(() => {
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
     $activeTreeGroup.set(null)
     $selectedStoredSessionId.set(null)
     $activeGatewayProfile.set(previousWindow)
@@ -30,11 +30,11 @@ describe('call pane on the GM real flow', () => {
   })
 
   function focusSolaraOnDarkeyesWindow(): void {
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
     $activeTreeGroup.set(null)
     $selectedStoredSessionId.set(null)
     $activeGatewayProfile.set('darkeyes')
-    setSessionOwnerHint(CHAT, {
+    setSessionOwner(CHAT, {
       connectionId: 'local',
       mode: 'local',
       profile: 'solara'

@@ -5,7 +5,7 @@ import { hermesApi, HermesGateway } from '@/api/client'
 import { $composerAttachments } from '@/store/composer'
 import { $connectionWires, recordConnectionWire } from '@/store/connection-wire'
 import { requestGatewayForAgent } from '@/store/gateway'
-import { $connection, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $connection, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 import { actRender, Harness, type HarnessHandle, RUNTIME_SESSION_ID } from './index-test-utils'
 
@@ -31,7 +31,7 @@ afterEach(() => {
   $connection.set(null)
   $composerAttachments.set([])
   $connectionWires.set({})
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   vi.clearAllMocks()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -93,7 +93,7 @@ test.each(['public-canonical', 'public-legacy', 'native-canonical'] as const)('%
     // (covered with the real registry in gateway-background-reconnect.test.ts).
     recordConnectionWire('remote', client.sessionWire)
     $connection.set({ mode: native ? 'local' : 'remote', connectionId: 'remote', wsUrl } as never)
-    setSessionOwnerHint(RUNTIME_SESSION_ID, { connectionId: 'remote', profile: 'work', mode: native ? 'local' : 'remote' })
+    setSessionOwner(RUNTIME_SESSION_ID, { connectionId: 'remote', profile: 'work', mode: native ? 'local' : 'remote' })
     vi.mocked(requestGatewayForAgent).mockImplementation((_connectionId, profile, method, params, timeout, signal) =>
       client.request(method, { ...params, profile }, timeout, signal))
     vi.mocked(hermesApi).mockResolvedValue({ path: '/gateway/cache/images/fixture.png', mime_type: 'image/png' })

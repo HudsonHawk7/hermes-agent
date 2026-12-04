@@ -20,7 +20,7 @@ import {
   $selectedStoredSessionId,
   $workspaceCwdOwner,
   setCurrentCwd,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions,
   setUnlistedSessionOwnerRows
 } from '@/store/session'
@@ -1601,7 +1601,7 @@ describe('knownOwnerForSession / requestForOwnedSession (#91684 client half)', (
   // control read for that runtime must still find the stored-id owner hint
   // instead of failing closed with "Session controls unavailable" (#108369).
   it('translates the active runtime through the selected stored id when no tile or mirror binds it', () => {
-    setSessionOwnerHint('stored-main', { connectionId: 'local', profile: 'alpha' })
+    setSessionOwner('stored-main', { connectionId: 'local', profile: 'alpha' })
     $sessionTiles.set([])
     $sessionStates.set({})
     $selectedStoredSessionId.set('stored-main')
