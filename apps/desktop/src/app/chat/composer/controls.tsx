@@ -12,6 +12,7 @@ import { cn } from '@/lib/utils'
 import { recordAction } from '@/store/desktop-metrics'
 import { $hudMode, closeHud, resetHudLayout } from '@/store/hud'
 import { $signUpRequired } from '@/store/visitor-access'
+import { $voiceNoiseHintVisible } from '@/store/voice-noise-hint'
 import { $wakeWord, toggleWakeWord } from '@/store/wake-word'
 
 import { ComposerSignUpLink } from '../../discovery/sign-up-link'
@@ -399,6 +400,7 @@ function ConversationPill({
   const c = t.composer
   const speaking = status === 'speaking'
   const listening = status === 'listening' && !muted
+  const noiseHint = useStore($voiceNoiseHintVisible)
 
   const label =
     status === 'speaking'
@@ -409,7 +411,9 @@ function ConversationPill({
           ? c.thinking
           : muted
             ? c.muted
-            : c.listening
+            : noiseHint
+              ? t.notifications.voice.ignoredBackgroundNoise
+              : c.listening
 
   return (
     <div

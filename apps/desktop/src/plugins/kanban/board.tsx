@@ -10,6 +10,7 @@
  */
 
 import {
+  $kanbanFocusTask,
   Button,
   cn,
   Codicon,
@@ -1148,6 +1149,19 @@ export function KanbanBoardPage() {
     setAddStatus(requestedLane)
     $newTaskLane.set(null)
   }, [requestedLane])
+
+  // A card raised from outside the page — the bot page's routine chips. Same
+  // one-shot handoff: open it on arrival, then clear so a remount is quiet.
+  const requestedCard = useValue($kanbanFocusTask)
+
+  useEffect(() => {
+    if (requestedCard === null) {
+      return
+    }
+
+    setOpenId(requestedCard)
+    $kanbanFocusTask.set(null)
+  }, [requestedCard])
 
   const toggleSelect = (id: string) => {
     setSelected(prev => {

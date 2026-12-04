@@ -13,7 +13,8 @@ import { useQueryClient } from '@tanstack/react-query'
 import { type CSSProperties, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
-import { reconcileAgentEnabledDesktopHalves } from '@/app/capabilities/plugins/reconcile-desktop-halves'
+import { notePluginServingScan } from '@/api/plugins'
+import { reconcileAgentEnabledDesktopHalves, refreshServingMap } from '@/app/capabilities/plugins/reconcile-desktop-halves'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { StartupOverlay } from '@/components/boot-failure-overlay'
 import { ConfirmHost } from '@/components/confirm-host'
@@ -44,6 +45,7 @@ import { $cronReviewRequest, setCronFocusJobId } from '@/store/cron'
 import { reconnectGateway } from '@/store/gateway-reconnect'
 import { $interfaceMode, $showsAdvancedChrome, shownInMode } from '@/store/interface-mode'
 import { $pinnedSessionIds, pinSession, restoreWorktree, unpinSession } from '@/store/layout'
+import { focusKanbanCard } from '@/store/kanban-focus'
 import { notifyError } from '@/store/notifications'
 import { $portalStatusBarOpen } from '@/store/portal-status-bar'
 import { $previewTarget } from '@/store/preview'
@@ -213,7 +215,7 @@ function useRouteRequestNavigation(navigate: ReturnType<typeof useNavigate>): vo
   const routeRequest = useStore($routeRequest)
   const routeRequestSeenRef = useRef(0)
 
-  // eslint-disable-next-line no-restricted-syntax -- one-shot request-seen sentinel, not an atom mirror
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- one-shot request-seen sentinel, not an atom mirror
   useEffect(() => {
     if (!routeRequest || routeRequest.seq === routeRequestSeenRef.current) {
       return
@@ -296,7 +298,7 @@ function useRecoveryRequestToasts(): void {
   const backendRestartSeenRef = useRef(0)
   const cronReviewSeenRef = useRef(0)
 
-  // eslint-disable-next-line no-restricted-syntax -- one-shot request-seen sentinel, not an atom mirror
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- one-shot request-seen sentinel, not an atom mirror
   useEffect(() => {
     if (backendRestartRequest === backendRestartSeenRef.current) {
       return
@@ -317,7 +319,7 @@ function useRecoveryRequestToasts(): void {
     }
   }, [backendRestartRequest])
 
-  // eslint-disable-next-line no-restricted-syntax -- one-shot request-seen sentinel, not an atom mirror
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- one-shot request-seen sentinel, not an atom mirror
   useEffect(() => {
     if (billingSettingsRequest === billingSettingsSeenRef.current) {
       return
@@ -330,7 +332,7 @@ function useRecoveryRequestToasts(): void {
     }
   }, [billingSettingsRequest, navigate])
 
-  // eslint-disable-next-line no-restricted-syntax -- one-shot request-seen sentinel, not an atom mirror
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- one-shot request-seen sentinel, not an atom mirror
   useEffect(() => {
     if (cronReviewRequest === cronReviewSeenRef.current) {
       return
@@ -662,7 +664,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   const startWorkSessionRequest = useStore($startWorkSessionRequest)
   const lastStartWorkTokenRef = useRef(startWorkSessionRequest?.token ?? 0)
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (!startWorkSessionRequest || startWorkSessionRequest.token === lastStartWorkTokenRef.current) {
       return
@@ -951,8 +953,21 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
     reconcile()
 
-    const stopRecords = $pluginRecords.subscribe(reconcile)
-    const stopAgent = $agentPlugins.subscribe(reconcile)
+    // The serving map feeds the plugin REST fallback; it is built per distinct
+    // inventory (its own signature check), so a repeat publish costs nothing. Plugin
+    // REST waits on the scan while it is in flight, so a pane that mounts before the
+    // first sweep still reads from the profile that serves it.
+    const servingMap = () => notePluginServingScan(refreshServingMap(requestGateway))
+    servingMap()
+
+    const stopRecords = $pluginRecords.subscribe(() => {
+      reconcile()
+      servingMap()
+    })
+    const stopAgent = $agentPlugins.subscribe(() => {
+      reconcile()
+      servingMap()
+    })
 
     return () => {
       stopRecords()
@@ -1427,7 +1442,14 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
         {profilesOpen && (
           <Suspense fallback={<AgentsFrameFallback onClose={closeOverlayToPreviousRoute} />}>
-            <ProfilesView onClose={closeOverlayToPreviousRoute} />
+            <ProfilesView
+              onClose={closeOverlayToPreviousRoute}
+              onOpenCard={taskId => {
+                focusKanbanCard(taskId)
+                navigate('/kanban')
+              }}
+              onOpenSession={openStoredSession}
+            />
           </Suspense>
         )}
 

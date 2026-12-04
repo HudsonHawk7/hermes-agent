@@ -25,13 +25,15 @@ from approval import context as approval_context
 from approval.context import (
     _get_session_platform, _is_cron_approval_context,
     _is_gateway_approval_context, _is_interactive_cli, _is_single_query_approval_context,
-    _is_unattended_platform_approval_context, _resolve_cli_approval_callback, _should_fall_through_to_cli_approval,
+    _is_unattended_platform_approval_context, _is_unattended_turn_approval_context, _resolve_cli_approval_callback,
+    _should_fall_through_to_cli_approval,
     get_current_session_key,
 )
 from approval.detection.patterns import (
     _SCAN_INCOMPLETE_DESCRIPTION, _approval_key_aliases, _check_sudo_stdin_guard, detect_content_rule_keys,
     detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete, SMART_MANUAL_ONLY_DESCRIPTIONS,
 )
+from approval.detection.remote_vcs import detect_remote_writes
 from approval.floors import (
     _command_matches_permanent_allowlist, _hardline_block_result, _matching_permanent_allowlist_entry, _match_user_deny_rule, _sudo_stdin_block_result,
     _user_deny_block_result,
@@ -743,6 +745,10 @@ class _Unattended:
     clause: str     # "why nobody can approve" (lower-case sentence fragment)
     scope: str      # "in cron jobs" — completes "To allow ... {scope}"
     trust: str      # execute_code: "approve only if {trust}"
+    # A person typed this turn's request and only cannot answer a prompt (-q). Hermes itself started
+    # every other context's turn (cron, an unattended platform, a wake), so only those refuse a remote
+    # repository write the person never asked for.
+    person_asked: bool = False
 
     def mode(self) -> str:
         # Looked up on the defining module at call time so tests patching the getters keep working.
@@ -761,6 +767,13 @@ class _Unattended:
 _SINGLE_QUERY_CTX = _Unattended(
     "single_query", "single_query_mode",
     "single-query mode (-q) runs without a user present to approve it",
+    "in single-query mode", "this single-query run is intentionally trusted", person_asked=True,
+)
+# A person asked only when no Hermes turn launched the request: a `chat -q` a Kanban wake,
+# background process or delegate ran, or a Kanban worker, is that turn's request, not theirs.
+_HERMES_LAUNCHED_SINGLE_QUERY_CTX = _Unattended(
+    "single_query", "single_query_mode",
+    "this single-query run (-q) was started by a Hermes turn, not by a user present to approve it",
     "in single-query mode", "this single-query run is intentionally trusted",
 )
 _CRON_CTX = _Unattended(
@@ -775,19 +788,28 @@ def _unattended_contexts() -> list[_Unattended]:
     cron binds the platform for delivery routing only."""
     contexts = []
     if _is_single_query_approval_context():
-        contexts.append(_SINGLE_QUERY_CTX)
+        contexts.append(_HERMES_LAUNCHED_SINGLE_QUERY_CTX if approval_context._is_hermes_launched_single_query()
+                        else _SINGLE_QUERY_CTX)
     if _is_cron_approval_context():
         contexts.append(_CRON_CTX)
     elif _is_unattended_platform_approval_context():
         contexts.append(_Unattended(
-            "unattended", "unattended_mode", _unattended_platform_clause(),
+            "unattended", "unattended_mode", _unattended_clause(),
             "on unattended platforms", "sessions on this surface are intentionally trusted",
+        ))
+    elif _is_unattended_turn_approval_context():
+        contexts.append(_Unattended(
+            "unattended", "unattended_mode", _unattended_clause(),
+            "in unattended turns", "turns Hermes starts on this profile are intentionally trusted",
         ))
     return contexts
 
 
-def _unattended_platform_clause() -> str:
-    return f"this session runs on an unattended platform ({_get_session_platform()}) with no user present to approve it"
+def _unattended_clause() -> str:
+    """Why nobody can approve in the ``unattended`` context: its platform, else what started its turn."""
+    if _is_unattended_platform_approval_context():
+        return f"this session runs on an unattended platform ({_get_session_platform()}) with no user present to approve it"
+    return f"this turn was started by {approval_context._unattended_turn_starter()}, not by a user present to approve it"
 
 
 def _command_findings(command: str) -> list[tuple[str, str]]:
@@ -843,10 +865,9 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
     if ctx.mode() != "deny":
         return None
 
-    def block(subject: str) -> dict:
-        return {"approved": False, "message": ctx.block_message(
-            subject, noun="dangerous commands",
-            advice="Find an alternative approach that avoids this command.")}
+    def block(subject: str, noun: str = "dangerous commands",
+              advice: str = "Find an alternative approach that avoids this command.") -> dict:
+        return {"approved": False, "message": ctx.block_message(subject, noun=noun, advice=advice)}
 
     pending = _unapproved_findings(command, _is_permanently_approved)
     if pending is not None:
@@ -855,7 +876,16 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
         if ctx.name == "single_query":
             result.update(pattern_key=keys[0], description=description)
         return result
-    return None
+    # A person's own turn (attended, or -q) runs these unprompted; a turn Hermes started may not.
+    if ctx.person_asked:
+        return None
+    writes = [key for key in detect_remote_writes(command) if not _is_permanently_approved(key)]
+    if not writes:
+        return None
+    description = "; ".join(writes)
+    return block(f"Command writes to a remote repository ({description})", noun="remote repository writes",
+                 advice="Do not retry it by another route; leave the merge or push for the user and report "
+                        "that it is waiting for them.")
 
 
 # --- Human-decision engine shared by the three gates ----------------------------------------------------------------
@@ -1208,7 +1238,7 @@ def _presence(approval_callback=None) -> tuple:
     approval_callback = _resolve_cli_approval_callback(approval_callback)
     is_cli, is_gateway = _is_interactive_cli(), _is_gateway_approval_context()
     is_ask = env_var_enabled("HERMES_EXEC_ASK")
-    if _is_single_query_approval_context() or _is_cron_approval_context():
+    if _is_single_query_approval_context() or _is_cron_approval_context() or _is_unattended_turn_approval_context():
         is_cli = is_gateway = is_ask = False
     elif is_ask and _is_unattended_platform_approval_context() \
             and (_gateway_notify_cb(get_current_session_key()) is None
@@ -1329,17 +1359,24 @@ def _user_deny_block(command: str) -> dict | None:
 
 
 
-def _live_install_floor(command: str) -> dict | None:
+def _live_install_floor(command: str, *, cwd: str | None = None) -> dict | None:
     """Refuse a live HermesForce mutation from anyone but the install owner.
 
     Sits beside approvals.deny so yolo, mode=off, and a container skip cannot
     bypass it. The message points at hermesforce-build-protocol.
+
+    ``cwd`` is the directory the command will run in (the terminal tool's
+    workdir, else its session cwd). Passing it is what keeps a gateway or cron
+    session, whose process cwd IS the live install, from refusing a git write in
+    a harmless worktree: the floor must judge the call's directory, not the
+    process's. ``None`` keeps the historical process-cwd fallback.
     """
     from tools.live_install_guard import live_install_block
-    return live_install_block(command)
+    return live_install_block(command, cwd=cwd)
 
 
-def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
+def _floor_block(command: str, *, sudo_guard: bool = False,
+                 cwd: str | None = None) -> dict | None:
     """Unconditional floors, BEFORE yolo / mode=off / cron approve-mode so no
     session-level setting can bypass them: hardline catastrophic commands,
     password-piping to ``sudo -S`` with no SUDO_PASSWORD configured (full guard
@@ -1362,18 +1399,20 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
         if is_sudo_guess:
             logger.warning("Sudo stdin guard block: %s (command: %s)", sudo_guess_desc, command[:200])
             return _sudo_stdin_block_result(sudo_guess_desc)
-    return _live_install_floor(command) or _user_deny_block(command)
+    return _live_install_floor(command, cwd=cwd) or _user_deny_block(command)
 
 
 def check_dangerous_command(command: str, env_type: str,
                             approval_callback=None,
-                            has_host_access: bool = False) -> dict:
+                            has_host_access: bool = False,
+                            cwd: str | None = None) -> dict:
     """Detect a dangerous command and handle approval (pattern layer only). ``has_host_access``:
-    a Docker sandbox that bind-mounts host paths must not skip approval.
+    a Docker sandbox that bind-mounts host paths must not skip approval. ``cwd``: the
+    directory the command runs in (see :func:`_live_install_floor`).
     Returns ``{"approved": True/False, "message": str or None, ...}``."""
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
-        return _live_install_floor(command) or _user_deny_block(command) or _approved()
-    blocked = _floor_block(command)
+        return _live_install_floor(command, cwd=cwd) or _user_deny_block(command) or _approved()
+    blocked = _floor_block(command, cwd=cwd)
     if blocked is not None:
         return blocked
     unread = hardline_scan_incomplete(command)
@@ -1432,7 +1471,7 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
         subject=subject,
         single_query_deny_message=plugin_deny(_SINGLE_QUERY_CTX.clause),
         cron_deny_message=plugin_deny(_CRON_CTX.clause),
-        unattended_deny_message=plugin_deny(_unattended_platform_clause()),
+        unattended_deny_message=plugin_deny(_unattended_clause()),
         autoapprove_log_prefix=f"plugin-escalated tool call '{tool_name}' in non-interactive non-gateway context",
         fail_closed_when_no_human=True,
         no_human_block_message=(f"BLOCKED: {subject} but no interactive user or gateway is present "
@@ -1444,19 +1483,23 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
 
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+                             has_host_access: bool = False,
+                             cwd: str | None = None) -> dict:
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
-    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
+    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow.
+    ``cwd``: the directory the command runs in — the terminal tool passes its workdir, else
+    the session cwd. The live-install floor judges that directory, never this process's cwd
+    (a gateway/cron process sits in the live install and would refuse every git write)."""
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
-        return _live_install_floor(command) or _user_deny_block(command) or _approved()
+        return _live_install_floor(command, cwd=cwd) or _user_deny_block(command) or _approved()
 
-    blocked = _floor_block(command, sudo_guard=True)
+    blocked = _floor_block(command, sudo_guard=True, cwd=cwd)
     if blocked is not None:
         return blocked
 
     from agent.terminal_approval_batch import consume_prepared_guard
-    prepared = consume_prepared_guard(command, env_type, has_host_access)
+    prepared = consume_prepared_guard(command, env_type, has_host_access, cwd)
     if prepared is not None:
         return prepared
 

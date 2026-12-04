@@ -29,8 +29,6 @@ import {
   $newSessionTabAction,
   $paneVisible,
   adoptContributedPanes,
-  registerPaneCloser,
-  removeTreePane,
   revealTreePane,
   undismissTreePanes
 } from '@/components/pane-shell/tree/store'
@@ -42,7 +40,6 @@ import {
   type WorkspaceNewSessionTarget
 } from '@/components/pane-shell/workspace-scope'
 import { onGatewayEvent } from '@/contrib/events'
-import { registry } from '@/contrib/registry'
 import type { PluginWorkspaceOptions, WorkspaceMode } from '@/contrib/types'
 import { deleteProfile, getLogs, getStatus, hermesApi, type HermesGateway, pluginRest, setPluginRestOwner } from '@/hermes'
 import { traceIdentityChange } from '@/lib/identity-trace'
@@ -53,7 +50,6 @@ import {
   ensureActiveGatewayOpen,
   openGatewayForAgent,
   openGatewayForProfile,
-  requestGatewayForAgent,
   retainGatewayForAgent,
   retainGatewayForRelay,
   retireLocalProfileGateways
@@ -111,6 +107,7 @@ import { logBotWake } from './bot-wake-log'
 import { pluginDecisions, profiles, skills, toolsets } from './bridge'
 import { composerHost } from './composer'
 import { i18nHost } from './i18n'
+import { openPluginWorkspace } from './open-workspace'
 import { bindCallPaneTab } from './pane-profile'
 import { planPluginOpenSession } from './plugin-open-session-plan'
 import { profileBackendHost } from './profile-backend'
@@ -168,6 +165,12 @@ export interface PluginFocusedSessionOwner {
   profile: string
 }
 
+/** What a pane may say about the chat it is showing. See `$focusedChatOwnerState`. */
+export type PluginFocusedChatOwnerState =
+  | { owner: PluginFocusedSessionOwner; sessionId: null; status: 'no-chat' }
+  | { owner: PluginFocusedSessionOwner; sessionId: string; status: 'owner' }
+  | { owner: null; sessionId: string; status: 'unresolved' }
+
 /**
  * Connection-qualified owner of the FOCUSED chat. The gateway-routing atom
  * (`$activeGatewayProfile`) answers "which backend is the live socket homed
@@ -224,11 +227,38 @@ const $focusedSessionOwner = computed(
 const $focusedSessionProfile = computed(
   [$focusedSessionOwner, $focusedStoredSessionId, $sessions, $activeGatewayProfile],
   (owner, focused, sessions, activeProfile) =>
-    owner?.profile || rememberedSessionProfile(sessions, focused, activeProfile)
+    // A chat on screen whose owner cannot be resolved answers '' — never the
+    // socket home. Callers that need a bot treat '' as "unknown" and say so;
+    // the ambient profile is only the create route for a draft (no chat).
+    owner?.profile || (focused ? '' : rememberedSessionProfile(sessions, focused, activeProfile))
 )
 
-$focusedSessionOwner.subscribe(owner => {
-  setPluginRestOwner(owner)
+/**
+ * The one readout a pane needs to talk about the chat it is showing:
+ * - `no-chat`  — a draft; the socket home is where it will be created.
+ * - `owner`    — the stored owner of the chat, connection-qualified.
+ * - `unresolved` — a chat is on screen but its owner cannot be named. Panes
+ *   must show this instead of acting as the ambient profile.
+ */
+const $focusedChatOwnerState = computed(
+  [$focusedSessionOwner, $focusedStoredSessionId, $activeGatewayProfile, $connection],
+  (owner, focused, activeProfile, connection): PluginFocusedChatOwnerState => {
+    if (!focused) {
+      const connectionId = String(connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')).trim()
+
+      return {
+        owner: { connectionId, profile: normalizeProfileKey(activeProfile) },
+        sessionId: null,
+        status: 'no-chat'
+      }
+    }
+
+    return owner ? { owner, sessionId: focused, status: 'owner' } : { owner: null, sessionId: focused, status: 'unresolved' }
+  }
+)
+
+$focusedChatOwnerState.subscribe(state => {
+  setPluginRestOwner(state.owner, state.sessionId)
 })
 
 /** Runtime session id → mid-turn. Not gateway socket state. */
@@ -591,9 +621,18 @@ const hostBase = {
     /** Connection-qualified owner of the focused chat. Prefer this for any
      *  readout or mutation where separate sources can share a profile name. */
     focusedSessionOwner: readonlyAtom<PluginFocusedSessionOwner | null>($focusedSessionOwner),
-    /** Owner profile of the focused chat (session-row stamp, falling back to
-     *  the gateway profile for drafts/uncached ids). Compatibility projection
-     *  of `focusedSessionOwner`; use the complete owner for source routing. */
+    /**
+     * The focused chat's owner as a three-way state, for panes that must TELL
+     * the user when the owner cannot be named instead of acting on a guess:
+     * `no-chat` (a draft — the socket home is the create route), `owner`, or
+     * `unresolved` (a chat is on screen; nothing may fall back to the socket
+     * home). `focusedSessionOwner` stays the two-way projection.
+     */
+    focusedChatOwnerState: readonlyAtom<PluginFocusedChatOwnerState>($focusedChatOwnerState),
+    /** Owner profile of the focused chat, from its stored owner. Answers ''
+     *  when a chat is on screen and its owner cannot be resolved — treat that
+     *  as "unknown", never as the ambient profile. Compatibility projection of
+     *  `focusedSessionOwner`; use the complete owner for source routing. */
     focusedSessionProfile: readonlyAtom<string>($focusedSessionProfile),
     /** Stored (durable) id of the focused session — for navigation and
      *  session-list matching, where runtime ids don't survive reloads. */
@@ -635,26 +674,10 @@ const hostBase = {
   /** Tail an app log file (`agent` / `errors` / `gateway` / `gui` / …). */
   logs: async (params: Parameters<typeof getLogs>[0]) => getLogs(params),
 
-  /** Complete client-local MCP sign-in for a pinned bot profile, optionally
-   *  installing its catalog entry first. Uses the same OAuth flow as Settings. */
-  completeMcpOAuth: async (options: Parameters<typeof completeMcpDesktopOAuth>[0] & { catalogPreset?: string }) => {
-    const profile = capabilityScoped(options.profile)
-
-    if (options.catalogPreset) {
-      const added = await requestGatewayForAgent<{ ok?: boolean; error?: string }>(
-        profile.connectionId ?? null,
-        profile.profile || 'default',
-        'mcp.servers.add',
-        { name: options.serverName, preset: options.catalogPreset }
-      )
-
-      if (!added.ok) {
-        throw new Error(added.error || 'Could not add server')
-      }
-    }
-
-    return completeMcpDesktopOAuth({ ...options, profile })
-  },
+  /** Complete client-local MCP sign-in for a pinned bot profile. Uses the same OAuth flow as Settings. */
+  // catalogPreset is accepted and ignored (the MCP catalog is gone); the follow-up PR drops it from the type.
+  completeMcpOAuth: async (options: Parameters<typeof completeMcpDesktopOAuth>[0] & { catalogPreset?: string }) =>
+    completeMcpDesktopOAuth({ ...options, profile: capabilityScoped(options.profile) }),
 
   /** Navigate the app router (hash routes, e.g. '/command-center?section=system'). */
   navigate: (path: string) => {
@@ -1193,47 +1216,7 @@ const hostBase = {
    *  fires `onClose`. Feature-detect on older desktops
    *  (`typeof host.openWorkspace === 'function'`) and keep an in-panel
    *  fallback. */
-  openWorkspace: (id: string, options: PluginWorkspaceOptions): (() => void) => {
-    const key = (id ?? '').trim()
-
-    if (!key || typeof options?.render !== 'function') {
-      throw new Error('openWorkspace: an id and a render function are required')
-    }
-
-    const paneId = `plugin-workspace:${key}`
-
-    const dispose = registry.register({
-      area: 'panes',
-      data: {
-        approvalScope: options.approvalScope,
-        // The session-tile shape: a full workspace surface docked beside main,
-        // closeable so it keeps its tab when it lands in a zone of its own.
-        dock: options.dock ?? { pane: 'workspace', pos: 'center' },
-        headerVeto: options.headerVeto,
-        minWidth: options.minWidth ?? '22rem',
-        placement: 'main',
-        uncloseable: options.uncloseable
-      },
-      id: paneId,
-      render: options.render,
-      title: options.title ?? key
-    })
-
-    const close = () => {
-      registerPaneCloser(paneId)
-      dispose()
-      removeTreePane(paneId)
-      options.onClose?.()
-    }
-
-    // Route the tab's Close through OUR teardown: without a closer, closing a
-    // core-sourced contributed pane only dismisses it and the registration
-    // would leak past the plugin surface that owns it.
-    registerPaneCloser(paneId, close)
-    revealTreePane(paneId)
-
-    return close
-  },
+  openWorkspace: (id: string, options: PluginWorkspaceOptions): (() => void) => openPluginWorkspace(id, options),
 
   /** Name a workspace owner on its tabs (a bot's display name). A canonical
    *  chat's STORED title is an identity the backend resolves by name; this is
@@ -1680,7 +1663,6 @@ export { WorkspacePageHeaderControl } from '@/app/contrib/workspace-page-header'
  *  that prints a next run switches its label on this (`t.cron.next` →
  *  `t.cron.overdueSince`) so a dead scheduler never reads as "Next: 7 hr ago". */
 export { nextRunOverdueMs } from '@/app/cron/job-state'
-
 /** Master-detail components for pane content; the overlay-bound Panel root is deliberately private. */
 export {
   PanelAction,
@@ -1700,6 +1682,7 @@ export {
   PanelRowMenu,
   PanelSectionLabel
 } from '@/app/overlays/panel'
+
 export {
   type ProfileGroupHeaderContribution,
   type ProfileGroupRoute,
@@ -1854,6 +1837,9 @@ export type { GatewayEventListener } from '@/contrib/events'
 export { Contribute, type ContributeProps } from '@/contrib/react/contribute'
 /** Settings ▸ Plugins entries (`ctx.registerSettingsPage`); `pluginSettingsHref` deep-links one. */
 export { pluginSettingsHref, SETTINGS_PLUGINS_AREA } from '@/contrib/settings-pages'
+
+// -- contracts ----------------------------------------------------------------
+
 export type { Contribution } from '@/contrib/types'
 /** The live gateway instance type — for typing the `gateway` prop `ConnectorsTab`
  *  takes; obtain the instance from `host.getGateway()`. */
@@ -1940,7 +1926,6 @@ export { PROFILE_SWATCHES, profileColor, profileColorSoft } from '@/lib/profile-
  *  `ctx.socket` frame invalidating a query). Inside components keep using
  *  `useQueryClient`. */
 export { queryClient } from '@/lib/query-client'
-
 /** Compact labels for the reasoning levels exported from @hermes/shared, so a
  *  plugin surfacing a thinking depth uses the same spelling as the app. */
 export { reasoningEffortLabel } from '@/lib/reasoning-effort'
@@ -1948,6 +1933,7 @@ export { reasoningEffortLabel } from '@/lib/reasoning-effort'
  *  setup.runtime_check, reconciled) — pass `host.request`. Don't hand-roll
  *  readiness from raw RPC shapes. */
 export { evaluateRuntimeReadiness, type RuntimeReadinessResult } from '@/lib/runtime-readiness'
+
 /** Row-decoration slots: register a `data` contribution with a `render` for
  *  `SESSION_ROW_AREAS.leading` / `.trailing` to decorate sidebar session rows
  *  (the props carry the row's stored session id). */
@@ -1975,6 +1961,10 @@ export {
   defaultAvatarIndexFor, formatOrbShape, parseOrbShape, type PortalAgentAvatarConfig, setPortalAgentAvatar
 } from '@/store/portal-agent-avatar'
 export { setProfileColor } from '@/store/profile'
+/** A kanban card the HOST asks the board to open — a bot's routine run chip.
+ *  One-shot: the board consumes it on arrival and clears it. Plugins reach it
+ *  here (never `@/store/*`), the same reason every other host surface is. */
+export { $kanbanFocusTask, focusKanbanCard } from '@/store/kanban-focus'
 /** THE unread store behind `SessionStatusDot`'s emerald dot. A plugin that
  *  learns out-of-band that a session produced something the user hasn't seen
  *  (a roster poll's activity watermark, say) writes HERE rather than keeping

@@ -62,6 +62,20 @@ def _direct(wire: str, provider: str, base_url: Any, api_key: str, model: Any, *
             "api_key": api_key, "model": model, **extra}
 
 
+def noise_only_filter() -> dict[str, Any]:
+    """The noise-only word lists the desktop uses to drop a line that is only
+    filler, a non-speech caption, or a lone cough, so it is never submitted as a
+    chat turn. Sourced from ``tools.voice_mode_transcript`` (one list); the
+    desktop's ``voice-noise-only.ts`` reads it from here, not a copy."""
+    from tools.voice_mode_transcript import _NOISE_FILLER, _NOISE_LONE_TOKEN, _NOISE_NON_SPEECH
+
+    return {
+        "non_speech": sorted(_NOISE_NON_SPEECH),
+        "filler": sorted(_NOISE_FILLER),
+        "lone_tokens": sorted(_NOISE_LONE_TOKEN),
+    }
+
+
 def stt_hallucination_filter() -> dict[str, Any]:
     """The Whisper-silence hallucination contract the relay path applies
     (``transcribe_recording`` → ``is_whisper_hallucination``), shipped to the
@@ -117,7 +131,7 @@ def _resolve_stt_client_config() -> dict[str, Any]:
 
     def direct(wire: str, base_url: Any, api_key: str, model: Any) -> dict[str, Any]:
         return _direct(wire, provider, base_url, api_key, model, language=language, timeout_s=timeout_s,
-                       hallucination_filter=stt_hallucination_filter())
+                       hallucination_filter=stt_hallucination_filter(), noise_only=noise_only_filter())
 
     def env_base_url(env_var: str, default: str) -> str:
         from hermes_cli.config import get_env_value

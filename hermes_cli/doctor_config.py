@@ -699,14 +699,95 @@ def _drift_legacy_custom_providers(f: Finding, should_fix: bool, config_path) ->
             f"{_endpoint_url(entry)}` and delete it from the list — the v12 list migration ran once and does not re-fire")
 
 
+def _drift_duplicate_endpoints(f: Finding, should_fix: bool, config_path) -> None:
+    """One provider per endpoint: fold a launcher-written duplicate into the named provider.
+
+    ``ollama launch hermes`` (and its ``hermes-desktop`` variant) re-adds
+    ``providers.ollama-launch`` / ``providers.ollama-launch-claude`` beside the endpoint the user
+    already named, on the same URL and the same key, so Settings > Endpoints lists one server
+    twice. Only an entry whose normalized base URL AND credentials match another is folded; a
+    different URL or key is a different endpoint and is left alone.
+    """
+    from hermes_cli.config import atomic_config_replace, read_user_config_raw
+    from hermes_cli.endpoint_dedupe import (
+        duplicate_endpoint_groups, entry_endpoint_url, fold_duplicate_providers, normalized_endpoint_url,
+    )
+
+    raw_config = read_user_config_raw(config_path)
+    providers = raw_config.get("providers")
+    if not isinstance(providers, dict):
+        return
+    groups = duplicate_endpoint_groups(providers)
+    if not groups:
+        return
+    for keys in groups:
+        url = normalized_endpoint_url(entry_endpoint_url(providers[keys[0]])) if isinstance(providers[keys[0]], dict) else ""
+        check_warn(f"Duplicate endpoint providers: {', '.join('providers.' + key for key in keys)}",
+                   f"(same endpoint {url}, same credentials)")
+    if not should_fix:
+        f.issues.append("Duplicate endpoint providers in config.yaml — run 'hermes doctor --fix'")
+        return
+    folded = fold_duplicate_providers(raw_config)
+    if not folded:
+        return
+    atomic_config_replace(config_path, raw_config)
+    check_ok("Folded the duplicate endpoint provider(s)")
+    f.fixed += 1
+
+
 _CONFIG_DRIFT_STEPS = (
     _drift_config_version, _drift_stale_root_keys, _drift_max_iterations_ghost, _drift_deprecations, _drift_structure,
-    _drift_legacy_custom_providers,
+    _drift_legacy_custom_providers, _drift_duplicate_endpoints,
 )
 
 
+def _warn_ignored_profile_channel_records() -> None:
+    """Warn (read-only) when a named profile's config.yaml contains ignored ``update.installs``.
+
+    A warning, never an issue: clones made before channels moved to the root copied its records
+    verbatim, so most hits are harmless duplicates that must not turn doctor's exit status red."""
+    from hermes_cli.config import require_readable_config_before_write
+    from hermes_cli.config_backend import supports_file_tooling
+    from hermes_cli.update_channel import _install_records, channel_config_path, install_id
+    from hermes_constants import get_hermes_home
+
+    if not supports_file_tooling():
+        return  # an effective remote document can't say which records the profile itself holds
+    active_home = get_hermes_home()
+    root_cfg_path = channel_config_path(active_home)
+    profile_cfg_path = active_home / "config.yaml"
+    try:  # resolve() raises RuntimeError on a symlink loop before Python 3.13
+        if profile_cfg_path.resolve() == root_cfg_path.resolve():
+            return  # the root itself, or a profile config linked to the root's: its records are the root's
+        profile_cfg = require_readable_config_before_write(profile_cfg_path)
+    except (OSError, RuntimeError, ValueError):
+        return
+    records = _install_records(profile_cfg)
+    if not records:
+        return
+    here = install_id()
+    for sha16, record in records.items():
+        record = record if isinstance(record, dict) else {}
+        channel = record.get("channel")
+        named = isinstance(channel, str) and channel.strip()
+        if sha16 != here:  # --set-channel sets the checkout it runs from: a bare command would retarget this one
+            reapply = f"It names the checkout at {record.get('path') or '<no path>'}" + (
+                f" on channel {channel}; set it there with that checkout's own `hermes update --set-channel` "
+                "if intended, and " if named else "; ")
+        elif named:
+            reapply = f"Run `hermes update --set-channel {channel}` to apply it at the root if intended, and "
+        else:
+            reapply = ""
+        detail = (
+            f"(update.installs.{sha16} in {profile_cfg_path} is ignored; update channels are "
+            f"install-wide in {root_cfg_path}. {reapply}"
+            f"Remove `update.installs` (or `update:`) from {profile_cfg_path} to clear this warning.)"
+        )
+        check_warn(f"Ignored profile channel record: {sha16}", detail)
+
+
 def _check_channel_record_hygiene() -> None:
-    """Stale per-install channel records (``update.installs.<sha16>``).
+    """Report stale ``update.installs.<sha16>`` records in root config.yaml.
 
     Same report-don't-delete posture as the state sweep. Three shapes
     (hermes_cli.update_channel.stale_channel_records): a record whose path
@@ -717,16 +798,15 @@ def _check_channel_record_hygiene() -> None:
     the record it names can hold a non-default channel, and dropping it
     makes ``resolve_update_channel()`` fall back to the default channel.
     """
-    try:
-        from hermes_cli.config import load_config
-        from hermes_cli.update_channel import stale_channel_records
+    from hermes_cli.config_backend import ConfigBackendUnavailable
 
-        stale = stale_channel_records(load_config() or {})
-    except Exception as exc:
+    try:
+        from hermes_cli.update_channel import read_channel_config, stale_channel_records
+
+        stale = stale_channel_records(read_channel_config())
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- a report line, never the end of doctor (the outage is a SystemExit)
         check_warn("Channel-record hygiene unreadable", f"({exc})")
-        return
-    if not stale:
-        return
+        stale = []
     for sha16, record, reason in stale:
         recorded = record.get("path") or "<no path>"
         if reason == "replaced":
@@ -739,6 +819,7 @@ def _check_channel_record_hygiene() -> None:
                 f"also drops its recorded channel; the install then follows the default channel)"
             )
         check_warn(f"Stale channel record: {sha16}", detail)
+    _warn_ignored_profile_channel_records()
 
 
 @doctor_check()
@@ -799,3 +880,20 @@ def _check_retired_session_reset(should_fix: bool, f: Finding) -> None:
     else:
         check_warn(format_notice(*found))
         f.manual_issues.append(format_notice(*found))
+
+
+@doctor_check("Dashboard sign-in", "(could not check: {e})")
+def _check_dashboard_sign_in(should_fix: bool, f: Finding) -> None:
+    """Warn when a configured dashboard sign-in can admit more than one account: each one acts as the owner.
+    A warning, not an issue: who may sign in is the operator's call, and nothing here can fix it."""
+    from hermes_cli.dashboard_auth.single_owner import DOCS_URL, multi_account_providers
+    from hermes_cli.plugins import discover_plugins
+    discover_plugins()  # the dashboard-auth plugins register a provider only when it is configured
+    names = multi_account_providers()
+    if not names:
+        check_ok("Dashboard sign-in admits one account at most", "(or none is configured)")
+        return
+    check_warn("Dashboard sign-in can admit more than one account", f"({', '.join(names)})")
+    check_info("Everyone who signs in acts as you: the same chats, memory, agent and terminal.")
+    check_info("Give each person their own Hermes profile or instance, or limit the login app to your account.")
+    check_info(DOCS_URL)

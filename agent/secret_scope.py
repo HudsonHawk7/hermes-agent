@@ -544,7 +544,10 @@ def _is_process_home(hermes_home: Path) -> bool:
     Both sides compare through ``hermes_home_key`` (the resolved-key cache the registry overlays
     and MCP trust already key on), not a raw ``Path.resolve()`` per call: this runs on the gateway
     event loop for every admitted turn, and Windows watchdog dumps caught that resolve stalling it
-    (#145022). A moved home goes through ``reset_hermes_home_key_cache()``."""
+    (#145022). The paths are compared on every call and only each side's resolve is remembered (one
+    stat each), never the answer: a remembered True would hand the launch profile's env-only secrets
+    to whatever home a repointed symlink leads to.
+    """
     from hermes_constants import get_routing_process_hermes_home, hermes_home_key
     try:
         return hermes_home_key(hermes_home) == hermes_home_key(get_routing_process_hermes_home())

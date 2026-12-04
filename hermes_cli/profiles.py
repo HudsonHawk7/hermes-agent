@@ -473,11 +473,13 @@ def profile_matches_home(name: str, home: Path | None = None) -> bool:
     self-referential (safe on the bare route) or names a different profile, which must fail
     closed rather than silently resolve the owner's config. Invalid names return False."""
     try:
+        from hermes_constants import get_hermes_home, hermes_home_key
         target = get_profile_dir(name)
         if home is None:
-            from hermes_constants import get_hermes_home
             home = get_hermes_home()
-        return Path(target).expanduser().resolve(strict=False) == Path(home).expanduser().resolve(strict=False)
+        # Compared on every call, never remembered: only each side's canonical path is memoized
+        # (one stat each), and a profile home can be repointed under this process by the CLI.
+        return hermes_home_key(target) == hermes_home_key(home)
     except Exception:
         return False
 
@@ -1743,7 +1745,7 @@ def delete_profile(name: str, yes: bool = False) -> Path:
     # The main serve process survives this deletion. Stop only this profile's MCP
     # transports and release cached stderr handles, including completed probes.
     from hermes_constants import hermes_home_key
-    from tools.mcp.lifecycle import shutdown_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
     shutdown_mcp_servers(scope=hermes_home_key(profile_dir))
 
     # Release this process's holographic memory-store connections into the profile. The
@@ -2235,7 +2237,7 @@ def rename_profile(old_name: str, new_name: str) -> Path:
     # racing writer); after it, the old name is never re-served.
     from hermes_constants import hermes_home_key
     from hermes_cli.profiles_initialization import publish_staging
-    from tools.mcp.lifecycle import shutdown_mcp_servers
+    from tools.mcp.runtime import shutdown_mcp_servers
     gw_running = _check_gateway_running(old_dir)
     service_removed = live_mux = renamed = False
     old_identity, unfinished_delete = None, named_profile_is_deleted(old_dir)

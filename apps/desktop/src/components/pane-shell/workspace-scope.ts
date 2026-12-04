@@ -73,6 +73,17 @@ export function workspaceOwnerTitle(
   return $workspaceOwnerLabels.get()[scope.workspaceOwnerKey] ?? title
 }
 
+/** True when this scope IS a bot workspace's own canonical Bot Chat — the one
+ *  hidden row whose exact title is the bot's identity. Bot Mode re-resolves it
+ *  by name on every open (#99152) and the backend refuses a user rename
+ *  (#95397), so every surface that shows one must ask THIS question rather
+ *  than keeping its own copy of the rule. */
+export function workspaceIsCanonicalBotChat(
+  scope: { workspaceMode?: WorkspaceMode; workspaceTabTitle?: string } | undefined
+): boolean {
+  return scope?.workspaceMode === 'bots' && Boolean(scope.workspaceTabTitle)
+}
+
 /** May the user rename this session? A canonical Bot Chat's exact title is its
  *  identity — Bot Mode re-resolves it by name on every open and the backend's
  *  #95397 guard refuses a user rename — so surfaces that show one must not
@@ -82,7 +93,7 @@ export function workspaceOwnerTitle(
 export function workspaceSessionRenameable(
   scope: { workspaceMode?: WorkspaceMode; workspaceTabTitle?: string } | undefined
 ): boolean {
-  return !(scope?.workspaceMode === 'bots' && scope.workspaceTabTitle)
+  return !workspaceIsCanonicalBotChat(scope)
 }
 
 /** One key for window-local active-pane memory. Owner keys stay opaque. */

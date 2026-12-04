@@ -1044,7 +1044,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
     })
   }
 
-  // eslint-disable-next-line no-restricted-syntax -- tracks live scroll position from a DOM listener, not an atom
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- tracks live scroll position from a DOM listener, not an atom
   useEffect(() => {
     const viewport = logViewportRef.current
 
@@ -1097,7 +1097,7 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
   // hidden → visible edge — an explicit reopen, so it overrides a stale
   // read-position and mirrors what a fresh open does.
   const wasVisibleRef = useRef(visible)
-  // eslint-disable-next-line no-restricted-syntax -- previous-value tracker for the hidden → visible edge; lagging a render IS the contract
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- previous-value tracker for the hidden → visible edge; lagging a render IS the contract
   useEffect(() => {
     if (visible && !wasVisibleRef.current) {
       jumpToLatest('auto')

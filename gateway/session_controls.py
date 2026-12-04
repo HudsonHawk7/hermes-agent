@@ -921,8 +921,8 @@ class AuthorityConnection:
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied')
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
-                                   'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
-                                   'turn_author', 'api_text', 'model_override', 'clarify_batch'}
+                                   'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
+                                   'turn_author', 'api_text', 'model_override', 'clarify_batch', 'listener_id'}
         if forbidden:
             raise AuthorityRefusal('invalid_params')
         request_id = params.get('submission_id') or params.get('input_id')
@@ -930,9 +930,10 @@ class AuthorityConnection:
             raise AuthorityRefusal('invalid_params')
         from gateway.session_finite import admit_finite
         from gateway.session_display import submit_display_fields
-        from gateway.session_surface import submit_surface_fields
+        from gateway.session_surface import submit_surface_fields, submit_voice_listener_fields
         from gateway.session_cli_turn import submit_cli_turn_fields
         payload = {'text': params.get('text'), **admit_finite(params, submitter=(self, ref)), **submit_surface_fields(params),
+                   **submit_voice_listener_fields(params),
                    **submit_display_fields(params), **submit_cli_turn_fields(params)}
         if 'attachments' in params:
             payload['attachments'] = params['attachments']
@@ -972,7 +973,14 @@ class AuthorityConnection:
             # a finite viewer reads its ledger (tokens, cost, model, exit reason) from here, the same
             # dict the in-process one-shot wrote from `run_conversation`.
             from gateway.session_results import admission_result
-            saved = admission_result(authority_persistence(self.authority), receipt.admission_id)
+            # A full disk ended it unsaved: the result settlement will store. Snapshot it BEFORE the
+            # storage read, since a settlement landing in between clears ``shown`` after the read missed.
+            live = self.authority.sessions.get(ref.session_id)
+            pending = None
+            if live is not None:
+                with live.event_stream.lock:
+                    pending = live.shown.get(receipt.admission_id, (None, None))[1]
+            saved = admission_result(authority_persistence(self.authority), receipt.admission_id) or pending
             if saved is not None:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}

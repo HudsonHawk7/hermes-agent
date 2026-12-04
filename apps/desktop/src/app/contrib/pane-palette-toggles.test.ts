@@ -6,6 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const DESK = 'kalshi_desk:desk'
 
+// Pay the cold module-graph transform at collection, not inside the first test's
+// 15 s `testTimeout`: under load the first `boot()` exceeded it on 3 of 6 runs
+// (the flake always landed on this file's first test).
+await import('@/app/command-palette/contrib')
+await import('@/components/pane-shell/tree/store')
+await import('@/contrib/registry')
+
 const TREE = {
   type: 'split',
   id: 'root',

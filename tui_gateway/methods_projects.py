@@ -139,29 +139,78 @@ def _non_workspace_dirs() -> set[str]:
     return {os.path.normcase(os.path.realpath(path)) for path in candidates if path}
 
 
+class _TreePathScope:
+    """One build's answers to the path questions ``build_tree`` asks per SESSION, not per path.
+
+    ``is_junk_root`` / ``is_junk_cwd`` / ``exists`` are asked once for every unowned session,
+    and ``_is_repo_junk`` alone costs ~7 ``realpath`` chains. This memo pays them once per
+    distinct path for a single build and then dies, so staleness is exactly what it was.
+
+    ``get_hermes_home()`` is snapshotted at construction: build it INSIDE one profile's home
+    scope. A cwd under profile A's home is junk for A and a real workspace for B, so a scope
+    must never be shared across profiles or cached beyond its build.
+    """
+
+    __slots__ = ("_cwd_junk", "_hermes_home", "_isdir", "_non_workspace", "_realpath", "_root_junk")
+
+    def __init__(self) -> None:
+        from hermes_constants import get_hermes_home
+
+        self._hermes_home = os.path.normcase(os.path.realpath(str(get_hermes_home())))
+        self._non_workspace = _non_workspace_dirs()
+        self._realpath: dict[str, str] = {}
+        self._root_junk: dict[str, bool] = {}
+        self._cwd_junk: dict[str, bool] = {}
+        self._isdir: dict[str, bool] = {}
+
+    def realpath(self, path: str) -> str:
+        hit = self._realpath.get(path)
+        if hit is None:
+            hit = self._realpath[path] = os.path.realpath(path)
+        return hit
+
+    def is_repo_junk(self, root: str) -> bool:
+        """A git root never auto-surfaced as a project: a non-workspace dir or anything under
+        HERMES_HOME. User-created projects pointing there are still honored."""
+        if not root:
+            return True
+        hit = self._root_junk.get(root)
+        if hit is None:
+            real = self.realpath(root)
+            hit = (os.path.normcase(real) in self._non_workspace
+                   or os.path.normcase(real) == self._hermes_home
+                   or os.path.normcase(real).startswith(self._hermes_home + os.sep))
+            self._root_junk[root] = hit
+        return hit
+
+    def is_session_cwd_junk(self, cwd: str) -> bool:
+        """A non-git cwd that stays in flat Recents. A DESCENDANT of HERMES_HOME may be an
+        intentional prose/data workspace, so only HERMES_HOME itself is excluded here."""
+        if not cwd:
+            return True
+        hit = self._cwd_junk.get(cwd)
+        if hit is None:
+            real = os.path.normcase(self.realpath(cwd))
+            hit = real in self._non_workspace or real == self._hermes_home
+            self._cwd_junk[cwd] = hit
+        return hit
+
+    def dir_exists(self, path: str) -> bool:
+        """``os.path.isdir`` memoized per build — ``build_tree`` asks per SESSION, not per path."""
+        hit = self._isdir.get(path)
+        if hit is None:
+            hit = self._isdir[path] = os.path.isdir(path)
+        return hit
+
+
 def _is_repo_junk(root: str) -> bool:
-    """A git root never auto-surfaced as a project: a non-workspace dir or anything under
-    HERMES_HOME. User-created projects pointing there are still honored."""
-    if not root:
-        return True
-    from hermes_constants import get_hermes_home
-    real = os.path.realpath(root)
-    hermes_home = os.path.realpath(str(get_hermes_home()))
-    return (
-        os.path.normcase(real) in _non_workspace_dirs()
-        or real == hermes_home
-        or real.startswith(hermes_home + os.sep))
+    """One-shot form of :meth:`_TreePathScope.is_repo_junk` for callers outside a tree build."""
+    return _TreePathScope().is_repo_junk(root)
 
 
 def _is_session_cwd_junk(cwd: str) -> bool:
-    """A non-git cwd that stays in flat Recents. A DESCENDANT of HERMES_HOME may be an
-    intentional prose/data workspace, so only HERMES_HOME itself is excluded here."""
-    if not cwd:
-        return True
-    from hermes_constants import get_hermes_home
-    real = os.path.normcase(os.path.realpath(cwd))
-    hermes_home = os.path.normcase(os.path.realpath(str(get_hermes_home())))
-    return real in _non_workspace_dirs() or real == hermes_home
+    """One-shot form of :meth:`_TreePathScope.is_session_cwd_junk`."""
+    return _TreePathScope().is_session_cwd_junk(cwd)
 
 
 def _repo_discovery_policy(raw: dict | None = None) -> dict:
@@ -346,7 +395,8 @@ def _project_tree_row(entry) -> dict:
         "message_count": s.message_count or 0, "tool_call_count": s.tool_call_count or 0,
         "input_tokens": s.input_tokens or 0, "output_tokens": s.output_tokens or 0,
         "actual_cost_usd": s.actual_cost_usd, "estimated_cost_usd": s.estimated_cost_usd, "model": s.model,
-        "is_active": False, "cwd": s.cwd, "git_branch": s.git_branch, "git_repo_root": s.git_repo_root}
+        "is_active": False, "cwd": s.cwd, "git_branch": s.git_branch, "git_repo_root": s.git_repo_root,
+        "project_id": s.project_id}
 
 
 def _project_tree_inputs(
@@ -381,24 +431,13 @@ def _project_tree_inputs(
     return sessions, projects, discovered, active_id
 
 
-# Per-build memo for `_dir_exists_cached`; cleared by every `_build_project_tree`.
-_DIR_EXISTS_CACHE: dict[str, bool] = {}
-
-
-def _dir_exists_cached(path: str) -> bool:
-    """``os.path.isdir`` memoized per build — ``build_tree`` asks per SESSION, not per path."""
-    hit = _DIR_EXISTS_CACHE.get(path)
-    if hit is None:
-        hit = _DIR_EXISTS_CACHE[path] = os.path.isdir(path)
-    return hit
-
-
 def _build_project_tree(
     db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool, persistence=None
 ) -> tuple[dict, str | None]:
     """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
     from tui_gateway import project_tree
-    _DIR_EXISTS_CACHE.clear()
+    # One memo for the whole build, bound to THIS profile's home (callers enter its home scope).
+    paths = _TreePathScope()
     with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
         sessions, projects, discovered, active_id = _project_tree_inputs(
             persistence, session_limit, include_discovered=include_discovered)
@@ -408,8 +447,8 @@ def _build_project_tree(
         + [str(r.get("root") or "") for r in discovered])
     tree = project_tree.build_tree(
         projects, sessions, discovered, git_probe.resolve, preview_limit=preview_limit,
-        hydrate=hydrate, is_junk_root=_is_repo_junk, is_junk_cwd=_is_session_cwd_junk,
-        exists=_dir_exists_cached)
+        hydrate=hydrate, is_junk_root=paths.is_repo_junk, is_junk_cwd=paths.is_session_cwd_junk,
+        exists=paths.dir_exists)
     return tree, active_id
 
 

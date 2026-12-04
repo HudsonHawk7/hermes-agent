@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 from functools import lru_cache, wraps
 import io
 import os
@@ -10,6 +11,26 @@ import shutil
 import sqlite3
 import sys
 import threading
+
+
+#: Nesting depth of ``suspended()`` on this thread; see the context manager.
+_SUSPENDED = threading.local()
+
+
+@contextlib.contextmanager
+def suspended():
+    """Let the caller read guarded paths: for a guard's own snapshot, never for a test.
+
+    ``tests/config_write_guard.py`` compares the very files this guard protects, so its
+    bookkeeping reads would trip the guard it exists to back up. Reading state in order to
+    detect a change is not a test reaching into the operator's home.
+    """
+    depth = getattr(_SUSPENDED, "depth", 0)
+    _SUSPENDED.depth = depth + 1
+    try:
+        yield
+    finally:
+        _SUSPENDED.depth = depth
 
 
 def _pm_generation_dirs(prefixes) -> set[Path]:
@@ -75,7 +96,9 @@ class HomeIOGuard:
         self.directories: dict[int, Path] = {}
 
     def check(self, value, *, dir_fd=None, metadata=False, destructive=False):
-        if value is None or isinstance(value, int) or getattr(self.checking, "active", False):
+        if (value is None or isinstance(value, int)
+                or getattr(self.checking, "active", False)
+                or getattr(_SUSPENDED, "depth", 0)):
             return
         self.checking.active = True
         try:

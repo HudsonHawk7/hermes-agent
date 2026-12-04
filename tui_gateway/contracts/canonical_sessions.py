@@ -26,6 +26,8 @@ class CanonicalCreateParams(ProfileParams):
     # The sessions-row ``cwd`` when it differs from the execution ``cwd`` (the classic CLI records
     # main's stamp: the launch dir, ``""`` = none); ``cwd`` stays where the tools run.
     row_cwd: str | None = None
+    # Explicit project id stamped on the new sessions row (row metadata only; never enters policy/prompt).
+    project_id: str | None = None
     model: str | None = None
     provider: str | None = None
     base_url: str | None = None
@@ -256,10 +258,15 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     attachments: list[CanonicalAttachment] | None = None
     finite: bool = False
     unattended: bool = False
+    # A Hermes turn ran this finite submitter (``agent.turn_lineage``). It only removes trust (no
+    # remote repository writes under ``single_query_mode: deny``); ``false`` is the same as omitting it.
+    hermes_launched: bool = False
     surface: str | None = None
     voice_context: str | None = None
     interrupted: bool = False
     voice_turn: bool = False
+    # The live voice listener that spoke this line (t_c5a41e71). Read at admission and dropped.
+    listener_id: str | None = None
     # Desktop composer presentation, committed per admission (``display_v1``): a hidden widget
     # intent persists ``display_kind=hidden`` (never a user bubble); a large paste's preview is
     # titler input only, never model input.

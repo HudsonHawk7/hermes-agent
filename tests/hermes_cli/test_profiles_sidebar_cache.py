@@ -1,6 +1,7 @@
 """Regression tests for dashboard sidebar scan coalescing."""
 
 import inspect
+import os
 import tempfile
 import threading
 import time
@@ -97,7 +98,9 @@ class SidebarCacheTests(unittest.TestCase):
         self.assertEqual(results, [{"profile": "default", "rows": []}] * workers)
 
     def test_expires(self):
-        clock = iter((100.0, 100.0, 100.0, 106.0, 106.0, 106.0))
+        # The clock advances explicitly: the scan path reads it a fixed number of times per
+        # call, so counting calls made this test fail for a reason it never meant to assert.
+        now = [100.0]
         calls = 0
 
         @profiles._sidebar_singleflight_cache
@@ -106,8 +109,9 @@ class SidebarCacheTests(unittest.TestCase):
             calls += 1
             return {"generation": calls}
 
-        with mock.patch.object(profiles.time, "monotonic", side_effect=clock):
+        with mock.patch.object(profiles.time, "monotonic", side_effect=lambda: now[0]):
             self.assertEqual(scan(), {"generation": 1})
+            now[0] = 106.0
             self.assertEqual(scan(), {"generation": 2})
         self.assertEqual(calls, 2)
 
@@ -171,6 +175,97 @@ class SidebarCacheTests(unittest.TestCase):
         wrapped = profiles._sidebar_singleflight_cache(scan)
 
         self.assertEqual(inspect.signature(wrapped), inspect.signature(scan))
+
+    def test_scan_timing_logged(self):
+        # One INFO line per scan, carrying the five numbers that decide the next cache change.
+        calls = 0
+
+        @profiles._sidebar_singleflight_cache
+        def scan(profile="all"):
+            nonlocal calls
+            calls += 1
+            return {"profile": profile}
+
+        with self.assertLogs("hermes_cli.web_server", level="INFO") as logs:
+            scan("one")
+            scan("two")
+
+        records = [record.getMessage() for record in logs.records if "sidebar scan" in record.getMessage()]
+        self.assertEqual(len(records), 2)
+        for message in records:
+            for field in ("endpoint=", "wall_ms=", "lock_wait_ms=", "stores_opened=",
+                          "cache_hits=", "slowest_profile=", "slowest_profile_ms="):
+                self.assertIn(field, message)
+        self.assertIn("endpoint=scan", records[0])
+
+    def test_warm_sidebar_call_reads_no_config(self):
+        """A profile whose store and config are untouched is served without one config parse.
+
+        The response cache is off here so the per-profile slice cache is the only thing that
+        can answer, and the config loader is counted at its own module so the assertion is
+        about the real read, not about a helper we happened to stub.
+        """
+        from hermes_cli import config as hermes_config
+
+        class _Usage:
+            tokens = 0
+            cost_usd = 0.0
+
+            def usage_totals(self):
+                return self
+
+        class _Store:
+            usage = _Usage()
+
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / ".hermes"
+            home.mkdir()
+            (home / "state.db").write_bytes(b"db")
+            (home / "config.yaml").write_text("sessions:\n  show_subagents: false\n")
+            # Backdate past the cache's 2s "recent write" tolerance so the fingerprint holds
+            # still across both calls.
+            stale = time.time() - 10
+            for path in (home / "state.db", home / "config.yaml"):
+                os.utime(path, (stale, stale))
+
+            reads: list[str] = []
+
+            def _read_profile_db(name, home_path, errors, fn):
+                reads.append(name)
+                return fn(_Store())
+
+            corrupt_passes: list[list] = []
+
+            def _corrupt_profile_stores(targets):
+                corrupt_passes.append(list(targets))
+                return {}
+
+            def _count_config_load():
+                config_loads.append(1)
+                return {}
+
+            config_loads: list[int] = []
+            patches = (
+                mock.patch.object(profiles, "_SIDEBAR_CACHE_TTL_SECONDS", 0.0),
+                mock.patch.object(profiles, "_profile_targets", lambda label: [("default", home)]),
+                mock.patch.object(profiles, "_read_profile_db", _read_profile_db),
+                mock.patch.object(profiles, "_session_rows", lambda *a, **k: []),
+                mock.patch.object(profiles, "_corrupt_profile_stores", _corrupt_profile_stores),
+                mock.patch.object(hermes_config, "load_config_readonly", _count_config_load),
+            )
+            for patcher in patches:
+                patcher.start()
+                self.addCleanup(patcher.stop)
+
+            first = profiles.get_profiles_sessions_sidebar()
+            first_loads = len(config_loads)
+            second = profiles.get_profiles_sessions_sidebar()
+
+            self.assertEqual(first, second)
+            self.assertEqual(len(reads), 1, "the second call must be served from the profile cache")
+            self.assertEqual(len(config_loads), first_loads, "a warm call must not load config")
+            self.assertEqual(len(corrupt_passes), 2, "one corrupt-store pass per request")
+            self.assertGreaterEqual(first_loads, 1, "the cold call does read the profile's config")
 
 
 

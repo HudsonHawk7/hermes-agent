@@ -6,6 +6,7 @@ import { $apiRequestScope, ambientOwnerConnectionId } from '@/api/client'
 import { mutateSessionHttp } from '@/api/sessions'
 import { openSession } from '@/app/open-session'
 import {
+  $newSessionTabAction,
   closeAllTreeTabs,
   closeOtherTreeTabs,
   closeTreeTabsToRight,
@@ -37,11 +38,21 @@ import { activeGateway } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
 import {
   $portalAgentProjects,
+  $portalOptimisticSessionProject,
+  $portalProjectBackendSupport,
+  $portalProjectSessions,
   agentPortalProjectsFor,
   openPortalCreateProjectDialog,
+  ownerSupportsProjectMembership,
+  portalOptimisticKey,
   resolvePortalProjectForSession
 } from '@/store/portal-projects'
-import { moveSessionToPortalProjectSynced } from '@/store/portal-projects-sync'
+import { $portalCarriedSessions, visiblePortalCarriedRows } from '@/store/portal-projects-carried'
+import {
+  moveSessionToPortalProjectSynced,
+  portalSessionRowFor,
+  restorePortalSessionMembershipSynced
+} from '@/store/portal-projects-sync'
 import {
   $projectTree,
   applyRenamedSessionTitle,
@@ -210,6 +221,13 @@ interface SessionActions {
    *  so the Rename item and dialog are omitted instead of toasting success
    *  over a no-op. Mirrors how onPin/onBranch are gated. */
   renameable?: boolean
+  /** Set when the surface shows a bot's canonical Bot Chat — its HIDDEN
+   *  identity chat, whose exact title the backend resolves by name and refuses
+   *  to rewrite (#95397). The menu then omits the verbs that would rewrite or
+   *  destroy that identity — Branch, Archive, Delete and Move to project — and
+   *  points at New session instead, because a chat you can name is a new
+   *  session. A plain chat of the same bot keeps every verb. */
+  canonicalBot?: string
   /** The tab's layout-tree pane id (`session-tile:<id>` or `workspace`) — enables
    *  the Close-others / to-the-right / all tab verbs. Tab surfaces only. */
   tabPaneId?: string
@@ -301,19 +319,40 @@ function PortalMoveToProjectItems({
   title: string
 }) {
   const allProjects = useStore($portalAgentProjects)
-  const session = useStore($sessions).find(row => sessionMatchesStoredId(row, sessionId))
+  const backendSupport = useStore($portalProjectBackendSupport)
+  const optimisticMap = useStore($portalOptimisticSessionProject)
+  const liveRows = useStore($sessions)
+  const hydratedRows = useStore($portalProjectSessions)
+  const carried = useStore($portalCarriedSessions)
   const owner = {
     connectionId: ownerRoute?.connectionId ?? null,
     profile: ownerRoute?.targetProfile || ownerRoute?.profile || profile || 'default'
   }
+
+  const session = portalSessionRowFor(liveRows, hydratedRows, owner, sessionId, {
+    carried: visiblePortalCarriedRows(carried),
+    unrouted: !ownerRoute
+  })
+
   const agentLabel = owner.profile
   const entry = agentPortalProjectsFor(allProjects, owner)
-  const currentProjectId = resolvePortalProjectForSession(entry, { cwd: session?.cwd, id: sessionId })
+  const backendSupportsProjectId = ownerSupportsProjectMembership(owner, session ? [session] : undefined, backendSupport)
+  const optimistic = optimisticMap[portalOptimisticKey(owner, sessionId)]
+  const sessionProbe = {
+    cwd: session?.cwd,
+    id: sessionId,
+    ...(session && Object.hasOwn(session, 'project_id') ? { project_id: session.project_id } : {})
+  }
+  const currentProjectId = resolvePortalProjectForSession(entry, sessionProbe, undefined, {
+    backendSupportsProjectId,
+    optimistic
+  })
+  const activeProjects = entry.projects.filter(project => !project.archived)
 
   return (
     <>
       <div className="portal-project-submenu-heading">{agentLabel} projects</div>
-      {entry.projects.map(project => {
+      {activeProjects.map(project => {
         const active = project.id === currentProjectId
 
         return (
@@ -328,18 +367,25 @@ function PortalMoveToProjectItems({
               const previousProject = currentProjectId
                 ? (entry.projects.find(item => item.id === currentProjectId) ?? null)
                 : null
-              moveSessionToPortalProjectSynced(owner, sessionId, project)
-              notify({
-                action: {
-                  label: 'Undo',
-                  onClick: () =>
-                    moveSessionToPortalProjectSynced(owner, sessionId, previousProject, {
-                      detach: previousProject === null
-                    })
-                },
-                durationMs: 4_000,
-                kind: 'success',
-                message: `Moved to ${project.name}.`
+              const prior = {
+                backendSupported: backendSupportsProjectId,
+                fallbackProject: previousProject,
+                storedProjectId: session?.project_id
+              }
+              void moveSessionToPortalProjectSynced(owner, sessionId, project).then(ok => {
+                if (!ok) {
+                  return
+                }
+
+                notify({
+                  action: {
+                    label: 'Undo',
+                    onClick: () => void restorePortalSessionMembershipSynced(owner, sessionId, prior)
+                  },
+                  durationMs: 4_000,
+                  kind: 'success',
+                  message: `Moved to ${project.name}.`
+                })
               })
             }}
           >
@@ -361,15 +407,25 @@ function PortalMoveToProjectItems({
             const previousProject = currentProjectId
               ? (entry.projects.find(item => item.id === currentProjectId) ?? null)
               : null
-            moveSessionToPortalProjectSynced(owner, sessionId, null, { detach: true })
-            notify({
-              action: {
-                label: 'Undo',
-                onClick: () => moveSessionToPortalProjectSynced(owner, sessionId, previousProject)
-              },
-              durationMs: 4_000,
-              kind: 'info',
-              message: 'Removed from project.'
+            const prior = {
+              backendSupported: backendSupportsProjectId,
+              fallbackProject: previousProject,
+              storedProjectId: session?.project_id
+            }
+            void moveSessionToPortalProjectSynced(owner, sessionId, null, { detach: true }).then(ok => {
+              if (!ok) {
+                return
+              }
+
+              notify({
+                action: {
+                  label: 'Undo',
+                  onClick: () => void restorePortalSessionMembershipSynced(owner, sessionId, prior)
+                },
+                durationMs: 4_000,
+                kind: 'info',
+                message: 'Removed from project.'
+              })
             })
           }}
         >
@@ -377,14 +433,15 @@ function PortalMoveToProjectItems({
           <span>Remove from project</span>
         </kit.Item>
       ) : null}
-      {entry.projects.length > 0 && <kit.Separator />}
+      {activeProjects.length > 0 && <kit.Separator />}
       <kit.Item
         onSelect={() => {
           triggerHaptic('selection')
           openPortalCreateProjectDialog({
             agentLabel,
             owner,
-            session: { id: sessionId, title }
+            session: { id: sessionId, title },
+            unrouted: !ownerRoute
           })
         }}
       >
@@ -435,6 +492,7 @@ function useSessionActions({
   onDelete,
   onClose,
   onHideTabBar,
+  canonicalBot,
   renameable = true,
   surface = 'row',
   tabPaneId
@@ -462,6 +520,11 @@ function useSessionActions({
   // The row's finished-unread dot is cleared by opening the session (main or
   // tile) — this menu item is the explicit escape hatch for the rest.
   const isUnread = useStore($unreadFinishedSessionIds).includes(sessionId)
+  // A canonical Bot Chat's title is the bot's identity: verbs that rewrite it
+  // or retire the row (Branch, Archive, Delete, Move to project) are omitted,
+  // never offered as dead items the backend would refuse or the hidden row
+  // would silently swallow.
+  const isCanonicalBotChat = Boolean(canonicalBot)
 
   // Already showing as a tab somewhere (a tile, or loaded in main — main IS
   // a tab): offering "Open in new tab" again is noise.
@@ -586,20 +649,26 @@ function useSessionActions({
     })
   ]
 
-  // WORK — derive/extract from the session.
+  // WORK — derive/extract from the session. Branching a canonical Bot Chat
+  // would mint a chat the user CAN name, which is what New session makes, so
+  // the item is omitted rather than left pointing at an identity chat.
   const workItems: ActionItemSpec[] = [
-    spec({
-      disabled: !onBranch,
-      // Fork glyph to match the inline message action's GitFork icon
-      // (assistant-message.tsx). NB: this codicon font has no `git-fork`
-      // glyph (only `git-fork-private`); `repo-forked` is the fork icon.
-      icon: 'repo-forked',
-      label: r.branchFrom,
-      onSelect: () => {
-        triggerHaptic('selection')
-        onBranch?.()
-      }
-    }),
+    ...(isCanonicalBotChat
+      ? []
+      : [
+          spec({
+            disabled: !onBranch,
+            // Fork glyph to match the inline message action's GitFork icon
+            // (assistant-message.tsx). NB: this codicon font has no `git-fork`
+            // glyph (only `git-fork-private`); `repo-forked` is the fork icon.
+            icon: 'repo-forked',
+            label: r.branchFrom,
+            onSelect: () => {
+              triggerHaptic('selection')
+              onBranch?.()
+            }
+          })
+        ]),
     spec({
       disabled: !sessionId,
       icon: 'cloud-download',
@@ -681,7 +750,7 @@ function useSessionActions({
       : []
 
   // DANGER — put it away / destroy it (delete stays last, destructive-red).
-  const dangerItems: ActionItemSpec[] = [
+  const dangerSpecs: ActionItemSpec[] = [
     spec({
       disabled: !onArchive,
       // Already archived (the Archived view): the same verb restores the row
@@ -718,8 +787,34 @@ function useSessionActions({
     }
   ]
 
+  // Neither verb applies to a canonical Bot Chat: archive retires the bot's
+  // identity title in the same write (the backend reserves that for a real
+  // RETIRE, not a menu click) and delete has no canonical guard at all, so
+  // both are omitted instead of offered against the hidden row.
+  const dangerItems: ActionItemSpec[] = isCanonicalBotChat ? [] : dangerSpecs
+
   const renderItems = (kit: MenuKit) => (
     <>
+      {canonicalBot && (
+        <>
+          {/* The bot's main chat has no name to change; chats you CAN name are
+              new sessions. Say where they live instead of letting the GM find
+              out through a red Rename toast (#95397). */}
+          <kit.Label className="max-w-56 text-xs leading-snug font-normal text-wrap text-muted-foreground">
+            {r.canonicalBotHint(canonicalBot)}
+          </kit.Label>
+          {renderActionItem(kit, {
+            disabled: false,
+            icon: 'add',
+            label: r.newSession,
+            onSelect: () => {
+              triggerHaptic('selection')
+              $newSessionTabAction.get()?.()
+            }
+          })}
+          <kit.Separator />
+        </>
+      )}
       {openItems.map(item => renderActionItem(kit, item))}
       {openItems.length > 0 && <kit.Separator />}
       {identityItems.map(item => renderActionItem(kit, item))}
@@ -744,33 +839,39 @@ function useSessionActions({
       />
       <kit.Separator />
       {workItems.map(item => renderActionItem(kit, item))}
-      <kit.Sub>
-        <kit.SubTrigger disabled={!sessionId || (!portal && !actionScope.ambient)}>
-          <Codicon name="folder" size="0.875rem" />
-          <span>{t.sidebar.projects.moveToProject}</span>
-        </kit.SubTrigger>
-        <kit.SubContent>
-          {portal ? (
-            <PortalMoveToProjectItems
-              kit={kit}
-              ownerRoute={ownerRoute}
-              profile={profile}
-              sessionId={sessionId}
-              title={title}
-            />
-          ) : (
-            <MoveToProjectItems kit={kit} profile={profile} sessionId={sessionId} />
-          )}
-        </kit.SubContent>
-      </kit.Sub>
+      {!isCanonicalBotChat && (
+        <kit.Sub>
+          <kit.SubTrigger disabled={!sessionId || (!portal && !actionScope.ambient)}>
+            <Codicon name="folder" size="0.875rem" />
+            <span>{t.sidebar.projects.moveToProject}</span>
+          </kit.SubTrigger>
+          <kit.SubContent>
+            {portal ? (
+              <PortalMoveToProjectItems
+                kit={kit}
+                ownerRoute={ownerRoute}
+                profile={profile}
+                sessionId={sessionId}
+                title={title}
+              />
+            ) : (
+              <MoveToProjectItems kit={kit} profile={profile} sessionId={sessionId} />
+            )}
+          </kit.SubContent>
+        </kit.Sub>
+      )}
       {tabItems.length > 0 && (
         <>
           <kit.Separator />
           {tabItems.map(item => renderActionItem(kit, item))}
         </>
       )}
-      <kit.Separator />
-      {dangerItems.map(item => renderActionItem(kit, item))}
+      {dangerItems.length > 0 && (
+        <>
+          <kit.Separator />
+          {dangerItems.map(item => renderActionItem(kit, item))}
+        </>
+      )}
       {onHideTabBar && (
         <>
           <kit.Separator />

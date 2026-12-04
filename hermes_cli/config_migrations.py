@@ -654,7 +654,7 @@ def _migrate_to_46(results: dict[str, Any], quiet: bool) -> None:
     # false` (the key every reader uses) and drop `disabled`, so the editor and runtime agree.
     # `disabled: true` wins over an explicit `enabled: true`: `hermes mcp add` writes that, and the
     # old editor only added `disabled`, so letting `enabled` win would skip nearly every server.
-    from tools.mcp.common import _parse_boolish
+    from tools.mcp.state import _parse_boolish
 
     config = read_raw_config()
     servers = config.get("mcp_servers")
@@ -866,6 +866,23 @@ def _migrate_to_56(results: dict[str, Any], quiet: bool) -> None:
                 "On Free/Go plans pick gpt-6-luna with `hermes moa configure`.")
 
 
+def _migrate_to_57(results: dict[str, Any], quiet: bool) -> None:
+    # 56 → 57: one provider per endpoint. `ollama launch hermes` re-adds `providers.ollama-launch`
+    # (and its desktop variant `ollama-launch-claude`) next to the endpoint the user already named,
+    # so the same server shows twice in Settings > Endpoints. Fold a provider whose URL and
+    # credentials match an existing one into that named provider; different URLs or credentials
+    # are different endpoints and stay.
+    config = read_raw_config()
+    from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+
+    folded = fold_duplicate_providers(config)
+    if not folded:
+        return
+    added = "; ".join(folded)
+    _commit(config, results, quiet, added,
+            "  ✓ Folded duplicate endpoint provider(s):\n" + "\n".join(f"    - {line}" for line in folded))
+
+
 def disable_suspicious_mcp_servers(results: dict[str, Any], quiet: bool) -> None:
     """Post-migration: disable exfiltration-shaped MCP stdio entries (hand-edited or from older
     installs). The stanza is preserved for auditability but marked disabled."""
@@ -1045,6 +1062,9 @@ MIGRATIONS: tuple[tuple[int, Callable[[dict[str, Any], bool], None]], ...] = (
     (55, _migrate_to_55),
     # 55 → 56: a MoA Codex advisor on the retired gpt-5.5 moves to gpt-6.1-sol (see _migrate_to_56).
     (56, _migrate_to_56),
+    # 56 → 57: fold a launcher-written duplicate provider into the endpoint the user named
+    # (see _migrate_to_57).
+    (57, _migrate_to_57),
 )
 
 #: Steps triggered by a legacy key or identifier (a renamed or retired key, a removed plugin or

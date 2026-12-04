@@ -40,11 +40,7 @@ import { stableArray } from '@/lib/stable-array'
 import { readJson, writeJson } from '@/lib/storage'
 import type { SessionInfo } from '@/types/hermes'
 
-import {
-  agentSidebarKey,
-  dropAgentSidebarPreferences,
-  migrateAgentSidebarPreferences
-} from './agent-sidebar-preferences'
+import { dropAgentSidebarPreferences, migrateAgentSidebarPreferences } from './agent-sidebar-preferences'
 import { dropQueuedLaunchPicksForProfile, migrateQueuedLaunchPicksForProfile } from './composer-queued-pick'
 import { dropStatusDrawersForProfile, migrateStatusDrawersForProfile } from './composer-status-drawer'
 import { registryConnectionKind } from './connection-registry-state'
@@ -1978,6 +1974,21 @@ export function setSessionTileWorkspaceScope(storedSessionId: string, scope: Ses
   return true
 }
 
+/** The workspace scope a stored session was opened under: its tile's recorded
+ *  scope, else the one Bot Mode remembered when it opened the chat (a
+ *  canonical Bot Chat usually has no tile — it is the main strip's own chat).
+ *  ONE answer for every surface that captions or gates that session, so the
+ *  tab strip and the chat header can never disagree about what it is. */
+export function sessionWorkspaceScope(
+  storedSessionId: string
+): { workspaceMode?: WorkspaceMode; workspaceTabTitle?: string } | undefined {
+  const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
+
+  return tile
+    ? { workspaceMode: tile.workspaceMode, workspaceTabTitle: tile.workspaceTabTitle }
+    : ($botChatScopes.get()[storedSessionId] ?? undefined)
+}
+
 /** Drop live runtime bindings so every tile re-resumes — used on gateway
  *  reconnect, where a respawned backend re-mints (recycles) runtime ids.
  *  Also invalidates the wiring cache's stored→runtime map: clearing only the
@@ -2793,10 +2804,7 @@ export async function migrateTilesForProfile(oldProfile: string, newProfile: str
   migrateAgentSidebarPreferences({ connectionId: null, profile: from }, to)
   // Redesign projects live under the same agent key: a rename carries them, or the
   // renamed profile opens with an empty project list while the old name keeps them.
-  rekeyPortalAgentProjects(
-    agentSidebarKey({ connectionId: null, profile: from }),
-    agentSidebarKey({ connectionId: null, profile: to })
-  )
+  rekeyPortalAgentProjects({ connectionId: null, profile: from }, { connectionId: null, profile: to })
   migrateQueuedLaunchPicksForProfile(from, to)
 }
 

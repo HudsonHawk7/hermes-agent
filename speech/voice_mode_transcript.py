@@ -3,6 +3,7 @@ stop phrases, and the TTS self-echo guard. No audio dependencies."""
 
 import difflib
 import re
+import unicodedata
 from contextlib import suppress
 from typing import Optional
 
@@ -108,3 +109,57 @@ def voice_stop_hint() -> str:
     (CLI, TUI, desktop) uses this one owner instead of hardcoding the wording."""
     phrases = _load_voice_stop_phrases()
     return f'Say "{phrases[0]}" to end the voice chat.' if phrases else ""
+
+
+# ── Noise-only transcripts ─────────────────────────────────────────────────
+# A mic that picks up sound (breath, cough, "uhhh") must not send that sound as a
+# chat turn. Mirror of apps/desktop/src/lib/voice-noise-only.ts: the same word
+# lists and the same rules, so the desktop and the relay agree on every line.
+# Narrow on purpose: real short answers ("yes", "no", "okay", "stop") and normal
+# sentences that merely START with a filler ("Um, can you check the log?") submit.
+
+_NOISE_NON_SPEECH = frozenset({
+    "music", "blank audio", "blank_audio", "silence", "coughing", "cough", "sigh", "sighs",
+    "laughter", "laughs", "laughing", "background noise", "noise", "applause", "inaudible",
+    "clicking", "typing", "breathing",
+})
+_NOISE_FILLER = frozenset({
+    "um", "umm", "uh", "uhh", "uhhh", "uhm", "hm", "hmm", "hmmm", "mhm", "mm", "mmm",
+    "ah", "ahh", "oh", "ooh", "eh", "er", "erm",
+})
+_NOISE_LONE_TOKEN = frozenset({"i", "a", "o", "ha", "cough", "coughs"})
+_NOISE_STRIP_RE = re.compile(r"[\[\](){}*_]")
+_NOISE_PUNCT_RE = re.compile(r"[^\w\s'\u2019]", re.UNICODE)
+_NOISE_U_RE = re.compile(r"^u+h+$|^u+m+$")
+
+
+def _noise_normalize(text: str) -> str:
+    cleaned = _NOISE_STRIP_RE.sub(" ", unicodedata.normalize("NFKC", text).lower())
+    cleaned = _NOISE_PUNCT_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def noise_only_reason(transcript: str):
+    """Why a transcript is noise (\"empty\", \"non-speech\", \"too-short\", \"filler\"), or None
+    when it is a real turn. Same answers as ``noiseOnlyReason`` in the desktop module."""
+    raw = (transcript or "").strip()
+    if not raw:
+        return "empty"
+    cleaned = _noise_normalize(raw)
+    if not cleaned:
+        return "non-speech"
+    if cleaned in _NOISE_NON_SPEECH:
+        return "non-speech"
+    tokens = cleaned.split(" ")
+    if len(tokens) == 1 and tokens[0] in _NOISE_LONE_TOKEN:
+        return "too-short"
+    if all(t in _NOISE_FILLER or _NOISE_U_RE.match(t) for t in tokens):
+        return "filler"
+    if len(tokens) > 1 and all(t in ("cough", "coughs", "sigh") for t in tokens):
+        return "non-speech"
+    return None
+
+
+def is_noise_only_transcript(transcript: str) -> bool:
+    """True when the transcript must NOT be submitted as a chat turn."""
+    return noise_only_reason(transcript) is not None
