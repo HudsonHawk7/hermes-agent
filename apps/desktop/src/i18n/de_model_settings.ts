@@ -37,6 +37,7 @@ export const deModelSettings: TranslationOverride<ModelSettingsTranslations> = {
   speedStandard: 'Standard',
   defaultsFailed: 'Voreinstellungen des Modells konnten nicht gespeichert werden',
   loadFailed: 'Modelle konnten nicht geladen werden',
+  stillLoading: 'Das Backend dieses Bots hat noch nicht geantwortet. Es startet vielleicht noch; prüfe, ob der Bot läuft, oder öffne die Seite erneut.',
   restartRequired:
     'Dieses Backend führt nach einem Update alten Code aus. Starten Sie es neu, um den neuen Code zu laden.',
   restartBackend: 'Backend neu starten',

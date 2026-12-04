@@ -25,6 +25,7 @@ import ipaddress
 import os
 import shutil
 import socket
+import socketserver
 import sqlite3
 import sys
 import tempfile
@@ -50,8 +51,9 @@ sys.meta_path.insert(0, _CompatFinder(_COMPAT_MOVES, strict=True))
 # CI checkout resolves to; tests of version resolution call _reset_version_info_cache().
 from hermes_cli import version_info as _version_info
 
-_version_info._cached_version_info = _version_info.VersionInfo(
+_SEEDED_VERSION_INFO = _version_info.VersionInfo(
     "unknown", "git.0000000", None, "0" * 40, "main", "git")
+_version_info._cached_version_info = _SEEDED_VERSION_INFO
 
 
 # ── Sandbox HERMES_HOME before ANY test module is imported ──────────────────
@@ -269,8 +271,45 @@ from tests._fixtures.live_system_guard import (
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
     _live_system_guard,
 )
+from tests._fixtures.fake_clock import fake_clock  # fixture registers here
+from tests._fixtures.fake_llm import _module_fake_llm, fake_llm  # fixture registers here
+from tests._fixtures.hermes_home import hermes_home  # fixture registers here
 from tests._fixtures.model_peer import model_peer  # fixture registers here
 from tests._fixtures.platform_gating import _platforms_gate_reason, _reject_contradictory_platform_marks
+from tests._fixtures.pooled_hooks import (
+    flush_pooled_report,
+    maybe_shuffle_items,
+    record_collected_items,
+    record_collectreport,
+    record_logreport,
+)
+from tests._fixtures.pooled_state_reset import (
+    capture_initial_singletons_before_test,
+    install_importorskip_stub_guard,
+    register_seeded_version_info,
+    reset_test_state_after_teardown,
+)
+
+register_seeded_version_info(_SEEDED_VERSION_INFO)
+install_importorskip_stub_guard()
+
+
+@pytest.hookimpl(hookwrapper=True, trylast=True)
+def pytest_runtest_teardown(item, nextitem):
+    yield
+    reset_test_state_after_teardown(item, nextitem)
+
+
+def pytest_runtest_logreport(report):
+    record_logreport(report)
+
+
+def pytest_collectreport(report):
+    record_collectreport(report)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    flush_pooled_report()
 
 
 @pytest.fixture(autouse=True)
@@ -469,8 +508,8 @@ def _clear_hermes_home_key_memo():
 def _reset_foreground_exit_fence():
     """A test that drives a hard-exit path raises the one-way foreground-spawn fence; lower it after."""
     yield
-    if (base := sys.modules.get("terminal_backends.environment")) is not None:
-        base._exit_fenced = False
+    if (fg := sys.modules.get("terminal_backends.environment_foreground")) is not None:
+        fg._exit_fenced = False
 
 
 @pytest.fixture(autouse=True)
@@ -844,7 +883,7 @@ def _teardown_tui_server_sessions(mod) -> None:
 def _reset_tui_gateway_server_state():
     mod = sys.modules.get(_TUI_SERVER_MODULE)
     snapshot = None
-    if mod is not None:
+    if mod is not None and hasattr(mod, "_methods") and hasattr(mod, "_cfg_cache"):
         snapshot = {
             "methods": dict(mod._methods),
             "cfg": (mod._cfg_cache, mod._cfg_sig, mod._cfg_path),
@@ -861,7 +900,7 @@ def _reset_tui_gateway_server_state():
     # This finalizer can run before the test's own monkeypatch undo, so a
     # global may still be replaced with a non-dict test double — skip those
     # (monkeypatch restores the real, pre-test object afterwards anyway).
-    sessions = mod._sessions
+    sessions = getattr(mod, "_sessions", None)
     if isinstance(sessions, dict):
         _teardown_tui_server_sessions(mod)
     for name in (
@@ -878,24 +917,27 @@ def _reset_tui_gateway_server_state():
     # later test's session claim a stale event, or spend the cap and refuse its
     # own park.
     park = sys.modules.get("tui_gateway.notification_park")
-    if park is not None:
+    if park is not None and callable(getattr(park, "clear", None)):
         park.clear()
 
     if snapshot is not None:
-        mod._methods.clear()
-        mod._methods.update(snapshot["methods"])
-        mod._cfg_cache, mod._cfg_sig, mod._cfg_path = snapshot["cfg"]
-        mod._db, mod._db_error = snapshot["db"]
-        mod._real_stdout = snapshot["real_stdout"]
+        methods = getattr(mod, "_methods", None)
+        if isinstance(methods, dict):
+            methods.clear()
+            methods.update(snapshot["methods"])
+        if hasattr(mod, "_cfg_cache"):
+            mod._cfg_cache, mod._cfg_sig, mod._cfg_path = snapshot["cfg"]
+        if hasattr(mod, "_db"):
+            mod._db, mod._db_error = snapshot["db"]
+        if hasattr(mod, "_real_stdout"):
+            mod._real_stdout = snapshot["real_stdout"]
     else:
         # First imported during this test — reset to import-time defaults
         # for the globals we could not snapshot (``_methods`` is left to
         # the importing file's fixture, see block comment above).
-        mod._cfg_cache = None
-        mod._cfg_sig = None
-        mod._cfg_path = None
-        mod._db = None
-        mod._db_error = None
+        for attr in ("_cfg_cache", "_cfg_sig", "_cfg_path", "_db", "_db_error"):
+            if hasattr(mod, attr):
+                setattr(mod, attr, None)
 
     # A leaked context-local Hermes home override redirects every later
     # ``get_hermes_home()`` call (active-session registry, config paths)
@@ -1234,10 +1276,25 @@ def pytest_unconfigure(config):
     _remove_relocated_basetemp(config)
 
 
+def _stop_in_process_servers_fast():
+    """Make ``serve_forever()`` poll every 50 ms instead of 0.5 s in the test process.
+
+    ``BaseServer.shutdown()`` blocks until ``serve_forever`` next checks its stop flag, and the
+    stdlib default checks every 0.5 s, so each fake HTTP server a test tears down idled up to
+    half a second (~440 test files, ~550-600 s summed per CI run). 50 ms keeps nearly all of
+    that saving with a fifth of the 10 ms poll's wakeups per idle server thread. Explicit
+    ``poll_interval=`` arguments still win; product servers in this process that rely on the
+    default (the a2a adapter) stop faster too. Forked children inherit 50 ms; a fresh
+    interpreter keeps 0.5 s unless it runs this hook (``python -c`` helpers don't).
+    """
+    socketserver.BaseServer.serve_forever.__defaults__ = (0.05,)
+
+
 @pytest.hookimpl(trylast=True)  # after _pytest.tmpdir has built config._tmp_path_factory
 def pytest_configure(config):
     """Register markers used by hermetic conftest."""
     _relocate_basetemp_outside_operator_home(config)
+    _stop_in_process_servers_fast()
     config.addinivalue_line(
         "markers",
         f"{_LIVE_SYSTEM_GUARD_BYPASS_MARK}: bypass the live-system guard "
@@ -1368,6 +1425,7 @@ def pytest_runtest_call(item):
 
 
 def pytest_runtest_setup(item):
+    capture_initial_singletons_before_test()
     if item.get_closest_marker("require_symlinks"):
         if not _check_symlink_support():
             pytest.skip(
@@ -1399,6 +1457,8 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.skip(reason=reason))
 
     if _wal_is_usable():
+        maybe_shuffle_items(items)
+        record_collected_items(items)
         return
 
     reason = (
@@ -1409,6 +1469,8 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.get_closest_marker(_REQUIRES_WAL_MARK) is not None:
             item.add_marker(skip_marker)
+    maybe_shuffle_items(items)
+    record_collected_items(items)
 
 
 @pytest.fixture(autouse=True)
@@ -1724,6 +1786,53 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
     HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS).install(monkeypatch)
 
 
+@pytest.fixture(autouse=True)
+def _no_live_config_rewrites(request):
+    """Fail the test that rewrites a real ``config.yaml``, and name it.
+
+    The home-I/O guard sees Python calls in this process; a child process or a
+    runner without this conftest reaches the file anyway (2026-11-29: a speaker-ID
+    test replaced a live profile's model and deny rules). Opt out with
+    ``allow_real_home_io``, the same escape the in-process guard takes; on a shared
+    dev box where another Hermes process rewrites its own config mid-run, the run-wide
+    ``HERMES_TEST_ALLOW_LIVE_CONFIG_REWRITES=1`` downgrades the failure to a loud
+    warning (tests/AGENTS.md).
+    """
+    if request.node.get_closest_marker("allow_real_home_io"):
+        yield
+        return
+    from tests.config_write_guard import (
+        blame,
+        changed_paths,
+        escape_hatch_enabled,
+        failure_message,
+        session_snapshot,
+        snapshot,
+        warning_message,
+    )
+
+    # Read the roots once: a test may monkeypatch ``_REAL_HERMES_ROOT_CANDIDATES`` to a
+    # disposable home (that is how the guard's own tests exercise it), and comparing
+    # against a different set later would report every file as changed.
+    roots = tuple(_REAL_HERMES_ROOT_CANDIDATES)
+    # ``_SESSION`` is the baseline for the end-of-run "no test named" check only.
+    session_snapshot(roots)
+    # Compare against THIS test's own starting point, the same shape
+    # ``_no_new_drive_root_folders`` uses. A rewrite fails the test that made it and is
+    # not re-blamed on every later test against the session-start snapshot.
+    before = snapshot(roots)
+    yield
+    after = snapshot(roots)
+    changed = changed_paths(before, after)
+    if not changed:
+        return
+    blame(request.node.nodeid, changed)
+    if escape_hatch_enabled():
+        warn_terminal(request.config, warning_message(request.node.nodeid, changed, before, after))
+        return
+    pytest.fail(failure_message(request.node.nodeid, changed, before, after))
+
+
 @pytest.fixture
 def real_bash() -> str:
     """A bash that runs shell scripts: on the Windows runners PATH resolves ``bash`` to
@@ -1740,14 +1849,32 @@ def real_bash() -> str:
 
 
 def pytest_sessionstart(session):
-    """Snapshot fixed-drive roots before any test can create a folder on one."""
-    from tests.drive_root_guard import begin_session
+    """Snapshot fixed-drive roots and the real config files before any test runs."""
+    from tests.config_write_guard import begin_session
+    from tests.drive_root_guard import begin_session as begin_drive_session
 
-    begin_session()
+    begin_drive_session()
+    begin_session(_REAL_HERMES_ROOT_CANDIDATES)
 
 
 def pytest_sessionfinish(session, exitstatus):
-    """Fail the session if a new drive-root folder was not already named on a test."""
+    """Fail the session on a drive-root folder or a config rewrite no test was named for."""
+    from tests.config_write_guard import HATCH_ENV, escape_hatch_enabled, unblamed_changes
+
+    leftover_configs = unblamed_changes(_REAL_HERMES_ROOT_CANDIDATES)
+    if leftover_configs:
+        message = (
+            "config-write guard: live config.yaml changed with no test named: "
+            + ", ".join(leftover_configs)
+        )
+        if escape_hatch_enabled():
+            warn_terminal(
+                session.config,
+                f"live-config guard OVERRIDDEN by {HATCH_ENV}: " + message
+                + "; this run does not prove that live configs were left alone.",
+            )
+        else:
+            report_terminal(session, message)
     if sys.platform != "win32":
         return
     from tests.drive_root_guard import unblamed_new_dirs
@@ -1755,14 +1882,29 @@ def pytest_sessionfinish(session, exitstatus):
     leftover = unblamed_new_dirs()
     if not leftover:
         return
-    message = (
+    report_terminal(
+        session,
         "drive-root guard: new top-level folder(s) with no test named: "
-        + ", ".join(leftover)
+        + ", ".join(leftover),
     )
+
+
+def report_terminal(session, message: str) -> None:
+    """Say it in red and make the session red: a guard failure, not a warning."""
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
     if reporter is not None:
         reporter.write_line(message, red=True)
     session.exitstatus = 1
+
+
+def warn_terminal(config, message: str) -> None:
+    """Say it loudly in yellow and leave the run green: a guard was overridden on purpose."""
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        for line in message.rstrip("\n").splitlines():
+            reporter.write_line(line, yellow=True, bold=True)
+    else:
+        print(message, file=sys.stderr)
 
 
 @pytest.fixture(autouse=True)

@@ -39,6 +39,7 @@ export const frModelSettings: TranslationOverride<ModelSettingsTranslations> = {
   speedStandard: 'Standard',
   defaultsFailed: "Échec de l'enregistrement des modèles par défaut",
   loadFailed: 'Impossible de charger les modèles',
+  stillLoading: 'Le backend de ce bot n\'a pas encore répondu. Il démarre peut-être encore ; vérifiez que le bot tourne, ou rouvrez cette page.',
   restartRequired:
     "Ce backend exécute encore l'ancien code après une mise à jour. Redémarrez-le pour charger le nouveau code.",
   restartBackend: 'Redémarrer le backend',

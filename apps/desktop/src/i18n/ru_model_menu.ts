@@ -1,5 +1,7 @@
 export const ruModelMenu = {
   pickDeferred: (model: string) => `${model} применится со следующего сообщения`,
+  pickNotConnected: (provider: string, keyEnv?: string) =>
+    keyEnv ? `${provider} не подключён: задайте ${keyEnv} или выберите другую модель` : `${provider} не подключён: войдите или выберите другую модель`,
   search: 'Поиск моделей',
   noModels: 'Модели не найдены',
   editModels: 'Изменить модели…',

@@ -28,6 +28,7 @@ export const ruModelSettings: TranslationOverride<ModelSettingsTranslations> = {
   moaReferenceTitle: index => `Референс ${index}`,
   moaAddReference: 'Добавить референсную модель',
   loading: 'Загрузка конфигурации модели…',
+  stillLoading: 'Бэкенд этого бота ещё не ответил. Возможно, он ещё запускается; проверьте, что бот работает, или откройте страницу заново.',
   appliesDesc:
     'Применяется к новым сеансам. Для горячей смены модели в активном чате используйте выборщик модели в композере.',
   provider: 'Провайдер',

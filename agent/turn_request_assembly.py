@@ -165,6 +165,13 @@ def assemble_api_request(
             # through into agent.prefill_messages' nested containers.
             api_messages.insert(sys_offset + idx, _clone_message_for_send(pfm))
 
+    # Snapshot the rows that may keep media immediately before the selection hook: this turn's row,
+    # the retained window and the prefill rows are the only ones allowed on the wire, and MoA has
+    # already appended to this turn's row (which changes its signature).
+    from agent.turn_media_policy import remember_allowed_media
+
+    remember_allowed_media(agent, api_messages)
+
     # Per-turn context selection hook: an engine may select/replace context for THIS
     # call only — request-only, fail-open, and independent of should_compress().
     _sel_incoming = (
@@ -179,6 +186,12 @@ def assemble_api_request(
     from agent.anthropic_thinking_replay import apply_rejected_thinking_suppression
 
     apply_rejected_thinking_suppression(agent, api_messages)
+
+    # ...and hold those clones to the media rule: only this turn's pictures and videos
+    # (vision.media_past_turns) may be on the wire, whatever an engine selected.
+    from agent.turn_media_policy import enforce_after_replacement_hook
+
+    enforce_after_replacement_hook(agent, api_messages)
 
     # Runs unconditionally (not gated on context_compressor) so orphaned tool
     # results from session loading or manual message edits are always caught.

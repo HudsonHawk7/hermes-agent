@@ -93,11 +93,12 @@ import { pickSchedule } from './landing'
 import { isCronRunRow, openCronRun, reconcileCronRunVerdicts } from './open-cron-run'
 import { catchUpChoice, catchUpValue, jobLastCancelReason, jobRunLive } from './run-control'
 import { LastCancelledNote, RunStopAction } from './run-stop-action'
+import { describeCronSchedule } from './schedule-description'
 import { useCronRunStop } from './use-cron-run-stop'
 import { useCronTriggerController } from './use-cron-trigger-controller'
 import { useJobFocus } from './use-job-focus'
 
-const DEFAULT_DELIVER = 'local'
+export const DEFAULT_DELIVER = 'local'
 
 // Radix <SelectItem> rejects empty-string values, so the "no override" row in
 // the model picker carries this sentinel and is mapped back to '' on save.
@@ -252,6 +253,12 @@ function scheduleOptionForExpr(expr: string): ScheduleOption {
 }
 
 function scheduleSummary(option: ScheduleOption, expr: string, c: Translations['cron']): string {
+  const described = describeCronSchedule(expr, c)
+
+  if (described) {return described}
+
+  if (option.value === 'custom') {return expr || c.scheduleHints.custom || ''}
+
   const parts = cronParts(expr)
 
   if (!parts) {
@@ -259,14 +266,6 @@ function scheduleSummary(option: ScheduleOption, expr: string, c: Translations['
   }
 
   const [minute, hour, dayOfMonth, , dayOfWeek] = parts
-
-  if (option.value === 'daily') {
-    return c.everyDayAt(formatCronTime(minute, hour))
-  }
-
-  if (option.value === 'weekdays') {
-    return c.weekdaysAt(formatCronTime(minute, hour))
-  }
 
   if (option.value === 'weekly') {
     return c.everyDayOfWeekAt(dayName(dayOfWeek, c), formatCronTime(minute, hour))
@@ -418,7 +417,7 @@ function ClassicCronView({ onClose, onOpenSession, setStatusbarItemGroup: _setSt
   const selectedJob = useMemo(() => pickSchedule(visibleJobs, selectedJobId), [visibleJobs, selectedJobId])
 
   // Scroll a sidebar-opened job into view once its list row is mounted.
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     const target = pendingScrollRef.current
 
@@ -946,7 +945,7 @@ function CronJobDetail({
 
         <PanelMeta
           rows={[
-            { label: c.frequencyLabel, value: jobScheduleDisplay(job) },
+            { label: c.frequencyLabel, value: describeCronSchedule(jobScheduleExpr(job), c) ?? jobScheduleDisplay(job) },
             { label: c.last.replace(/:$/, ''), value: formatTime(job.last_run_at) },
             {
               label: (nextRunOverdueMs(job) === null ? c.next : c.overdueSince).replace(/:$/, ''),
@@ -1299,7 +1298,7 @@ export function DeliverCheckboxes({
   )
 }
 
-function CronEditorDialog({
+export function CronEditorDialog({
   blueprintProfile,
   editor,
   onBlueprintCreate,
@@ -1701,14 +1700,14 @@ function CronEditorDialog({
   )
 }
 
-type EditorState =
+export type EditorState =
   | { job: CronJob; mode: 'edit' }
   | { mode: 'closed' }
   // `blueprintKey` pre-selects a blueprint in the create dialog's "Start from"
   // dropdown (set when a recipe row in the list rail is clicked).
   | { blueprintKey?: string; mode: 'create' }
 
-interface EditorValues {
+export interface EditorValues {
   /** Missed-run policy; undefined = unchanged (not sent). */
   catchUp?: boolean | null
   deliver: string

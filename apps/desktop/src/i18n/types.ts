@@ -134,12 +134,9 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     }
     card: {
       kindManaged: string
-      kindCatalog: string
       kindCustom: string
       kindPlugin: (plugin: string) => string
       inCatalog: string
-      hostedTwin: string
-      alsoLocal: string
       open: (name: string) => string
       turnServerOn: (name: string) => string
       turnServerOff: (name: string) => string
@@ -168,7 +165,6 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       verb: {
         authenticate: string
         connect: string
-        install: string
         openLogs: string
         reconnect: string
         stopWaiting: string
@@ -245,11 +241,6 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       removeServerTitle: (name: string) => string
       removeServerBody: string
       appSwitch: (name: string) => string
-      waysTitle: (name: string) => string
-      wayNotConnected: (name: string) => string
-      wayHosted: string
-      bothOn: (name: string) => string
-      turnOffLocal: string
       providedByPlugin: (plugin: string) => string
       openPlugins: string
       nousLine: string
@@ -268,7 +259,6 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     accounts: ConnectorAccountsTranslations
     tools: {
       title: string
-      notInstalledBody: string
       summaryTitle: (name: string) => string
       summaryPreviewTitle: (name: string) => string
       summaryCount: (count: number) => string
@@ -506,6 +496,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       sayStopToEnd: (phrase: string) => string
       transcriptionFailed: string
       transcriptionUnavailable: string
+      ignoredBackgroundNoise: string
       tryRecordingAgain: string
       unavailable: string
       liveEnded: string
@@ -1338,9 +1329,6 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
       serverJson: string
       remove: string
       test: string
-      catalogLoading: string
-      catalogInstallFailed: (name: string) => string
-      catalogEnvRequired: string
       capabilitySummary: (tools: number, prompts: number, resources: number) => string
       costTokens: (tokens: string) => string
       usage30d: (uses: string) => string
@@ -2543,6 +2531,43 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     nameHint: string
     title: string
     count: (count: number) => string
+    routineCount: (count: number) => string
+    pausedRoutineCount: (count: number) => string
+    routinesTab: string
+    soulTab: string
+    routinesHeading: string
+    routinesLoading: string
+    routinesFailedLoad: string
+    routinesRetry: string
+    routinesEmptyTitle: string
+    routinesEmptyDesc: string
+    routinesAdd: string
+    routinesShowMore: (count: number) => string
+    routinesShowLess: string
+    routineActive: string
+    routinePaused: string
+    routineLastRun: (when: string) => string
+    routineLastRunFailed: (when: string) => string
+    routineNextRun: (when: string) => string
+    routineNever: string
+    routineNoNextRun: string
+    routineRunAgain: string
+    routineRunQueued: string
+    routineToggleFailed: string
+    routineRunFailed: string
+    routineDetailSchedule: string
+    routineDetailCron: string
+    routineDetailDeliver: string
+    routineDetailPrompt: string
+    routineDetailScript: string
+    routineDetailLastRun: string
+    routineDetailNextRun: string
+    routineDetailFailedLabel: string
+    routineCardNotFound: string
+    routineOpenCard: (title: string) => string
+    routineToday: string
+    routineTomorrow: string
+    routineYesterday: string
     search: string
     loading: string
     newProfile: string
@@ -2719,6 +2744,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     monthlyOnDayAt: (dayOfMonth: string, time: string) => string
     topOfHour: string
     everyHourAt: (minute: string) => string
+    everyMinutes: (minutes: number) => string
     newCron: string
     emptyDescNew: string
     emptyDescSearch: string

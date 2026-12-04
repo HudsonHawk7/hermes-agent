@@ -33,6 +33,7 @@ export const zhModelSettings: TranslationOverride<ModelSettingsTranslations> = {
   speedStandard: '标准',
   defaultsFailed: '保存模型默认值失败',
   loadFailed: '无法加载模型',
+  stillLoading: '此机器人的后端尚未响应。它可能仍在启动；请确认机器人正在运行，或重新打开此页面。',
   restartRequired: '更新后此后端仍在运行旧代码。请重启以加载新代码。',
   restartBackend: '重启后端',
   restartingBackend: '正在重启后端...',

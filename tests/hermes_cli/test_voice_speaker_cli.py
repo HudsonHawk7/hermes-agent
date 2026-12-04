@@ -16,6 +16,29 @@ import pytest
 from hermes_cli.config import get_config_path
 from hermes_cli.subcommands.voice import build_voice_parser
 from hermes_cli.voice_speaker import apply_speaker_config, run_voice_command
+from hermes_constants import get_hermes_home
+
+
+@pytest.fixture(autouse=True)
+def own_config_home(tmp_path, monkeypatch):
+    """These tests rewrite ``config.yaml``, so pin the home they rewrite into.
+
+    The suite's conftest redirects ``HERMES_HOME``, but this module also runs on its
+    own -- one file, a copied file, a runner without the conftest. On 2026-11-29 a run
+    like that resolved a live profile as its home and replaced that profile's whole
+    ``config.yaml`` (model, deny rules, trusted identities) with ``model: test-model``.
+    Own the home, and refuse to run anywhere else.
+    """
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+    resolved = Path(get_hermes_home())
+    if not resolved.is_relative_to(home):
+        pytest.fail(
+            f"this module rewrites config.yaml; it must run in its own home, not {resolved}"
+        )
+    return home
 
 
 def parse(argv: list[str]) -> argparse.Namespace:
@@ -118,7 +141,7 @@ def test_status_json_is_what_a_script_would_read(capsys):
 
 
 # ── the config write ───────────────────────────────────────────────────────────────────────
-def test_enrolment_writes_only_the_keys_this_feature_owns(tmp_path):
+def test_enrolment_writes_only_the_keys_this_feature_owns(tmp_path, own_config_home):
     write_config(
         "model: test-model\n"
         "voice:\n"
@@ -130,6 +153,8 @@ def test_enrolment_writes_only_the_keys_this_feature_owns(tmp_path):
     )
     path = apply_speaker_config(enrolment_dir=str(tmp_path / "speaker"), threshold=0.62,
                                 identity="judson")
+    # 2026-11-29: this write landed in a live profile's config.yaml, not a temp home.
+    assert Path(path).is_relative_to(own_config_home)
     text = Path(path).read_text(encoding="utf-8")
     assert "model: test-model" in text
     assert "wake_word" in text

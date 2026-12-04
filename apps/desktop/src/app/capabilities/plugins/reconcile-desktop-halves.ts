@@ -1,3 +1,4 @@
+import { setPluginServingMap } from '@/api/plugins'
 import { $pluginDecisions, $pluginRecords, enablePackageDesktopHalf, type PluginRecord } from '@/contrib/plugins-store'
 import type { AgentPluginRow, GatewayRequest } from '@/store/agent-plugins'
 import { $activeProfile, $profiles } from '@/store/profile'
@@ -169,6 +170,64 @@ async function sweep(
 
   return done
 }
+
+/**
+ * Build the serving map: which local profiles serve each plugin's backend.
+ * Called once per distinct inventory, on the first plugin REST need (see
+ * `ensurePluginServingMap`), never on every inventory publish, so the reconcile's
+ * own request count is unchanged. An unanswered profile is skipped and is never
+ * counted as serving.
+ */
+/** Signature of the inventory the map was last built from. */
+let lastServingSignature: null | string = null
+
+export async function refreshServingMap(request: GatewayRequest): Promise<void> {
+  const launch = $activeProfile.get().trim() || 'default'
+  const served = new Map<string, string[]>()
+  const seen: string[] = []
+
+  for (const { label, scope } of profileScopes()) {
+    let rows: AgentPluginRow[]
+
+    try {
+      rows = await listAgentPlugins(request, scope)
+    } catch {
+      continue
+    }
+
+    for (const row of rows) {
+      if (row.status !== 'enabled' || !row.name) {
+        continue
+      }
+
+      seen.push(`${label}:${row.name}`)
+
+      const profiles = served.get(row.name) ?? []
+
+      if (!profiles.includes(label)) {
+        profiles.push(label)
+      }
+
+      served.set(row.name, profiles)
+    }
+  }
+
+  const signature = `${launch}|${seen.sort().join(',')}`
+
+  if (signature === lastServingSignature) {
+    return
+  }
+
+  lastServingSignature = signature
+
+  // Launch profile first, so the REST fallback prefers it without re-sorting.
+  for (const profiles of served.values()) {
+    profiles.sort((a, b) => (a === launch ? -1 : b === launch ? 1 : 0))
+  }
+
+  setPluginServingMap({ served: Object.fromEntries(served), launch })
+}
+
 
 /**
  * Turn on every desktop half whose agent half is enabled somewhere, once.

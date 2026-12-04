@@ -1476,6 +1476,15 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
             st.api_key, st.base_url = "" if moved else st.api_key or ukey, st.base_url or user_pdef.base_url
         except Exception:
             st.api_key, st.base_url, st.api_mode = ukey, user_pdef.base_url, ""
+        # The entry DECLARES its key variable and nothing filled it: no request can authenticate, so
+        # the pick is refused here, by name, instead of sticking and failing every turn (t_fd3d8f08 R1).
+        # A keyless local server declares no key variable and still switches.
+        declared = _clean(ucfg.get("key_env") or ucfg.get("api_key_env"))
+        if declared and not ukey and st.api_key in ("", "no-key-required"):
+            from hermes_cli.runtime_provider_missing_key import where_to_set_key
+            return st.fail_on_target(
+                f"{_clean(ucfg.get('name')) or st.provider_label} is not connected: it reads {declared}, which is not set, so nothing was "
+                f"sent. {where_to_set_key(declared)} Or pick another model.")
         # The entry's own headers, not the resolver's: it reads the on-disk copy, which an unsaved
         # edit may have moved to a new host (those headers belong to the previous one).
         st.validation_headers = _extra_headers_from_config(ucfg)

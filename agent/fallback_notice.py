@@ -137,3 +137,26 @@ def announce_fallback_switch(agent, notice: str) -> None:
 
 
 FALLBACK_STATUS_KIND = "fallback"
+
+
+def skipped_backups_text(skipped: list[tuple[str, str]]) -> str:
+    """``openai-codex/gpt-5.5 (every key is benched: out of credits or rate-limited)``, joined —
+    the plain reason each backup was passed over, so a dead backup never looks like a slow one."""
+    return "; ".join(f"{route} ({why})" for route, why in skipped)
+
+
+def announce_no_backup_left(agent, skipped: list[tuple[str, str]]) -> None:
+    """Say plainly that no backup model could take over, and why each was passed over. Same
+    ``fallback`` kind and muted-warnings rule as the switch notice; never fails the turn."""
+    if not skipped:
+        return
+    notice = f"⚠️ No backup model could take over. Skipped: {skipped_backups_text(skipped)}."
+    if fallback_notice_hidden(agent):
+        logger.info("no-backup notice not shown on a background wake turn: %s", notice)
+        agent._hidden_fallback_notice = notice
+        return
+    from gateway.warning_notifications import DiagnosticText
+    try:
+        agent._emit_status_kind(FALLBACK_STATUS_KIND, DiagnosticText(notice), origin="fallback_exhausted")
+    except Exception:  # health: allow BLE001 -- a surface failure must never fail the turn itself
+        logger.debug("no-backup notice failed to emit", exc_info=True)

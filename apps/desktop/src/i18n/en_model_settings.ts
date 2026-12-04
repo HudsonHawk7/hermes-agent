@@ -33,6 +33,7 @@ export const enModelSettings: ModelSettingsTranslations = {
   speedStandard: 'Standard',
   defaultsFailed: 'Failed to save model defaults',
   loadFailed: 'Could not load models',
+  stillLoading: 'This bot\'s backend has not answered yet. It may still be starting; check that the bot is running, or reopen this page.',
   restartRequired: 'This backend is running old code after an update. Restart it to load the new code.',
   restartBackend: 'Restart backend',
   restartingBackend: 'Restarting backend...',
