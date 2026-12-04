@@ -448,6 +448,26 @@ export function useModelControls({
       const composerScope = getComposerSelectionScope()
       const liveGatewayProfile = cacheProfile || $activeGatewayProfile.get()
 
+      // A provider the catalog marks as not connected can't answer: refuse the pick by name before
+      // it paints or sticks, instead of letting every turn fail somewhere else (t_fd3d8f08 R1).
+      // Reads the picker's own cached catalog only (discovery never starts inference); no row
+      // or no cache keeps the old path and the backend switch still refuses by name.
+      const catalogRow = (
+        queryClient.getQueryData<ModelOptionsResult>(
+          modelOptionsQueryKey(liveGatewayProfile, liveSessionId, cacheOwnerConnectionId)
+        ) ?? queryClient.getQueryData<ModelOptionsResult>(modelOptionsQueryKey(liveGatewayProfile, null, cacheOwnerConnectionId))
+      )?.providers?.find(row => row.slug === selection.provider)
+
+      if (catalogRow?.authenticated === false) {
+        notify({
+          id: `model-pick-not-connected-${selection.provider}`,
+          kind: 'error',
+          message: t.shell.modelMenu.pickNotConnected(catalogRow.name || selection.provider, catalogRow.key_env || undefined)
+        })
+
+        return false
+      }
+
       const paintSelection = () => {
         if (touchesPrimary) {
           setCurrentModel(selection.model)

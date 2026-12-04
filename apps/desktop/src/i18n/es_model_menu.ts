@@ -1,5 +1,7 @@
 export const esModelMenu = {
   pickDeferred: (model: string) => `${model} se aplica desde tu próximo mensaje`,
+  pickNotConnected: (provider: string, keyEnv?: string) =>
+    keyEnv ? `${provider} no está conectado: configura ${keyEnv} o elige otro modelo` : `${provider} no está conectado: inicia sesión o elige otro modelo`,
   search: 'Buscar modelos',
   noModels: 'No se encontraron modelos',
   editModels: 'Editar modelos…',

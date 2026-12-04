@@ -836,6 +836,9 @@ def _apply_picker_hints(rows: list[dict]) -> None:
         # Skeleton rows (_append_unconfigured_rows) have empty `models` AND source="canonical".
         is_skeleton = row.get("source") == "canonical" and not row.get("models")
         row["authenticated"] = not is_skeleton
+        if not is_skeleton and row.get("is_user_defined"):
+            _mark_user_row_without_key(row)
+            continue
         if not is_skeleton or row.get("is_user_defined"):
             continue
         auth_type, key_env = _provider_auth_hint(row["slug"])
@@ -843,6 +846,33 @@ def _apply_picker_hints(rows: list[dict]) -> None:
         row["key_env"] = key_env
         row["warning"] = (f"paste {key_env} to activate" if auth_type == "api_key" and key_env
                           else f"run `hermes model` to configure ({auth_type})")
+
+
+def _mark_user_row_without_key(row: dict) -> None:
+    """A ``providers:`` entry whose only credential is a ``key_env`` that is empty (and no pooled key)
+    can't authenticate: say so on the row, the same verdict the switch refuses with (t_fd3d8f08 R1).
+    Reads env/pool only, never the network. Any lookup failure leaves the row as it was (fail open:
+    the switch still refuses by name)."""
+    try:
+        from agent.custom_entry_pool import custom_entry_for_identity, load_runtime_pool
+        from hermes_cli.model_switch import _scoped_key_env
+        match = custom_entry_for_identity(row.get("slug"))
+        entry = match[1] if match else None
+        if not isinstance(entry, dict) or str(entry.get("api_key") or entry.get("key_cmd") or "").strip():
+            return
+        key_env = str(entry.get("key_env") or entry.get("api_key_env") or "").strip()
+        if not key_env or _scoped_key_env(key_env):
+            return
+        pool = load_runtime_pool(row.get("slug"), entry.get("base_url"), row.get("slug"))
+        if pool is not None and pool.has_credentials():
+            return
+    except Exception:
+        logging.getLogger(__name__).debug("picker key hint skipped for %s", row.get("slug"), exc_info=True)
+        return
+    row["authenticated"] = False
+    row["auth_type"] = "api_key"
+    row["key_env"] = key_env
+    row["warning"] = f"paste {key_env} to activate"
 
 
 def _reorder_canonical(rows: list[dict]) -> list[dict]:
