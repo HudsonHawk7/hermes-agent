@@ -1556,3 +1556,22 @@ describe('room record', () => {
     expect('Gone' in durable).toBe(false)
   })
 })
+
+describe('room speaker publish', () => {
+  it('reaches the SDK for the member whose room is on screen', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    const { noteGroupSpeaker } = await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    publish.mockClear()
+    room.chat.$groupChatWorkspace.set('room-1')
+    noteGroupSpeaker('room-1', { connectionId: 'local', name: 'solara', title: '' })
+
+    expect(publish).toHaveBeenCalledWith({
+      connectionId: 'local',
+      profile: 'solara',
+      room: 'room-1'
+    })
+  })
+})

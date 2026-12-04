@@ -523,6 +523,12 @@ export async function pluginSdkMock(host: Record<string, unknown>) {
     // and the room waitFor times out.
     ListeningLight: () => null,
     host,
+    // group-speaker.ts imports this by name. Without it vitest refuses to
+    // load group-turns ("No publishRoomSpeaker export") and every room test
+    // dies at module load. A recorder, not a stub: a room test can assert the
+    // publish reached the SDK. It must not throw — the module calls it from
+    // an atom subscribe at import.
+    publishRoomSpeaker: vi.fn(),
     LruCache,
     randomUuid,
     CapabilitiesView: undefined,
