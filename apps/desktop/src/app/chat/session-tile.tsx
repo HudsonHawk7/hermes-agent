@@ -63,7 +63,6 @@ import { sessionNeedsInput } from '@/store/session-card-wait'
 import { isSessionRemovalPending } from '@/store/session-removal'
 import { requestForSessionProfile } from '@/store/session-request-router'
 import {
-  $botChatScopes,
   $sessionStates,
   $sessionTileDelegateRevision,
   $sessionTiles,
@@ -71,7 +70,8 @@ import {
   discardSessionTile,
   patchSessionTile,
   type SessionTile,
-  sessionTileDelegate
+  sessionTileDelegate,
+  sessionWorkspaceScope
 } from '@/store/session-states'
 import { usePortalShell } from '@/store/shell-variant'
 import type { SessionInfo } from '@/types/hermes'
@@ -756,16 +756,6 @@ function tileTitle(storedSessionId: string): string {
   return stored ? sessionTitle(stored) : explicit || NEW_SESSION_TITLE
 }
 
-/** The tile's workspace scope — the same fields `workspaceOwnerTitle` reads,
- *  so the rename gate agrees with the caption's notion of a bot tab. */
-function tileWorkspaceScope(storedSessionId: string): Parameters<typeof workspaceSessionRenameable>[0] {
-  const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
-
-  return tile
-    ? { workspaceMode: tile.workspaceMode, workspaceTabTitle: tile.workspaceTabTitle }
-    : ($botChatScopes.get()[storedSessionId] ?? {})
-}
-
 /** The tab's CAPTION: a bot chat's owner name over the canonical stored title
  *  (#99152). The menu keeps `tileTitle` — rename/delete show the real row. */
 function tileCaption(storedSessionId: string): string {
@@ -885,7 +875,7 @@ function useTileMenuRow(storedSessionId: string): {
     const pinId = stored ? sessionPinId(stored) : storedSessionId
     const title = tileTitle(storedSessionId)
     const profile = stored?.profile
-    const renameable = workspaceSessionRenameable(tileWorkspaceScope(storedSessionId))
+    const renameable = workspaceSessionRenameable(sessionWorkspaceScope(storedSessionId))
     const key = `${pinId}\u0000${title}\u0000${profile ?? ''}\u0000${renameable}`
 
     if (cache.current?.key !== key) {

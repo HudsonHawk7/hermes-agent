@@ -11,6 +11,7 @@ import {
   resolveRememberedActivePane,
   setWorkspaceOwnerLabel,
   setWorkspaceScope,
+  workspaceIsCanonicalBotChat,
   workspaceOwnerTitle,
   workspaceSessionRenameable
 } from './workspace-scope'
@@ -75,6 +76,15 @@ describe('workspace session renameable', () => {
   // tab (workspaceMode 'bots' + a registered canonical tab title) loses the
   // verb. A session that merely happens to be open in Bot Mode keeps it, and
   // plain Sessions tabs are untouched (#124857).
+  it('names the canonical bot chat every surface must gate on', () => {
+    const botChat = { workspaceMode: 'bots' as const, workspaceOwnerKey: 'bot:alpha', workspaceTabTitle: 'Bot Chat' }
+
+    expect(workspaceIsCanonicalBotChat(botChat)).toBe(true)
+    expect(workspaceIsCanonicalBotChat({ workspaceMode: 'bots' })).toBe(false)
+    expect(workspaceIsCanonicalBotChat({ workspaceMode: 'sessions', workspaceTabTitle: 'Bot Chat' })).toBe(false)
+    expect(workspaceIsCanonicalBotChat(undefined)).toBe(false)
+  })
+
   it('gates Rename on the canonical bot-chat scope exactly where the caption takes over', () => {
     const botChat = { workspaceMode: 'bots' as const, workspaceOwnerKey: 'bot:alpha', workspaceTabTitle: 'Bot Chat' }
 

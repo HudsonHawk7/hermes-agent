@@ -17,6 +17,7 @@ afterEach(() => {
 // must still open on click.
 
 vi.mock('@/components/pane-shell/tree/store', () => ({
+  $newSessionTabAction: atom<(() => void) | null>(null),
   closeAllTreeTabs: vi.fn(),
   closeOtherTreeTabs: vi.fn(),
   closeTreeTabsToRight: vi.fn(),
@@ -52,6 +53,8 @@ vi.mock('@/i18n', () => ({
         row: {
           archive: 'Archive',
           branchFrom: 'Branch from here',
+          canonicalBotHint: (bot: string) => `${bot}'s main chat — start a New session to make a chat you can name`,
+          newSession: 'New session',
           copyId: 'Copy ID',
           copyIdFailed: 'Failed to copy ID',
           deleteDesc: (title: string) => `Delete ${title}?`,
@@ -482,7 +485,11 @@ it('exports a remote search result using the exact owner from its row', async ()
 it.each([false, true])('offers Move to project on another owner’s row (redesign=%s)', async redesign => {
   $shellChoice.set(redesign)
   render(
-    <SessionActionsMenu ownerRoute={{ connectionId: 'remote-b', profile: 'research' }} sessionId="remote" title="Remote">
+    <SessionActionsMenu
+      ownerRoute={{ connectionId: 'remote-b', profile: 'research' }}
+      sessionId="remote"
+      title="Remote"
+    >
       <button>Actions</button>
     </SessionActionsMenu>
   )
@@ -491,4 +498,57 @@ it.each([false, true])('offers Move to project on another owner’s row (redesig
   const move = await screen.findByRole('menuitem', { name: 'Move to project' })
 
   expect(move.getAttribute('aria-disabled')).toBeNull()
+})
+
+// A canonical Bot Chat is a HIDDEN identity row: its exact title is what Bot
+// Mode resolves by name, and the backend refuses a user rename (#95397). The
+// menu therefore offers only the verbs that can act on it — Branch, Archive,
+// Delete and Move to project are omitted (archive retires the identity title
+// in the same write; delete has no canonical guard at all) — and one plain
+// line points at where nameable chats live: New session.
+describe('SessionActionsMenu on a canonical Bot Chat', () => {
+  it('omits the identity verbs and points at New session', async () => {
+    const { $newSessionTabAction } = await import('@/components/pane-shell/tree/store')
+    const onNewSession = vi.fn()
+    $newSessionTabAction.set(onNewSession)
+
+    try {
+      render(
+        <SessionActionsMenu
+          canonicalBot="Solara"
+          onDelete={vi.fn()}
+          renameable={false}
+          sessionId="bot-chat"
+          title="Solara"
+        >
+          <button aria-label="Session actions" type="button">
+            ⋮
+          </button>
+        </SessionActionsMenu>
+      )
+
+      const trigger = screen.getByRole('button', { name: 'Session actions' })
+
+      fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+      fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+      fireEvent.click(trigger)
+
+      expect(await screen.findByRole('menu')).toBeTruthy()
+      expect(screen.getByText(/Solara's main chat/)).toBeTruthy()
+
+      for (const verb of [/rename/i, /branch/i, /archive/i, /^delete$/i, /move to project/i]) {
+        expect(screen.queryByRole('menuitem', { name: verb })).toBeNull()
+      }
+
+      // Reading verbs stay.
+      expect(screen.getByRole('menuitem', { name: /copy id/i })).toBeTruthy()
+      expect(screen.getByRole('menuitem', { name: /^export$/i })).toBeTruthy()
+      expect(screen.getByRole('menuitem', { name: /^pin$/i })).toBeTruthy()
+
+      fireEvent.click(screen.getByRole('menuitem', { name: /^new session$/i }))
+      expect(onNewSession).toHaveBeenCalledTimes(1)
+    } finally {
+      $newSessionTabAction.set(null)
+    }
+  })
 })
