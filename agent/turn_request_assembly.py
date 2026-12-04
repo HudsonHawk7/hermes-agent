@@ -164,10 +164,13 @@ def assemble_api_request(
             # Structural clone: the in-place sanitizers below must not write
             # through into agent.prefill_messages' nested containers.
             api_messages.insert(sys_offset + idx, _clone_message_for_send(pfm))
-        # Prefill rows are this turn's context, not older history: let their media through.
-        from agent.turn_media_policy import remember_allowed_media
 
-        remember_allowed_media(agent, api_messages)
+    # Snapshot the rows that may keep media immediately before the selection hook: this turn's row,
+    # the retained window and the prefill rows are the only ones allowed on the wire, and MoA has
+    # already appended to this turn's row (which changes its signature).
+    from agent.turn_media_policy import remember_allowed_media
+
+    remember_allowed_media(agent, api_messages)
 
     # Per-turn context selection hook: an engine may select/replace context for THIS
     # call only — request-only, fail-open, and independent of should_compress().

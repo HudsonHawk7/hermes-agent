@@ -270,6 +270,48 @@ def test_the_allowlist_does_not_survive_into_the_next_turn(tmp_path):
     assert sum(len(_media_parts(m)) for m in turn_two) == 1
 
 
+def test_an_allowlist_is_not_reused_by_the_next_request(tmp_path):
+    """The allowlist is consumed, so a request that skipped the build step is judged afresh."""
+    from agent.turn_media_policy import enforce_after_replacement_hook
+
+    _config()
+    earlier, _ = _turn(tmp_path, "old.png", "look at this")
+    now, _ = _turn(tmp_path, "now.png", "and now?")
+    agent = _Agent()
+    assert enforce_after_replacement_hook(agent, _request([earlier, now], agent=agent)) == 0
+    assert getattr(agent, "_turn_media_allowed", "unset") is None
+
+    # A hook hands over a request it built itself: the old picture is history again.
+    stray = [{"role": "user", "content": [{"type": "image_url",
+                                           "image_url": {"url": "data:image/png;base64,ZZ"}}]},
+             {"role": "user", "content": [{"type": "text", "text": "and now?"}]}]
+    assert enforce_after_replacement_hook(agent, stray) == 1
+    assert not _media_parts(stray[0])
+
+
+def test_a_row_rewritten_before_the_selection_hook_keeps_its_media(tmp_path):
+    """MoA appends to this turn's row after the build; the funnel re-snapshots, so the frame stays.
+
+    Ordering under test (agent/turn_request_assembly.py): build -> MoA/prefill -> remember -> select
+    -> enforce. A snapshot taken at build time would no longer match the rewritten row.
+    """
+    from agent.turn_media_policy import enforce_after_replacement_hook, remember_allowed_media
+
+    _config()
+    earlier, _ = _turn(tmp_path, "old.png", "look at this")
+    now, _ = _turn(tmp_path, "now.png", "and now?")
+    agent = _Agent()
+    request = _request([earlier, now], agent=agent)
+
+    # MoA context lands as a trailing text part on this turn's multimodal row.
+    request[-1]["content"] = [*request[-1]["content"], {"type": "text", "text": "\n\nmoa refs"}]
+    remember_allowed_media(agent, request)
+
+    assert enforce_after_replacement_hook(agent, request) == 0
+    assert len(_media_parts(request[-1])) == 1
+    assert not _media_parts(request[0])
+
+
 def test_a_hook_that_returns_the_current_turn_keeps_its_media(tmp_path):
     """The fail-closed direction: a clone of this turn's own row still carries its picture."""
     from agent.turn_media_policy import enforce_after_replacement_hook
