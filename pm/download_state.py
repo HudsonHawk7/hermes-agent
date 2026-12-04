@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import time
@@ -33,8 +34,24 @@ def partial_lock(root: Path, key: str, *, cancelled=None, wait: bool = True):
 GC_GRACE_SECONDS = 6 * 60 * 60
 
 
+def saved_ranges(side: Path) -> bool:
+    """True only when a sidecar proves at least one completed range survived."""
+    try:
+        record = json.loads(side.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    ranges = record.get("ranges") if isinstance(record, dict) else record
+    return isinstance(ranges, list) and bool(ranges)
+
+
 def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS) -> None:
-    """Do not let a GC snapshot race a downloader acquiring ownership."""
+    """Delete partial downloads no live owner holds.
+
+    A partial that saved no completed range goes on sight: nothing can resume
+    from it, so the file is an allocation holding none of the work it reserves.
+    One that did save ranges keeps the grace window, which a download resuming
+    in another process may be about to claim.
+    """
     if not root.is_dir():
         return
     keys = {path.stem for path in root.iterdir() if path.suffix in {".part", ".ranges"}}
@@ -45,7 +62,8 @@ def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS) -> 
                 continue
             pair = [root / f"{key}{suffix}" for suffix in (".part", ".ranges")]
             try:
-                if any(path.exists() and grace_seconds > 0 and now - path.stat().st_mtime < grace_seconds for path in pair):
+                resumable = saved_ranges(pair[1])
+                if resumable and any(path.exists() and grace_seconds > 0 and now - path.stat().st_mtime < grace_seconds for path in pair):
                     continue
                 for path in pair:
                     path.unlink(missing_ok=True)
