@@ -86,25 +86,90 @@ def effective_request_overrides(agent: Any) -> dict[str, Any]:
         overrides.update(
             resolve_fast_mode_overrides(getattr(agent, "model", None), provider=getattr(agent, "provider", None), base_url=base_url) or {}
         )
-    if "speed" in overrides and getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ()):
+    if fast_mode_marked_unavailable(agent):
         overrides.pop("speed", None)
+        if overrides.get("service_tier") in STATIC_TIERS:
+            overrides.pop("service_tier", None)
     from agent.codex_service_tiers import apply_daybreak, negotiate_request_tier
     negotiate_request_tier(agent, overrides)
     apply_daybreak(agent, overrides)
     return overrides
 
 
+# Words in a fast-mode 429 that mean the account has no fast access at all (no limit headers sent),
+# e.g. "Usage credits are required for fast mode."
+_NO_FAST_WORDS = ("credit", "not available", "not enabled", "unavailable", "no access", "not have access")
+#: The one line the user sees when a fast request is refused and retried at normal speed.
+FAST_UNAVAILABLE_NOTICE = "Fast mode is not available on this account; answered at normal speed."
+#: Status kind of that line, so surfaces can refresh the fast pill when it fires.
+FAST_STATUS_KIND = "fast_mode"
+
+
+def _request_was_fast(api_kwargs: dict) -> bool:
+    if api_kwargs.get("speed") == "fast" or (api_kwargs.get("extra_body") or {}).get("speed") == "fast":
+        return True
+    return api_kwargs.get("service_tier") in STATIC_TIERS
+
+
+def _error_text(api_error: Any) -> str:
+    parts = []
+    for attr in ("body", "message"):
+        try:
+            value = getattr(api_error, attr, None)
+        except Exception:  # health: allow BLE001 -- a broken error attribute is just no text
+            value = None
+        if value:
+            parts.append(str(value))
+    parts.append(str(api_error))
+    return " ".join(parts).lower()
+
+
 def fast_mode_unprovisioned(api_error: Any, api_kwargs: Any) -> bool:
-    """True for a 429 on a ``speed: "fast"`` request whose fast-mode limit header is 0. The
-    organization has no fast capacity for the model, so waiting or rotating keys cannot help."""
+    """True for a 429 on a fast request the account cannot serve fast: a fast-mode limit header
+    of 0, or a refusal that names fast mode itself ("Usage credits are required for fast mode").
+    Waiting, rotating keys or falling back cannot fix it; the same model at normal speed can."""
     if getattr(api_error, "status_code", None) != 429 or not isinstance(api_kwargs, dict):
         return False
-    if (api_kwargs.get("extra_body") or {}).get("speed") != "fast":
+    if not _request_was_fast(api_kwargs):
         return False
     headers = getattr(getattr(api_error, "response", None), "headers", None)
-    if headers is None:
-        return False
-    return any(str(headers.get(name, "")).strip() == "0" for name in _FAST_LIMIT_HEADERS)
+    limits = [str(headers.get(name, "")).strip() for name in _FAST_LIMIT_HEADERS] if headers is not None else []
+    if "0" in limits:
+        return True
+    if any(limit.isdigit() for limit in limits):
+        return False  # a real fast limit that ran out is transient: the retry-after path owns it
+    text = _error_text(api_error)
+    return "fast mode" in text and any(word in text for word in _NO_FAST_WORDS)
+
+
+def fast_mode_marked_unavailable(agent: Any) -> bool:
+    """True when this session learned the agent's current model has no fast capacity."""
+    return getattr(agent, "model", None) in (getattr(agent, "_fast_mode_unavailable_models", None) or ())
+
+
+def rescope_fast_overrides(agent: Any) -> None:
+    """Re-derive the pinned fast keys for the route the agent is on NOW. Called on every fallback,
+    restore and model switch: the previous model's ``speed`` / ``service_tier`` must never ride
+    into a provider that does not take it (an OpenAI-wire client raises TypeError on ``speed``).
+    Capability comes only from ``resolve_fast_mode_overrides``; a model without fast gets none."""
+    overrides = dict(getattr(agent, "request_overrides", None) or {})
+    overrides.pop("speed", None)
+    if overrides.get("service_tier") in STATIC_TIERS:  # a caller's own non-fast tier (e.g. flex) is not ours to drop
+        overrides.pop("service_tier", None)
+    tier = getattr(agent, "service_tier", None)
+    if tier in STATIC_TIERS:
+        from hermes_cli.models import resolve_fast_mode_overrides
+        base_url = getattr(agent, "base_url", None)
+        if getattr(agent, "api_mode", None) == "anthropic_messages":
+            base_url = getattr(agent, "_anthropic_base_url", None) or base_url
+        try:
+            fast = resolve_fast_mode_overrides(
+                getattr(agent, "model", None), provider=getattr(agent, "provider", None), base_url=base_url,
+                tier="ultrafast" if tier == "ultrafast" else None)
+        except Exception:  # health: allow BLE001 -- unknown capability means no fast key, never a stale one
+            fast = None
+        overrides.update(fast or {})
+    agent.request_overrides = overrides
 
 
 def mark_fast_mode_unavailable(agent: Any) -> bool:

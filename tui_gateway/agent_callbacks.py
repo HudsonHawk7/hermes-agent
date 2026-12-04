@@ -115,9 +115,34 @@ def _agent_presentation_enabled(sid: str, *, diagnostic: bool) -> bool:
 def _agent_status_update(sid: str, kind: str, text: str | None = None) -> None:
     from agent.conversation_compression import compaction_status_kind
     from gateway.warning_notifications import is_warning_status
+    if kind in _ROUTE_CHANGE_STATUS_KINDS:
+        _emit_route_session_info(sid)  # the pill must not wait for turn end to show the new route
     if not _agent_presentation_enabled(sid, diagnostic=is_warning_status(kind, text if text is not None else kind)):
         return
     _status_update(sid, compaction_status_kind(kind, text), None if text is None else str(text))
+
+
+def _route_change_status_kinds() -> frozenset:
+    from agent.fallback_notice import FALLBACK_STATUS_KIND
+    from agent.fast_mode import FAST_STATUS_KIND
+    return frozenset({FALLBACK_STATUS_KIND, FAST_STATUS_KIND})
+
+
+_ROUTE_CHANGE_STATUS_KINDS = _route_change_status_kinds()
+
+
+def _emit_route_session_info(sid: str) -> None:
+    """Push ``session.info`` after a mid-turn fallback or fast refusal. Sent even when warnings are
+    muted: it is state, not a notice."""
+    with _sessions_lock:
+        session = _sessions.get(sid)
+    agent = (session or {}).get("agent")
+    if agent is None:
+        return
+    try:
+        _emit("session.info", sid, _session_info(agent, session))
+    except Exception:
+        logger.debug("failed to emit session.info after a route change", exc_info=True)
 
 
 def _agent_thinking_update(sid: str, text: str) -> None:

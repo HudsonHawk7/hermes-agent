@@ -186,11 +186,11 @@ def test_recovery_retries_at_standard_speed_before_classification():
     printed = []
     agent = SimpleNamespace(
         model="claude-opus-5", provider="anthropic", log_prefix="", _fast_mode_unavailable_models=set(),
-        _vprint=lambda *a, **k: printed.append(" ".join(str(x) for x in a)),
+        _emit_status_kind=lambda kind, text, origin=None: printed.append((kind, str(text))),
     )
     retry, prompt = recover_before_classification(
         agent, _FastRateLimitError("0"), messages=[], api_messages=[], api_kwargs=_FAST_KWARGS, active_system_prompt="sys",
     )
     assert (retry, prompt) == (True, "sys")
     assert agent._fast_mode_unavailable_models == {"claude-opus-5"}
-    assert any("standard speed" in line for line in printed)
+    assert printed == [(fast_mode.FAST_STATUS_KIND, "Fast mode is not available on this account; answered at normal speed.")]
