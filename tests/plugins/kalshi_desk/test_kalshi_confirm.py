@@ -58,6 +58,17 @@ def test_prepare_says_what_the_confirm_must_show(desk):
     assert "outside this desk" in confirm["counted"]
 
 
+def test_prepare_answers_exactly_the_fields_a_confirm_shows(desk):
+    """Moved down from the route test: the desk's ticket routes refuse in this build (no Send screen), so the shape of
+    a prepared confirm is held at the connector."""
+    conn, _transport = desk(NO_POSITION)
+    confirm = _prepare(conn)
+    assert set(confirm) == {"client_order_id", "ticker", "side", "price_cents", "count", "environment",
+                            "prepared_at", "expires_at", "action", "contract_cents", "fee_cents", "total_cents",
+                            "order_cap_cents", "daily_cap_cents", "spent_today_cents", "remaining_today_cents",
+                            "remaining_after_cents", "netting", "warnings", "counted", "fee_basis", "terms_digest"}
+
+
 def test_send_uses_the_confirms_own_id_and_stored_terms_once(desk):
     conn, transport = desk(NO_POSITION, created(client_order_id="ignored"))
     confirm = _prepare(conn)

@@ -4,7 +4,7 @@ import { useId, useState } from 'react'
 import { h } from '../jsx.mjs'
 import { dollars, restReason, signed } from '../pane.mjs'
 import { openingLogBadge, shortTicker, timeLabel, withoutKey } from '../format.mjs'
-import { LIVE_NOT_INSTALLED, fact, hasSnapshot, kpi, marketLabel, readingLine, red, tone } from '../ui.mjs'
+import { LIVE_NOT_INSTALLED, fact, hasSnapshot, kpi, marketLabel, paperNote, readingLine, red, tone } from '../ui.mjs'
 import { registerWidget } from '../registry.mjs'
 import { tickerName } from '../store.mjs'
 
@@ -130,4 +130,4 @@ function OpeningWidget({ state, store }) {
   return h(Opening, { key: state.shot.owner || 'desk', shot: state.shot, nameOf: ticker => tickerName(state, store.now(), ticker), onSave: store.saveRule })
 }
 
-registerWidget({ id: 'opening', title: 'Opening limits', defaultOn: false, span: 12, minSpan: 4, dock: null, render: OpeningWidget })
+registerWidget({ id: 'opening', title: 'Opening limits', defaultOn: false, span: 12, minSpan: 4, dock: null, note: paperNote(), render: OpeningWidget })

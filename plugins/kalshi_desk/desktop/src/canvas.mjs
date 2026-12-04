@@ -10,11 +10,11 @@ import { DESK_CSS } from './desk-theme.mjs'
 import { CANVAS_CSS } from './canvas-css.mjs'
 import { GRID_COLUMNS, ROW_GAP_PX, addWidget, arrange, closeWidget, defaultLayout, moveWidget, nudgeWidget, resizeWidget, rowsFor, rowsHeight, sizeOf, sizeWords, stepSize, toggleExpand } from './layout.mjs'
 import { widgetList } from './registry.mjs'
+import { SaidAloud, SaidInBar, sameLayout, useSaying } from './said.mjs'
 import { TopBar } from './topbar.mjs'
 import { useDesk } from './ui.mjs'
 
 const KEY_MOVES = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }
-
 // The corner handle: drag it to a new size, or press the arrow keys on it (left/right one column, up/down one row).
 // A drag shows the size it would take as it goes and saves it once, on release.
 function ResizeHandle({ widget, size, frame, onSize, onPreview }) {
@@ -148,11 +148,11 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
   const [menu, setMenu] = useState(false)
   const [dragId, setDragId] = useState(null)
   const [focus, setFocus] = useState({ id: null, n: 0 })
-  const [said, setSaid] = useState('')
+  const [said, setSaid] = useSaying(store)
   const addButton = useRef(null)
   const menuId = `kd-widget-menu${uid}`
   const save = next => store.setLayout(next)
-  const place = (next, id) => `${widgets.find(item => item.id === id).title} moved to position ${next.order.indexOf(id) + 1} of ${next.order.length}`
+  const place = (next, id, before = null) => `${widgets.find(item => item.id === id).title} ${before && sameLayout(next, before) ? 'is already at' : 'moved to'} position ${next.order.indexOf(id) + 1} of ${next.order.length}`
   const focusAdd = () => {
     if (addButton.current) addButton.current.focus()
   }
@@ -169,11 +169,14 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
         onClick: () => {
           // in Live mode the Account widget is part of the desk: it holds the caps and says why Send is off
           const base = defaultLayout(widgets)
-          save(state.shot && state.shot.mode === 'live' && widgets.some(widget => widget.id === 'account') ? addWidget(base, 'account') : base)
+          const next = state.shot && state.shot.mode === 'live' && widgets.some(widget => widget.id === 'account') ? addWidget(base, 'account') : base
+          const already = sameLayout(next, layout)
+          if (!already) save(next)
           setMenu(false)
-          setSaid('Layout reset to the default')
+          setSaid(already ? 'Layout is already the default' : 'Layout reset to the default')
         },
       }, 'Reset layout'),
+      h(SaidInBar, { said }),
       state.layoutKept ? null : h('span', { className: 'fdesk-fine kd-nokeep' }, 'This Hermes gives the pane no storage, so the layout resets when the pane reloads.')),
     menu
       ? h('div', { id: menuId, className: 'kd-menu', role: 'group', 'aria-label': 'Closed widgets', onKeyDown: event => { if (event.key === 'Escape') { setMenu(false); focusAdd() } } },
@@ -193,7 +196,7 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
           }, `+ ${widget.title}`))
           : [h('p', { key: 'none', className: 'fdesk-fine' }, 'Every widget is on the canvas.')]))
       : null,
-    h('p', { className: 'kd-sr', role: 'status', 'aria-live': 'polite' }, said),
+    h(SaidAloud, { said }),
     // a snapshot that could not be read is said above every widget; the last good snapshot, if any, stays underneath
     state.shot.read_error ? h('p', { className: 'kalshi-null fdesk-null kalshi-read-error kd-read-error' }, `The desk could not be read: ${state.shot.read_error}`) : null,
     h('div', { className: `kd-stage${dock.length ? ' with-dock' : ''}` },
@@ -219,7 +222,7 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
             const next = nudgeWidget(layout, widget.id, delta)
             save(next)
             setFocus(current => ({ id: widget.id, n: current.n + 1 }))
-            setSaid(place(next, widget.id))
+            setSaid(place(next, widget.id, layout))
           },
           onClose: () => {
             save(closeWidget(layout, widget.id))
@@ -231,9 +234,11 @@ export function Desk({ state, store, where = 'pane', onOpenPage = null }) {
             setSaid(layout.expanded === widget.id ? `${widget.title} back to its size` : `${widget.title} expanded`)
           },
           onSize: change => {
-            const next = change(store.state.layout)
+            const before = store.state.layout
+            const next = change(before)
             save(next)
-            setSaid(sizeWords(widget.title, sizeOf(next, widget)))
+            const words = sizeWords(widget.title, sizeOf(next, widget))
+            setSaid(sameLayout(next, before) ? `${words}; that is as far as it goes` : words)
           },
         })),
         canvas.length ? null : h('p', { className: 'fdesk-fine kd-empty' }, 'Every widget is closed. + Widget brings one back.')),

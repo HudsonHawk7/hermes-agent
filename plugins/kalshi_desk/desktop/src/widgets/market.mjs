@@ -4,10 +4,11 @@
 // open ones. Markets are named in plain words, the ticker in small type under the name.
 import { useEffect, useId, useRef, useState } from 'react'
 import { h } from '../jsx.mjs'
-import { clockLabel, closesLabel, isSettled, lineGeometry, quotePrice, quoteWord, rowBadge, sourceWords, strikeLines, strikeWindow, usdText, volumeText } from '../format.mjs'
-import { red } from '../ui.mjs'
+import { clockLabel, closesLabel, isSettled, lineGeometry, oldWords, quoteLine, quoteSaid, quoteWord, rowBadge, sourceWords, strikeLines, strikeWindow, usdText, volumeText } from '../format.mjs'
+import { PinButton, red } from '../ui.mjs'
+import { restReason } from '../pane.mjs'
 import { registerWidget } from '../registry.mjs'
-import { RANGES, RANGE_MINUTES, flashClass, marketQuote, namer, quoteAgeMs, selectedMarket, spotPrice } from '../store.mjs'
+import { RANGES, RANGE_MINUTES, flashClass, marketQuote, namer, quoteAgeMs, selectedMarket, spotPrice, watchlistTickers } from '../store.mjs'
 
 const RANGE_WORDS = { live: 'LIVE', '5m': '5m', '15m': '15m', '1h': '1H' }
 const NEAR_SPOT = 12
@@ -156,24 +157,23 @@ function MarketChart({ state, store, market }) {
 }
 
 // "4 s old" for a quote /live sent as stale, in amber beside the dimmed number; null for a fresh one.
-function oldWords(state, store, row) {
+function staleWords(state, store, row) {
   if (!row || row.stale !== true) return null
-  const age = quoteAgeMs(state, row, store.now())
-  return age == null ? 'old' : `${Math.round(age / 1000)} s old`
+  return oldWords(quoteAgeMs(state, row, store.now()))
 }
 
 function QuoteBox({ state, store, market, side }) {
   const settled = isSettled(market)
-  const ask = quoteWord(market, side, 'ask')
+  const ask = quoteSaid(market, side, 'ask')
   const SIDE = side === 'yes' ? 'Yes' : 'No'
-  const old = settled ? null : oldWords(state, store, market)
+  const old = settled ? null : staleWords(state, store, market)
   return h('button', { type: 'button', className: `kd-qbtn ${side}`, 'aria-pressed': state.ticket.side === side ? 'true' : 'false', onClick: () => store.setTicket({ side, auto: true }) },
     h('span', { className: 'l' }, SIDE),
     h('span', { className: `v kd-num ${old ? 'kd-stale-v ' : ''}${flashClass(state, `${market.ticker}:${side}_ask_dollars`)}` }, settled ? (market.result === side ? '$1' : '0¢') : ask),
     h('span', { className: 's kd-num' },
       settled
         ? `settled ${market.result}`
-        : market.missing ? 'the live feed has no quote for this market' : `bid ${quotePrice(market, side, 'bid')} · ask ${quotePrice(market, side, 'ask')}`,
+        : market.missing ? 'the live feed has no quote for this market' : quoteLine(market, side),
       old ? h('span', { className: 'kd-old' }, ` · ${old}`) : null))
 }
 
@@ -186,7 +186,9 @@ function MarketHead({ state, store, market, spot, words }) {
   return h('div', { className: 'kalshi-quote-card' },
     h('div', { className: 'kd-mhead' },
       h('div', { className: 'kd-mname' },
-        h('div', { className: 'kd-mtitle' }, words),
+        h('div', { className: 'kd-mtitle-row' },
+          h('div', { className: 'kd-mtitle' }, words),
+          h(PinButton, { ticker: market.ticker, words, pinned: watchlistTickers(state).includes(market.ticker), onPin: store.pin })),
         h('div', { className: 'kd-mtick' }, `${market.ticker} · ${closesLabel(market, timeZone)}`)),
       h('div', { className: 'kd-beat' },
         h('div', { className: 'l' }, `${beat.label} `, h('b', { className: 'kd-num' }, beat.target)),
@@ -214,10 +216,10 @@ function StrikeRow({ state, store, row, on, name }) {
   const quote = marketQuote(state, row)
   const timeZone = state.shot && state.shot.timezone
   const words = name(quote)
-  const old = oldWords(state, store, quote)
+  const old = staleWords(state, store, quote)
   const dim = old ? 'kd-stale-v ' : ''
   const said = old ? `, ${old}` : ''
-  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+  return h('div', { className: 'kd-strike-wrap' }, h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}${old ? ' stale' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
     h('span', { className: 'kd-sname' },
       h('span', { className: 'title' }, words),
       h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(quote, timeZone)} · vol ${volumeText(quote.volume_fp)}`,
@@ -227,16 +229,104 @@ function StrikeRow({ state, store, row, on, name }) {
       : [
         h('span', { key: 'yes', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:yes_ask_dollars`)}`, 'aria-label': `Yes ask ${quoteWord(quote, 'yes', 'ask')}${said}` }, quoteWord(quote, 'yes', 'ask')),
         h('span', { key: 'no', className: `kd-px kd-num ${dim}${flashClass(state, `${row.ticker}:no_ask_dollars`)}`, 'aria-label': `No ask ${quoteWord(quote, 'no', 'ask')}${said}` }, quoteWord(quote, 'no', 'ask')),
-      ])
+      ]),
+  h(PinButton, { ticker: row.ticker, words, pinned: watchlistTickers(state).includes(row.ticker), onPin: store.pin }))
 }
 
 function SettledRow({ state, store, row, on, name }) {
   const badge = rowBadge(row)
-  return h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+  const words = name(row)
+  return h('div', { className: 'kd-strike-wrap' },
+    h('button', { type: 'button', className: `fdesk-row kd-strike${on ? ' on' : ''}`, 'data-ticker': row.ticker, 'aria-pressed': on ? 'true' : 'false', onClick: () => store.selectMarket(row.ticker) },
+      h('span', { className: 'kd-sname' },
+        h('span', { className: 'title' }, words),
+        h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(row, state.shot && state.shot.timezone)}`)),
+      h('span', { className: 'kd-px kd-result' }, h('span', { className: `fdesk-badge ${badge.kind}` }, badge.kind === 'yes' || badge.kind === 'no' ? `${badge.label} won` : badge.label))),
+    h(PinButton, { ticker: row.ticker, words, pinned: watchlistTickers(state).includes(row.ticker), onPin: store.pin }))
+}
+
+export const SEARCH_WAIT_MS = 400
+
+// One market found across Kalshi: its event and outcome in Kalshi's words, when it closes, its Yes and No asks
+// from Kalshi's list; a click opens it on the desk (Market card, book, ticket and review follow).
+function FoundRow({ state, store, row, timeZone, onOpened }) {
+  const outcome = row.yes_sub_title || row.title || row.ticker
+  const words = row.event_title && row.event_title !== outcome ? `${row.event_title}: ${outcome}` : outcome
+  return h('li', { className: 'kd-found', 'data-ticker': row.ticker },
+    h('button', {
+      type: 'button',
+      className: 'kd-found-open',
+      onClick: () => {
+        store.selectMarket(row.ticker, row)
+        onOpened(words)
+      },
+    },
     h('span', { className: 'kd-sname' },
-      h('span', { className: 'title' }, name(row)),
-      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(row, state.shot && state.shot.timezone)}`)),
-    h('span', { className: 'kd-px kd-result' }, h('span', { className: `fdesk-badge ${badge.kind}` }, badge.kind === 'yes' || badge.kind === 'no' ? `${badge.label} won` : badge.label)))
+      h('span', { className: 'title' }, words),
+      h('span', { className: 'meta' }, `${row.ticker} · ${closesLabel(row, timeZone)}`)),
+    h('span', { className: 'kd-found-px kd-num', 'aria-label': `Yes ask ${quoteWord(row, 'yes', 'ask')}, No ask ${quoteWord(row, 'no', 'ask')}` },
+      `Yes ${quoteWord(row, 'yes', 'ask')} · No ${quoteWord(row, 'no', 'ask')}`)),
+    h(PinButton, { ticker: row.ticker, words, pinned: watchlistTickers(state).includes(row.ticker), onPin: store.pin }))
+}
+
+// "Search all of Kalshi": every open Kalshi market by its words, asked 400 ms after the typing stops, at most 25
+// rows. A failed or turned-away read is said in Kalshi's words; nothing is retried behind the owner's back.
+function KalshiSearch({ state, store }) {
+  const [query, setQuery] = useState('')
+  const [found, setFound] = useState({ status: 'idle', answer: null, error: null })
+  const [opened, setOpened] = useState('')
+  const timer = useRef(null)
+  const asked = useRef(0)
+  useEffect(() => () => {
+    if (timer.current != null) store.cancel(timer.current)
+  }, [store])
+  async function run(words) {
+    timer.current = null
+    const mine = ++asked.current
+    setFound({ status: 'busy', answer: null, error: null })
+    try {
+      const answer = await store.searchKalshi(words)
+      if (mine === asked.current) setFound({ status: 'done', answer: answer && Array.isArray(answer.results) ? answer : { results: [], notes: [] }, error: null })
+    } catch (error) {
+      if (mine === asked.current) setFound({ status: 'error', answer: null, error: restReason(error) })
+    }
+  }
+  function change(value) {
+    setQuery(value)
+    setOpened('')
+    if (timer.current != null) store.cancel(timer.current)
+    timer.current = null
+    asked.current += 1
+    const words = value.trim()
+    if (words.length < 2) {
+      setFound({ status: words ? 'short' : 'idle', answer: null, error: null })
+      return
+    }
+    setFound({ status: 'waiting', answer: null, error: null })
+    timer.current = store.later(() => run(words), SEARCH_WAIT_MS)
+  }
+  const timeZone = state.shot && state.shot.timezone
+  const answer = found.answer
+  let body = null
+  if (found.status === 'short') body = h('p', { className: 'fdesk-fine kd-search-say' }, 'Type at least 2 characters to search Kalshi.')
+  else if (found.status === 'waiting' || found.status === 'busy') body = h('p', { className: 'fdesk-fine kd-search-say', role: 'status' }, 'Searching Kalshi…')
+  else if (found.status === 'error') body = h('p', { className: 'kalshi-null fdesk-null kd-search-error', role: 'alert' }, found.error)
+  else if (found.status === 'done') {
+    const notes = (answer.notes || []).map((note, index) => h('p', { key: `note-${index}`, className: 'fdesk-fine kd-search-note' }, note))
+    body = answer.results.length
+      ? h('div', null,
+        h('p', { className: 'fdesk-fine kd-search-say', role: 'status' }, answer.total > answer.results.length
+          ? `The first ${answer.results.length} of ${answer.total} open markets that match, soonest close first.`
+          : `${answer.results.length} open market${answer.results.length === 1 ? '' : 's'} match, soonest close first.`),
+        h('ul', { className: 'kd-found-list', 'aria-label': 'Kalshi markets found' },
+          ...answer.results.map(row => h(FoundRow, { key: row.ticker, state, store, row, timeZone, onOpened: setOpened }))),
+        ...notes)
+      : h('div', null, h('p', { className: 'fdesk-fine kd-search-say', role: 'status' }, `No open Kalshi market matches “${query.trim()}”.`), ...notes)
+  }
+  return h('section', { className: 'kd-kalshi-search', 'aria-label': 'Search all of Kalshi' },
+    h('input', { className: 'fdesk-search', type: 'search', placeholder: 'Search all of Kalshi: a word, a name, a ticker', 'aria-label': 'Search all of Kalshi', value: query, onChange: event => change(event.target.value) }),
+    body,
+    opened ? h('p', { className: 'kd-book-set kd-search-opened', role: 'status' }, `${opened} is open on the desk.`) : null)
 }
 
 function MarketWidget({ state, store }) {
@@ -273,15 +363,18 @@ function MarketWidget({ state, store }) {
         h('select', { value: markets.selected_event || '', onChange: event => store.setEvent(event.target.value) },
           ...events.map(item => h('option', { key: item.event_ticker, value: item.event_ticker }, item.sub_title || item.title || item.event_ticker))))
       : null,
+    h(KalshiSearch, { state, store }),
     h(MarketHead, { state, store, market, spot, words: market ? name(market) : '' }),
     h(MarketChart, { state, store, market }),
-    h('input', { className: 'fdesk-search', type: 'search', placeholder: 'Search strike, time or ticker', 'aria-label': 'Search markets', value: query, onChange: event => setQuery(event.target.value) }),
+    h('input', { className: 'fdesk-search', type: 'search', placeholder: 'Search this list: strike, time or ticker', 'aria-label': 'Search markets', value: query, onChange: event => setQuery(event.target.value) }),
     state.marketsError ? red(`The markets list could not be read: ${state.marketsError}`) : null,
     markets && markets.error ? red(markets.error) : null,
     !markets
       ? (state.marketsError ? null : h('p', { className: 'kalshi-reading fdesk-reading' }, 'Reading the markets…'))
       : h('div', null,
-        h('p', { className: 'fdesk-fine kd-list-say' }, 'Open markets. Click one to chart and trade it.'),
+        h('p', { className: 'fdesk-fine kd-list-say' }, markets.partial
+          ? `Open markets, a partial list: Kalshi did not list them all in time.${state.selection.kept ? ' The market you picked is not in it and stays picked until Kalshi says it closed.' : ''} Click one to chart and trade it.`
+          : 'Open markets. Click one to chart and trade it.'),
         h('div', { className: 'kd-list-head' }, h('span', null, 'Market'), h('span', null, 'Yes ask'), h('span', null, 'No ask')),
         view.rows.length
           ? h('div', { className: 'kalshi-market-rows' }, ...view.rows.map(row => h(StrikeRow, { key: row.ticker, state, store, row, name, on: row.ticker === pickedTicker })))

@@ -3,9 +3,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  averagePrice, barGeometry, bidCents, breakEven, centicentsText, closesLabel, dayKey, feeEstimateCents, feeTrades, fillHistory, heldRows,
-  lagWords, lineGeometry, marketWords, openPnl, percentText, quotePrice, quoteWord, restingRows, resultWord, rowBadge, secondsClock, shortClock,
-  shortTicker, sourceWords, strikeLines, strikeText, timeLabel, timeLeft, volumeText,
+  averagePrice, barGeometry, bidCents, breakEven, centicentsText, closesLabel, dayKey, feeEstimateCents, feeTrades, fillHistory, heldCost, heldCount, heldRows,
+  lagWords, lineGeometry, marketWords, NOT_QUOTED, openPnl, percentText, quoteLine, quotePrice, quoteSaid, quoteWord, restingRows, resultWord, rowBadge, secondsClock, shortClock,
+  shortTicker, sourceWords, strikeLines, strikeText, timeLabel, timeLeft, untilCloseWords, volumeText,
 } from '../src/format.mjs'
 
 const CT = 'America/Chicago'
@@ -212,6 +212,23 @@ test('C: open P&L is marked to the live bid when there is one, else to the last 
   assert.deepEqual(openPnl({ ...BOOK[0], unrealized_cents: null }, null), { cents: null, mark: 59, live: false })
 })
 
+test('a buy row part sold holds only what is left, at what that part cost; one sold away is no longer held', () => {
+  const part = { ...BOOK[0], status: 'filled', contracts: 2, filled: 2, sold: 1, sold_cost_cents: 62 }
+  assert.equal(heldCount(part), 1)
+  assert.equal(heldCost(part), 62)
+  assert.equal(heldCount({ filled: 1, sold: 3 }), 0, 'never below nothing')
+  assert.equal(heldCost({}), 0)
+  assert.deepEqual(openPnl(part, { yes_bid_dollars: '0.6100' }), { cents: -1, mark: 61, live: true }, '1 x 61¢ less the 62¢ the held one cost')
+  assert.deepEqual(heldRows([part, { ...part, id: 'gone', sold: 2, sold_cost_cents: 124 }]).map(row => row.id), ['p1'])
+})
+
+test('a resting paper order expires when its market closes, said at the close\'s own clock, with the date when not today', () => {
+  const now = Date.parse('2026-12-03T17:40:00Z')
+  assert.equal(untilCloseWords('2026-12-03T18:00:00Z', CT, now), 'until the market closes at 12:00 PM')
+  assert.equal(untilCloseWords('2026-12-04T15:15:00Z', CT, now), 'until the market closes at 9:15 AM on Dec 4')
+  assert.equal(untilCloseWords(null, CT, now), 'until the market closes', 'a close the desk does not know is not made up')
+})
+
 test('C: fills history is one line per filled buy, newest first, with its result and P&L', () => {
   const lines = fillHistory(BOOK, ticker => (ticker === 'T-1' ? { yes_bid_dollars: '0.6100' } : null))
   assert.deepEqual(lines.map(line => [line.row.id, line.at, line.contracts, line.price, line.fee, line.result, line.pnl]), [
@@ -250,4 +267,31 @@ test('E: the lag sentence appears at a 2¢ gap or more on either side, never und
   assert.equal(lagWords({ yes_ask_gap_c: -1, no_ask_gap_c: -4 }), 'Kalshi\'s listed quote is 4¢ behind this book')
   assert.equal(lagWords({ yes_ask_gap_c: null, no_ask_gap_c: null }), null)
   assert.equal(lagWords(null), null)
+})
+
+// 2: the e2e run's hourly-range market with an empty book showed "—" on the Market card (13 of 16 runs).
+test('2: an empty side of a book-priced row is said in words on the card and the ticket, never a dash', () => {
+  // the row feed.py quote_from_book makes from {yes: [], no: []}: every side None, priced from the book
+  const empty = {
+    ticker: 'KXBTC-26DEC0311-B52650', quote_source: 'book', quote_ts_ms: 1,
+    yes_bid_dollars: null, yes_ask_dollars: null, no_bid_dollars: null, no_ask_dollars: null,
+    yes_bid_cents: null, yes_ask_cents: null, no_bid_cents: null, no_ask_cents: null,
+  }
+  assert.equal(quoteSaid(empty, 'yes', 'ask'), 'no ask')
+  assert.equal(quoteSaid(empty, 'no', 'ask'), 'no ask')
+  assert.equal(quoteSaid(empty, 'yes', 'bid'), 'no bid')
+  assert.equal(quoteLine(empty, 'yes'), 'no bid · no ask')
+  const oneSided = { ...empty, yes_bid_dollars: '0.3000', no_ask_dollars: '0.7000' }
+  assert.equal(quoteLine(oneSided, 'yes'), 'bid 30¢ · no ask')
+  assert.equal(quoteLine(oneSided, 'no'), 'no bid · ask 70¢')
+  assert.equal(quoteLine({ ...empty, missing: true }, 'yes'), 'no fresh quote · no fresh quote')
+  assert.equal(quoteWord(empty, 'yes', 'ask'), 'no ask', 'the list rows say it too')
+})
+
+test('2: a row nothing has priced yet is "not quoted yet" on the card and ticket; the list keeps its dash filler', () => {
+  const bare = { ticker: 'KXBTC15M-X' }
+  assert.equal(quoteWord(bare, 'yes', 'ask'), '—')
+  assert.equal(quoteSaid(bare, 'yes', 'ask'), NOT_QUOTED)
+  assert.equal(quoteLine(bare, 'yes'), NOT_QUOTED)
+  assert.equal(quoteLine({ ticker: 'T', yes_bid_dollars: '0.6100', yes_ask_dollars: '0.6200' }, 'yes'), 'bid 61¢ · ask 62¢')
 })

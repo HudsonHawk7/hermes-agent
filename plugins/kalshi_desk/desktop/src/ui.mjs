@@ -1,6 +1,7 @@
 // Small view pieces every widget shares, and the hook that keeps the pane on the store's latest state.
 import { useEffect, useState } from 'react'
 import { h } from './jsx.mjs'
+import { restReason } from './pane.mjs'
 
 // The words for a live mode this build does not have, the same as the snapshot's own reason.
 export const LIVE_NOT_INSTALLED = 'Live trading is not installed in this build.'
@@ -23,6 +24,17 @@ export function readingLine() {
 
 export function hasSnapshot(shot) {
   return Boolean(shot && shot.snapshot_time)
+}
+
+// A widget fed by the paper book (or the Contest's paper money) says "Paper" in its header while the desk is in Live,
+// where the top bar's mode is the Kalshi account and these numbers are not. `more` is the widget's own note, if any.
+export const PAPER_WORD = 'Paper'
+export function paperNote(more = () => null) {
+  return state => {
+    const own = more(state)
+    if (!(state.shot && state.shot.mode === 'live')) return own
+    return own ? `${PAPER_WORD} · ${own}` : PAPER_WORD
+  }
 }
 
 export function red(text) {
@@ -54,6 +66,33 @@ export function gate(title, text, isRed) {
     h('h3', null, title),
     h('p', { className: isRed ? 'kalshi-null fdesk-null' : undefined }, text),
   )
+}
+
+// The watchlist star of one market: ☆ pins it, ★ unpins it, named for what it does. A refusal (the list is full,
+// this Hermes cannot write settings) is one red sentence beside it; the next press clears it.
+export function PinButton({ ticker, words, pinned, onPin }) {
+  const [state, setState] = useState({ busy: false, error: null })
+  async function press() {
+    setState({ busy: true, error: null })
+    try {
+      await onPin(ticker, !pinned)
+      setState({ busy: false, error: null })
+    } catch (error) {
+      setState({ busy: false, error: restReason(error) })
+    }
+  }
+  const name = words || ticker
+  return h('span', { className: 'kd-pinbox' },
+    h('button', {
+      type: 'button',
+      className: `kd-pin${pinned ? ' on' : ''}`,
+      'aria-label': pinned ? `Remove ${name} from the watchlist` : `Add ${name} to the watchlist`,
+      'aria-pressed': pinned ? 'true' : 'false',
+      'data-pin': ticker,
+      disabled: state.busy,
+      onClick: press,
+    }, pinned ? '★' : '☆'),
+    state.error ? h('span', { className: 'kalshi-null fdesk-null kd-pin-error', role: 'alert' }, state.error) : null)
 }
 
 // A market as the desk names it, with its ticker under it in small type. A market the desk cannot name is its

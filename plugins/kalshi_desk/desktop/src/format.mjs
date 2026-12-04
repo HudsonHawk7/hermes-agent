@@ -177,15 +177,35 @@ export function deciCents(text) {
 // says its age); only a row /live was asked for and has nothing at all for is "no fresh quote".
 export const NO_FRESH_QUOTE = 'no fresh quote'
 
+// A row /live priced (`quote_source` book or list) with nothing on a side is an empty side of the book: "no ask",
+// never a dash. A dash is left only for a row nothing has priced yet, a table filler.
 export function quoteWord(row, side, kind) {
   if (!row) return '—'
   if (row.missing) return NO_FRESH_QUOTE
   const units = unitsOf(row[`${side}_${kind}_dollars`])
   if (units != null) return units <= 0 || units >= 10000 ? `no ${kind}` : priceText(units)
   const cents = row[`${side}_${kind}_cents`]
-  if (cents == null) return '—'
+  if (cents == null) return row.quote_source ? `no ${kind}` : '—'
   const value = Number(cents)
   return value <= 0 || value >= 100 ? `no ${kind}` : `${value}¢`
+}
+
+// The Market card and the ticket never show a bare dash: what quoteWord leaves as one is said in words.
+export const NOT_QUOTED = 'not quoted yet'
+
+export function quoteSaid(row, side, kind) {
+  const word = quoteWord(row, side, kind)
+  return word === '—' ? NOT_QUOTED : word
+}
+
+// One side's bid and ask for the card's line, each in words when it has no price: "bid 62¢ · ask 63¢",
+// "no bid · ask 63¢", "no bid · no ask".
+export function quoteLine(row, side) {
+  if (quoteSaid(row, side, 'bid') === NOT_QUOTED && quoteSaid(row, side, 'ask') === NOT_QUOTED) return NOT_QUOTED
+  return ['bid', 'ask'].map(kind => {
+    const word = quoteSaid(row, side, kind)
+    return /\d¢$/.test(word) ? `${kind} ${word}` : word
+  }).join(' · ')
 }
 
 // The same quote for a line that names it itself ("bid 62¢ · ask 63¢"): a price, or a dash when there is none.
@@ -364,6 +384,16 @@ export function secondsClock(value, timeZone, now) {
   return today == null || dayKey(ms, timeZone) === today ? clock : `${parts.month} ${parts.day}, ${clock}`
 }
 
+// A resting paper order's expiration: "until the market closes at 12:00 PM", with the date when it is not today.
+export function untilCloseWords(value, timeZone, now) {
+  const ms = timeOf(value)
+  const parts = ms == null ? null : zoneParts(ms, timeZone)
+  if (!parts) return 'until the market closes'
+  const clock = `until the market closes at ${parts.hour}:${parts.minute} ${parts.dayPeriod}`
+  const today = now == null ? null : dayKey(now, timeZone)
+  return today == null || dayKey(ms, timeZone) === today ? clock : `${clock} on ${parts.month} ${parts.day}`
+}
+
 // How long until a close, to the second: "4:07", "1:04:07"; null once it has passed or when there is no close.
 export function timeLeft(closeValue, now) {
   const close = timeOf(closeValue)
@@ -422,6 +452,11 @@ export function clockSeconds(ms, timeZone) {
   } catch {
     return `${when.toISOString().slice(11, 19)} UTC`
   }
+}
+
+// A stale price's age as the desk says it beside the dimmed number: "4 s old", or "old" when the age is not known.
+export function oldWords(ms) {
+  return ms == null ? 'old' : `${Math.round(Math.max(0, Number(ms)) / 1000)} s old`
 }
 
 export function ageSeconds(ms) {
@@ -507,9 +542,19 @@ export function lineGeometry(points, { width = 560, height = 200, lines = [], ma
 
 const DONE = new Set(['settled', 'closed'])
 
-// Contracts held now: bought, at least partly filled, not yet settled or sold.
+// A buy row's contracts still held: filled less what resting sells have sold of it.
+export function heldCount(row) {
+  return Math.max(0, Number(row.filled || 0) - Number(row.sold || 0))
+}
+
+// What the held contracts cost: the row's cost less the share the sells took with them.
+export function heldCost(row) {
+  return Number(row.cost_cents || 0) - Number(row.sold_cost_cents || 0)
+}
+
+// Contracts held now: bought, at least partly filled, not yet settled, closed or sold away.
 export function heldRows(placements) {
-  return (placements || []).filter(row => row && row.action === 'buy' && Number(row.filled || 0) > 0 && !DONE.has(row.status))
+  return (placements || []).filter(row => row && row.action === 'buy' && heldCount(row) > 0 && !DONE.has(row.status))
 }
 
 // Limits still resting: open rows with contracts not yet filled.
@@ -541,9 +586,8 @@ export function bidCents(quote, side) {
 
 // A held row's open P&L marked to the live bid when there is one, else to the mark of the last desk read.
 export function openPnl(row, quote) {
-  const filled = Number(row.filled || 0)
   const bid = bidCents(quote, row.side)
-  if (bid != null) return { cents: bid * filled - Number(row.cost_cents || 0), mark: bid, live: true }
+  if (bid != null) return { cents: bid * heldCount(row) - heldCost(row), mark: bid, live: true }
   if (row.unrealized_cents == null) return { cents: null, mark: row.mark_cents ?? null, live: false }
   return { cents: Number(row.unrealized_cents), mark: row.mark_cents ?? null, live: false }
 }

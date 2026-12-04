@@ -39,6 +39,7 @@ MODE = "mode"
 PUBLIC_BASE_URL = "public_base_url"
 SPOT_REST_URL = "spot_rest_url"
 SPOT_STREAM_URL = "spot_stream_url"
+WATCHLIST = "watchlist"
 
 MODES = ("paper", "live")
 DEFAULT_MODE = "paper"
@@ -76,6 +77,7 @@ NAMED = {
     PUBLIC_BASE_URL: f"{SECTION}.{PUBLIC_BASE_URL}",
     SPOT_REST_URL: f"{SECTION}.{SPOT_REST_URL}",
     SPOT_STREAM_URL: f"{SECTION}.{SPOT_STREAM_URL}",
+    WATCHLIST: f"{SECTION}.{WATCHLIST}",
 }
 
 
