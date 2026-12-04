@@ -1359,17 +1359,24 @@ def _user_deny_block(command: str) -> dict | None:
 
 
 
-def _live_install_floor(command: str) -> dict | None:
+def _live_install_floor(command: str, *, cwd: str | None = None) -> dict | None:
     """Refuse a live HermesForce mutation from anyone but the install owner.
 
     Sits beside approvals.deny so yolo, mode=off, and a container skip cannot
     bypass it. The message points at hermesforce-build-protocol.
+
+    ``cwd`` is the directory the command will run in (the terminal tool's
+    workdir, else its session cwd). Passing it is what keeps a gateway or cron
+    session, whose process cwd IS the live install, from refusing a git write in
+    a harmless worktree: the floor must judge the call's directory, not the
+    process's. ``None`` keeps the historical process-cwd fallback.
     """
     from tools.live_install_guard import live_install_block
-    return live_install_block(command)
+    return live_install_block(command, cwd=cwd)
 
 
-def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
+def _floor_block(command: str, *, sudo_guard: bool = False,
+                 cwd: str | None = None) -> dict | None:
     """Unconditional floors, BEFORE yolo / mode=off / cron approve-mode so no
     session-level setting can bypass them: hardline catastrophic commands,
     password-piping to ``sudo -S`` with no SUDO_PASSWORD configured (full guard
@@ -1392,18 +1399,20 @@ def _floor_block(command: str, *, sudo_guard: bool = False) -> dict | None:
         if is_sudo_guess:
             logger.warning("Sudo stdin guard block: %s (command: %s)", sudo_guess_desc, command[:200])
             return _sudo_stdin_block_result(sudo_guess_desc)
-    return _live_install_floor(command) or _user_deny_block(command)
+    return _live_install_floor(command, cwd=cwd) or _user_deny_block(command)
 
 
 def check_dangerous_command(command: str, env_type: str,
                             approval_callback=None,
-                            has_host_access: bool = False) -> dict:
+                            has_host_access: bool = False,
+                            cwd: str | None = None) -> dict:
     """Detect a dangerous command and handle approval (pattern layer only). ``has_host_access``:
-    a Docker sandbox that bind-mounts host paths must not skip approval.
+    a Docker sandbox that bind-mounts host paths must not skip approval. ``cwd``: the
+    directory the command runs in (see :func:`_live_install_floor`).
     Returns ``{"approved": True/False, "message": str or None, ...}``."""
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
-        return _live_install_floor(command) or _user_deny_block(command) or _approved()
-    blocked = _floor_block(command)
+        return _live_install_floor(command, cwd=cwd) or _user_deny_block(command) or _approved()
+    blocked = _floor_block(command, cwd=cwd)
     if blocked is not None:
         return blocked
     unread = hardline_scan_incomplete(command)
@@ -1474,19 +1483,23 @@ def request_tool_approval(tool_name: str, reason: str, *, rule_key: str = "", ap
 
 def check_all_command_guards(command: str, env_type: str,
                              approval_callback=None,
-                             has_host_access: bool = False) -> dict:
+                             has_host_access: bool = False,
+                             cwd: str | None = None) -> dict:
     """Run all pre-exec security checks and return a single approval decision. Plugins that
     want to veto or escalate a command do it from ``pre_tool_call``.
-    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow."""
+    ``has_host_access``: a Docker sandbox with bind-mounted host paths takes the normal flow.
+    ``cwd``: the directory the command runs in — the terminal tool passes its workdir, else
+    the session cwd. The live-install floor judges that directory, never this process's cwd
+    (a gateway/cron process sits in the live install and would refuse every git write)."""
     if _should_skip_container_guards(env_type, has_host_access=has_host_access):
-        return _live_install_floor(command) or _user_deny_block(command) or _approved()
+        return _live_install_floor(command, cwd=cwd) or _user_deny_block(command) or _approved()
 
-    blocked = _floor_block(command, sudo_guard=True)
+    blocked = _floor_block(command, sudo_guard=True, cwd=cwd)
     if blocked is not None:
         return blocked
 
     from agent.terminal_approval_batch import consume_prepared_guard
-    prepared = consume_prepared_guard(command, env_type, has_host_access)
+    prepared = consume_prepared_guard(command, env_type, has_host_access, cwd)
     if prepared is not None:
         return prepared
 

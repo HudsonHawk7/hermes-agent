@@ -1,0 +1,51 @@
+{
+  "filler": [
+    "ah",
+    "ahh",
+    "eh",
+    "er",
+    "erm",
+    "hm",
+    "hmm",
+    "hmmm",
+    "mhm",
+    "mm",
+    "mmm",
+    "oh",
+    "ooh",
+    "uh",
+    "uhh",
+    "uhhh",
+    "uhm",
+    "um",
+    "umm"
+  ],
+  "lone_tokens": [
+    "a",
+    "cough",
+    "coughs",
+    "ha",
+    "i",
+    "o"
+  ],
+  "non_speech": [
+    "applause",
+    "background noise",
+    "blank audio",
+    "blank_audio",
+    "breathing",
+    "clicking",
+    "cough",
+    "coughing",
+    "inaudible",
+    "laughing",
+    "laughs",
+    "laughter",
+    "music",
+    "noise",
+    "sigh",
+    "sighs",
+    "silence",
+    "typing"
+  ]
+}

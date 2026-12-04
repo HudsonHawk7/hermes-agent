@@ -143,7 +143,7 @@ describe('CustomEndpointsSettings', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Test' }))
     })
-    fireEvent.change(screen.getByPlaceholderText('gpt-5.4'), { target: { value: 'gpt-5.6-sol-high' } })
+    fireEvent.change(screen.getByPlaceholderText('model-id'), { target: { value: 'gpt-5.6-sol-high' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     expect(validateCustomEndpoint).toHaveBeenCalledWith(
@@ -190,7 +190,7 @@ describe('CustomEndpointsSettings', () => {
     fireEvent.change(await screen.findByPlaceholderText('http://127.0.0.1:8081/v1'), {
       target: { value: 'https://studio.example.com/v1' }
     })
-    fireEvent.change(await screen.findByPlaceholderText('gpt-5.4'), { target: { value: 'studio-model' } })
+    fireEvent.change(await screen.findByPlaceholderText('model-id'), { target: { value: 'studio-model' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
     expect(saveCustomEndpoint).toHaveBeenCalledWith(
@@ -227,7 +227,7 @@ describe('CustomEndpointsSettings', () => {
     fireEvent.change(screen.getByPlaceholderText('http://127.0.0.1:8081/v1'), {
       target: { value: 'http://profile-a.test/v1' }
     })
-    fireEvent.change(screen.getByPlaceholderText('gpt-5.4'), { target: { value: 'model-a' } })
+    fireEvent.change(screen.getByPlaceholderText('model-id'), { target: { value: 'model-a' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     expect(saveCustomEndpoint).toHaveBeenCalledTimes(1)
 
@@ -261,5 +261,104 @@ describe('CustomEndpointsSettings', () => {
     // Save stores form.baseUrl verbatim and chat POSTs {base_url}/chat/completions, so the
     // typed bare root would 404 every request even though the test looked green.
     expect(urlInput.value).toBe('http://h.test/v1')
+  })
+
+  it('shows one row per endpoint when the gateway still lists a launcher duplicate', async () => {
+    getCustomEndpoints.mockResolvedValue({
+      current: { base_url: 'http://127.0.0.1:11434/v1', model: 'architect:v8-5-9b', provider: 'ollama' },
+      endpoints: [
+        {
+          base_url: 'http://127.0.0.1:11434/v1',
+          discover_models: true,
+          has_api_key: false,
+          id: 'ollama',
+          is_current: true,
+          model: 'architect:v8-5-9b',
+          models: ['architect:v8-5-9b'],
+          name: 'Ollama (ILUM local)'
+        },
+        {
+          base_url: 'http://127.0.0.1:11434/V1/',
+          discover_models: true,
+          has_api_key: false,
+          id: 'ollama-launch',
+          is_current: true,
+          model: '',
+          models: ['solara:candidate'],
+          name: 'Ollama'
+        }
+      ]
+    })
+
+    render(<CustomEndpointsSettings />)
+
+    await screen.findByText('Ollama (ILUM local)')
+    // `ollama launch hermes` writes providers.ollama-launch next to the named endpoint: same
+    // address, same (absent) key, so it is one endpoint and gets one row and one "Active" pill.
+    expect(screen.queryByText('Ollama')).toBeNull()
+    expect(screen.getAllByText('Active')).toHaveLength(1)
+  })
+
+  it('keeps two endpoints that share a URL apart when their keys differ', async () => {
+    getCustomEndpoints.mockResolvedValue({
+      current: { base_url: 'http://127.0.0.1:11434/v1', model: 'architect:v8-5-9b', provider: 'ollama' },
+      endpoints: [
+        {
+          base_url: 'http://127.0.0.1:11434/v1',
+          discover_models: true,
+          has_api_key: true,
+          api_key_preview: '${HERMES_CUSTOM_OLLAMA_API_KEY}',
+          id: 'ollama',
+          is_current: true,
+          model: 'architect:v8-5-9b',
+          models: ['architect:v8-5-9b'],
+          name: 'Ollama (ILUM local)'
+        },
+        {
+          base_url: 'http://127.0.0.1:11434/v1',
+          discover_models: true,
+          has_api_key: true,
+          api_key_preview: '${HERMES_CUSTOM_OLLAMA_TEAM_API_KEY}',
+          id: 'ollama-team',
+          is_current: false,
+          model: '',
+          models: [],
+          name: 'Ollama team'
+        }
+      ]
+    })
+
+    render(<CustomEndpointsSettings />)
+
+    await screen.findByText('Ollama (ILUM local)')
+    expect(screen.getByText('Ollama team')).toBeTruthy()
+  })
+
+  it("loads the endpoint's own model into the edit form instead of a stale one", async () => {
+    getCustomEndpoints.mockResolvedValue({
+      current: { base_url: 'http://127.0.0.1:11434/v1', model: 'architect:v8-5-9b', provider: 'ollama' },
+      endpoints: [
+        {
+          base_url: 'http://127.0.0.1:11434/v1',
+          discover_models: true,
+          has_api_key: false,
+          id: 'ollama',
+          is_current: true,
+          model: 'architect:v8-5-9b',
+          models: ['architect:v8-5-9b'],
+          name: 'Ollama (ILUM local)'
+        }
+      ]
+    })
+
+    render(<CustomEndpointsSettings />)
+
+    await screen.findByText('Ollama (ILUM local)')
+    fireEvent.click(screen.getByText('Ollama (ILUM local)'))
+
+    // Save writes this field back, so a value the endpoint does not serve is a broken endpoint.
+    expect((screen.getByRole('combobox', { name: 'Default Model' }) as HTMLInputElement).value).toBe(
+      'architect:v8-5-9b'
+    )
   })
 })

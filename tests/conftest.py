@@ -1786,6 +1786,53 @@ def _forbid_real_hermes_home_io(monkeypatch, request):
     HomeIOGuard(lambda: _REAL_HERMES_ROOT_CANDIDATES, lambda: _REAL_INSTALLED_GUI_APPS).install(monkeypatch)
 
 
+@pytest.fixture(autouse=True)
+def _no_live_config_rewrites(request):
+    """Fail the test that rewrites a real ``config.yaml``, and name it.
+
+    The home-I/O guard sees Python calls in this process; a child process or a
+    runner without this conftest reaches the file anyway (2026-11-29: a speaker-ID
+    test replaced a live profile's model and deny rules). Opt out with
+    ``allow_real_home_io``, the same escape the in-process guard takes; on a shared
+    dev box where another Hermes process rewrites its own config mid-run, the run-wide
+    ``HERMES_TEST_ALLOW_LIVE_CONFIG_REWRITES=1`` downgrades the failure to a loud
+    warning (tests/AGENTS.md).
+    """
+    if request.node.get_closest_marker("allow_real_home_io"):
+        yield
+        return
+    from tests.config_write_guard import (
+        blame,
+        changed_paths,
+        escape_hatch_enabled,
+        failure_message,
+        session_snapshot,
+        snapshot,
+        warning_message,
+    )
+
+    # Read the roots once: a test may monkeypatch ``_REAL_HERMES_ROOT_CANDIDATES`` to a
+    # disposable home (that is how the guard's own tests exercise it), and comparing
+    # against a different set later would report every file as changed.
+    roots = tuple(_REAL_HERMES_ROOT_CANDIDATES)
+    # ``_SESSION`` is the baseline for the end-of-run "no test named" check only.
+    session_snapshot(roots)
+    # Compare against THIS test's own starting point, the same shape
+    # ``_no_new_drive_root_folders`` uses. A rewrite fails the test that made it and is
+    # not re-blamed on every later test against the session-start snapshot.
+    before = snapshot(roots)
+    yield
+    after = snapshot(roots)
+    changed = changed_paths(before, after)
+    if not changed:
+        return
+    blame(request.node.nodeid, changed)
+    if escape_hatch_enabled():
+        warn_terminal(request.config, warning_message(request.node.nodeid, changed, before, after))
+        return
+    pytest.fail(failure_message(request.node.nodeid, changed, before, after))
+
+
 @pytest.fixture
 def real_bash() -> str:
     """A bash that runs shell scripts: on the Windows runners PATH resolves ``bash`` to
@@ -1802,14 +1849,32 @@ def real_bash() -> str:
 
 
 def pytest_sessionstart(session):
-    """Snapshot fixed-drive roots before any test can create a folder on one."""
-    from tests.drive_root_guard import begin_session
+    """Snapshot fixed-drive roots and the real config files before any test runs."""
+    from tests.config_write_guard import begin_session
+    from tests.drive_root_guard import begin_session as begin_drive_session
 
-    begin_session()
+    begin_drive_session()
+    begin_session(_REAL_HERMES_ROOT_CANDIDATES)
 
 
 def pytest_sessionfinish(session, exitstatus):
-    """Fail the session if a new drive-root folder was not already named on a test."""
+    """Fail the session on a drive-root folder or a config rewrite no test was named for."""
+    from tests.config_write_guard import HATCH_ENV, escape_hatch_enabled, unblamed_changes
+
+    leftover_configs = unblamed_changes(_REAL_HERMES_ROOT_CANDIDATES)
+    if leftover_configs:
+        message = (
+            "config-write guard: live config.yaml changed with no test named: "
+            + ", ".join(leftover_configs)
+        )
+        if escape_hatch_enabled():
+            warn_terminal(
+                session.config,
+                f"live-config guard OVERRIDDEN by {HATCH_ENV}: " + message
+                + "; this run does not prove that live configs were left alone.",
+            )
+        else:
+            report_terminal(session, message)
     if sys.platform != "win32":
         return
     from tests.drive_root_guard import unblamed_new_dirs
@@ -1817,14 +1882,29 @@ def pytest_sessionfinish(session, exitstatus):
     leftover = unblamed_new_dirs()
     if not leftover:
         return
-    message = (
+    report_terminal(
+        session,
         "drive-root guard: new top-level folder(s) with no test named: "
-        + ", ".join(leftover)
+        + ", ".join(leftover),
     )
+
+
+def report_terminal(session, message: str) -> None:
+    """Say it in red and make the session red: a guard failure, not a warning."""
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
     if reporter is not None:
         reporter.write_line(message, red=True)
     session.exitstatus = 1
+
+
+def warn_terminal(config, message: str) -> None:
+    """Say it loudly in yellow and leave the run green: a guard was overridden on purpose."""
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        for line in message.rstrip("\n").splitlines():
+            reporter.write_line(line, yellow=True, bold=True)
+    else:
+        print(message, file=sys.stderr)
 
 
 @pytest.fixture(autouse=True)
