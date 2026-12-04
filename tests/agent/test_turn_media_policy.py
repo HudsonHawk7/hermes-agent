@@ -270,6 +270,56 @@ def test_the_allowlist_does_not_survive_into_the_next_turn(tmp_path):
     assert sum(len(_media_parts(m)) for m in turn_two) == 1
 
 
+def test_the_funnel_with_moa_keeps_this_turns_frame(tmp_path, monkeypatch):
+    """Through assemble_api_request: MoA appends to this turn's row and the frame still survives.
+
+    Red at a build-time-only snapshot: the MoA append changes the row's signature, so the
+    enforcement pass would turn the camera frame into a stand-in.
+    """
+    import copy
+    import logging
+
+    import hermes_cli.config
+    from agent.turn_request_assembly import assemble_api_request
+    from run_agent import AIAgent
+
+    _config()
+    earlier, _ = _turn(tmp_path, "old.png", "look at this")
+    now, _ = _turn(tmp_path, "now.png", "and now?")
+    cfg = {"agent": {"image_input_mode": "native"}, "vision": {"media_past_turns": None}}
+    monkeypatch.setattr(hermes_cli.config, "load_config_readonly", lambda: cfg)
+    monkeypatch.setattr(hermes_cli.config, "load_config", lambda: cfg)
+    monkeypatch.setattr("agent.moa_loop.aggregate_moa_context",
+                        lambda **kw: "moa: three reference views")
+
+    agent = AIAgent(
+        platform="cli", provider="openrouter", api_key="fixture-key",
+        base_url="https://openrouter.ai/api/v1", model="anthropic/claude-sonnet-4.6",
+        quiet_mode=True, skip_context_files=True, skip_memory=True,
+        save_trajectories=False, enabled_toolsets=["file"],
+    )
+    history = [{"role": "system", "content": "Stable prompt"}, earlier,
+               {"role": "assistant", "content": "I see the kettle."}, now]
+    before = copy.deepcopy(history)
+    try:
+        agent._current_turn_timestamp = 10_000.0
+        result = assemble_api_request(
+            agent, messages=history, current_turn_user_idx=3, _ext_prefetch_cache="",
+            _plugin_user_context="", moa_config={"reference_models": [], "aggregator": {}},
+            active_system_prompt="Stable prompt", original_user_message="and now?",
+            pending_moa_prepared_request=None, request_logger=logging.getLogger(__name__),
+        )
+        users = [m for m in result.api_messages if m.get("role") == "user"]
+        assert len(users) == 2, [m.get("role") for m in result.api_messages]
+        assert len(_media_parts(users[-1])) == 1, "this turn's camera frame must reach the model"
+        assert "moa: three reference views" in _text_of(users[-1])
+        assert not _media_parts(users[0]), "the earlier turn's picture must not"
+        assert "picture" in _text_of(users[0]) or "Image" in _text_of(users[0])
+        assert history == before
+    finally:
+        agent.close()
+
+
 def test_an_allowlist_is_not_reused_by_the_next_request(tmp_path):
     """The allowlist is consumed, so a request that skipped the build step is judged afresh."""
     from agent.turn_media_policy import enforce_after_replacement_hook
@@ -326,3 +376,4 @@ def test_a_hook_that_returns_the_current_turn_keeps_its_media(tmp_path):
     request[-1] = current
     assert enforce_after_replacement_hook(agent, request) == 0
     assert len(_media_parts(request[-1])) == 1
+
