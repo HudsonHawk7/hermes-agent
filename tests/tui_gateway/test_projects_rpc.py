@@ -814,3 +814,104 @@ def test_project_tree_rows_name_every_lineage_segment():
         "comp-tip": ("comp-root", ["comp-root", "comp-tip"]),
         "loc-b": (None, ["loc-a", "loc-b"]),
     }
+
+
+def _fake_session_row(index: int, cwd: str):
+    """A ``list_sessions(compact_rows=True)`` row for one session in ``cwd``."""
+    from types import SimpleNamespace
+
+    session = SimpleNamespace(
+        session_id=f"session-{index}", parent_session_id=None, reset_from=None, branched_from=None,
+        title=f"session {index}", source="desktop", archived=False, message_count=1,
+        tool_call_count=0, input_tokens=0, output_tokens=0, actual_cost_usd=0.0,
+        estimated_cost_usd=0.0, model="test", cwd=cwd, git_branch=None, git_repo_root=None,
+        started_at=1_700_000_000.0 + index, ended_at=None)
+    return SimpleNamespace(
+        session=session, preview=None, lineage_root_id=None, lineage_ids=[],
+        last_active=1_700_000_000.0 + index)
+
+
+def test_tree_build_realpath_calls_are_per_distinct_path(monkeypatch, tmp_path):
+    """500 sessions over 5 repos must cost the path predicates 5x, not 500x.
+
+    ``build_tree`` asks ``is_junk_root`` / ``exists`` once per SESSION. Each unowned session
+    with a git root used to pay ~7 ``os.path.realpath`` chains inside ``_is_repo_junk``
+    (its own root, HERMES_HOME, and 5 ``_non_workspace_dirs()`` candidates) with nothing
+    memoized, so a burst of Desktop refreshes re-resolved the same handful of directories
+    tens of thousands of times. The memo is per build, so staleness did not change.
+    """
+    from types import SimpleNamespace
+
+    cwds = []
+    for index in range(5):
+        repo = tmp_path / f"repo-{index}"
+        (repo / ".git").mkdir(parents=True)
+        cwds.append(str(repo))
+
+    rows = [_fake_session_row(index, cwds[index % len(cwds)]) for index in range(500)]
+    persistence = SimpleNamespace(
+        sessions=SimpleNamespace(list_sessions=lambda *_a, **_k: rows))
+
+    calls = []
+    real_realpath = os.path.realpath
+
+    def _counting_realpath(*args, **kwargs):
+        calls.append(args[0] if args else None)
+        return real_realpath(*args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", _counting_realpath)
+    try:
+        tree, _active_id = server._build_project_tree(
+            None, preview_limit=3, hydrate=True, session_limit=2000,
+            include_discovered=False, persistence=persistence)
+    finally:
+        monkeypatch.setattr(os.path, "realpath", real_realpath)
+
+    # 5 sessions per repo land in an auto project, so the build really walked all 500.
+    assert sum(p["sessionCount"] for p in tree["projects"]) == 500
+    # Base measured 4069 here (500 sessions x ~7 realpath chains + the fixed build cost);
+    # with the memo it is one pass over the distinct paths plus the build's own fixed work.
+    assert len(calls) <= 120, (
+        f"{len(calls)} realpath calls for 500 sessions over 5 paths; "
+        f"distinct paths seen: {len(set(calls))}")
+
+
+def test_junk_predicates_use_each_profiles_home(tmp_path):
+    """The path memo is bound to ONE home: a profile's own tree must not borrow another's.
+
+    A cwd under profile A's home is junk for A and a normal workspace for B, so the scope is
+    built inside the home scope of the profile being scanned and never shared across profiles.
+    """
+    home_a = tmp_path / "profile-a"
+    home_b = tmp_path / "profile-b"
+    home_a.mkdir()
+    home_b.mkdir()
+    workspace_under_a = home_a / "notes"
+    workspace_under_a.mkdir()
+
+    def _under_home(home):
+        token = set_hermes_home_override(str(home))
+        try:
+            return server._TreePathScope()
+        finally:
+            reset_hermes_home_override(token)
+
+    scope_a = _under_home(home_a)
+    scope_b = _under_home(home_b)
+
+    assert scope_a.is_repo_junk(str(workspace_under_a))
+    assert scope_a.is_session_cwd_junk(str(home_a))
+    assert not scope_b.is_repo_junk(str(workspace_under_a))
+    assert not scope_b.is_session_cwd_junk(str(workspace_under_a))
+
+    # The module-level predicates answer for the home bound at call time (tests call these).
+    token = set_hermes_home_override(str(home_a))
+    try:
+        assert server._is_repo_junk(str(workspace_under_a))
+    finally:
+        reset_hermes_home_override(token)
+    token = set_hermes_home_override(str(home_b))
+    try:
+        assert not server._is_repo_junk(str(workspace_under_a))
+    finally:
+        reset_hermes_home_override(token)

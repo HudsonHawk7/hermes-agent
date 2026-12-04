@@ -223,6 +223,9 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
     store = None
     try:
         store = _open_session_db_at_path(db_path, read_only=True)
+        stats = _current_scan()
+        if stats is not None:
+            stats.store_opened()
         return fn(store)
     except Exception as exc:
         _warn_profile_read_error(name, exc)
@@ -263,6 +266,69 @@ def _stat_fingerprint(path: Path):
 def _sidebar_db_fingerprint(db_path: Path):
     """Track SQLite content changes through the main DB and its WAL."""
     return (_stat_fingerprint(db_path), _stat_fingerprint(Path(f"{db_path}-wal")))
+
+
+def _sidebar_config_fingerprint(home):
+    """The profile's own config.yaml identity — a stat, never a parse.
+
+    ``sessions.show_subagents`` (read by ``subagent_listing_scope``) lives in that file, so a
+    config edit changes this key and rebuilds the slice instead of serving the subagent scope
+    the profile has since turned off. Nothing else in a cached slice depends on config.
+    """
+    return _stat_fingerprint(Path(home) / "config.yaml")
+
+
+class _ScanStats:
+    """What one sidebar scan cost, logged as a single INFO line when the scan ends.
+
+    Counters are filled by the code the scan runs (``_read_profile_db`` for stores opened, the
+    profile loops for cache hits and per-profile read time) so the line describes the scan the
+    lock actually ran, not a second instrumented copy of it. No thread, no timer.
+    """
+
+    __slots__ = ("cache_hits", "endpoint", "slowest_ms", "slowest_profile", "stores_opened")
+
+    def __init__(self, endpoint: str) -> None:
+        self.endpoint = endpoint
+        self.stores_opened = 0
+        self.cache_hits = 0
+        self.slowest_profile: Optional[int] = None
+        self.slowest_ms = 0.0
+
+    def store_opened(self) -> None:
+        self.stores_opened += 1
+
+    def cache_hit(self) -> None:
+        self.cache_hits += 1
+
+    def profile_read(self, index: int, seconds: float) -> None:
+        if self.slowest_profile is None or seconds * 1000.0 > self.slowest_ms:
+            self.slowest_profile, self.slowest_ms = index, seconds * 1000.0
+
+    def line(self, wall_ms: float, lock_wait_ms: float) -> str:
+        slowest = "none" if self.slowest_profile is None else f"#{self.slowest_profile}"
+        return (f"endpoint={self.endpoint} wall_ms={wall_ms:.1f} lock_wait_ms={lock_wait_ms:.1f} "
+                f"stores_opened={self.stores_opened} cache_hits={self.cache_hits} "
+                f"slowest_profile={slowest} slowest_profile_ms={self.slowest_ms:.1f}")
+
+
+_SCAN_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def _scan_stats(endpoint: str):
+    """Publish this scan's counters to the code it runs, for the length of the scan."""
+    stats = _ScanStats(endpoint)
+    previous = getattr(_SCAN_STATE, "current", None)
+    _SCAN_STATE.current = stats
+    try:
+        yield stats
+    finally:
+        _SCAN_STATE.current = previous
+
+
+def _current_scan() -> Optional[_ScanStats]:
+    return getattr(_SCAN_STATE, "current", None)
 
 
 def _sidebar_profile_cache_get(key):
@@ -308,9 +374,12 @@ def _slice_has_rows(slices: dict[str, Any]) -> bool:
     return any(slices.get(key) for key in ("recents", "cron", "messaging"))
 
 
-def _retryable_profile_errors(errors: list[dict[str, str]], scanned) -> list[dict[str, str]]:
-    """Scan failures Retry can re-attempt. A latched corrupt store has its own notice."""
-    corrupt = set(_corrupt_profile_stores(scanned))
+def _retryable_profile_errors(errors: list[dict[str, str]], corrupt: dict[str, str]) -> list[dict[str, str]]:
+    """Scan failures Retry can re-attempt. A latched corrupt store has its own notice.
+
+    ``corrupt`` is the caller's one ``_corrupt_profile_stores`` pass; asking the health latch
+    again here doubled that work on every request.
+    """
     return [dict(err) for err in errors if err.get("profile") not in corrupt]
 
 
@@ -350,11 +419,23 @@ def _sidebar_singleflight_cache(func):
             cache.move_to_end(key)
             return copy.deepcopy(item[1])
 
+    def _run(entered, lock_wait_ms, args, kwargs):
+        """One uncached scan, instrumented: the INFO line lands even when the scan raises."""
+        with _scan_stats(func.__name__) as stats:
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _log.info("sidebar scan %s", stats.line(
+                    (time.monotonic() - entered) * 1000.0, lock_wait_ms))
+
     @functools.wraps(func)
     def wrapped(*args, **kwargs):
+        entered = time.monotonic()
         ttl = _SIDEBAR_CACHE_TTL_SECONDS
         if ttl <= 0:
-            return func(*args, **kwargs)
+            # No response cache, still timed: "how long does one scan take" is the question
+            # that decides the next cache change, and a cache disabled must not hide it.
+            return _run(entered, 0.0, args, kwargs)
 
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
@@ -365,11 +446,13 @@ def _sidebar_singleflight_cache(func):
 
         # A plain Lock is intentional: FastAPI executes this sync handler in the AnyIO
         # worker pool, so contenders sleep without holding the GIL.
+        waiting_since = time.monotonic()
         with refresh_lock:
+            lock_wait_ms = (time.monotonic() - waiting_since) * 1000.0
             cached = _lookup(key)
             if cached is not miss:
                 return cached
-            result = func(*args, **kwargs)
+            result = _run(entered, lock_wait_ms, args, kwargs)
             # A 200 carrying errors[] is a FAILED profile scan, not a successful empty page.
             # Caching it would hold the empty recents in front of a store that has already
             # recovered, for the whole TTL.
@@ -530,7 +613,7 @@ def get_profiles_sessions_sidebar(
 
     scanned = []
     contributed: set = set()
-    for name, home in targets:
+    for index, (name, home) in enumerate(targets):
         if recents_scope != "all" and name != recents_scope:
             continue
         scanned.append((name, home))
@@ -540,15 +623,25 @@ def get_profiles_sessions_sidebar(
             continue
         if not db_path.exists():
             continue
-        recents_subagents = subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
+        # Cache lookup FIRST: a warm profile whose store and config are untouched must not
+        # parse config at all. Both inputs the slice depends on are in the key — the store's
+        # DB/WAL stat and the profile's own config.yaml stat.
         profile_cache_key = (str(db_path), _sidebar_db_fingerprint(db_path), cap["recents"],
                              tuple(recents_exclude_list), cap["cron"], cap["messaging"],
-                             tuple(messaging_exclude_list), recents_subagents[0])
+                             tuple(messaging_exclude_list), _sidebar_config_fingerprint(home))
+        stats = _current_scan()
+        read_started = time.monotonic()
         slices = _sidebar_profile_cache_get(profile_cache_key)
-        if slices is None:
+        if slices is not None:
+            if stats is not None:
+                stats.cache_hit()
+        else:
+            recents_subagents = subagent_listing_scope(home, exclude_sources=recents_exclude_list or None)
             slices = _read_profile_db(
                 name, home, errors,
                 lambda store: _build_slices(store, profile_cache_key, recents_subagents))
+            if stats is not None:
+                stats.profile_read(index, time.monotonic() - read_started)
             if slices is None:
                 continue
         if _slice_has_rows(slices):
@@ -569,7 +662,7 @@ def get_profiles_sessions_sidebar(
         return win
 
     storage = _corrupt_profile_stores(scanned)
-    retryable = _retryable_profile_errors(errors, scanned)
+    retryable = _retryable_profile_errors(errors, storage)
     failed_names = {err["profile"] for err in retryable if err.get("profile")}
     corrupt = set(storage)
     live = [name for name, _home in scanned if name not in corrupt]
@@ -693,6 +786,7 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
     merged: dict[str, dict[str, Any]] = {}
     scoped_session_ids: list[str] = []
     errors: list[dict[str, str]] = []
+    scanned_names: list[str] = []
 
     for name, home in _scoped_profile_targets("GET /api/profiles/projects/tree", profile):
         def _read(store, name=name, home=home):
@@ -702,7 +796,15 @@ def get_profiles_projects_tree(preview_limit: int = 3, session_limit: int = 2000
                     include_discovered=False, persistence=store)
                 _merge_profile_tree(merged, tree["projects"], name, preview_limit)
                 scoped_session_ids.extend(tree["scoped_session_ids"])
+        stats = _current_scan()
+        read_started = time.monotonic()
         _read_profile_db(name, home, errors, _read)
+        if stats is not None:
+            # The tree has no per-profile cache yet (that is the next slice), so every scan
+            # opens every store: ``cache_hits`` staying at 0 on this endpoint is the number
+            # that decides the cache.
+            stats.profile_read(len(scanned_names), time.monotonic() - read_started)
+        scanned_names.append(name)
 
     # active_id is None: ownership is per profile, so no project is "the active one" here.
     projects = sorted(merged.values(), key=lambda p: p.get("lastActive") or 0, reverse=True)
