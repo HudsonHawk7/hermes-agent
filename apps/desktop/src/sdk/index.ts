@@ -168,6 +168,12 @@ export interface PluginFocusedSessionOwner {
   profile: string
 }
 
+/** What a pane may say about the chat it is showing. See `$focusedChatOwnerState`. */
+export type PluginFocusedChatOwnerState =
+  | { owner: PluginFocusedSessionOwner; sessionId: null; status: 'no-chat' }
+  | { owner: PluginFocusedSessionOwner; sessionId: string; status: 'owner' }
+  | { owner: null; sessionId: string; status: 'unresolved' }
+
 /**
  * Connection-qualified owner of the FOCUSED chat. The gateway-routing atom
  * (`$activeGatewayProfile`) answers "which backend is the live socket homed
@@ -224,11 +230,38 @@ const $focusedSessionOwner = computed(
 const $focusedSessionProfile = computed(
   [$focusedSessionOwner, $focusedStoredSessionId, $sessions, $activeGatewayProfile],
   (owner, focused, sessions, activeProfile) =>
-    owner?.profile || rememberedSessionProfile(sessions, focused, activeProfile)
+    // A chat on screen whose owner cannot be resolved answers '' — never the
+    // socket home. Callers that need a bot treat '' as "unknown" and say so;
+    // the ambient profile is only the create route for a draft (no chat).
+    owner?.profile || (focused ? '' : rememberedSessionProfile(sessions, focused, activeProfile))
 )
 
-$focusedSessionOwner.subscribe(owner => {
-  setPluginRestOwner(owner)
+/**
+ * The one readout a pane needs to talk about the chat it is showing:
+ * - `no-chat`  — a draft; the socket home is where it will be created.
+ * - `owner`    — the stored owner of the chat, connection-qualified.
+ * - `unresolved` — a chat is on screen but its owner cannot be named. Panes
+ *   must show this instead of acting as the ambient profile.
+ */
+const $focusedChatOwnerState = computed(
+  [$focusedSessionOwner, $focusedStoredSessionId, $activeGatewayProfile, $connection],
+  (owner, focused, activeProfile, connection): PluginFocusedChatOwnerState => {
+    if (!focused) {
+      const connectionId = String(connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')).trim()
+
+      return {
+        owner: { connectionId, profile: normalizeProfileKey(activeProfile) },
+        sessionId: null,
+        status: 'no-chat'
+      }
+    }
+
+    return owner ? { owner, sessionId: focused, status: 'owner' } : { owner: null, sessionId: focused, status: 'unresolved' }
+  }
+)
+
+$focusedChatOwnerState.subscribe(state => {
+  setPluginRestOwner(state.owner, state.sessionId)
 })
 
 /** Runtime session id → mid-turn. Not gateway socket state. */
@@ -591,9 +624,18 @@ const hostBase = {
     /** Connection-qualified owner of the focused chat. Prefer this for any
      *  readout or mutation where separate sources can share a profile name. */
     focusedSessionOwner: readonlyAtom<PluginFocusedSessionOwner | null>($focusedSessionOwner),
-    /** Owner profile of the focused chat (session-row stamp, falling back to
-     *  the gateway profile for drafts/uncached ids). Compatibility projection
-     *  of `focusedSessionOwner`; use the complete owner for source routing. */
+    /**
+     * The focused chat's owner as a three-way state, for panes that must TELL
+     * the user when the owner cannot be named instead of acting on a guess:
+     * `no-chat` (a draft — the socket home is the create route), `owner`, or
+     * `unresolved` (a chat is on screen; nothing may fall back to the socket
+     * home). `focusedSessionOwner` stays the two-way projection.
+     */
+    focusedChatOwnerState: readonlyAtom<PluginFocusedChatOwnerState>($focusedChatOwnerState),
+    /** Owner profile of the focused chat, from its stored owner. Answers ''
+     *  when a chat is on screen and its owner cannot be resolved — treat that
+     *  as "unknown", never as the ambient profile. Compatibility projection of
+     *  `focusedSessionOwner`; use the complete owner for source routing. */
     focusedSessionProfile: readonlyAtom<string>($focusedSessionProfile),
     /** Stored (durable) id of the focused session — for navigation and
      *  session-list matching, where runtime ids don't survive reloads. */

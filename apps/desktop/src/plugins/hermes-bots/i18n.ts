@@ -160,7 +160,9 @@ const en: BotsMessages = {
     rosterUnavailable: reason =>
       `Roster unavailable: ${reason}. If your gateway predates profiles.list, update Hermes and restart the gateway.`,
     waitingForGateway:
-      'Waiting for the gateway connection… (remote gateways can take a few seconds; retries automatically)'
+      'Waiting for the gateway connection… (remote gateways can take a few seconds; retries automatically)',
+    chatOwnerUnknown: chatId =>
+      `This chat (${chatId}) does not say which bot it belongs to, so Bot Mode stays closed for it. Open it from its bot to restore the owner.`
   },
   sections: {
     newSection: 'New section',
@@ -599,7 +601,9 @@ const ja: BotsMessages = {
     retryNow: '今すぐ再試行',
     rosterUnavailable: reason =>
       `名簿を取得できません: ${reason}。ゲートウェイが profiles.list より前の場合は、Hermes を更新してゲートウェイを再起動してください。`,
-    waitingForGateway: 'ゲートウェイ接続を待っています…（リモートは数秒かかることがあります。自動で再試行します）'
+    waitingForGateway: 'ゲートウェイ接続を待っています…（リモートは数秒かかることがあります。自動で再試行します）',
+    chatOwnerUnknown: chatId =>
+      `このチャット（${chatId}）はどのボットのものか分からないため、Bot Mode は開きません。ボットから開き直すと持ち主が戻ります。`
   },
   sections: {
     newSection: '新しいセクション',
@@ -1034,7 +1038,9 @@ const zh: BotsMessages = {
     unavailable: '不可用',
     retryNow: '立即重试',
     rosterUnavailable: reason => `无法获取名单：${reason}。如果网关早于 profiles.list，请更新 Hermes 并重启网关。`,
-    waitingForGateway: '正在等待网关连接…（远程网关可能需要几秒；会自动重试）'
+    waitingForGateway: '正在等待网关连接…（远程网关可能需要几秒；会自动重试）',
+    chatOwnerUnknown: chatId =>
+      `这个聊天（${chatId}）没有说明它属于哪个机器人，因此 Bot Mode 对它保持关闭。请从它的机器人重新打开以恢复归属。`
   },
   sections: {
     newSection: '新建分区',
@@ -1459,7 +1465,9 @@ const zhHant: BotsMessages = {
     unavailable: '不可用',
     retryNow: '立即重試',
     rosterUnavailable: reason => `無法取得名單：${reason}。如果閘道早於 profiles.list，請更新 Hermes 並重新啟動閘道。`,
-    waitingForGateway: '正在等待閘道連線…（遠端閘道可能需要幾秒；會自動重試）'
+    waitingForGateway: '正在等待閘道連線…（遠端閘道可能需要幾秒；會自動重試）',
+    chatOwnerUnknown: chatId =>
+      `這個聊天（${chatId}）沒有說明它屬於哪個機器人，因此 Bot Mode 對它保持關閉。請從它的機器人重新開啟以恢復歸屬。`
   },
   sections: {
     newSection: '新增分區',

@@ -114,13 +114,23 @@ const $focusedBotProfile = host.state.focusedSessionProfile || host.state.profil
 
 /** Profile that owns the chat currently on screen. Bot Mode opens another
  *  profile's session without moving the gateway socket, so mention filtering
- *  and sender identity must follow focus rather than host.state.profile. */
+ *  and sender identity must follow focus rather than host.state.profile.
+ *  Answers '' when a chat is on screen and its owner cannot be resolved: the
+ *  socket home is not that chat's bot, so callers must say "unknown" rather
+ *  than name a bot. */
 export function focusedMentionProfile() {
-  return String($focusedBotProfile.get?.() || '').trim() || 'default'
+  return String($focusedBotProfile.get?.() || '').trim()
 }
 
 function fallbackFocusedBotOwner(profile: string = $focusedBotProfile.get?.()) {
-  const focusedProfile = String(profile || 'default').trim() || 'default'
+  const focusedProfile = String(profile || '').trim()
+
+  // No owner for the chat on screen: fail closed. The ambient profile is only
+  // where the socket happens to be homed, never the chat's bot.
+  if (!focusedProfile) {
+    return null
+  }
+
   const activeProfile = String(host.state.profile?.get?.() || 'default').trim() || 'default'
 
   // focusedSessionProfile without focusedSessionOwner is a legacy half-shape:
