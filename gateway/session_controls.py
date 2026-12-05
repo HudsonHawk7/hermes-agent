@@ -575,7 +575,7 @@ class AuthorityConnection:
                 from gateway.session_policy import render_launch_skills
                 params.setdefault('request_id', uuid.uuid4().hex)
                 sid = local_session_id(self.authority.profile_id, self.actor.subject, params['request_id'])
-                if store.sessions.get(sid) is None:
+                if await asyncio.to_thread(store.sessions.get, sid) is None:
                     skills_prompt = await asyncio.to_thread(render_launch_skills, params, sid)
             # Host-bound client values apply only over the gateway's own ticketed attach (run_api).
             ref = stage_local_session(self.authority, self.actor, params, skills_prompt=skills_prompt,
@@ -656,8 +656,9 @@ class AuthorityConnection:
             if found is None:
                 return {'sessions': [], 'scope': 'stored'}
             store = authority_persistence(self.authority)
-            row = store.sessions.get(found.session_id)
-            root = store.sessions.get(store.sessions.resolve_by_title(params['title']) or found.session_id) or row
+            row = await asyncio.to_thread(store.sessions.get, found.session_id)
+            root_id = await asyncio.to_thread(store.sessions.resolve_by_title, params['title'])
+            root = await asyncio.to_thread(store.sessions.get, root_id or found.session_id) or row
             return {'sessions': [{'session_id': found.session_id,
                                   'id': (root.session_id if root is not None else None) or found.session_id,
                                   'resolved_id': found.session_id, 'title': (row.title if row is not None else None) or '',
@@ -707,7 +708,8 @@ class AuthorityConnection:
             # the same durable local route as its full ID; ambiguous and missing prefixes retain
             # the normal not_found result.
             if re.fullmatch(r'local-[0-9a-f]{16}', ref.session_id):
-                resolved_id = authority_persistence(self.authority).sessions.resolve_id(ref.session_id)
+                resolved_id = await asyncio.to_thread(
+                    authority_persistence(self.authority).sessions.resolve_id, ref.session_id)
                 if resolved_id is not None:
                     ref = SessionRef(ref.profile_id, resolved_id)
             from gateway.session_local_migration import adopts_client_history, resolve_local_target
@@ -716,13 +718,18 @@ class AuthorityConnection:
             # Another viewer's refresh mid-cleanup has committed a policy it has not published yet.
             await refresh_settled(self.authority, ref.session_id)
             store = authority_persistence(self.authority)
-            row = store.sessions.get(ref.session_id)
+            # Store reads run off the owner loop (the same way the admission read and the worker
+            # claims do): every Desktop reconnect and every finished bot card (``kanban.run``)
+            # resumes through here, and a synchronous read stalled every other session behind it.
+            # Awaited in place, so one connection's frames keep their arrival order.
+            row = await asyncio.to_thread(store.sessions.get, ref.session_id)
             # Canonical LOCAL compression/reset segments keep the receipt on their logical
             # owner, not on the physical transcript ID the history picker / Desktop supplies
             # after list_sessions projects the tip (#139306).
             if row and (row.source in LEGACY_LOCAL_SOURCES | {Platform.LOCAL.value}
                         or adopts_client_history(self.authority, self.actor, row)):
-                ref = resolve_local_target(self.authority, self.actor, store.lineage.tip(ref.session_id))
+                tip = await asyncio.to_thread(store.lineage.tip, ref.session_id)
+                ref = resolve_local_target(self.authority, self.actor, tip)
             elif row:
                 # A messaging compression continuation attaches to its lineage root, the session
                 # its lane's turns stream to; the reply names that root.

@@ -19,7 +19,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agent.conversation_compression import COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE
 from agent.credential_auth_recovery import key_was_judged, refresh_after_401
-from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
+from agent.fast_mode import (
+    FAST_STATUS_KIND, FAST_UNAVAILABLE_NOTICE, fast_mode_unprovisioned, mark_fast_mode_unavailable,
+)
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
 from agent.error_classifier import CONTEXT_PRESSURE_REASONS, FailoverReason, classify_api_error
@@ -257,12 +259,15 @@ def recover_before_classification(
         if _recovered:
             return True, active_system_prompt
 
-    # Anthropic fast mode with no capacity: a 429 whose fast-mode limit header is 0 can never
-    # succeed at fast speed, and it says nothing about the key's standard-speed limits. Stop
-    # sending ``speed`` to this model and retry now, before credential rotation benches the key.
+    # Fast mode the account cannot serve (fast limit header 0, or "Usage credits are required for
+    # fast mode"): it can never succeed at fast speed and says nothing about standard-speed limits.
+    # Stop sending the fast key to this model and retry it once now, before credential rotation
+    # benches the key or a fallback moves the turn to another model. A second refusal on the same
+    # model is not caught here (already marked), so normal classification and fallback take it.
     if fast_mode_unprovisioned(api_error, api_kwargs) and mark_fast_mode_unavailable(agent):
-        _vlines(agent, f"⚠️  Fast mode isn't available for {agent.model} on this Anthropic organization — using standard speed for this session, retrying...")
-        logger.warning("%sFast mode: %s has a fast-mode limit of 0; standard speed for this session", agent.log_prefix, agent.model)
+        from gateway.warning_notifications import DiagnosticText
+        agent._emit_status_kind(FAST_STATUS_KIND, DiagnosticText(FAST_UNAVAILABLE_NOTICE), origin="fast_mode_unavailable")
+        logger.warning("%sFast mode: %s refused fast for this account; standard speed for this session", agent.log_prefix, agent.model)
         return True, active_system_prompt
 
     # Some providers 4xx on image_url content: record the (provider, model) and retry;
