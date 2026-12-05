@@ -1,13 +1,17 @@
 /**
  * ADOPT-BEFORE-MINT (#92473 part 2).
  *
- * Between the registry miss and our eager `session.title` write, another
- * writer can take the canonical title (peer dm minting server-side, a second
- * machine, cross-connection sync). UNIQUE(title) rejects our write with
- * "already in use". Before this fix that rejection was read as "old gateway"
- * and the compat path prompted into OUR stray lazy session — forking the
- * forever chat. Now the mint re-consults the registry and adopts the winner;
- * the stray zero-message session is abandoned to the gateway's pruner.
+ * Between the registry miss and our `session.create`, another writer can take
+ * the canonical title (peer dm minting server-side, a second machine,
+ * cross-connection sync). A gateway that validates the title eagerly rejects
+ * the create with "already in use". Minting anyway would fork the forever chat,
+ * so the mint re-consults the registry and adopts the winner.
+ *
+ * Since a click is view-only (GM 12/1) there is no eager `session.title` write
+ * left to reject: the row is born on the user's first send, carrying the
+ * deferred title from the create. The conflict therefore surfaces on
+ * `session.create`, and any other create failure is a real failure — it
+ * propagates rather than being swallowed as an "old gateway" compat path.
  *
  * Ported from tests/canonical-chat-adopt-on-conflict.test.mjs.
  */
@@ -89,10 +93,6 @@ describe('a title-uniqueness rejection means someone else won the registry', () 
       }
 
       if (method === 'session.create') {
-        return { session_id: 'rt-stray', stored_session_id: 'stray-1' }
-      }
-
-      if (method === 'session.title') {
         throw new Error("Title 'Bot Chat' is already in use by session winner-1")
       }
 
@@ -125,10 +125,6 @@ describe('a title-uniqueness rejection means someone else won the registry', () 
       }
 
       if (method === 'session.create') {
-        return { session_id: 'rt-stray', stored_session_id: 'stray-1' }
-      }
-
-      if (method === 'session.title') {
         throw new Error("Title 'Bot Chat' is already in use by session winner-1")
       }
 
@@ -141,18 +137,16 @@ describe('a title-uniqueness rejection means someone else won the registry', () 
     expect(events).not.toContain('open:winner-1')
   })
 
-  it('keeps the compat path for a NON-conflict title failure (old gateways)', async () => {
+  it('propagates a create failure that is not a title conflict', async () => {
+    // No compat path is left to fall back to: a click that cannot mint must
+    // fail loudly (roster-actions surfaces it) rather than open a stray chat.
     respondWith(method => {
       if (method === 'session.list') {
         return { sessions: [] }
       }
 
       if (method === 'session.create') {
-        return { session_id: 'rt-1', stored_session_id: 'stored-1' }
-      }
-
-      if (method === 'session.title') {
-        throw new Error('unknown method')
+        throw new Error('gateway unreachable')
       }
 
       return {}
@@ -160,9 +154,8 @@ describe('a title-uniqueness rejection means someone else won the registry', () 
 
     const { createCanonicalChat } = await loadModule()
 
-    expect(await createCanonicalChat('ops')).toBe('stored-1')
-    // Old gateway: eager title unsupported → the kickoff persists the lazy row.
-    expect(events).toContain('prompt.submit')
+    await expect(createCanonicalChat('ops')).rejects.toThrow(/gateway unreachable/)
+    expect(events).not.toContain('prompt.submit')
     // Only the initial registry consult — a plain failure must not re-list.
     expect(events.filter(event => event === 'session.list')).toHaveLength(1)
   })

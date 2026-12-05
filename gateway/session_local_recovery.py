@@ -80,6 +80,12 @@ def _stored_receipt(authority, sid):
                'policy': binding.policy, 'lineage': list(binding.lineage)}
     if binding.legacy_session_id is not None:
         receipt['legacy_session_id'] = binding.legacy_session_id
+    if binding.defer_row:
+        receipt['defer_row'] = True
+        if binding.deferred_title is not None:
+            receipt['deferred_title'] = binding.deferred_title
+        if binding.deferred_hidden:
+            receipt['deferred_hidden'] = True
     return receipt
 
 
@@ -115,7 +121,13 @@ def _checked_entry(authority, receipt, source, route):
             or entry.origin.to_dict() != source.to_dict()):
         raise ValueError('entry mismatch')
     row = authority_persistence(authority).sessions.get(entry.session_id)
-    if row is None or (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
+    if row is None:
+        # A ``defer_row`` create (the Desktop's Bot Chat mint) reserving this route before its first
+        # prompt: the receipt is this owner's, and the row it would identify does not exist yet.
+        if receipt.get('defer_row') is True:
+            return entry
+        raise ValueError('stored identity mismatch')
+    if (row.session_key, row.chat_id, row.user_id) != (route, source.chat_id, source.user_id):
         raise ValueError('stored identity mismatch')
     return entry
 
