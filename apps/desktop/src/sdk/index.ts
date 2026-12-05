@@ -17,7 +17,7 @@
  *    and the future seam for per-plugin capability grants.
  *  - `ui.*` — the design language, so plugin UI looks native by default.
  */
-import { computed, type ReadableAtom } from 'nanostores'
+import { atom, computed, type ReadableAtom } from 'nanostores'
 
 import { capabilityScoped, getApiRequestConnection } from '@/api/client'
 import { mutateSessionFenced } from '@/api/sessions'
@@ -257,8 +257,96 @@ const $focusedChatOwnerState = computed(
   }
 )
 
-$focusedChatOwnerState.subscribe(state => {
-  setPluginRestOwner(state.owner, state.sessionId)
+// Plugin REST is synced once `$roomSpeaker` exists (below). A published
+// speaker owns it; this state applies only when no speaker is set.
+
+/**
+ * Who is speaking in the group room the user has open, or null.
+ *
+ * A room has several owners, so the focused-chat ladder above answers
+ * `unresolved` there and the call and scene panes would sit behind "pick who
+ * this pane is for" — the user would pick a girl by hand every turn (GM 12/1).
+ * The room surface knows the turn order, so it publishes the member whose turn
+ * is running and keeps her until the next member speaks; the panes and the
+ * companion chooser read this instead of guessing. Cleared when the room
+ * closes, when the user opens a bot, and when the room is disbanded.
+ */
+export interface PluginRoomSpeaker {
+  /** Connection the speaking bot's gateway is reached on. */
+  connectionId: string
+  /** Profile (bot key) whose turn is running. */
+  profile: string
+  /** Room key (the group chat's name) this speaker belongs to. */
+  room: string
+}
+
+const $roomSpeaker = atom<PluginRoomSpeaker | null>(null)
+
+/**
+ * Plugin REST follows the room speaker while one is published, and the
+ * focused chat otherwise. A room cannot name a focused owner, so without
+ * this `ctx.rest('/clips')` throws PluginChatOwnerUnknownError or hits the
+ * ambient profile while the chooser already looks scoped. A later
+ * focused-owner tick must not steal her; clearing the speaker restores
+ * whatever the focused chat says now.
+ */
+function syncPluginRestOwner(): void {
+  const speaker = $roomSpeaker.get()
+  const focused = $focusedChatOwnerState.get()
+
+  if (speaker) {
+    setPluginRestOwner({ connectionId: speaker.connectionId, profile: speaker.profile }, focused.sessionId)
+
+    return
+  }
+
+  setPluginRestOwner(focused.owner, focused.sessionId)
+}
+
+/**
+ * Publish the room's current speaker, or clear it with null. Idempotent: a
+ * repeat of the same speaker does not touch subscribers, and a speaker without
+ * a profile or room clears instead of publishing half a scope. Either way she
+ * owns plugin REST while published, and a clear gives it back to the focused
+ * chat.
+ */
+export function publishRoomSpeaker(speaker: null | PluginRoomSpeaker): void {
+  const profile = String(speaker?.profile ?? '').trim()
+  const room = String(speaker?.room ?? '').trim()
+
+  if (!speaker || !profile || !room) {
+    if ($roomSpeaker.get() !== null) {
+      $roomSpeaker.set(null)
+    }
+
+    syncPluginRestOwner()
+
+    return
+  }
+
+  const next: PluginRoomSpeaker = {
+    connectionId: String(speaker.connectionId || '').trim(),
+    profile,
+    room
+  }
+  const current = $roomSpeaker.get()
+
+  if (current && current.connectionId === next.connectionId && current.profile === next.profile && current.room === next.room) {
+    syncPluginRestOwner()
+
+    return
+  }
+
+  $roomSpeaker.set(next)
+  syncPluginRestOwner()
+}
+
+$focusedChatOwnerState.subscribe(() => {
+  syncPluginRestOwner()
+})
+
+$roomSpeaker.subscribe(() => {
+  syncPluginRestOwner()
 })
 
 /** Runtime session id → mid-turn. Not gateway socket state. */
@@ -629,6 +717,16 @@ const hostBase = {
      * home). `focusedSessionOwner` stays the two-way projection.
      */
     focusedChatOwnerState: readonlyAtom<PluginFocusedChatOwnerState>($focusedChatOwnerState),
+    /**
+     * Who is speaking in the group room on screen, or null. A room has several
+     * owners, so `focusedChatOwnerState` answers `unresolved` there; the room
+     * surface publishes the member whose turn is running instead, and the call
+     * and scene panes follow her each turn with no manual pick. Plugin REST
+     * follows her too, ahead of the focused-chat owner, so her clips come from
+     * her own plugin. Null whenever no room is open, so a 1:1 chat keeps the
+     * focused owner.
+     */
+    roomSpeaker: readonlyAtom<PluginRoomSpeaker | null>($roomSpeaker),
     /** Owner profile of the focused chat, from its stored owner. Answers ''
      *  when a chat is on screen and its owner cannot be resolved — treat that
      *  as "unknown", never as the ambient profile. Compatibility projection of
