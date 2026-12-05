@@ -28,8 +28,23 @@ interface RoomSpeaker {
   profile: string
 }
 
+/** Who is speaking, as a surface knows her: the SDK fills the room in. */
+export interface RoomSpeakerEntry {
+  connectionId?: string
+  profile: string
+}
+
 /** Last member heard in each room. Kept after her turn ends; her line is still playing. */
 const lastSpeakerByRoom = new Map<string, RoomSpeaker>()
+
+/**
+ * The canonical (gateway-owned) room on screen, if one is. A canonical room is
+ * not a `$groupChats` record and its turns run on the gateway, so it publishes
+ * for itself (`enterCanonicalRoom` / `noteCanonicalSpeaker`) instead of through
+ * the legacy workspace atom; while it is set it outranks that atom, whose
+ * re-reads would otherwise clear the speaker on the next room write.
+ */
+let canonicalRoom: null | string = null
 
 const speakerProfile = (member: GroupMember) =>
   String(member.route?.targetProfile ?? member.targetProfile ?? member.name ?? '').trim()
@@ -54,10 +69,96 @@ function firstMemberSpeaker(rooms: Record<string, GroupChatRoom>, room: string):
 
 /** Publish for whichever room is on screen — null while no room is open. */
 function publishOpenRoomSpeaker(rooms: Record<string, GroupChatRoom> = $groupChats.get()): void {
+  if (canonicalRoom) {
+    publishCanonicalSpeaker()
+
+    return
+  }
+
   const room = $groupChatWorkspace.get()
   const speaker = room ? lastSpeakerByRoom.get(room) ?? firstMemberSpeaker(rooms, room) : null
 
   publishRoomSpeaker(room && speaker ? { connectionId: speaker.connectionId, profile: speaker.profile, room } : null)
+}
+
+const cleanSpeaker = (entry: null | RoomSpeakerEntry | undefined): null | RoomSpeaker => {
+  const profile = String(entry?.profile ?? '').trim()
+
+  return profile ? { connectionId: String(entry?.connectionId ?? '').trim(), profile } : null
+}
+
+function publishCanonicalSpeaker(): void {
+  if (!canonicalRoom) {
+    return
+  }
+
+  const speaker = lastSpeakerByRoom.get(canonicalRoom)
+
+  publishRoomSpeaker(speaker ? { connectionId: speaker.connectionId, profile: speaker.profile, room: canonicalRoom } : null)
+}
+
+/**
+ * A canonical room became the surface on screen. Its key is its own
+ * (`canonical:<connection>:<roomId>`), never the legacy workspace atom: a
+ * gateway room has no `$groupChats` record, so the legacy re-reads would answer
+ * null. Re-entering a room republished as it was last heard.
+ */
+export function enterCanonicalRoom(room: string, seed?: null | RoomSpeakerEntry): void {
+  const key = String(room || '').trim()
+
+  if (!key) {
+    return
+  }
+
+  canonicalRoom = key
+
+  if (!lastSpeakerByRoom.has(key)) {
+    const speaker = cleanSpeaker(seed)
+
+    if (speaker) {
+      lastSpeakerByRoom.set(key, speaker)
+    }
+  }
+
+  publishCanonicalSpeaker()
+}
+
+/**
+ * The canonical room left the screen (another room or bot opened, its tab
+ * closed, it was disbanded). Its speaker stays remembered for a reopen but is
+ * no longer published.
+ */
+export function leaveCanonicalRoom(room: string): void {
+  const key = String(room || '').trim()
+
+  if (!key || canonicalRoom !== key) {
+    return
+  }
+
+  canonicalRoom = null
+  publishRoomSpeaker(null)
+}
+
+/** A canonical room's turn opened (or its roster answered): she speaks until the next member does. */
+export function noteCanonicalSpeaker(room: string, entry: null | RoomSpeakerEntry): void {
+  const key = String(room || '').trim()
+  const speaker = cleanSpeaker(entry)
+
+  if (!key || !speaker) {
+    return
+  }
+
+  const current = lastSpeakerByRoom.get(key)
+
+  if (current && current.profile === speaker.profile && current.connectionId === speaker.connectionId) {
+    return
+  }
+
+  lastSpeakerByRoom.set(key, speaker)
+
+  if (canonicalRoom === key) {
+    publishCanonicalSpeaker()
+  }
 }
 
 /** A member's turn just started: she is the room's speaker from now on. */
@@ -71,7 +172,7 @@ export function noteGroupSpeaker(room: string, member: GroupMember): void {
 
   lastSpeakerByRoom.set(key, { connectionId: String(member.connectionId || '').trim(), profile })
 
-  if ($groupChatWorkspace.get() === key) {
+  if (!canonicalRoom && $groupChatWorkspace.get() === key) {
     publishOpenRoomSpeaker()
   }
 }
@@ -84,9 +185,11 @@ $groupChatWorkspace.subscribe(() => publishOpenRoomSpeaker())
 // A disbanded room must not leave a speaker behind for the next room to
 // inherit, and a room opened before its members were read re-seeds as soon as
 // they arrive. publishRoomSpeaker is idempotent, so a plain re-read is safe.
+// A canonical room is not in `$groupChats` at all: its own leave disbands it,
+// so the legacy sweep must not read "unknown to `$groupChats`" as "gone".
 $groupChats.subscribe((rooms: Record<string, GroupChatRoom>) => {
   for (const room of [...lastSpeakerByRoom.keys()]) {
-    if (!rooms[room] || rooms[room].tombstone) {
+    if (room !== canonicalRoom && (!rooms[room] || rooms[room].tombstone)) {
       lastSpeakerByRoom.delete(room)
     }
   }

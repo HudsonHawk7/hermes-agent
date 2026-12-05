@@ -19,6 +19,7 @@ import type { CanonicalGroupBinding, CanonicalPendingAction, CanonicalRoom, Cano
 import { focusComposerEnd, GroupMentionInput } from './group-chat-parts'
 import { RoomBotAvatar } from './group-room-avatar'
 import { fill, ROOM_COMPOSER_INPUT_CLASS, RoomComposer, RoomReplyChip } from './group-room-ui'
+import { enterCanonicalRoom, leaveCanonicalRoom, noteCanonicalSpeaker } from './group-speaker'
 import { retainRouteSocket } from './route-lease'
 
 type RoomEvent = CanonicalGroupEvent
@@ -634,7 +635,7 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
   const composerLocked = !restored || busy || !!pending
   const driver = state?.driver_status
   const members = useSameValue(state?.room.members ?? NO_MEMBERS)
-  const { cycle, statuses, working } = useCanonicalRoomLive(events, driver, members, reply?.thread)
+  const { cycle, speaker, statuses, working } = useCanonicalRoomLive(events, driver, members, reply?.thread)
   const mentionMembers = members.map(member => ({ name: member.handle, handle: member.handle, display_name: member.display_name }))
   const memberById = new Map(members.map(member => [member.member_id, member]))
   const avatarFor = (name: string, size: number) => <RoomBotAvatar name={name} size={size} />
@@ -648,6 +649,32 @@ function CanonicalRoomView({ binding: initialBinding, visible, onBack, onReplace
       failed: [...statuses.values()].some(status => status.kind === 'failed' || status.kind === 'unavailable'),
       needsYou: !!driver?.pending_actions?.length
     })
+  })
+
+  // GM 12/1: in a room the call and scene panes follow whichever girl's turn is running, with no
+  // "pick who this pane is for" every turn. A canonical room has no `$groupChats` record and its
+  // turns run on the gateway, so it publishes its own speaker while it is the surface on screen;
+  // leaving it (another room or bot, a closed tab, a disband) clears the speaker again.
+  const speakerRoom = `canonical:${binding.connectionId}:${binding.roomId}`
+
+  useEffect(() => {
+    if (!visible) {
+      leaveCanonicalRoom(speakerRoom)
+
+      return undefined
+    }
+
+    enterCanonicalRoom(speakerRoom)
+
+    return () => leaveCanonicalRoom(speakerRoom)
+  }, [speakerRoom, visible])
+
+  // The seed answers on the first poll — the last member whose line landed, else the first seated
+  // member — and every turn that opens replaces her until the next member speaks.
+  useEffect(() => {
+    if (visible && speaker?.profile) {
+      noteCanonicalSpeaker(speakerRoom, { connectionId: binding.connectionId, profile: speaker.profile })
+    }
   })
 
   // Hover Reply: continue that message's thread, addressed to the member who wrote it.
