@@ -104,6 +104,54 @@ export function useSameValue<T>(value: T): T {
   return kept.current.shown
 }
 
+/**
+ * The member the room is speaking as, for the call and scene panes (GM 12/1:
+ * the pane follows the girl talking, with no manual pick). A turn that just
+ * opened wins — a running task is her speaking, the newest started first — so
+ * her clips are ready when her line lands. With nothing running, the member
+ * whose line landed last keeps the pane (her clips may still play), and a room
+ * nobody has spoken in answers its first seated member instead of an owner-less
+ * error.
+ */
+export function roomSpeakerMember(
+  activity: readonly RoomMemberActivity[] | undefined,
+  events: readonly RoomLogEvent[],
+  members: readonly CanonicalRoomMember[]
+): CanonicalRoomMember | null {
+  const seats = new Map(members.map(member => [member.member_id, member]))
+  const running = (activity ?? []).filter(row => row.status !== 'queued' && seats.has(row.member_id))
+
+  if (running.length) {
+    let latest = running[0]
+
+    for (const row of running) {
+      if (Number(row.started_at ?? 0) >= Number(latest.started_at ?? 0)) {
+        latest = row
+      }
+    }
+
+    return seats.get(latest.member_id) ?? null
+  }
+
+  // `message.member` is a member's line; the speaker is its author, per the room log's own shape.
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+
+    if (event.kind !== 'message.member') {
+      continue
+    }
+
+    const id = String(event.payload.member_id ?? '') || (event.actor?.kind === 'member' ? String(event.actor.id ?? '') : '')
+    const member = seats.get(id)
+
+    if (member) {
+      return member
+    }
+  }
+
+  return members.find(member => !!member.profile) ?? null
+}
+
 /** Every member's status, the room's cycle and whether it works, from one poll's state + log. Outcomes are
  *  read per thread; the round comes from the live tasks' own thread (`replyThread`'s when it has work).
  *  Clock-free: it re-derives when the log or the live rows change, never as time passes. */
@@ -112,6 +160,7 @@ export function useCanonicalRoomLive(events: CanonicalGroupEvent[], driver: Cano
   const log = events as RoomLogEvent[]
   const focus = useMemo(() => focusThread(log, replyThread), [log, replyThread])
   const outcomes = useMemo(() => memberOutcomes(log), [log])
+  const speaker = useMemo(() => roomSpeakerMember(activity, log, members), [activity, log, members])
   const stopConfirmed = !!driver?.counts && driver.working === false && activity?.length === 0 &&
     driver.pending_actions?.length === 0 && Object.entries(driver.counts).every(([status, count]) =>
       count === 0 || ['settled', 'cancelled', 'failed'].includes(status))
@@ -127,6 +176,7 @@ export function useCanonicalRoomLive(events: CanonicalGroupEvent[], driver: Cano
     // "Settled" isn't true while a turn waits on a person: its Retry and Discard say what's next.
     cycle: cycle?.kind === 'settled' && driver?.pending_actions?.length ? null : cycle,
     statuses,
+    speaker,
     working: !!driver?.working || !!activity?.length
   }
 }

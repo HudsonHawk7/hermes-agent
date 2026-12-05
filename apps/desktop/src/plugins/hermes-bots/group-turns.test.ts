@@ -1838,3 +1838,89 @@ describe('room speaker publish', () => {
     expect(publish).toHaveBeenLastCalledWith(null)
   })
 })
+
+// GM 12/1, the path the Desktop actually creates: a gateway-owned (canonical)
+// room keeps its own member list and runs its turns on the gateway, so it never
+// writes `$groupChats` or the legacy workspace atom. It publishes its own
+// speaker, and the legacy re-reads must not clear her while it is on screen.
+describe('canonical room speaker publish', () => {
+  const seatFor = (profile: string) => ({ connectionId: 'local', profile })
+  const noNull = (publish: ReturnType<typeof vi.fn>) => publish.mock.calls.every(call => call[0] !== null)
+
+  it('publishes a gateway-owned room with no legacy record and no workspace atom', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    const { enterCanonicalRoom, noteCanonicalSpeaker } = await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    room.chat.$groupChatWorkspace.set(null)
+    publish.mockClear()
+
+    enterCanonicalRoom('canonical:local:room-1', seatFor('solara'))
+
+    expect(publish).toHaveBeenLastCalledWith({ connectionId: 'local', profile: 'solara', room: 'canonical:local:room-1' })
+
+    noteCanonicalSpeaker('canonical:local:room-1', seatFor('aura'))
+
+    expect(publish).toHaveBeenLastCalledWith({ connectionId: 'local', profile: 'aura', room: 'canonical:local:room-1' })
+  })
+
+  it('a legacy room write cannot clear the canonical speaker on screen', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    const { enterCanonicalRoom, noteCanonicalSpeaker } = await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    enterCanonicalRoom('canonical:local:room-2', seatFor('aurora'))
+    noteCanonicalSpeaker('canonical:local:room-2', seatFor('solara'))
+    publish.mockClear()
+
+    // A legacy room record changes, and the legacy atom answers a room it has no members for.
+    room.chat.updateGroupChat('Legacy', current => {
+      current.roomId = 'r-legacy'
+      current.members = [{ connectionId: 'local', name: 'aurora', title: '' }]
+
+      return current
+    })
+    room.chat.$groupChatWorkspace.set(null)
+
+    expect(noNull(publish)).toBe(true)
+    expect(publish).toHaveBeenLastCalledWith({ connectionId: 'local', profile: 'solara', room: 'canonical:local:room-2' })
+  })
+
+  it('clears when the canonical room leaves the screen and republishes her on a reopen', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    const { enterCanonicalRoom, leaveCanonicalRoom, noteCanonicalSpeaker } = await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    enterCanonicalRoom('canonical:local:room-3', seatFor('solara'))
+    noteCanonicalSpeaker('canonical:local:room-3', seatFor('aura'))
+    publish.mockClear()
+
+    leaveCanonicalRoom('canonical:local:room-3')
+
+    expect(publish).toHaveBeenLastCalledWith(null)
+
+    // Reopening the same room answers her before the first poll; she is recalled, not re-picked.
+    enterCanonicalRoom('canonical:local:room-3')
+
+    expect(publish).toHaveBeenLastCalledWith({ connectionId: 'local', profile: 'aura', room: 'canonical:local:room-3' })
+  })
+
+  it('ignores a note for a room that is not on screen and a note with no profile', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    const { enterCanonicalRoom, noteCanonicalSpeaker } = await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    enterCanonicalRoom('canonical:local:room-4', seatFor('solara'))
+    publish.mockClear()
+
+    noteCanonicalSpeaker('canonical:local:room-5', seatFor('aurora'))
+    noteCanonicalSpeaker('canonical:local:room-4', { connectionId: 'local', profile: '  ' })
+    noteCanonicalSpeaker('canonical:local:room-4', null)
+
+    expect(publish).not.toHaveBeenCalled()
+  })
+})
