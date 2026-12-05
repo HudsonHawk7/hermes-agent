@@ -19,6 +19,9 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                            # room_plumbing is popped in session_controls._create (like hidden) before
                            # build_policy; listed here so describe()/docs stay aligned with openrpc.
                            'room_plumbing',
+                           # defer_row is popped in session_controls._create (like hidden): the
+                           # create stores no row and the first prompt writes it.
+                           'defer_row',
                            'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'client_env',
                            'client'})
 # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each

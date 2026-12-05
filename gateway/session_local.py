@@ -394,7 +394,9 @@ def commit_local_session(store, *, epoch, receipt, owner=None):
         profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
         session_id=receipt['session_id'], route=receipt['route'], entry=receipt['entry'], policy=receipt['policy'],
         created_source=created_surface(receipt['policy']['source']), legacy_session_id=receipt.get('legacy_session_id'),
-        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None)
+        lineage=tuple(receipt['lineage']) if 'lineage' in receipt else None,
+        defer_row=receipt.get('defer_row') is True,
+        deferred_title=receipt.get('deferred_title'), deferred_hidden=receipt.get('deferred_hidden') is True)
     if on_create is not None:
         on_create.hold()
     try:
@@ -433,7 +435,7 @@ def staged_creation_follows(authority, actor, request_id):
 
 
 def stage_local_session(authority, actor, params, *, trusted_policy=None, trusted_secrets=None, skills_prompt=None,
-                        client_local=False, desktop_local=False):
+                        client_local=False, desktop_local=False, deferred_title=None, deferred_hidden=False):
     """Everything before the creation commit: the existing session's ref on an exact retry, else the
     receipt ``commit_local_session`` writes (the async RPC commits it off the owner loop).
     ``client_local``: the gateway's own proof that the client is on this host (its connection redeemed a
@@ -537,7 +539,12 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     from gateway.session_worker_construct import stage_session_prefill
     staged = stage_session_prefill(authority, policy, {
         'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
-        'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy)})
+        'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy),
+        # A view-only click (the Desktop's Bot Chat mint) stores no row: the first prompt writes it,
+        # with the title and hidden flag the create would have written now.
+        **({'defer_row': True, 'deferred_title': deferred_title,
+            'deferred_hidden': deferred_hidden is True}
+           if params.get('defer_row') is True else {})})
     # Owner memory, never stored: an overlapping create's commit judges this request's own map by the
     # winner's committed rules, as a sequential retry is.
     staged.client_request = client_request

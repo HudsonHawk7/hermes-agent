@@ -644,6 +644,13 @@ function ensureCanonicalChat(
           // (deferred as pending_hidden until the row exists); older gateways
           // ignore the unknown param and it stays visible.
           hidden: true,
+          // The row itself waits for the user's first send (GM 12/1): a click
+          // that sends nothing stores no conversation at all, so the sidebar
+          // cannot gain an empty "Bot Chat" from browsing the roster. Core
+          // keeps this click's title and hidden flag on the create receipt and
+          // writes the row on the first prompt. Older gateways ignore the
+          // unknown param and store the row now, as before.
+          defer_row: true,
           // Explicit contract (PR #97008): this session's runtime always follows
           // the member profile's CURRENT config. Resume must NOT restore the
           // stored model/provider pin from an old row — that left bot DMs stuck

@@ -540,6 +540,12 @@ class AuthorityConnection:
         hidden = params.pop('hidden', False)
         if type(hidden) is not bool:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
+        # A view-only click's create (the Desktop's Bot Chat mint): the row is the first prompt's
+        # to write, so a click that sends nothing stores no chat at all (GM 12/1). Kept in the
+        # frozen request (CREATE_FIELDS), so a retry of the same request_id defers again.
+        defer_row = params.get('defer_row', False)
+        if type(defer_row) is not bool:
+            raise AuthorityRefusal('invalid_params', field='defer_row', detail='must be a boolean')
         # Desktop group-member plumbing (openrpc session.create.room_plumbing / tui SessionCreateParams):
         # pop before build_policy so CREATE_FIELDS never sees it as an unknown field. When set, force
         # follow_profile_config so the member re-reads the profile route each turn (same as Bot Chat).
@@ -570,7 +576,8 @@ class AuthorityConnection:
             # Host-bound client values apply only over the gateway's own ticketed attach (run_api).
             ref = stage_local_session(self.authority, self.actor, params, skills_prompt=skills_prompt,
                                       client_local=self.native_owner,
-                                      desktop_local=getattr(self.transport, 'desktop_local', False))
+                                      desktop_local=getattr(self.transport, 'desktop_local', False),
+                                      deferred_title=title, deferred_hidden=hidden)
             if isinstance(ref, dict):
                 # The creation commit runs off the owner loop: a held writer must not freeze
                 # every session behind one new chat (N50).
@@ -583,10 +590,15 @@ class AuthorityConnection:
                 from gateway.session_policy import accept_launch_hooks, restore_policy
                 policy = restore_policy(store.bindings.receipt(ref.session_id).policy)
                 await asyncio.to_thread(accept_launch_hooks, policy)
-            if title:
+            if title and not defer_row:
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
-            if hidden:
+            if hidden and not defer_row:
                 await tracked_write(self.authority, partial(store.sessions.set_hidden, ref.session_id, True))
+        if not defer_row:
+            # A deferred create is retried by a caller that did not ask to defer: honour its row now
+            # (the stored receipt says whether there is one to write; every other create has its row).
+            from gateway.session_deferred_row import write_deferred_row
+            await write_deferred_row(self.authority, ref.session_id)
         return await self.resume(ref, {})
 
     async def ping(self, ref, params):
@@ -847,7 +859,12 @@ class AuthorityConnection:
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}
         # The interactive WS is the one surface a restart's after-turn wait admits (#139041).
-        receipt = await self.authority.submit(self.actor, self.submission(ref, params),
+        submission = self.submission(ref, params)
+        # A deferred create (``defer_row``: the Bot Chat's view-only click) writes its row HERE,
+        # as the first prompt is admitted, so a click that sends nothing stores no chat at all.
+        from gateway.session_deferred_row import write_deferred_row
+        await write_deferred_row(self.authority, ref.session_id)
+        receipt = await self.authority.submit(self.actor, submission,
                                               queue_while_restarting=self._operator is True)
         return asdict(receipt)
 

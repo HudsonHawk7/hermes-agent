@@ -73,18 +73,50 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
         # and is not that writer. gui's in-process agent is desktop; a managed worker
         # creates with the policy label gui.
         created = created_source or None
-        from ..conversation._store.sessions import _own_profile_name
-        conn.execute('''INSERT INTO sessions(id,source,created_source,user_id,session_key,chat_id,chat_type,
-            model,cwd,profile_name,origin_json,started_at) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?)
-            ON CONFLICT(id) DO NOTHING''',
-            (sid, policy['source'], created, receipt['principal_id'], route,
-             entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
-             _json(entry['origin']), started))
+        # A view-only click's create (the Desktop's Bot Chat mint) reserves the route and this
+        # receipt but no row: the session's first prompt writes it (``insert_deferred_row``), so a
+        # click that sends nothing stores no conversation (GM 12/1).
+        if not receipt.get('defer_row'):
+            _insert_row(conn, holder, receipt, created)
         conn.execute("INSERT INTO gateway_routing(scope,session_key,entry_json,updated_at) VALUES('',?,?,?)",
                      (route, _json(entry), started))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (key, encoded))
         return receipt, True
     return holder._execute_write(write)
+
+
+def _insert_row(conn, holder, receipt, created):
+    """The sessions row a local create stores (``insert_deferred_row`` writes it for a deferred one)."""
+    from datetime import datetime
+    from ..conversation._store.sessions import _own_profile_name
+    policy, entry = receipt['policy'], receipt['entry']
+    started = datetime.fromisoformat(entry['created_at']).timestamp()
+    conn.execute('''INSERT INTO sessions(id,source,created_source,user_id,session_key,chat_id,chat_type,
+        model,cwd,profile_name,origin_json,started_at) VALUES(?,?,?,?,?,?,'dm',?,?,?,?,?)
+        ON CONFLICT(id) DO NOTHING''',
+        (receipt['session_id'], policy['source'], created, receipt['principal_id'], receipt['route'],
+         entry['origin']['chat_id'], policy['model'], _row_cwd(policy), _own_profile_name(holder),
+         _json(entry['origin']), started))
+
+
+def insert_deferred_row(holder, *, binding, created_source=None):
+    """Write the row a ``defer_row`` create held back: one write, idempotent.
+
+    Called as the session's first prompt is admitted; the stored receipt is this call's to apply,
+    so the row is exactly the one the create would have written, later (its title and hidden flag
+    follow through the same writes the create uses).
+    """
+    receipt = {'session_id': binding.session_id, 'principal_id': binding.principal_id,
+               'route': binding.route, 'entry': dict(binding.entry), 'policy': dict(binding.policy)}
+    inserted = []
+
+    def write(conn):
+        before = conn.total_changes
+        _insert_row(conn, holder, receipt, created_source or None)
+        inserted.append(conn.total_changes > before)
+
+    holder._execute_write(write)
+    return bool(inserted and inserted[0])
 
 
 def _row_cwd(policy):
@@ -138,7 +170,8 @@ def binding_record(receipt):
             profile_id=receipt['profile_id'], principal_id=receipt['principal_id'], request_id=receipt['request_id'],
             session_id=SessionId(receipt['session_id']), route=receipt['route'], entry=receipt['entry'],
             policy=receipt['policy'], lineage=tuple(SessionId(sid) for sid in lineage),
-            legacy_session_id=receipt.get('legacy_session_id'))
+            legacy_session_id=receipt.get('legacy_session_id'), defer_row=receipt.get('defer_row') is True,
+            deferred_title=receipt.get('deferred_title'), deferred_hidden=receipt.get('deferred_hidden') is True)
     except (AttributeError, TypeError, KeyError) as exc:
         raise AuthorityRefusal('storage_unavailable') from exc
 
@@ -152,6 +185,12 @@ def receipt_of(binding):
         receipt['legacy_session_id'] = binding.legacy_session_id
     if binding.lineage != (binding.session_id,):
         receipt['lineage'] = list(binding.lineage)
+    if binding.defer_row:
+        receipt['defer_row'] = True
+        if binding.deferred_title is not None:
+            receipt['deferred_title'] = binding.deferred_title
+        if binding.deferred_hidden:
+            receipt['deferred_hidden'] = True
     return json.loads(json.dumps(receipt))
 
 
