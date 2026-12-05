@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
@@ -2505,9 +2506,7 @@ describe('applyStoredSessionPreviewRuntimeInfo does not persist the preview', ()
     setCurrentProvider('anthropic')
   })
 
-  afterEach(() => {
-    localStorage.clear()
-  })
+  afterEach(() => localStorage.clear())
 
   // The preview is provisional: it paints while session.resume is still in
   // flight. An abandoned resume never repairs the selection afterwards, so a
