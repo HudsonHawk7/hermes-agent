@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // A group room has several owners, so the focused-chat owner ladder answers
 // "unresolved" there. The room surface publishes the member whose turn is
 // running instead, and the call and scene panes read it from here — so this
