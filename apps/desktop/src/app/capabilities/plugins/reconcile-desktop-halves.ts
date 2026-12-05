@@ -173,6 +173,8 @@ async function sweep(
 
 /**
  * Build the serving map: which local profiles serve each plugin's backend.
+ * Every plugin any profile reports is a key — one no profile enables maps to an
+ * empty list, so its pane can say so instead of guessing the chat's profile.
  * Called once per distinct inventory, on the first plugin REST need (see
  * `ensurePluginServingMap`), never on every inventory publish, so the reconcile's
  * own request count is unchanged. An unanswered profile is skipped and is never
@@ -196,15 +198,18 @@ export async function refreshServingMap(request: GatewayRequest): Promise<void> 
     }
 
     for (const row of rows) {
-      if (row.status !== 'enabled' || !row.name) {
+      if (!row.name) {
         continue
       }
 
-      seen.push(`${label}:${row.name}`)
+      // Every plugin any profile knows about is mapped, enabled or not: an
+      // omitted key would read as "not scanned yet", so the pane would fall back
+      // to the chat's profile and take that profile's 404 with no way to say why.
+      seen.push(`${label}:${row.name}:${row.status}`)
 
       const profiles = served.get(row.name) ?? []
 
-      if (!profiles.includes(label)) {
+      if (row.status === 'enabled' && !profiles.includes(label)) {
         profiles.push(label)
       }
 
