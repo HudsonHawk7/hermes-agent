@@ -42,6 +42,7 @@ import {
   $portalProjectBackendSupport,
   $portalProjectSessions,
   agentPortalProjectsFor,
+  DETACHED_PORTAL_PROJECT,
   openPortalCreateProjectDialog,
   ownerSupportsProjectMembership,
   portalOptimisticKey,
@@ -370,6 +371,9 @@ function PortalMoveToProjectItems({
               const prior = {
                 backendSupported: backendSupportsProjectId,
                 fallbackProject: previousProject,
+                movedTo: project.backend
+                  ? { storedProjectId: project.id }
+                  : { localProjectId: project.id, storedProjectId: null },
                 storedProjectId: session?.project_id
               }
               void moveSessionToPortalProjectSynced(owner, sessionId, project).then(ok => {
@@ -410,6 +414,7 @@ function PortalMoveToProjectItems({
             const prior = {
               backendSupported: backendSupportsProjectId,
               fallbackProject: previousProject,
+              movedTo: { storedProjectId: DETACHED_PORTAL_PROJECT },
               storedProjectId: session?.project_id
             }
             void moveSessionToPortalProjectSynced(owner, sessionId, null, { detach: true }).then(ok => {

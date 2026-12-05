@@ -432,7 +432,8 @@ def _project_tree_inputs(
 
 
 def _build_project_tree(
-    db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool, persistence=None
+    db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool, persistence=None,
+    only_project_id: str | None = None,
 ) -> tuple[dict, str | None]:
     """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
     from tui_gateway import project_tree
@@ -448,7 +449,7 @@ def _build_project_tree(
     tree = project_tree.build_tree(
         projects, sessions, discovered, git_probe.resolve, preview_limit=preview_limit,
         hydrate=hydrate, is_junk_root=paths.is_repo_junk, is_junk_cwd=paths.is_session_cwd_junk,
-        exists=paths.dir_exists)
+        exists=paths.dir_exists, only_project_id=only_project_id)
     return tree, active_id
 
 
