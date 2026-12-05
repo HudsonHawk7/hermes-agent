@@ -44,8 +44,8 @@ import { $activeConnectionId } from '@/store/connections'
 import { $cronReviewRequest, setCronFocusJobId } from '@/store/cron'
 import { reconnectGateway } from '@/store/gateway-reconnect'
 import { $interfaceMode, $showsAdvancedChrome, shownInMode } from '@/store/interface-mode'
-import { $pinnedSessionIds, pinSession, restoreWorktree, unpinSession } from '@/store/layout'
 import { focusKanbanCard } from '@/store/kanban-focus'
+import { $pinnedSessionIds, pinSession, restoreWorktree, unpinSession } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
 import { $portalStatusBarOpen } from '@/store/portal-status-bar'
 import { $previewTarget } from '@/store/preview'
@@ -1024,7 +1024,6 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // the record is still loading holds the restore latch open; a failed fetch
   // falls back to the historical behavior (resume).
   const configRecord = useHermesConfigRecord()
-
   const resumeLastSession = configRecord.isPending
     ? undefined
     : (configRecord.data?.display as { resume_last_session?: unknown } | undefined)?.resume_last_session !== false
@@ -1032,6 +1031,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   useDesktopIntegrations({
     activeProfile: normalizeProfileKey(activeGatewayProfile),
     chatOpen,
+    creatingSessionRef,
     hasPreview: Boolean(previewTarget),
     locationPathname: location.pathname,
     navigate,
