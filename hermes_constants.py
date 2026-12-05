@@ -1309,7 +1309,7 @@ def prune_scratch_dir(scratch: Path | None = None, max_idle_hours: float = SCRAT
         root, max_idle_hours, frozenset({_SCRATCH_PRUNE_STAMP}), _scratch_prune_log(root))
 
 
-def prune_scratch_dir_if_due(scratch: Path) -> bool:
+def prune_scratch_dir_if_due(scratch: Path, *, running_service: bool = False) -> bool:
     """Start the detached idle prune of *scratch* when its hourly stamp has lapsed; True when a
     pass was handed off.
 
@@ -1318,6 +1318,10 @@ def prune_scratch_dir_if_due(scratch: Path) -> bool:
     that outlives the hour (gateway housekeeping) calls it for each root it serves. The caller
     names the root: nothing here resolves a home, so it is safe on a thread that carries no
     profile scope. A stamp that cannot be read is due; one that cannot be written starts nothing.
+
+    *running_service* says who collects the pass when it ends (``spawn_prune``): a caller that
+    stays up as itself passes True and keeps the pass as its child; the default is a process that
+    is still booting and may replace itself, whose pass is handed to init.
     """
     import time
     stamp = scratch / _SCRATCH_PRUNE_STAMP
@@ -1331,7 +1335,7 @@ def prune_scratch_dir_if_due(scratch: Path) -> bool:
         stamp.touch()
         from hermes_constants_scratch_detach import spawn_prune
 
-        spawn_prune(scratch)
+        spawn_prune(scratch, running_service=running_service)
         started = True
     return started
 

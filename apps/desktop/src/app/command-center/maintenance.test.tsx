@@ -58,7 +58,15 @@ vi.mock('@/store/confirm', () => ({
   confirm: vi.fn(async () => false)
 }))
 
+const hostSupport = vi.hoisted(() => ({ configFile: true }))
+
+vi.mock('../hooks/use-host-support', () => ({
+  useHostSupport: () => ({ configFile: hostSupport.configFile, realBrowserProfile: true })
+}))
+
 beforeEach(() => {
+  hostSupport.configFile = true
+
   for (const key of Object.keys(runs)) {
     delete runs[key]
     delete running[key]
@@ -217,5 +225,16 @@ describe('MaintenancePanel debug share', () => {
       setApiRequestProfile(null)
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('MaintenancePanel backup', () => {
+  it('is off, with the reason, where the backend has no config.yaml to copy (a cloud agent)', () => {
+    hostSupport.configFile = false
+    render(<MaintenancePanel />)
+
+    expect(button('Create backup').disabled).toBe(true)
+    expect(screen.getByText(/settings live in remote configuration/)).toBeTruthy()
+    expect(button('Run doctor').disabled).toBe(false)
   })
 })
