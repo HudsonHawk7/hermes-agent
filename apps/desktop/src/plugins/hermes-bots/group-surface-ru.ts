@@ -82,6 +82,8 @@ export const GROUP_SURFACE_RU = {
   },
   roster: {
     ...ROSTER_CHROME.ru,
+    chatOwnerUnknown: chatId =>
+      `Этот чат (${chatId}) не указывает, какому боту он принадлежит, поэтому Bot Mode для него закрыт. Откройте его из его бота, чтобы восстановить владельца.`,
     search: "Поиск ботов и групповых чатов",
     searchPlaceholder: "Поиск ботов и групповых чатов…",
     newBotOrGroup: "Новый бот или групповой чат",
