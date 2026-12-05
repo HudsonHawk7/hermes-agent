@@ -34,10 +34,28 @@ const lastSpeakerByRoom = new Map<string, RoomSpeaker>()
 const speakerProfile = (member: GroupMember) =>
   String(member.route?.targetProfile ?? member.targetProfile ?? member.name ?? '').trim()
 
+/**
+ * The room's first member with a profile — the seed used before anyone has
+ * spoken. A freshly opened room otherwise answers `unresolved` until its first
+ * turn, and the panes show "no chat owner yet" as an error instead of a girl.
+ * The first speaker replaces her the moment the turn opens.
+ */
+function firstMemberSpeaker(rooms: Record<string, GroupChatRoom>, room: string): null | RoomSpeaker {
+  for (const member of rooms[room]?.members || []) {
+    const profile = speakerProfile(member)
+
+    if (profile) {
+      return { connectionId: String(member.connectionId || '').trim(), profile }
+    }
+  }
+
+  return null
+}
+
 /** Publish for whichever room is on screen — null while no room is open. */
-function publishOpenRoomSpeaker(): void {
+function publishOpenRoomSpeaker(rooms: Record<string, GroupChatRoom> = $groupChats.get()): void {
   const room = $groupChatWorkspace.get()
-  const speaker = room ? lastSpeakerByRoom.get(room) : null
+  const speaker = room ? lastSpeakerByRoom.get(room) ?? firstMemberSpeaker(rooms, room) : null
 
   publishRoomSpeaker(room && speaker ? { connectionId: speaker.connectionId, profile: speaker.profile, room } : null)
 }
@@ -58,34 +76,20 @@ export function noteGroupSpeaker(room: string, member: GroupMember): void {
   }
 }
 
-/** The room closed, or it is gone: stop steering the panes. */
-export function forgetGroupSpeaker(room?: string): void {
-  if (room) {
-    lastSpeakerByRoom.delete(room)
-  } else {
-    lastSpeakerByRoom.clear()
-  }
-
-  publishOpenRoomSpeaker()
-}
-
 // Opening another room, opening a 1:1 bot, closing the room's tab and the
 // in-panel Back button all move this atom: the panes follow a speaker only
 // while her room is the surface on screen.
 $groupChatWorkspace.subscribe(() => publishOpenRoomSpeaker())
 
-// A disbanded room must not leave a speaker behind for the next room to inherit.
+// A disbanded room must not leave a speaker behind for the next room to
+// inherit, and a room opened before its members were read re-seeds as soon as
+// they arrive. publishRoomSpeaker is idempotent, so a plain re-read is safe.
 $groupChats.subscribe((rooms: Record<string, GroupChatRoom>) => {
-  let dropped = false
-
   for (const room of [...lastSpeakerByRoom.keys()]) {
-    if (!rooms[room]?.roomId) {
+    if (!rooms[room] || rooms[room].tombstone) {
       lastSpeakerByRoom.delete(room)
-      dropped = true
     }
   }
 
-  if (dropped) {
-    publishOpenRoomSpeaker()
-  }
+  publishOpenRoomSpeaker(rooms)
 })

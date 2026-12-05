@@ -1556,3 +1556,105 @@ describe('room record', () => {
     expect('Gone' in durable).toBe(false)
   })
 })
+
+describe('room speaker publish', () => {
+  it('reaches the SDK for the member whose room is on screen', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    const { noteGroupSpeaker } = await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    publish.mockClear()
+    room.chat.$groupChatWorkspace.set('room-1')
+    noteGroupSpeaker('room-1', { connectionId: 'local', name: 'solara', title: '' })
+
+    expect(publish).toHaveBeenCalledWith({
+      connectionId: 'local',
+      profile: 'solara',
+      room: 'room-1'
+    })
+  })
+
+  const solara: GroupMember = { connectionId: 'local', name: 'solara', title: '' }
+  const aura: GroupMember = { connectionId: 'local', name: 'aura', title: '' }
+
+  // Consecutive repeats are the idempotent re-reads every room write triggers;
+  // what matters is the order of distinct speakers.
+  const speakerTrail = (publish: ReturnType<typeof vi.fn>) =>
+    publish.mock.calls
+      .map(call => (call[0] as null | { profile: string })?.profile ?? null)
+      .filter((profile, index, all) => profile !== all[index - 1])
+
+  it('seeds a freshly opened room from its first member, not an owner-less error', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    room.chat.updateGroupChat('Room', current => {
+      current.roomId = 'r-seed'
+      current.members = [solara, aura]
+
+      return current
+    })
+    publish.mockClear()
+    room.chat.$groupChatWorkspace.set('Room')
+
+    expect(publish).toHaveBeenLastCalledWith({ connectionId: 'local', profile: 'solara', room: 'Room' })
+  })
+
+  it('runs two members turn by turn and the speaker goes A then B with no pick', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    room.chat.updateGroupChat('Room', current => {
+      current.roomId = 'r-two'
+      current.members = [solara, aura]
+
+      return current
+    })
+    room.chat.$groupChatWorkspace.set('Room')
+
+    publish.mockClear()
+
+    // Both turns go through the real per-member turn path, in turn order.
+    await room.turns.runGroupChatMemberTurn('Room', solara, 'hello', 't1', [])
+    await room.turns.runGroupChatMemberTurn('Room', aura, 'hello back', 't2', [])
+
+    expect(speakerTrail(publish)).toEqual(['solara', 'aura'])
+  })
+
+  it('clears when the room closes and when it is disbanded', async () => {
+    const room = await loadRoom()
+    const sdk = await import('@hermes/plugin-sdk')
+    await import('./group-speaker')
+    const publish = sdk.publishRoomSpeaker as ReturnType<typeof vi.fn>
+
+    room.chat.updateGroupChat('Room', current => {
+      current.roomId = 'r-close'
+      current.members = [solara, aura]
+
+      return current
+    })
+    room.chat.$groupChatWorkspace.set('Room')
+
+    publish.mockClear()
+    room.chat.$groupChatWorkspace.set(null)
+
+    expect(publish).toHaveBeenLastCalledWith(null)
+    expect(speakerTrail(publish)).toEqual([null])
+
+    // Reopen, then disband the room while it is on screen.
+    room.chat.$groupChatWorkspace.set('Room')
+    publish.mockClear()
+
+    const rooms = { ...room.chat.$groupChats.get() }
+
+    delete rooms.Room
+    room.chat.$groupChats.set(rooms)
+
+    expect(publish).toHaveBeenLastCalledWith(null)
+  })
+})
