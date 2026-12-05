@@ -132,7 +132,7 @@ export function applyE2eHiddenWindowOptions<T extends BrowserWindowLikeOptions>(
   }
 }
 
-type AppLike = {
+export type AppLike = {
   on: (event: 'browser-window-created', listener: (event: unknown, win: E2eHiddenWindow) => void) => unknown
 }
 

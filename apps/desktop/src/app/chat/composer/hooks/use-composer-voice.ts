@@ -59,6 +59,8 @@ interface UseComposerVoiceArgs {
   onInterrupt?: () => Promise<void> | void
   onSubmit: ChatBarProps['onSubmit']
   onTranscribeAudio: ChatBarProps['onTranscribeAudio']
+  /** Dictation that goes straight out as a turn (`↑` in the strip). */
+  onTranscriptAndSend?: (text: string) => void
   sessionId: string | null | undefined
   /** This composer's focus-bus key — voice toggles targeting another
    *  composer (or the active one, when not us) are ignored. */
@@ -81,6 +83,7 @@ export function useComposerVoice({
   onInterrupt,
   onSubmit,
   onTranscribeAudio,
+  onTranscriptAndSend,
   sessionId,
   target
 }: UseComposerVoiceArgs) {
@@ -145,10 +148,11 @@ export function useComposerVoice({
     previousSessionIdRef.current = sessionId
   }, [sessionId])
 
-  const { dictate, voiceActivityState, voiceStatus } = useVoiceRecorder({
+  const { cancel: cancelDictation, dictate, stopAndSend, voiceActivityState, voiceStatus } = useVoiceRecorder({
     focusInput,
     maxRecordingSeconds,
     onTranscript: insertText,
+    onTranscriptAndSend,
     onTranscribeAudio
   })
 
@@ -612,11 +616,14 @@ export function useComposerVoice({
   })
 
   return {
+    cancelDictation,
     conversation,
     dictate,
     endConversation,
     handleToggleAutoSpeak,
     startConversation,
+    stopDictation: dictate,
+    stopAndSend,
     voiceActivityState,
     voiceConversationActive,
     voiceStatus

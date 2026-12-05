@@ -527,6 +527,7 @@ export async function pluginSdkMock(host: Record<string, unknown>) {
     randomUuid,
     CapabilitiesView: undefined,
     MessageTextContent: undefined,
+    ToolRecordRows: undefined,
     Streamdown: undefined,
     queryClient: { invalidateQueries: () => undefined },
     useQuery: () => ({ data: [], isLoading: false }),
