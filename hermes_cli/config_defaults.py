@@ -1322,8 +1322,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "compression_threshold_tokens": 0,
         # Narrowed child toolsets keep the parent's MCP toolsets (toolsets=["web"] keeps MCP); false = strict
         "inherit_mcp_toolsets": True,
-        # Per-subagent iteration cap (own budget, independent of the parent's).
-        "max_iterations": 250,
+        # Per-child iteration cap, parsed like agent.max_turns: None = unlimited (250 truncated work), int caps.
+        "max_iterations": None,
         # Hard per-summary char ceiling on subagent results, layered on the dynamic budget (each
         # summary is sized to the parent's remaining context headroom; trimmed text spills to
         # ~/.hermes/cache/delegation/ with a head+tail window + read_file offset footer, nothing
@@ -2705,10 +2705,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "install_owner": "",
     },
 
-    # Config version for backward-compatible migrations. Bump this when adding
-    # a new migration step to _apply_config_migrations() in config.py, and add
-    # the corresponding migration logic there. See issue #735.
-    "_config_version": 57,
+    "_config_version": 58,  # Config schema version - bump this when adding new required fields
 }
 
 

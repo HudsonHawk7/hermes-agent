@@ -822,9 +822,9 @@ def _fake_session_row(index: int, cwd: str):
 
     session = SimpleNamespace(
         session_id=f"session-{index}", parent_session_id=None, reset_from=None, branched_from=None,
-        title=f"session {index}", source="desktop", archived=False, message_count=1,
+        title=f"session {index}", source="desktop", archived=False, pinned=False, message_count=1,
         tool_call_count=0, input_tokens=0, output_tokens=0, actual_cost_usd=0.0,
-        estimated_cost_usd=0.0, model="test", cwd=cwd, git_branch=None, git_repo_root=None,
+        estimated_cost_usd=0.0, model="test", cwd=cwd, git_branch=None, git_repo_root=None, project_id=None,
         started_at=1_700_000_000.0 + index, ended_at=None)
     return SimpleNamespace(
         session=session, preview=None, lineage_root_id=None, lineage_ids=[],

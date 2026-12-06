@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Real-host proof for t_13c62249: the call pane and the spoken turn follow the focused companion chat on a
 # secondary route while another bot is the primary. Runs Desktop's own harness from a NON-live checkout on an
 # isolated HERMES_HOME. Never the live install tree, never a live profile.

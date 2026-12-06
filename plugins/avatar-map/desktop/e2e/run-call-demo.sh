@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Run the eval-copy call demo. Never the live solara profile.
 set -euo pipefail
 unset ELECTRON_RUN_AS_NODE
