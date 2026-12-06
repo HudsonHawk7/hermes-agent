@@ -5,32 +5,28 @@ import type * as React from 'react'
 import { memo, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 
-import { ListeningLight } from '@/app/chat/listening-light'
 import type { SubmitTextOptions } from '@/app/session/hooks/use-prompt-actions/utils'
 import { sessionShouldHaveTranscript } from '@/app/session/hooks/use-session-actions/utils'
 import { Thread } from '@/components/assistant-ui/thread'
 import { TranscriptWindowProvider } from '@/components/assistant-ui/thread/transcript-window'
 import { FreePlanLimitProvider, useFreePlanLimitOwner } from '@/components/assistant-ui/thread/use-free-plan-limit'
 import { Backdrop } from '@/components/Backdrop'
+import { ChatIdentityChip } from '@/components/chat-identity-chip'
 import { useSetupChatView } from '@/components/onboarding/first-run/assembly'
 import { IntroCopy } from '@/components/onboarding/first-run/intro-copy'
 import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $hoveredTreeGroup, $sessionTileDragging, $sessionTileEdgeHover } from '@/components/pane-shell/tree/store'
 import { workspaceIsCanonicalBotChat, workspaceOwnerTitle } from '@/components/pane-shell/workspace-scope'
 import { PromptOverlays } from '@/components/prompt-overlays'
-import { TitleMenuTrigger } from '@/components/ui/title-menu-trigger'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { type ChatMessage, retireSupersededErrorCards } from '@/lib/chat-messages'
-import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-store-runtime'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
-import { migrateSessionDraft } from '@/store/composer'
-import { migrateQueuedPrompts, parkQueuedPrompts } from '@/store/composer-queue'
+import { parkQueuedPrompts } from '@/store/composer-queue'
 import { $introSplash } from '@/store/intro-splash'
-import { $pinnedSessionIds } from '@/store/layout'
-import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile, $profiles } from '@/store/profile'
+import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile } from '@/store/profile'
 import { $profileSwitchFailure } from '@/store/profile-switch-state'
 import {
   $connection,
@@ -44,9 +40,7 @@ import {
   $sessions,
   getSessionOwner,
   resolveComposerSessionKey,
-  sessionMatchesStoredId,
-  sessionPinId,
-  shouldMigrateComposerScope
+  sessionMatchesStoredId
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { $botChatScopes, $sessionStates, sessionTileDelegate, sessionWorkspaceScope } from '@/store/session-states'
@@ -57,13 +51,9 @@ import { isAuxiliaryWindow } from '@/store/windows'
 import { ChatDiscovery } from '../discovery/chat-discovery'
 import { useIntroUnlessHeld } from '../discovery/held-exchange'
 import { primaryRouteSelectedSessionId, routeSessionId } from '../routes'
-import {
-  TITLEBAR_HEIGHT,
-  titlebarHeaderShadowClass,
-  titlebarHeaderTitleClass
-} from '../shell/titlebar'
 
 import { ChatDropOverlay } from './chat-drop-overlay'
+import { ChatHeader } from './chat-header'
 import { dropOverlayKind, useShowChatBar } from './chat-surface-state'
 import { ChatSwitchIndicator } from './chat-switch-indicator'
 import { ChatBar, ChatBarFallback } from './composer'
@@ -78,16 +68,15 @@ import {
 import { useSwitchSendTarget } from './composer/send-target-hint'
 import { useHistoryWindow } from './history-window'
 import { type DroppedFile } from './hooks/use-composer-actions'
+import { useComposerScopeMigration } from './hooks/use-composer-scope-migration'
 import { useConversationFileDrop } from './hooks/use-conversation-file-drop'
 import { shouldShowIntro } from './intro-visibility'
 import { useChatLanding, useClassicIntro, useComposerLanding } from './landing'
-import { ProfileTag } from './profile-tag'
 import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
 import { isRouteSessionMismatch } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
 import { useSessionView } from './session-view'
-import { SessionActionsMenu } from './sidebar/session-actions-menu'
 import { routedSessionIsLoading, threadLoadingState } from './thread-loading'
 import {
   backfillOlderTranscriptPage,
@@ -131,110 +120,6 @@ interface ChatViewProps extends Omit<React.ComponentProps<'div'>, 'onSubmit'> {
   onRetryResume: (sessionId: string) => void
   onTranscribeAudio?: (audio: Blob, owner?: ResolvedOwner) => Promise<string>
   onDismissError?: (messageId: string) => void
-}
-
-interface ChatHeaderProps {
-  activeSessionId: null | string
-  isRoutedSessionView: boolean
-  onDeleteSelectedSession: () => void
-  onToggleSelectedPin: () => void
-  selectedSessionId: null | string
-}
-
-function ChatHeader({
-  activeSessionId,
-  isRoutedSessionView,
-  onDeleteSelectedSession,
-  onToggleSelectedPin,
-  selectedSessionId
-}: ChatHeaderProps) {
-  const sessions = useStore($sessions)
-  const pinnedSessionIds = useStore($pinnedSessionIds)
-  const profiles = useStore($profiles)
-
-  const selectedStoredId = selectedSessionId || activeSessionId || ''
-
-  const activeStoredSession =
-    (selectedStoredId && sessions.find(session => sessionMatchesStoredId(session, selectedStoredId))) || null
-
-  // A bot's canonical Bot Chat is a HIDDEN row, so it never reaches `$sessions`
-  // and the lookup above answers null for it. The tab strip already asks the
-  // shared workspace scope whether this chat is that identity chat
-  // (`workspaceSessionRenameable`); the header asks the SAME question, so the
-  // two surfaces cannot disagree (#124857 fixed the tab only, and the header
-  // kept offering Rename against a title the backend refuses — #95397).
-  useStore($botChatScopes) // re-resolve when a bot workspace records or drops this chat's scope
-  const workspaceScope = selectedStoredId ? sessionWorkspaceScope(selectedStoredId) : undefined
-  const canonicalBotChat = workspaceIsCanonicalBotChat(workspaceScope)
-
-  // The owner's display name over the shared "Bot Chat" placeholder (#99152);
-  // every other chat keeps its own title.
-  const title = workspaceOwnerTitle(
-    activeStoredSession ? sessionTitle(activeStoredSession) : (workspaceScope?.workspaceTabTitle ?? NEW_SESSION_TITLE),
-    workspaceScope
-  )
-
-  // Which agent/persona owns this chat — glanceable in the header once a
-  // second profile exists, so the open session's ownership is never ambiguous
-  // (#66003). Single-profile users see the unchanged header.
-  const showProfileTag = profiles.length > 1 && Boolean(activeStoredSession)
-
-  // Pins live on the durable lineage-root id, but selectedSessionId is the live
-  // (tip) id — resolve through the loaded row so the menu reflects the pin
-  // state after auto-compression rotates the id.
-  const selectedIsPinned = activeStoredSession
-    ? pinnedSessionIds.includes(sessionPinId(activeStoredSession))
-    : selectedSessionId
-      ? pinnedSessionIds.includes(selectedSessionId)
-      : false
-
-  // Secondary windows (new-session scratch, subagent watch, cmd-click pop-out)
-  // are compact side panels — they drop the session-actions header + border
-  // entirely. A brand-new draft has nothing to pin/delete/rename either.
-  if (isAuxiliaryWindow() || (!selectedSessionId && !activeSessionId && !isRoutedSessionView)) {
-    return null
-  }
-
-  // VH8 F2: pin a real header height. Content shell zeroes --titlebar-height and
-  // the tree hides `header[class*="h-(--titlebar-height)"]` entirely — so a
-  // header sized to that var collapses/disappears and ListeningLight never paints.
-  // Do NOT put the literal `h-(--titlebar-height)` token in className.
-  return (
-    <header
-      className={cn(
-        'pointer-events-none relative z-3 flex w-full min-w-0 shrink-0 items-center justify-start gap-3 overflow-hidden border-b border-(--ui-stroke-tertiary) bg-(--ui-chat-surface-background) px-[max(0.75rem,var(--titlebar-content-inset,0rem))] pr-[calc(var(--titlebar-tools-right,0.75rem)+var(--titlebar-tools-width,0px)+0.75rem)]',
-        isRoutedSessionView && titlebarHeaderShadowClass
-      )}
-      data-testid="chat-header"
-      style={{ height: TITLEBAR_HEIGHT, minHeight: TITLEBAR_HEIGHT }}
-    >
-      <div
-        className={cn(titlebarHeaderTitleClass, 'flex items-center', showProfileTag && 'flex items-center')}
-        style={{
-          maxWidth:
-            'calc(100vw - var(--titlebar-content-inset,0px) - var(--titlebar-tools-right) - var(--titlebar-tools-width) - 1.5rem)'
-        }}
-      >
-        {showProfileTag && <ProfileTag className="pointer-events-auto mr-1.5" profile={activeStoredSession?.profile} />}
-        <SessionActionsMenu
-          align="start"
-          canonicalBot={canonicalBotChat ? title : undefined}
-          onDelete={selectedSessionId ? onDeleteSelectedSession : undefined}
-          onPin={selectedSessionId ? onToggleSelectedPin : undefined}
-          pinned={selectedIsPinned}
-          profile={activeStoredSession?.profile}
-          renameable={!canonicalBotChat}
-          sessionId={selectedSessionId || activeSessionId || ''}
-          sideOffset={8}
-          title={title}
-        >
-          <TitleMenuTrigger>{title}</TitleMenuTrigger>
-        </SessionActionsMenu>
-        {/* VH8: hub-driven listening light + one-click stop (chat header). */}
-        <ListeningLight className="pointer-events-auto ml-2 shrink-0" />
-      </div>
-    </header>
-  )
 }
 
 interface ChatRuntimeBoundaryProps {
@@ -681,19 +566,7 @@ const ChatViewContent = memo(function ChatViewContent({
 
   // When the tip row arrives after compression, migrate any tip-keyed stash onto
   // the durable lineage key before the composer remounts onto that key.
-  //
-  // ONLY same-conversation rekeys (tip → root). The route-driven queueSessionKey
-  // can flip to Session B a frame before the store selection leaves Session A;
-  // migrating on bare inequality would re-home A's queued prompts onto B and
-  // auto-drain them into the wrong chat.
-  useEffect(() => {
-    if (!shouldMigrateComposerScope(selectedSessionId, queueSessionKey, sessions)) {
-      return
-    }
-
-    migrateSessionDraft(selectedSessionId, queueSessionKey)
-    migrateQueuedPrompts(selectedSessionId, queueSessionKey)
-  }, [queueSessionKey, selectedSessionId, sessions])
+  useComposerScopeMigration(selectedSessionId, queueSessionKey, sessions)
 
   // Transcript-side stops (the streaming message's hover Stop, the runtime's
   // cancel) are explicit halts, same as the composer's Stop button: park any
@@ -831,6 +704,7 @@ const ChatViewContent = memo(function ChatViewContent({
       data-setup-chat={setupChat ? '' : undefined}
     >
       <Backdrop />
+      <ChatIdentityChip />
       {/* Tiles get their chrome from the layout zone (chip strip); the modal
           prompt overlays stay active-session-scoped in the primary surface. */}
       {isPrimary && (

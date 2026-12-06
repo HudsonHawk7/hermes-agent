@@ -1065,6 +1065,15 @@ MIGRATIONS: tuple[tuple[int, Callable[[dict[str, Any], bool], None]], ...] = (
     # 56 → 57: fold a launcher-written duplicate provider into the endpoint the user named
     # (see _migrate_to_57).
     (57, _migrate_to_57),
+    # 57 → 58: delegation.max_iterations 250 → unset (unlimited, like agent.max_turns). 250 truncated long
+    # delegated work mid-task; a value the user picked themselves is kept.
+    (58, _rewrite_stale_default(
+        section="delegation", key="max_iterations", old=250, new=None,
+        added="removed delegation.max_iterations=250 (now unlimited)",
+        message=(
+            "  ✓ Subagents now have no iteration cap by default (delegation.max_iterations was the old "
+            "default 250, which cut long delegated tasks off mid-work). Set delegation.max_iterations "
+            "to a number to restore a cap."))),
 )
 
 #: Steps triggered by a legacy key or identifier (a renamed or retired key, a removed plugin or

@@ -9,11 +9,12 @@ import {
   VersionBundleNotice,
   VersionHero
 } from '@/components/update-status'
-import { VersionDetails } from '@/components/version-details'
+import { hasVersionDetailRows, VersionDetails } from '@/components/version-details'
 import type { DesktopVersionInfo } from '@/global'
 import { useI18n } from '@/i18n'
 import { Loader2, RefreshCw } from '@/lib/icons'
-import { shortVersion } from '@/lib/version-label'
+import { sameVersionLine, shortVersion } from '@/lib/version-label'
+import { $backendUpdateWait } from '@/store/backend-update-wait'
 import { $cloudOwnsUpdates } from '@/store/cloud-updates'
 import { notifyError } from '@/store/notifications'
 import { $connection } from '@/store/session'
@@ -21,11 +22,13 @@ import { usePortalShell } from '@/store/shell-variant'
 import {
   $desktopVersion,
   $prestageUpdates,
+  $updateStatus,
   checkBackendUpdates,
   openUpdateOverlayFor,
   refreshDesktopVersion,
   refreshPrestagePreference,
   setPrestagePreference,
+  sourceUpdateTrack,
   startActiveUpdate,
   type UpdateTarget
 } from '@/store/updates'
@@ -99,6 +102,7 @@ function AppUpdatesSettings({ includeUninstall }: AppUpdatesSettingsProps): Reac
         clientOwned={cloudOwned.client}
         clientViaJump={clientViaJump}
         includeUninstall={includeUninstall}
+        remote={remote}
         showBackend={showBackend}
         showJump={!remote && !cloudOwned.client}
         slotted={slotted === true}
@@ -148,6 +152,7 @@ interface RedesignAboutProps {
   /** On a slotted install the in-place updater must not touch the running copy; Hermes updates owns it. */
   clientViaJump: boolean
   includeUninstall: boolean
+  remote: boolean
   showBackend: boolean
   showJump: boolean
   slotted: boolean
@@ -160,6 +165,7 @@ function RedesignAbout({
   clientOwned,
   clientViaJump,
   includeUninstall,
+  remote,
   showBackend,
   showJump,
   slotted,
@@ -167,7 +173,11 @@ function RedesignAbout({
 }: RedesignAboutProps): ReactElement {
   const { t } = useI18n()
   const pages = useSettingsPagesCopy()
-  // Someone else updates this app (Hermes Cloud, or Hermes updates on a slotted install): no in-place controls.
+  const track = sourceUpdateTrack(useStore($updateStatus))
+  const showDetails = Boolean(
+    version && hasVersionDetailRows(version, { channel: Boolean(track), showVersions: false })
+  )
+  // Someone else owns updates for this app (Hermes Cloud, or a slotted install): no in-place controls.
   const noInPlaceUpdate = clientOwned || clientViaJump
 
   return (
@@ -178,7 +188,8 @@ function RedesignAbout({
         <SettingsGroup id={settingElementId(SETTING_IDS.about.updates)} title={pages.version}>
           <SettingsCard>
             <AppVersionRow clientOwned={noInPlaceUpdate} separateGateway={showBackend} version={version} />
-            {showBackend && <GatewayVersionRow />}
+            {showBackend && <GatewayVersionRow version={version} />}
+            {!remote && <LocalAgentVersionRow version={version} />}
             {!noInPlaceUpdate && <UpdateChannelRow />}
             {!noInPlaceUpdate && <PrestageUpdatesRow />}
           </SettingsCard>
@@ -187,9 +198,9 @@ function RedesignAbout({
           )}
         </SettingsGroup>
         {showJump && <HyperdriveJumpPanel />}
-        {version && (
+        {showDetails && version && (
           <SettingsDisclosure description={pages.about.detailsDesc} title={t.settings.sections.advanced}>
-            <VersionDetails version={version} />
+            <VersionDetails showVersions={false} version={version} />
           </SettingsDisclosure>
         )}
         {includeUninstall && <UninstallSection />}
@@ -209,9 +220,26 @@ function UpdateRowAction({ canCheck, target }: UpdateRowActionProps): ReactEleme
   const pages = useSettingsPagesCopy()
   const { t } = useI18n()
   const { checking, handleCheck, view } = useUpdateStatusView(target)
+  const backendWait = useStore($backendUpdateWait)
 
-  if (view.applying || view.tone === 'unsupported') {
+  if (view.tone === 'unsupported') {
     return null
+  }
+
+  if (view.applying) {
+    if (target !== 'backend') {
+      return null
+    }
+
+    const label = backendWait.waitingForIdle
+      ? t.updates.wait.pillHint(backendWait.activeWork.length)
+      : t.updates.stages.update
+
+    return (
+      <Button onClick={() => openUpdateOverlayFor('backend')} size="sm" variant="secondary">
+        {label}
+      </Button>
+    )
   }
 
   if (view.updateAvailable) {
@@ -262,23 +290,46 @@ function AppVersionRow({ clientOwned, separateGateway, version }: AppVersionRowP
         </div>
       }
       description={clientOwned ? lead : statusDescription(lead, view, lastChecked)}
-      title={u.appName}
+      title={pages.about.app}
     />
   )
 }
 
-function GatewayVersionRow(): ReactElement {
+/** This computer's Hermes agent, when it is a different build from the desktop app.
+ *  Its update is the desktop app's update on a local connection, so this row is version-only. */
+function LocalAgentVersionRow({ version }: { version: DesktopVersionInfo | null }): ReactElement | null {
+  const { t } = useI18n()
+  const pages = useSettingsPagesCopy()
+  const agentVersion = [version?.backendVersion, version?.clientVersion].find(
+    (value): value is string => !!value && value !== 'unknown'
+  )
+
+  if (!agentVersion || sameVersionLine(version?.appVersion, agentVersion)) {
+    return null
+  }
+
+  return (
+    <ListRow
+      description={t.updates.version(shortVersion(agentVersion))}
+      title={pages.about.agentThisComputer}
+    />
+  )
+}
+
+function GatewayVersionRow({ version }: { version: DesktopVersionInfo | null }): ReactElement {
   const pages = useSettingsPagesCopy()
   const { lastChecked, status, view } = useUpdateStatusView('backend')
-  const current =
-    status?.currentVersion && status.currentVersion !== 'unknown' ? shortVersion(status.currentVersion) : null
-  const lead = current ? `v${current}` : ''
+  // The check owns the truth; a failed or older backend check still names the version it reported.
+  const reported = [status?.currentVersion, version?.backendVersion].find(
+    (value): value is string => !!value && value !== 'unknown'
+  )
+  const lead = reported ? `v${shortVersion(reported)}` : ''
 
   return (
     <ListRow
       action={<UpdateRowAction canCheck target="backend" />}
       description={statusDescription(lead, view, lastChecked)}
-      title={pages.about.gateway}
+      title={pages.about.connectedMachine}
     />
   )
 }
