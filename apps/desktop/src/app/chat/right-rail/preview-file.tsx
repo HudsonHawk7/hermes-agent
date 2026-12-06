@@ -947,6 +947,7 @@ export function LocalFilePreview({ autoReloadKey = 0, onClose, onSelectRendered,
   useEffect(() => {
     let active = true
 
+    // health: allow CC -- nous/main LocalFilePreview.load, imported verbatim this sync; splitting its phases would diverge from upstream on every sync
     async function load() {
       if (blockedByTarget) {
         setState({ loading: false })

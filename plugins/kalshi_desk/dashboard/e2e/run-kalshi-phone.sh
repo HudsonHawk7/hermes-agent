@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # The Kalshi desk on a phone through the web dashboard (kalshi-phone.spec.ts). The dashboard server runs from THIS
 # checkout on an isolated HERMES_HOME made inside KALSHI_PHONE_SANDBOX; never the live install tree, never a live home,
 # nothing sent to Kalshi.

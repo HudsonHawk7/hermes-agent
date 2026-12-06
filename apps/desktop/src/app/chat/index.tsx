@@ -16,7 +16,6 @@ import { useSetupChatView } from '@/components/onboarding/first-run/assembly'
 import { IntroCopy } from '@/components/onboarding/first-run/intro-copy'
 import { usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $hoveredTreeGroup, $sessionTileDragging, $sessionTileEdgeHover } from '@/components/pane-shell/tree/store'
-import { workspaceIsCanonicalBotChat, workspaceOwnerTitle } from '@/components/pane-shell/workspace-scope'
 import { PromptOverlays } from '@/components/prompt-overlays'
 import { type HermesGateway, type ResolvedOwner } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -43,8 +42,7 @@ import {
   sessionMatchesStoredId
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
-import { $botChatScopes, $sessionStates, sessionTileDelegate, sessionWorkspaceScope } from '@/store/session-states'
-import { usePortalShell } from '@/store/shell-variant'
+import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
 import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
 import { isAuxiliaryWindow } from '@/store/windows'
 

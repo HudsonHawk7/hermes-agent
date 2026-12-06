@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Kalshi desk pane proof through Desktop's own harness, from a NON-live hermes-agent checkout, on an isolated
 # HERMES_HOME. Never the live install tree, never a live profile, nothing sent to Kalshi.
 #

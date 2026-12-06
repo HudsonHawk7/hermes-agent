@@ -1,3 +1,4 @@
+// health: allow FILE_LINES -- carry SDK facade: over the 2000-line target, and this sync imports nous/main new export groups verbatim; the facade split is follow-up work
 /**
  * @hermes/plugin-sdk — THE plugin language. The vscode-module model: plugin
  * authors import exactly one module and get everything — they never touch
@@ -2098,14 +2099,14 @@ export {
 } from '@/lib/transcript-directives'
 export { cn } from '@/lib/utils'
 export { gatewayActivationEpoch, useGatewayActivationEpoch } from '@/store/gateway'
-export {
-  defaultAvatarIndexFor, formatOrbShape, parseOrbShape, type PortalAgentAvatarConfig, setPortalAgentAvatar
-} from '@/store/portal-agent-avatar'
-export { setProfileColor } from '@/store/profile'
 /** A kanban card the HOST asks the board to open — a bot's routine run chip.
  *  One-shot: the board consumes it on arrival and clears it. Plugins reach it
  *  here (never `@/store/*`), the same reason every other host surface is. */
 export { $kanbanFocusTask, focusKanbanCard } from '@/store/kanban-focus'
+export {
+  defaultAvatarIndexFor, formatOrbShape, parseOrbShape, type PortalAgentAvatarConfig, setPortalAgentAvatar
+} from '@/store/portal-agent-avatar'
+export { setProfileColor } from '@/store/profile'
 /** Bot-mode scope of a chat opened as a bot's canonical forever-chat. A real
  *  canonical Bot Chat is `hidden` and excluded from `$sessions`, so a surface
  *  resolves its owner through this scope (or the roster's `canonical_session`),
