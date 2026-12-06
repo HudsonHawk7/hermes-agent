@@ -25,7 +25,7 @@ import {
   $messagingSessions,
   $sessions,
   commitWorkspaceCwdForSelectedSession,
-  getSessionOwnerHint,
+  getSessionOwner,
   knownSessionOwner,
   ownerLookupSessionRows,
   releaseWorkspaceCwdOwner,
@@ -42,7 +42,7 @@ import {
   setCurrentServiceTier,
   setCurrentUsage,
   setMessagingSessions,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions,
   setUnlistedSessionOwnerRows,
   setWorkspaceCwdOwner,
@@ -1645,7 +1645,7 @@ export function upsertOptimisticSession(
   const session = buildOptimisticSession(created, id, title, preview, parentSessionId, lastActive, owner)
 
   if (owner) {
-    setSessionOwnerHint(id, owner)
+    setSessionOwner(id, owner)
   }
 
   // A real row supersedes any unlisted-draft stub for the same id (first send
@@ -1670,13 +1670,13 @@ export function upsertUnlistedSessionOwner(
   owner?: null | SessionProfileRoute
 ) {
   const stub = buildOptimisticSession(created, id, null, null, null, undefined, owner)
-  setSessionOwnerHintForStub(id, owner)
+  setSessionOwnerForStub(id, owner)
   setUnlistedSessionOwnerRows(prev => [stub, ...prev.filter(s => s.id !== id)])
 }
 
-function setSessionOwnerHintForStub(id: string, owner?: null | SessionProfileRoute): void {
+function setSessionOwnerForStub(id: string, owner?: null | SessionProfileRoute): void {
   if (owner) {
-    setSessionOwnerHint(id, owner)
+    setSessionOwner(id, owner)
   }
 }
 
@@ -2085,7 +2085,7 @@ export async function resolveSessionOwner(storedSessionId: null | string): Promi
   const owner = resolveSessionRpcOwner({
     routingSessionId: storedSessionId,
     tileOwnerRoute: sessionTileOwnerRoute,
-    sessionOwnerHint: getSessionOwnerHint,
+    sessionOwner: getSessionOwner,
     sessionRowOwner: id => knownSessionOwner(ownerLookupSessionRows(), id),
     eventOwner: runtimeSessionOwner
   })

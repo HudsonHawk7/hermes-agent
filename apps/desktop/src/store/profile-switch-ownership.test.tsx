@@ -66,12 +66,12 @@ import {
 import { $profileSwitchFailure, $profileSwitchPending, invalidateProfileSwitch } from '@/store/profile-switch-state'
 import { $projectScope, ALL_PROJECTS } from '@/store/project-scope'
 import {
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   applyConfiguredDefaultProjectDir,
   setActiveSessionId,
   setConnection,
   setSelectedStoredSessionId,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions
 } from '@/store/session'
 import { requestForSessionProfile } from '@/store/session-request-router'
@@ -163,7 +163,7 @@ beforeEach(() => {
   })
   fixture.requestAgent.mockReset().mockResolvedValue(created)
   fixture.notifyError.mockClear()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   invalidateProfileSwitch()
   $gatewaySwapTarget.set(null)
   $defaultProfileRoute.set(null)
@@ -261,7 +261,7 @@ describe('switch assurances follow the send owner', () => {
     expect(ambient).not.toHaveBeenCalled()
 
     const owner = { connectionId: 'other-host', profile: 'shared', targetProfile: 'ops' }
-    setSessionOwnerHint('stored-existing', owner)
+    setSessionOwner('stored-existing', owner)
     vi.useFakeTimers()
     act(() => {
       setSelectedStoredSessionId('stored-existing')

@@ -17,7 +17,7 @@ import {
   $cronSessions,
   $gatewayState,
   $messagingSessions,
-  $sessionOwnerHintsVersion,
+  $sessionOwnersVersion,
   $sessions,
   $unlistedSessionOwnerRows,
   ownerLookupSessionRows
@@ -279,7 +279,7 @@ export function useLiveWorkRoster() {
       $messagingSessions.listen(syncCurrentRoutes),
       $unlistedSessionOwnerRows.listen(syncCurrentRoutes),
       $portalProjectSessions.listen(syncCurrentRoutes),
-      $sessionOwnerHintsVersion.listen(syncCurrentRoutes),
+      $sessionOwnersVersion.listen(syncCurrentRoutes),
       $sessionTiles.listen(syncCurrentRoutes)
     ]
 

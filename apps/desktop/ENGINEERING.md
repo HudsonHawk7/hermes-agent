@@ -20,7 +20,7 @@ build starts, and the turn adopts that row (`_adopt_submit_user_row` →
 freeze or force-quit during a slow first build leaves a resumable transcript
 (user message present, no reply). And renderer state keyed by profile name —
 persisted tabs (`tilesByProfile`), Bot tile owner routes, cached transcript
-tails, remembered session/route, session owner hints — follows a profile
+tails, remembered session/route, session owner records (one per chat) — follows a profile
 rename via `migrateTilesForProfile(old, new)` (`store/session-states.ts`), the
 rename sibling of `dropTilesForProfile`. Add any new profile-keyed localStorage
 family to BOTH, or a rename leaves it pointing at a backend that no longer

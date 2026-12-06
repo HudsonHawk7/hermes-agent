@@ -13,7 +13,7 @@ import {
   $activeSessionId,
   $selectedStoredSessionId,
   $sessions,
-  getSessionOwnerHints,
+  getSessionOwners,
   sessionMatchesStoredId
 } from '@/store/session'
 import { $sessionStates, $sessionTiles, focusOpenSession, type SessionTile } from '@/store/session-states'
@@ -81,7 +81,7 @@ export function isUntouchedDraftTile(tile: SessionTile): boolean {
     Boolean(state) &&
     state.messages.length === 0 &&
     !state.busy &&
-    ownedByDefault(getSessionOwnerHints(tile.storedSessionId), tile.ownerProfile || 'default') &&
+    ownedByDefault(getSessionOwners(tile.storedSessionId), tile.ownerProfile || 'default') &&
     !$sessions.get().some(session => sessionMatchesStoredId(session, tile.storedSessionId)) &&
     draftIsEmpty(`tile:${tile.storedSessionId}`, tile.storedSessionId) &&
     !hasQueued(tile.storedSessionId, tile.runtimeId)

@@ -12,7 +12,7 @@ import { LocalFilePreview } from '@/app/chat/right-rail/preview-file'
 import { SessionViewProvider } from '@/app/chat/session-view'
 import { MarkdownImage } from '@/components/assistant-ui/markdown-text'
 import { $previewTabs } from '@/store/preview'
-import { $connection, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $connection, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 import { clearWebappSession, seedWebappSession } from '@/test/webapp-session'
 
 import { installBrowserDesktopBridge } from './browser-desktop-bridge'
@@ -45,10 +45,10 @@ const sessionOf = (request: (typeof requests)[number]) =>
 beforeEach(() => {
   requests = []
   seedWebappSession('served-token')
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
 
   for (const [sessionId, profile] of Object.entries(SESSION_OWNERS)) {
-    setSessionOwnerHint(sessionId, { connectionId: LOCAL_CONNECTION_ID, profile })
+    setSessionOwner(sessionId, { connectionId: LOCAL_CONNECTION_ID, profile })
   }
 
   vi.stubGlobal(
@@ -81,7 +81,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   $previewTabs.set([])
   clearWebappSession()
   Reflect.deleteProperty(win, 'hermesDesktop')

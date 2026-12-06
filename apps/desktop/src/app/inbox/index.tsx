@@ -24,7 +24,7 @@ import {
 } from '@/store/inbox'
 import { notifyError } from '@/store/notifications'
 import { $activeGatewayProfile } from '@/store/profile'
-import { forgetSessionOwnerHintsForSession, requestSessionResume } from '@/store/session'
+import { forgetSessionOwnerForSession, requestSessionResume } from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
 
 import { openCronRun } from '../cron/open-cron-run'
@@ -95,7 +95,7 @@ export function InboxView(props: InboxViewProps) {
   // resume, then focus it wherever it already is or load it into main.
   const open = (item: InboxItem) => {
     openCronRun(inboxRun(item, profile), id => {
-      forgetSessionOwnerHintsForSession(id)
+      forgetSessionOwnerForSession(id)
       requestSessionResume(id)
       openSession(id, navigate)
     })

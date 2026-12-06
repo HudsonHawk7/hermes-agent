@@ -6,7 +6,7 @@ import type { HermesGateway, SessionInfo } from '@/hermes'
 import type * as GatewayStore from '@/store/gateway'
 import { $liveWorkRoster, $liveWorkRosterRoutes } from '@/store/live-work-roster'
 import { $portalProjectSessions, portalProjectCacheKey } from '@/store/portal-projects'
-import { $gatewayState, $sessions, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $gatewayState, $sessions, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 import { $delegatingSessionIds } from '@/store/session-dot-state'
 import type * as RequestRouter from '@/store/session-request-router'
 import { $sessionSubagentSummaryById } from '@/store/session-subagent-summary'
@@ -47,7 +47,7 @@ beforeEach(() => {
   h.primary = true
   h.request.mockReset()
   h.request.mockResolvedValue({ sessions: [] })
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   $gateway.set({ request: vi.fn() } as unknown as HermesGateway)
   $gatewayState.set('open')
   $liveWorkRoster.set({})
@@ -59,7 +59,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.useRealTimers()
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   $gateway.set(null)
   $liveWorkRoster.set({})
   $liveWorkRosterRoutes.set({})
@@ -70,7 +70,7 @@ afterEach(() => {
 describe('useLiveWorkRoster explicit row route precedence', () => {
   it('prefers the row explicit route over a retained owner hint for another source', async () => {
     // Retained hint points `shared` at source B, while the sidebar row itself is explicitly tagged as source A.
-    setSessionOwnerHint('shared', { connectionId: 'conn-b', profile: 'botB' })
+    setSessionOwner('shared', { connectionId: 'conn-b', profile: 'botB' })
     $sessions.set([
       { connection_id: 'conn-a', id: 'shared', profile: 'botA' } as SessionInfo,
       { connection_id: 'conn-b', id: 'other-b', profile: 'botB' } as SessionInfo
@@ -109,7 +109,7 @@ describe('useLiveWorkRoster explicit row route precedence', () => {
   })
 
   it('drops source B tasks immediately when an explicit row moves from B to A even with a retained B hint', async () => {
-    setSessionOwnerHint('shared', { connectionId: 'conn-b', profile: 'botB' })
+    setSessionOwner('shared', { connectionId: 'conn-b', profile: 'botB' })
     $sessions.set([
       { connection_id: 'conn-b', id: 'shared', profile: 'botB' } as SessionInfo,
       { connection_id: 'conn-b', id: 'keep-b', profile: 'botB' } as SessionInfo
@@ -155,7 +155,7 @@ describe('useLiveWorkRoster explicit row route precedence', () => {
   })
 
   it('keeps a profile-only primary row on the primary route even when a retained hint names another connection with the same profile', async () => {
-    setSessionOwnerHint('shared', { connectionId: 'conn-b', profile: 'default' })
+    setSessionOwner('shared', { connectionId: 'conn-b', profile: 'default' })
     $sessions.set([
       { id: 'shared', profile: 'default' } as SessionInfo,
       { connection_id: 'conn-b', id: 'other-b', profile: 'default' } as SessionInfo

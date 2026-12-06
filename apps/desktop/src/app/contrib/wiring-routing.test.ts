@@ -86,7 +86,7 @@ describe('resolveSessionRpcOwner', () => {
     expect(
       resolveSessionRpcOwner({
         routingSessionId: null,
-        sessionOwnerHint: none,
+        sessionOwner: none,
         sessionRowOwner: none,
         tileOwnerRoute: none
       })
@@ -96,7 +96,7 @@ describe('resolveSessionRpcOwner', () => {
   it('prefers the persisted tile owner route over the hint and the row', () => {
     const owner = resolveSessionRpcOwner({
       routingSessionId: 'stored-bot',
-      sessionOwnerHint: () => omar,
+      sessionOwner: () => omar,
       sessionRowOwner: () => 'default',
       tileOwnerRoute: () => homelab
     })
@@ -110,7 +110,7 @@ describe('resolveSessionRpcOwner', () => {
     // ran on local::omar. The hint recorded at create time is exact.
     const owner = resolveSessionRpcOwner({
       routingSessionId: 'stored-omar',
-      sessionOwnerHint: id => (id === 'stored-omar' ? omar : undefined),
+      sessionOwner: id => (id === 'stored-omar' ? omar : undefined),
       sessionRowOwner: () => 'default',
       tileOwnerRoute: none
     })
@@ -126,7 +126,7 @@ describe('resolveSessionRpcOwner', () => {
     expect(
       resolveSessionRpcOwner({
         routingSessionId: 'stored-omar',
-        sessionOwnerHint: none,
+        sessionOwner: none,
         sessionRowOwner: () => ({ connectionId: 'local', profile: 'omar' }),
         tileOwnerRoute: none
       })
@@ -136,7 +136,7 @@ describe('resolveSessionRpcOwner', () => {
     expect(
       resolveSessionRpcOwner({
         routingSessionId: 'stored-omar',
-        sessionOwnerHint: () => omar,
+        sessionOwner: () => omar,
         sessionRowOwner: () => ({ connectionId: 'homelab', profile: 'omar' }),
         tileOwnerRoute: none
       })
@@ -147,7 +147,7 @@ describe('resolveSessionRpcOwner', () => {
     expect(
       resolveSessionRpcOwner({
         routingSessionId: 'stored-1',
-        sessionOwnerHint: none,
+        sessionOwner: none,
         sessionRowOwner: () => 'coder',
         tileOwnerRoute: none
       })
@@ -156,7 +156,7 @@ describe('resolveSessionRpcOwner', () => {
     expect(
       resolveSessionRpcOwner({
         routingSessionId: 'stored-1',
-        sessionOwnerHint: none,
+        sessionOwner: none,
         sessionRowOwner: () => '  ',
         tileOwnerRoute: none
       })
@@ -165,7 +165,7 @@ describe('resolveSessionRpcOwner', () => {
     expect(
       resolveSessionRpcOwner({
         routingSessionId: 'stored-1',
-        sessionOwnerHint: none,
+        sessionOwner: none,
         sessionRowOwner: () => null,
         tileOwnerRoute: none
       })

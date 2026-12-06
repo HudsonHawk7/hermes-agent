@@ -7,8 +7,8 @@ import { host } from '@/sdk'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $selectedStoredSessionId,
-  _resetSessionOwnerHintsForTests,
-  setSessionOwnerHint
+  _resetSessionOwnersForTests,
+  setSessionOwner
 } from '@/store/session'
 
 import { callPaneProfile } from './pane-profile'
@@ -19,12 +19,12 @@ describe('call pane tab profile', () => {
   it('the host follows the focused chat owner, and an unknown owner stays refused', () => {
     const previous = $activeGatewayProfile.get()
 
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
     $selectedStoredSessionId.set(null)
 
     try {
       $activeGatewayProfile.set('darkeyes')
-      setSessionOwnerHint(CHAT, { connectionId: 'local', mode: 'local', profile: 'solara' })
+      setSessionOwner(CHAT, { connectionId: 'local', mode: 'local', profile: 'solara' })
       $selectedStoredSessionId.set(CHAT)
 
       expect($activeGatewayProfile.get()).toBe('darkeyes')
@@ -33,14 +33,25 @@ describe('call pane tab profile', () => {
       expect(host.prompt.attachImage).toBeTypeOf('function')
       expect('setCallPaneProfile' in host).toBe(false)
 
-      setSessionOwnerHint(CHAT, { connectionId: 'other', mode: 'local', profile: 'solara' })
+      // One record is an answer even when the chat lives on another
+      // connection: the pane follows the chat, not this window's socket.
+      setSessionOwner(CHAT, { connectionId: 'other', mode: 'local', profile: 'solara' })
+      $selectedStoredSessionId.set(null)
+      $selectedStoredSessionId.set(CHAT)
+
+      expect(host.state.focusedSessionOwner.get()).toEqual({ connectionId: 'other', profile: 'solara' })
+      expect(callPaneProfile()).toBe('solara')
+
+      // No record and no row is an unknown owner: refused, never guessed from
+      // the socket home.
+      _resetSessionOwnersForTests({ storage: true })
       $selectedStoredSessionId.set(null)
       $selectedStoredSessionId.set(CHAT)
 
       expect(host.state.focusedSessionOwner.get()).toBeNull()
       expect(callPaneProfile()).toBeNull()
     } finally {
-      _resetSessionOwnerHintsForTests({ storage: true })
+      _resetSessionOwnersForTests({ storage: true })
       $selectedStoredSessionId.set(null)
       $activeGatewayProfile.set(previous)
     }

@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { I18nProvider } from '@/i18n'
 import type * as GatewayStore from '@/store/gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 import { $sessionStates } from '@/store/session-states'
 import { stubResizeObserver } from '@/test/jsdom'
 
@@ -57,12 +57,12 @@ beforeEach(() => {
           : {}
   )
   $sessionStates.set({ [RUNTIME]: { storedSessionId: STORED } as never })
-  setSessionOwnerHint(STORED, OWNER)
+  setSessionOwner(STORED, OWNER)
 })
 
 afterEach(() => {
   cleanup()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $sessionStates.set({})
   vi.clearAllMocks()
 })

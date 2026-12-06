@@ -101,11 +101,11 @@ const isRouteOwner = (owner: unknown): owner is SessionRpcOwnerRoute =>
 export function resolveSessionRpcOwner(args: {
   routingSessionId: null | string
   tileOwnerRoute: (storedSessionId: string) => SessionRpcOwnerRoute | undefined
-  sessionOwnerHint: (storedSessionId: string) => SessionRpcOwnerRoute | undefined
+  sessionOwner: (storedSessionId: string) => SessionRpcOwnerRoute | undefined
   sessionRowOwner: (storedSessionId: string) => null | SessionRpcOwnerRoute | string | undefined
   eventOwner?: (storedSessionId: string) => SessionOwnerScope | undefined
 }): SessionRpcOwnerRoute | string | undefined {
-  const { eventOwner, routingSessionId, sessionOwnerHint, sessionRowOwner, tileOwnerRoute } = args
+  const { eventOwner, routingSessionId, sessionOwner, sessionRowOwner, tileOwnerRoute } = args
 
   if (!routingSessionId) {
     return undefined
@@ -114,7 +114,7 @@ export function resolveSessionRpcOwner(args: {
   const fromRow = sessionRowOwner(routingSessionId)
   const rowOwner = typeof fromRow === 'string' ? fromRow.trim() || undefined : (fromRow ?? undefined)
 
-  const durable = tileOwnerRoute(routingSessionId) ?? sessionOwnerHint(routingSessionId) ?? rowOwner
+  const durable = tileOwnerRoute(routingSessionId) ?? sessionOwner(routingSessionId) ?? rowOwner
 
   if (isRouteOwner(durable)) {
     return durable

@@ -8,7 +8,7 @@ import { setApiRequestConnection, setApiRequestLocalMode, setApiRequestProfile }
 import { getLatestSessionMessages } from '@/api/sessions'
 import { PRIMARY_SESSION_VIEW, type SessionView, SessionViewProvider } from '@/app/chat/session-view'
 import { reconcileLocalAssistantTimeline, toChatMessages } from '@/lib/chat-messages'
-import { $selectedStoredSessionId, setSessionOwnerHint } from '@/store/session'
+import { $selectedStoredSessionId, setSessionOwner } from '@/store/session'
 import { $sessionTiles } from '@/store/session-states'
 import { clearToolOutputExpansions } from '@/store/tool-output-expansion'
 import { $toolDisclosureStates, setToolDisclosureOpen } from '@/store/tool-view'
@@ -275,7 +275,7 @@ describe('tool output previews and on-demand Show all (HADESK-352)', () => {
       } as never
     ])
 
-    setSessionOwnerHint('stored-preview-sess', { connectionId: 'local', mode: 'local', profile: 'work' })
+    setSessionOwner('stored-preview-sess', { connectionId: 'local', mode: 'local', profile: 'work' })
     $sessionTiles.set([
       {
         ownerRoute: { connectionId: 'local', mode: 'local', profile: 'bot' },

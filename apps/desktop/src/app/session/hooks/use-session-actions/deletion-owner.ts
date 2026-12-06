@@ -18,8 +18,8 @@ import {
   $messagingSessions,
   $sessions,
   $unlistedSessionOwnerRows,
-  getSessionOwnerHint,
-  getSessionOwnerHints,
+  getSessionOwner,
+  getSessionOwners,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
   sessionPinId
@@ -182,7 +182,7 @@ function ownerScopedDeletion(
   const conflicts = (candidate: SessionOwnerScope) => Boolean(candidate && !sameSessionOwner(owner, candidate))
 
   const canClearId = (id: string): boolean => {
-    if (getSessionOwnerHints(id).some(conflicts) || conflicts(runtimeSessionOwner(id))) {
+    if (getSessionOwners(id).some(conflicts) || conflicts(runtimeSessionOwner(id))) {
       return false
     }
 
@@ -225,7 +225,7 @@ function ownerScopedDeletion(
       .find(item => (runtimeId ? item.runtimeId === runtimeId : item.storedSessionId === storedId))
 
     const candidate =
-      runtimeSessionOwner(runtimeId) ?? tile?.ownerRoute ?? tile?.ownerProfile ?? getSessionOwnerHint(storedId)
+      runtimeSessionOwner(runtimeId) ?? tile?.ownerRoute ?? tile?.ownerProfile ?? getSessionOwner(storedId)
 
     return candidate ? sameSessionOwner(owner, candidate) : canClearId(storedId)
   }

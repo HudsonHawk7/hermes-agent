@@ -11,7 +11,7 @@ import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/s
 import { RootTooltipProvider } from '@/components/ui/tooltip'
 import * as notifications from '@/store/notifications'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $activeSessionId, $selectedStoredSessionId, $sessions, _resetSessionOwnerHintsForTests, mergeSessionPage } from '@/store/session'
+import { $activeSessionId, $selectedStoredSessionId, $sessions, _resetSessionOwnersForTests, mergeSessionPage } from '@/store/session'
 import { $sessionTiles } from '@/store/session-states'
 import { setPortalPreferred } from '@/store/shell-variant'
 import { makeSessionInfo } from '@/test/session-info'
@@ -48,7 +48,7 @@ beforeEach(() => {
   $sessionTiles.set([])
   $layoutTree.set(null)
   noteActiveTreeGroup(null)
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
 })
 
 afterEach(() => {
