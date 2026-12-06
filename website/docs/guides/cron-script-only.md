@@ -260,6 +260,43 @@ hermes cron create "*/15 * * * *" \
 
 Silent when both filesystems are under 90%; fires exactly one line per over-threshold filesystem when one fills up.
 
+## Posting to a Kanban Card from a Watchdog
+
+A script-only job is a supported way to write to the board. When the thing you monitor lives on the Kanban board — a long build, a disk guard, a nightly check — the script can comment on the card instead of (or as well as) messaging you:
+
+```bash
+hermes cron create "every 15m" \
+  --no-agent \
+  --script c-drive-guard.py \
+  --deliver local \
+  --name "c-drive-guard"
+```
+
+```python
+# ~/.hermes/scripts/c-drive-guard.py
+import subprocess
+
+CARD = "t_b282feb2"          # the task the watchdog reports on
+report = check_the_thing()   # your check; returns "" when all is well
+
+if report:
+    subprocess.run(
+        ["hermes", "kanban", "comment", CARD, report,
+         "--author", "c-drive-guard", "--board", "default"],
+        check=False,
+    )
+    print(report)   # also deliver it, if --deliver points at a chat
+# empty stdout + exit 0 = silent tick
+```
+
+How it behaves:
+
+- **The scheduler hands the script a clean environment.** Cron scripts are operator code, so the scheduler strips any Kanban write fence or worker identity the launching shell carried. A watchdog comments on its card the same way whether the gateway was started from a plain shell, from inside an agent session, or by `hermes cron run`.
+- **Running the script by hand is different.** From inside an agent session or a Kanban worker shell you'll see `kanban: delegate_task child contexts cannot mutate Kanban tasks via the CLI`. That is the worker rule — a worker writes only its own card, through its tools — not the cron rule. Test the write through `hermes cron run <job_id>`.
+- **Name the board when the profile is not obvious.** The script resolves the board from its environment like any other CLI call; `--board <slug>` (or `--board` on any card command) pins it explicitly.
+- **`--author` labels the comment** so the thread shows which watchdog spoke.
+- **Exit non-zero and the run is delivered as an error**, exactly like any other script-only job — a watchdog that cannot file its report is not silent.
+
 ## Comparison with Other Patterns
 
 | Approach | What runs | When to use |
