@@ -11,7 +11,7 @@ import { $gateway } from '@/store/gateway'
 import { $profiles } from '@/store/profile'
 import { clearAllPrompts, sessionVaultUnlockRequest, setVaultUnlockRequest } from '@/store/prompts'
 import { hasOpenServerRequest, rememberServerRequest, resetServerRequestsForTests } from '@/store/server-requests'
-import { $activeSessionId, _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { $activeSessionId, _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 
 stubResizeObserver()
 
@@ -23,7 +23,7 @@ afterEach(() => {
   cleanup()
   clearAllPrompts()
   resetServerRequestsForTests()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $gateway.set(null)
   vi.clearAllMocks()
 })
@@ -35,7 +35,7 @@ afterEach(() => {
 // the socket the request arrived on, so the ambient gateway is never dialled.
 it('answers the vault.unlock server request with the master password, never the ambient gateway', async () => {
   $profiles.set([{ name: 'owner' }, { name: 'profile-b' }] as never)
-  setSessionOwnerHint('session-a', { connectionId: 'conn-1', profile: 'owner' })
+  setSessionOwner('session-a', { connectionId: 'conn-1', profile: 'owner' })
   const ambient = vi.fn().mockResolvedValue({ status: 'ok' })
   const respond = vi.fn()
   $activeSessionId.set('session-b')

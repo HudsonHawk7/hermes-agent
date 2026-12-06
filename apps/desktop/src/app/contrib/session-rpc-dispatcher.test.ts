@@ -39,7 +39,7 @@ const { createSessionRpcDispatcher } = await import('./session-rpc-dispatcher')
 const { $connectionsRegistry } = await import('@/store/connection-registry-state')
 const { $profiles } = await import('@/store/profile')
 
-const { _resetSessionOwnerHintsForTests, setCronSessions, setMessagingSessions, setSessionOwnerHint, setSessions } =
+const { _resetSessionOwnersForTests, setCronSessions, setMessagingSessions, setSessionOwner, setSessions } =
   await import('@/store/session')
 
 const { isSessionOwnerResolutionError } = await import('@/store/session-owner-resolution')
@@ -75,7 +75,7 @@ afterEach(() => {
   setMessagingSessions([])
   $sessionTiles.set([])
   $profiles.set([])
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   sessionMocks.requestSessionResume.mockReset()
   vi.clearAllMocks()
 })
@@ -182,7 +182,7 @@ describe('createSessionRpcDispatcher: exact owner rungs', () => {
 
   it('prefers the exact hint over an untagged row profile, and the probe result over nothing', async () => {
     setSessions([makeSessionInfo({ id: 'stored-omar', profile: 'default' })])
-    setSessionOwnerHint('stored-omar', { connectionId: 'local', profile: 'omar' })
+    setSessionOwner('stored-omar', { connectionId: 'local', profile: 'omar' })
 
     await expect(dispatcher().request('session.interrupt', { session_id: 'rt-omar' })).resolves.toEqual({
       routed: true
@@ -191,7 +191,7 @@ describe('createSessionRpcDispatcher: exact owner rungs', () => {
       session_id: 'rt-omar'
     })
 
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     setSessions([])
     probe.resolveSessionOwner.mockResolvedValue({ connectionId: 'homelab', profile: 'worker' })
 

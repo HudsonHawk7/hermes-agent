@@ -19,8 +19,8 @@ import {
   $activeSessionId,
   $selectedStoredSessionId,
   $sessions,
-  forgetSessionOwnerHintsForConnection,
-  setSessionOwnerHint
+  forgetSessionOwnersForConnection,
+  setSessionOwner
 } from './session'
 import { $sessionStates, clearAllSessionStates, recordSessionEventScope } from './session-states'
 
@@ -131,7 +131,7 @@ afterEach(() => {
   clearAllSessionStates()
   $sessions.set([])
   $layoutTree.set(null)
-  forgetSessionOwnerHintsForConnection('conn-a')
+  forgetSessionOwnersForConnection('conn-a')
   window.location.hash = ''
   delete (window as { hermesDesktop?: unknown }).hermesDesktop
   delete document.documentElement.dataset.hermesDesktopHost
@@ -147,7 +147,7 @@ describe('the report goes where a submit for the session in view goes', () => {
     setPrimaryGateway(owner.gateway, 'default')
     setPrimaryGatewayConnectionId('conn-a', 'remote')
     $gateway.set(ambient.gateway)
-    setSessionOwnerHint('stored-1', { connectionId: 'conn-a', profile: 'default' })
+    setSessionOwner('stored-1', { connectionId: 'conn-a', profile: 'default' })
     showChat()
 
     stop = startPresenceReporter()

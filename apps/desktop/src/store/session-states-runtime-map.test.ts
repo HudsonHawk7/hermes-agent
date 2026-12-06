@@ -5,11 +5,11 @@ import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { setPrimaryGateway, setPrimaryGatewayConnection } from '@/store/gateway'
 import { $profiles } from '@/store/profile'
 import {
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   messagingListServerForFetch,
   setMessagingListServer,
   setMessagingSessions,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions,
   stampMessagingRowsWithListServer
 } from '@/store/session'
@@ -106,16 +106,16 @@ describe('knownOwnerForSession / requestForOwnedSession', () => {
     setMessagingSessions([])
     setMessagingListServer(null)
     $profiles.set([])
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
   })
 
   it('resolves a main-pane runtime id to its EXACT owner via the mirror + the hint, then the tagged row', () => {
     publishSessionState('rt-main', createClientSessionState('stored-main'))
-    setSessionOwnerHint('stored-main', { connectionId: 'local', profile: 'omar' })
+    setSessionOwner('stored-main', { connectionId: 'local', profile: 'omar' })
 
     expect(knownOwnerForSession('rt-main')).toEqual({ connectionId: 'local', profile: 'omar' })
 
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     setSessions([makeSessionInfo({ connection_id: 'local', id: 'stored-main', profile: 'omar' })])
     expect(knownOwnerForSession('rt-main')).toEqual({ connectionId: 'local', profile: 'omar' })
 
@@ -158,7 +158,7 @@ describe('knownOwnerForSession / requestForOwnedSession', () => {
   it('still prefers the durable stored owner when a stale runtime ledger entry collides with a stored id (#97511)', () => {
     // Pathological collision: some dead runtime's id equals a live stored id.
     // The persisted hint (durable identity) must outrank the ledger entry.
-    setSessionOwnerHint('stored-live', { connectionId: 'local', profile: 'omar' })
+    setSessionOwner('stored-live', { connectionId: 'local', profile: 'omar' })
     recordSessionEventScope({ connectionId: 'spark', profile: 'default', session_id: 'stored-live' })
 
     expect(knownOwnerForSession('stored-live')).toEqual({ connectionId: 'local', profile: 'omar' })

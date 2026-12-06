@@ -3,7 +3,7 @@ import { MemoryRouter } from 'react-router'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import * as gateway from '@/store/gateway'
-import { _resetSessionOwnerHintsForTests, setSessionOwnerHint } from '@/store/session'
+import { _resetSessionOwnersForTests, setSessionOwner } from '@/store/session'
 import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
 
 import { ComposerStatusStack } from './index'
@@ -20,7 +20,7 @@ Element.prototype.animate = vi.fn(() => ({ cancel() {} }) as Animation)
 afterEach(() => {
   cleanup()
   $subagentsBySession.set({})
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   vi.restoreAllMocks()
 })
 
@@ -44,7 +44,7 @@ it('hydrates the empty owner composer and exposes an extended owner-routed trans
     return {} as never
   })
 
-  setSessionOwnerHint('parent', { connectionId: 'remote-owner', profile: 'research' })
+  setSessionOwner('parent', { connectionId: 'remote-owner', profile: 'research' })
 
   const view = render(
     <MemoryRouter>
@@ -82,7 +82,7 @@ it('does not resurrect a child completed while the roster snapshot was in flight
 
     return {} as never
   })
-  setSessionOwnerHint('parent', { connectionId: 'remote-owner', profile: 'research' })
+  setSessionOwner('parent', { connectionId: 'remote-owner', profile: 'research' })
   upsertSubagent('parent', { subagent_id: 'worker', goal: 'Finishing work' })
   render(
     <MemoryRouter>

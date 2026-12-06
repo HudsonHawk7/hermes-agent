@@ -70,12 +70,12 @@ import {
   $unlistedSessionOwnerRows,
   $workspaceCwdOwner,
   clearReadBaseline,
-  getSessionOwnerHint,
+  getSessionOwner,
   knownSessionOwner,
   lineageAliases,
   markSessionRead,
   migrateRememberedNavigationForProfile,
-  migrateSessionOwnerHintsForProfile,
+  migrateSessionOwnersForProfile,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
   setActiveSessionStoredIdRotation,
@@ -1736,7 +1736,7 @@ export function knownOwnerForSession(sessionId: null | string | undefined, rows 
 
   const durable =
     sessionTileOwner(storedSessionId) ??
-    getSessionOwnerHint(storedSessionId) ??
+    getSessionOwner(storedSessionId) ??
     knownSessionOwner(rows, storedSessionId)
 
   if (isSessionOwnerRoute(durable)) {
@@ -2811,7 +2811,7 @@ export async function migrateTilesForProfile(oldProfile: string, newProfile: str
   persistTiles()
   migrateTranscriptTailsForProfile(from, to)
   migrateRememberedNavigationForProfile(from, to)
-  migrateSessionOwnerHintsForProfile(from, to)
+  migrateSessionOwnersForProfile(from, to)
   migratePreviewArtifactsForProfile(from, to)
   migrateStatusDrawersForProfile(from, to)
   // Sibling family: the rail's profile-keyed buckets move with the rename, or

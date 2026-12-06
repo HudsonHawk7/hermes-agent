@@ -13,9 +13,9 @@ import { requestPluginCatalogInstallFromDeepLink } from '@/store/plugin-catalog-
 import { openPluginInstallRequest } from '@/store/plugin-install-request'
 import {
   _resetLegacyDiscardForTests,
-  _resetSessionOwnerHintsForTests,
-  getSessionOwnerHint,
-  setSessionOwnerHint
+  _resetSessionOwnersForTests,
+  getSessionOwner,
+  setSessionOwner
 } from '@/store/session'
 import { dropSessionState, publishSessionState } from '@/store/session-states'
 import type * as WindowsStore from '@/store/windows'
@@ -87,7 +87,7 @@ describe('useDesktopIntegrations', () => {
     peerWindowMock.mockReturnValue(false)
     // Isolated owner-hint state per test: persisted hints are global
     // module state that would otherwise leak between restore cases.
-    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetSessionOwnersForTests({ storage: true })
 
     // Stub the desktop bridge so the hook's useEffect callbacks don't try to
     // reach real Electron IPC. The established desktop-test pattern assigns a
@@ -345,7 +345,7 @@ describe('useDesktopIntegrations', () => {
     it('clears an unlisted remembered id instead of restoring it', async () => {
       window.localStorage.setItem('hermes.desktop.lastSessionId.profile.default', 'unlisted-session')
       stubGetSession({ connection_id: 'ssh-proxmox', id: 'unlisted-session', profile: 'default' })
-      setSessionOwnerHint('unlisted-session', { connectionId: 'ssh-proxmox', profile: 'default' })
+      setSessionOwner('unlisted-session', { connectionId: 'ssh-proxmox', profile: 'default' })
 
       render({ profileReady: true, sessions: [session({ id: 'other-session', profile: 'default' })] })
 
@@ -361,12 +361,12 @@ describe('useDesktopIntegrations', () => {
       // stale, exactly as on the click path.
       window.localStorage.setItem('hermes.desktop.lastSessionId.profile.default', 'delegate-child')
       stubGetSession({ id: 'delegate-child', parent_session_id: 'parent-session', source: 'subagent' })
-      setSessionOwnerHint('parent-session', { connectionId: 'local', profile: 'default' })
+      setSessionOwner('parent-session', { connectionId: 'local', profile: 'default' })
 
       render({ profileReady: true, sessions: [session({ id: 'parent-session', profile: 'default' })] })
 
       await waitFor(() => expect(navigate).toHaveBeenCalledWith('/parent-session', { replace: true }))
-      expect(getSessionOwnerHint('parent-session')).toBeUndefined()
+      expect(getSessionOwner('parent-session')).toBeUndefined()
     })
 
     it('remembers the parent, never the delegate child, when routed to one', () => {
@@ -473,14 +473,14 @@ describe('useDesktopIntegrations', () => {
       // openStoredSession clears it; the boot auto-restore must too, or the
       // pathname-driven resume routes a remote session to the Mac backend.
       window.localStorage.setItem('hermes.desktop.lastSessionId.profile.default', 'ssh-session')
-      setSessionOwnerHint('ssh-session', { connectionId: 'local', profile: 'default' })
+      setSessionOwner('ssh-session', { connectionId: 'local', profile: 'default' })
 
       const sessions = [session({ id: 'ssh-session', profile: 'default' })]
 
       render({ activeProfile: 'default', profileReady: true, sessions })
 
       expect(navigate).toHaveBeenCalledWith('/ssh-session', { replace: true })
-      expect(getSessionOwnerHint('ssh-session')).toBeUndefined()
+      expect(getSessionOwner('ssh-session')).toBeUndefined()
     })
   })
 

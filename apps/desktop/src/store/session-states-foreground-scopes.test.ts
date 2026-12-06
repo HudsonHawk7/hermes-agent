@@ -3,9 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   $selectedStoredSessionId,
   $sessions,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   setActiveSessionId,
-  setSessionOwnerHint
+  setSessionOwner
 } from '@/store/session'
 
 import { stampSecondaryProfileOwner } from './session-event-provenance'
@@ -32,7 +32,7 @@ afterEach(() => {
   setActiveSessionId(null)
   $selectedStoredSessionId.set(null)
   _resetSessionOwnerHoldsForTests()
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   vi.useRealTimers()
 })
 
@@ -47,7 +47,7 @@ describe('foregroundSessionScopes: owner hold across the create → foreground g
 
   it('retires once the foreground publication covers it (selected primary thread / mounted tile)', () => {
     holdSessionOwnerUntilForeground('stored-fresh', omar)
-    setSessionOwnerHint('stored-fresh', omar)
+    setSessionOwner('stored-fresh', omar)
 
     // Selected, but the runtime's event scope is not known yet: the hold is
     // still the only thing naming the owner socket, so it stays.
@@ -61,7 +61,7 @@ describe('foregroundSessionScopes: owner hold across the create → foreground g
     expect(foregroundSessionScopes()).toEqual(new Set(['conn:local::omar']))
     setActiveSessionId(null)
     $selectedStoredSessionId.set(null)
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     expect(foregroundSessionScopes()).toEqual(new Set())
 
     holdSessionOwnerUntilForeground('stored-tile', { connectionId: 'homelab', profile: 'bot' })
@@ -152,7 +152,7 @@ describe('foregroundSessionScopes: owner hold across the create → foreground g
   })
 
   it('names the local secondary profile for an active session whose hint was stamped at open (#121865)', () => {
-    setSessionOwnerHint('stored-hinted', { connectionId: 'local', mode: 'local' as const, profile: 'jody' })
+    setSessionOwner('stored-hinted', { connectionId: 'local', mode: 'local' as const, profile: 'jody' })
     $selectedStoredSessionId.set('stored-hinted')
     setActiveSessionId('rt-hinted-idle')
 

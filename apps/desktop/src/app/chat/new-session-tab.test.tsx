@@ -120,7 +120,7 @@ function reset() {
   states.$sessionStates.set({})
   tree.$layoutTree.set(null)
   tree.$activeTreeGroup.set(null)
-  session._resetSessionOwnerHintsForTests()
+  session._resetSessionOwnersForTests()
   session.$selectedStoredSessionId.set(null)
   session.setActiveSessionId(null)
   session.setSessions([])

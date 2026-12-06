@@ -67,7 +67,8 @@ vi.mock('@/store/session', async () => {
     $selectedStoredSessionId: atom(null),
     $sessions: atom([]),
     $unreadFinishedSessionIds: atom([]),
-    getSessionOwnerHints: () => [],
+    getSessionOwner: () => undefined,
+    getSessionOwners: () => [],
     lineageAliases: (storedId: string) => [storedId],
     rememberedSessionProfile: (_sessions: unknown, _sessionId: null | string, activeProfile: null | string) =>
       (activeProfile ?? '').trim() || 'default',
@@ -75,7 +76,7 @@ vi.mock('@/store/session', async () => {
     sessionMatchesStoredId: (session: LineageRow, storedSessionId: string) =>
       session.id === storedSessionId || session._lineage_root_id === storedSessionId,
     sessionPinId: (session: LineageRow) => session._lineage_root_id ?? session.id,
-    setSessionOwnerHint: vi.fn(),
+    setSessionOwner: vi.fn(),
     setResumeExhaustedSessionId: vi.fn()
   }
 })
@@ -155,7 +156,7 @@ const { $activeGatewayProfile, setShowAllProfiles } = await import('@/store/prof
 
 const { $sessionTiles, sessionTileDelegate } = await import('@/store/session-states')
 
-const { requestSessionResume, setSessionOwnerHint, $selectedStoredSessionId } = await import('@/store/session')
+const { requestSessionResume, setSessionOwner, $selectedStoredSessionId } = await import('@/store/session')
 
 const { setWorkspaceScope, $workspaceMode } = await import('@/components/pane-shell/workspace-scope')
 
@@ -230,6 +231,6 @@ describe('host.openSession refreshInPlace — background re-resume never navigat
   it('stamps the owner hint so the resume routes to the owning backend', async () => {
     await host.openSession('bot-chat-ops', { profile: 'ops', refreshInPlace: true })
 
-    expect(setSessionOwnerHint).toHaveBeenCalledWith('bot-chat-ops', expect.objectContaining({ profile: 'ops' }))
+    expect(setSessionOwner).toHaveBeenCalledWith('bot-chat-ops', expect.objectContaining({ profile: 'ops' }))
   })
 })
