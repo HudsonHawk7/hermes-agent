@@ -95,7 +95,7 @@ import {
   $selectedStoredSessionId,
   $sessions,
   ensureDefaultWorkspaceCwd,
-  forgetSessionOwnerHintsForConnection,
+  forgetSessionOwnersForConnection,
   setConnection,
   setCurrentBranch,
   setCurrentCwd,
@@ -1503,7 +1503,7 @@ export function useGatewayBoot({
         // Nothing can dial the removed source again: drop the persisted exact
         // owner hints naming it so its sessions are not pinned (fail-closed)
         // to a route that no longer exists.
-        forgetSessionOwnerHintsForConnection(payload.connectionId)
+        forgetSessionOwnersForConnection(payload.connectionId)
         forgetItemIndexOwner(payload.connectionId)
       }
     })

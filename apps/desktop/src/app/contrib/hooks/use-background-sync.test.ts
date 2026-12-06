@@ -10,11 +10,11 @@ import { $changeEventsAvailable, notifyProjectsChanged, notifySessionsChanged, r
 import {
   $activeSessionId,
   $selectedStoredSessionId,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   setBusy,
   setCronSessions,
   setMessagingSessions,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions
 } from '@/store/session'
 import {
@@ -187,7 +187,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   clearAllSessionStates()
   $sessionTiles.set([])
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   resetTypingActivityTracking()
 })
 
@@ -200,7 +200,7 @@ describe('resolveActiveTranscriptSession', () => {
       mode: 'remote' as const
     }
 
-    setSessionOwnerHint(ACTIVE_STORED_ID, ownerRoute)
+    setSessionOwner(ACTIVE_STORED_ID, ownerRoute)
     const scope = profileScopeForTranscriptSession(resolveActiveTranscriptSession(ACTIVE_STORED_ID, ACTIVE_RUNTIME_ID))
 
     expect(scope).toEqual({ connectionId: ownerRoute.connectionId, profile: ownerRoute.targetProfile })
@@ -226,7 +226,7 @@ describe('resolveActiveTranscriptSession', () => {
   it('does not treat an ownerless active tile as corroboration for a stale hint', () => {
     // SAFETY: Ownership resolution reads only identity and profile fields; omitted session metadata is unused.
     setSessions([{ id: 'shared', profile: 'default', source: 'desktop' } as never])
-    setSessionOwnerHint('shared', { connectionId: 'stale-connection', profile: 'stale-profile', mode: 'remote' })
+    setSessionOwner('shared', { connectionId: 'stale-connection', profile: 'stale-profile', mode: 'remote' })
     $sessionTiles.set([{ storedSessionId: 'shared', runtimeId: 'active-runtime' }])
 
     expect(resolveActiveTranscriptSession('shared', 'active-runtime')).toEqual({ profile: 'default' })
@@ -251,7 +251,7 @@ describe('active transcript refresh', () => {
     $changeEventsAvailable.set(true)
     $activeSessionId.set(ACTIVE_RUNTIME_ID)
     $selectedStoredSessionId.set(hiddenStoredSessionId)
-    setSessionOwnerHint(hiddenStoredSessionId, ownerRoute)
+    setSessionOwner(hiddenStoredSessionId, ownerRoute)
     const fixture = makeRefresh(resolveActiveTranscriptSession)
     fixture.selectedStoredSessionIdRef.current = hiddenStoredSessionId
     vi.mocked(getLatestSessionMessages).mockResolvedValue(
@@ -638,7 +638,7 @@ describe('active transcript refresh', () => {
     $changeEventsAvailable.set(true)
     $activeSessionId.set(ACTIVE_RUNTIME_ID)
     $selectedStoredSessionId.set(ACTIVE_STORED_ID)
-    setSessionOwnerHint(ACTIVE_STORED_ID, {
+    setSessionOwner(ACTIVE_STORED_ID, {
       connectionId: 'stale-owner',
       mode: 'remote',
       profile: 'wrong-profile',
@@ -994,7 +994,7 @@ describe('reconcileActiveTranscript', () => {
   })
 
   it('resolves and hydrates a messaging session from the messaging sessions store', async () => {
-    setSessionOwnerHint(ACTIVE_STORED_ID, {
+    setSessionOwner(ACTIVE_STORED_ID, {
       connectionId: 'stale-messaging-owner',
       mode: 'remote',
       profile: 'wrong-profile',
@@ -1025,25 +1025,29 @@ describe('reconcileActiveTranscript', () => {
     })
   })
 
-  it('fails closed when a hidden session id has multiple owner hints', async () => {
-    const ambiguousStoredSessionId = 'ambiguous-hidden-chat'
-    setSessionOwnerHint(ambiguousStoredSessionId, {
+  it('follows the newest owner when a hidden chat is re-opened from another source', async () => {
+    const reopenedStoredSessionId = 'reopened-hidden-chat'
+    setSessionOwner(reopenedStoredSessionId, {
       connectionId: 'owner-a',
       mode: 'remote',
       profile: 'bot'
     })
-    setSessionOwnerHint(ambiguousStoredSessionId, {
+    // A second open replaces the record instead of adding a rival one: the
+    // chat stays readable, and it reads through its newest owner (owner-b).
+    setSessionOwner(reopenedStoredSessionId, {
       connectionId: 'owner-b',
       mode: 'remote',
       profile: 'bot'
     })
     const fixture = makeRefresh(resolveActiveTranscriptSession)
-    fixture.selectedStoredSessionIdRef.current = ambiguousStoredSessionId
+    fixture.selectedStoredSessionIdRef.current = reopenedStoredSessionId
 
     await fixture.refresh()
 
-    expect(getLatestSessionMessages).not.toHaveBeenCalled()
-    expect(fixture.updateSessionState).not.toHaveBeenCalled()
+    expect(getLatestSessionMessages).toHaveBeenCalledWith(
+      reopenedStoredSessionId,
+      expect.objectContaining({ connectionId: 'owner-b', profile: 'bot' })
+    )
   })
 
   it('keeps the active named-profile owner when a visible default duplicate shares the stored id', async () => {
@@ -1052,7 +1056,7 @@ describe('reconcileActiveTranscript', () => {
 
     $activeSessionId.set(ACTIVE_RUNTIME_ID)
     $selectedStoredSessionId.set(S)
-    setSessionOwnerHint(S, namedOwner)
+    setSessionOwner(S, namedOwner)
     // Bot Chat lives in a workspace tile (often hidden from $sessions) while a
     // root-DB duplicate of the same stored id remains visible as `default`.
     $sessionTiles.set([
@@ -1076,7 +1080,7 @@ describe('reconcileActiveTranscript', () => {
 
   it('uses the presentation profile when a hidden owner has no target profile', async () => {
     const hiddenStoredSessionId = 'hidden-no-target'
-    setSessionOwnerHint(hiddenStoredSessionId, {
+    setSessionOwner(hiddenStoredSessionId, {
       connectionId: 'owner-no-target',
       mode: 'remote',
       profile: 'presentation-profile'
@@ -1104,13 +1108,13 @@ describe('reconcileActiveTranscript', () => {
     }
 
     setSessions([{ id: ownerAStoredSessionId, profile: 'bot-a', source: 'desktop' } as never])
-    setSessionOwnerHint(ownerAStoredSessionId, {
+    setSessionOwner(ownerAStoredSessionId, {
       connectionId: 'owner-a',
       mode: 'remote',
       profile: 'bot-route',
       targetProfile: 'bot-a'
     })
-    setSessionOwnerHint(ownerBStoredSessionId, ownerBRoute)
+    setSessionOwner(ownerBStoredSessionId, ownerBRoute)
     const fixture = makeRefresh(resolveActiveTranscriptSession)
     fixture.selectedStoredSessionIdRef.current = ownerBStoredSessionId
     vi.mocked(getLatestSessionMessages).mockResolvedValue(transcript('owner B answer', ownerBStoredSessionId) as never)

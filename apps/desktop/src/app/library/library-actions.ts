@@ -5,7 +5,7 @@ import type { IndexedChat } from '@/app/artifacts/item-index-snapshot'
 import { translateNow } from '@/i18n'
 import { downloadGatewayFileWithFeedback, isArtifactFilePath } from '@/lib/media'
 import { notifyError } from '@/store/notifications'
-import { setSessionOwnerHint } from '@/store/session'
+import { setSessionOwner } from '@/store/session'
 
 import { openSessionFromPicker } from '../open-session'
 
@@ -19,7 +19,7 @@ export function chatOfItem(chats: Record<string, IndexedChat>, item: ArtifactRec
 /** Open the item's chat on the machine and profile that own it, not on whichever is in front. */
 export function openItemChat(item: ArtifactRecord, chat: IndexedChat | undefined, navigate: NavigateFunction): void {
   if (chat && chat.connectionId !== 'local') {
-    setSessionOwnerHint(item.sessionId, { connectionId: chat.connectionId, profile: chat.profile })
+    setSessionOwner(item.sessionId, { connectionId: chat.connectionId, profile: chat.profile })
   }
 
   openSessionFromPicker(item.sessionId, navigate)

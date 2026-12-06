@@ -39,7 +39,7 @@ import {
   $messagingSessions,
   $selectedStoredSessionId,
   $sessions,
-  getSessionOwnerHint,
+  getSessionOwner,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
   setCurrentCwd
@@ -124,7 +124,7 @@ export function resolveActiveTranscriptSession(
     return { profile: visible.profile }
   }
 
-  const ownerRoute = getSessionOwnerHint(storedSessionId)
+  const ownerRoute = getSessionOwner(storedSessionId)
 
   return ownerRoute ? { ownerRoute, profile: ownerRoute.profile } : undefined
 }

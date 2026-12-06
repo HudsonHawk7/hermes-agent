@@ -18,8 +18,8 @@ import { $notifications, clearNotifications } from '@/store/notifications'
 import { endReplyPause, markReplyPaused } from '@/store/paused-replies'
 import {
   $sessions,
-  _resetSessionOwnerHintsForTests,
-  setSessionOwnerHint,
+  _resetSessionOwnersForTests,
+  setSessionOwner,
   setSessionProfilesTruncated,
   setSessions,
   setSessionsLoading
@@ -75,7 +75,7 @@ describe('useBackgroundQueueDrain', () => {
   beforeEach(() => {
     vi.useRealTimers()
     clearAllSessionStates()
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     // The queue store merges over live localStorage on save (cross-window sync,
     // #46732) — stale persisted entries from an earlier test would be adopted
     // into the atom and drained here as if they were fresh queue state.
@@ -527,13 +527,13 @@ describe('useBackgroundQueueDrain', () => {
     vi.useFakeTimers()
 
     // Two routes for the same id (cloud gateway + local backend, or a profile
-    // switch that re-stamped the route) make getSessionOwnerHint return
+    // switch that re-stamped the route) make getSessionOwner return
     // undefined — a POSITIVE liveness signal, not absence. Reading the
     // singular accessor as an existence test dropped the user's queued
     // prompt at drain exhaustion.
     setSessions([])
-    setSessionOwnerHint('stored-session-a', { connectionId: 'conn-cloud', profile: 'default' })
-    setSessionOwnerHint('stored-session-a', { connectionId: 'conn-local', profile: 'work' })
+    setSessionOwner('stored-session-a', { connectionId: 'conn-cloud', profile: 'default' })
+    setSessionOwner('stored-session-a', { connectionId: 'conn-local', profile: 'work' })
     const runtimeMap = { current: new Map<string, string>() }
     const submitText = vi.fn(async () => false)
 

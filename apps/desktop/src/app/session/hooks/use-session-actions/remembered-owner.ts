@@ -1,4 +1,4 @@
-import { forgetSessionOwnerHintsForSession, getSessionOwnerHint } from '@/store/session'
+import { forgetSessionOwnerForSession, getSessionOwner } from '@/store/session'
 import { type SessionOwnerRoute, sessionOwnerRouteFromRow } from '@/store/session-request-router'
 
 import { cachedSessionRow } from './utils'
@@ -17,7 +17,7 @@ import { cachedSessionRow } from './utils'
  * bot's resume to the local primary.
  */
 export function rememberedOwnerForResume(storedSessionId: string): SessionOwnerRoute | undefined {
-  const hint = getSessionOwnerHint(storedSessionId)
+  const hint = getSessionOwner(storedSessionId)
 
   if (!hint) {
     return undefined
@@ -30,7 +30,7 @@ export function rememberedOwnerForResume(storedSessionId: string): SessionOwnerR
     return hint
   }
 
-  forgetSessionOwnerHintsForSession(storedSessionId)
+  forgetSessionOwnerForSession(storedSessionId)
 
   return undefined
 }

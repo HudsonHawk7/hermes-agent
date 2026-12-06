@@ -15,9 +15,9 @@ import type * as ProfileStore from '@/store/profile'
 import { $activeGatewayProfile, requestFreshSession } from '@/store/profile'
 import {
   getRememberedSessionId,
-  getSessionOwnerHints,
+  getSessionOwners,
   setRememberedSessionId,
-  setSessionOwnerHint
+  setSessionOwner
 } from '@/store/session'
 import { deferred } from '@/test/deferred'
 
@@ -173,8 +173,8 @@ it.each(['stay', 'leave', 'refresh'] as const)(
   async navigation => {
     $activeGatewayProfile.set('research')
     setRememberedSessionId('rename-session', 'research')
-    setSessionOwnerHint('rename-session', { connectionId: 'local', profile: 'research' })
-    setSessionOwnerHint('remote-session', { connectionId: 'remote', profile: 'research' })
+    setSessionOwner('rename-session', { connectionId: 'local', profile: 'research' })
+    setSessionOwner('remote-session', { connectionId: 'remote', profile: 'research' })
     const renamed = deferred<{ name: string; ok: boolean; path: string }>()
     vi.mocked(renameProfile).mockReturnValueOnce(renamed.promise)
     mount()
@@ -199,8 +199,8 @@ it.each(['stay', 'leave', 'refresh'] as const)(
     })
     expect(getRememberedSessionId('research')).toBeNull()
     expect(getRememberedSessionId('renamed')).toBe('rename-session')
-    expect(getSessionOwnerHints('rename-session')).toEqual([{ connectionId: 'local', profile: 'renamed' }])
-    expect(getSessionOwnerHints('remote-session')).toEqual([{ connectionId: 'remote', profile: 'research' }])
+    expect(getSessionOwners('rename-session')).toEqual([{ connectionId: 'local', profile: 'renamed' }])
+    expect(getSessionOwners('remote-session')).toEqual([{ connectionId: 'remote', profile: 'research' }])
     expect(screen.getByTestId('route').textContent).toBe(
       navigation === 'leave' ? '/elsewhere' : destination.replace('agentProfile=research', 'agentProfile=renamed')
     )

@@ -2,7 +2,7 @@
 import { afterEach, expect, it } from 'vitest'
 
 import { $notifications, clearNotifications } from './notifications'
-import { _resetSessionOwnerHintsForTests, setSelectedStoredSessionId, setSessionOwnerHint } from './session'
+import { _resetSessionOwnersForTests, setSelectedStoredSessionId, setSessionOwner } from './session'
 import { canOpenSessionOwner } from './session-owner-open'
 import {
   $sessionTiles,
@@ -16,14 +16,14 @@ const id = 'shared-session'
 
 afterEach(() => {
   setSelectedStoredSessionId(null)
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   clearNotifications()
   $shellChoice.set(null)
 })
 
 function openSameIdFromAnotherGateway(): boolean {
   setSelectedStoredSessionId(id)
-  setSessionOwnerHint(id, { connectionId: 'local', profile: 'default' })
+  setSessionOwner(id, { connectionId: 'local', profile: 'default' })
 
   return canOpenSessionOwner(id, { connectionId: 'remote', profile: 'default' })
 }
@@ -49,7 +49,7 @@ it('refuses to retarget an open chat to another owner in the redesign', () => {
 it('refuses quietly on the internal open paths: only the user’s open explains', () => {
   $shellChoice.set(true)
   setSelectedStoredSessionId(id)
-  setSessionOwnerHint(id, { connectionId: 'local', profile: 'default' })
+  setSessionOwner(id, { connectionId: 'local', profile: 'default' })
   const ownerRoute = { connectionId: 'remote', profile: 'default' }
 
   expect(focusOpenSession(id, { ownerRoute, workspaceMode: 'sessions' })).toBeNull()

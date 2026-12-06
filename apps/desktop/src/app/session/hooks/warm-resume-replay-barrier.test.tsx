@@ -13,7 +13,7 @@ import { setPrimaryGateway } from '@/store/gateway'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $messages,
-  _resetSessionOwnerHintsForTests,
+  _resetSessionOwnersForTests,
   setActiveSessionId,
   setAwaitingResponse,
   setBusy,
@@ -173,7 +173,7 @@ beforeEach(() => {
   localStorage.clear()
   clearAllSessionStates()
   resetInFlightTurnJournalStateForTests()
-  _resetSessionOwnerHintsForTests()
+  _resetSessionOwnersForTests()
   $activeGatewayProfile.set('default')
   setConnection(null)
   setMessages([])

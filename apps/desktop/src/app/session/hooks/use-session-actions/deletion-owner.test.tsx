@@ -16,12 +16,12 @@ import {
   $selectedStoredSessionId,
   $sessions,
   $unlistedSessionOwnerRows,
-  _resetSessionOwnerHintsForTests,
-  getSessionOwnerHint,
+  _resetSessionOwnersForTests,
+  getSessionOwner,
   setActiveSessionId,
   setMessages,
   setSelectedStoredSessionId,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions,
   setUnlistedSessionOwnerRows
 } from '@/store/session'
@@ -100,7 +100,7 @@ function mountDeletion(owner: SessionOwnerRoute) {
   setActiveSessionId(runtimeId)
   setSelectedStoredSessionId(id)
   setMessages(messages)
-  setSessionOwnerHint(id, owner)
+  setSessionOwner(id, owner)
   recordSessionEventScope({
     connectionId: owner.connectionId,
     profile: owner.targetProfile ?? owner.profile,
@@ -177,7 +177,7 @@ afterEach(() => {
   $pinnedSessionIds.set([])
   $removedSessionIds.set(new Set())
   $sessionMutationsInFlight.set(new Set())
-  _resetSessionOwnerHintsForTests({ storage: true })
+  _resetSessionOwnersForTests({ storage: true })
   clearTranscriptTails()
 })
 
@@ -223,7 +223,7 @@ it.each([
     expect(getQueuedPrompts(id)).toEqual(queued)
     expect(getQueuedPrompts(runtimeId)).toEqual(runtimeQueued)
     expect($backgroundStatusBySession.get()).toBe(background)
-    expect(getSessionOwnerHint(id)).toEqual(owner)
+    expect(getSessionOwner(id)).toEqual(owner)
     expect($unlistedSessionOwnerRows.get()).toEqual([hidden])
     expect($pinnedSessionIds.get()).toEqual([id])
     expect($removedSessionIds.get().has(id)).toBe(false)
@@ -336,7 +336,7 @@ it.each([true, false])(
       view.sessionStateByRuntimeIdRef.current.set(runtimeId, next)
       setActiveSessionId(runtimeId)
       setSelectedStoredSessionId(id)
-      setSessionOwnerHint(id, ownerA)
+      setSessionOwner(id, ownerA)
       recordSessionEventScope({ connectionId: ownerA.connectionId, profile: ownerA.profile, session_id: runtimeId })
       setUnlistedSessionOwnerRows([row(ownerA, true)])
       $sessionStates.set({ [runtimeId]: next })
@@ -363,7 +363,7 @@ it.each([true, false])(
     expect($sessionTiles.get()[0]?.ownerRoute).toEqual(ownerA)
     expect(getQueuedPrompts(id)).toHaveLength(1)
     expect(getQueuedPrompts(runtimeId)).toHaveLength(1)
-    expect(getSessionOwnerHint(id, ownerA)).toEqual(ownerA)
+    expect(getSessionOwner(id, ownerA)).toEqual(ownerA)
     expect($removedSessionIds.get().has(id)).toBe(false)
   }
 )
@@ -422,7 +422,7 @@ it('rolls back only deleted-owner rows while preserving concurrent updates to th
   expect($archivedSessions.get()).toEqual([removed, updated])
   expect(view.navigate).not.toHaveBeenCalled()
   expect(getQueuedPrompts(id)).toHaveLength(1)
-  expect(getSessionOwnerHint(id)).toEqual(ownerA)
+  expect(getSessionOwner(id)).toEqual(ownerA)
 })
 
 // Main dismisses every toast when a delete starts, even for a chat that is not open (an open one

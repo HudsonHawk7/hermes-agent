@@ -11,7 +11,7 @@ import { LibraryPage } from './library-page'
 const listAllProfileSessions = vi.hoisted(() => vi.fn())
 const getSessionMessages = vi.hoisted(() => vi.fn())
 const openSessionFromPicker = vi.hoisted(() => vi.fn())
-const setSessionOwnerHint = vi.hoisted(() => vi.fn())
+const setSessionOwner = vi.hoisted(() => vi.fn())
 
 vi.mock('@/hermes', async () => ({
   ...(await vi.importActual('@/hermes')),
@@ -19,7 +19,7 @@ vi.mock('@/hermes', async () => ({
   getSessionMessages
 }))
 vi.mock('../open-session', () => ({ openSessionFromPicker }))
-vi.mock('@/store/session', async () => ({ ...(await vi.importActual('@/store/session')), setSessionOwnerHint }))
+vi.mock('@/store/session', async () => ({ ...(await vi.importActual('@/store/session')), setSessionOwner }))
 
 const IMAGES = 30
 
@@ -87,7 +87,7 @@ it('opens an item’s chat on the machine and profile that own it', async () => 
 
   fireEvent.click(await screen.findByRole('button', { name: /Moodboard/ }))
 
-  expect(setSessionOwnerHint).toHaveBeenCalledWith('art', { connectionId: 'studio', profile: 'design' })
+  expect(setSessionOwner).toHaveBeenCalledWith('art', { connectionId: 'studio', profile: 'design' })
   expect(openSessionFromPicker).toHaveBeenCalledWith('art', expect.any(Function))
 })
 

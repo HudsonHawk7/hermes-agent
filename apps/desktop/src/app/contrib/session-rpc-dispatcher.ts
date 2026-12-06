@@ -36,7 +36,7 @@ import type { MutableRefObject } from 'react'
 import { resolveSessionOwner } from '@/app/session/hooks/use-session-actions/utils'
 import type { ClientSessionState } from '@/app/types'
 import { isSessionGoneForBackgroundPolling } from '@/store/runtime-gone'
-import { getSessionOwnerHint, knownSessionOwner, ownerLookupSessionRows, requestSessionResume } from '@/store/session'
+import { getSessionOwner, knownSessionOwner, ownerLookupSessionRows, requestSessionResume } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { assertSessionOwnerResolved } from '@/store/session-owner-resolution'
 import { requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
@@ -71,7 +71,7 @@ export function sessionRpcOwner(routingSessionId: null | string, paramSessionId?
       runtimeSessionOwner(storedSessionId) ??
       (paramSessionId && paramSessionId !== storedSessionId ? runtimeSessionOwner(paramSessionId) : undefined),
     routingSessionId,
-    sessionOwnerHint: storedSessionId => getSessionOwnerHint(storedSessionId),
+    sessionOwner: storedSessionId => getSessionOwner(storedSessionId),
     sessionRowOwner: storedSessionId => knownSessionOwner(ownerLookupSessionRows(), storedSessionId),
     tileOwnerRoute: sessionTileOwnerRoute
   })

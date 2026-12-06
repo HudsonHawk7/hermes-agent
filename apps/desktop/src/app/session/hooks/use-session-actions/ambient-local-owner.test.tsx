@@ -7,7 +7,7 @@ import { getLatestSessionMessages, type SessionInfo } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import * as gateways from '@/store/gateway'
 import { $activeGatewayProfile, $showAllProfiles } from '@/store/profile'
-import { _resetSessionOwnerHintsForTests, getSessionOwnerHint, setConnection, setSessions } from '@/store/session'
+import { _resetSessionOwnersForTests, getSessionOwner, setConnection, setSessions } from '@/store/session'
 import { clearAllSessionStates, publishSessionState, requestForOwnedSession } from '@/store/session-states'
 
 import type { ClientSessionState } from '../../../types'
@@ -95,7 +95,7 @@ function Harness({ onReady }: { onReady: (resume: Resume) => void }) {
 describe('untagged resume ambient owner', () => {
   beforeEach(() => {
     clearAllSessionStates()
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     $showAllProfiles.set(false)
     $activeGatewayProfile.set('default')
     vi.clearAllMocks()
@@ -119,7 +119,7 @@ describe('untagged resume ambient owner', () => {
     setConnection(null)
     setSessions([])
     clearAllSessionStates()
-    _resetSessionOwnerHintsForTests()
+    _resetSessionOwnersForTests()
     vi.restoreAllMocks()
   })
 
@@ -136,7 +136,7 @@ describe('untagged resume ambient owner', () => {
       expect(gateways.activeGatewayConnectionId()).toBe(connectionId)
       // Deliberately no row tag or remembered owner: this is the ambient fallback.
       setSessions([{ id: 'stored', profile: 'default', message_count: 0 } as SessionInfo])
-      expect(getSessionOwnerHint('stored')).toBeUndefined()
+      expect(getSessionOwner('stored')).toBeUndefined()
       let resume!: Resume
       render(
         <Harness
@@ -182,7 +182,7 @@ describe('untagged resume ambient owner', () => {
     )
     await act(() => resume('stored', true))
 
-    expect(getSessionOwnerHint('stored')).toBeUndefined()
+    expect(getSessionOwner('stored')).toBeUndefined()
   })
 
   it.each([false, true])(

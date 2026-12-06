@@ -75,7 +75,7 @@ import {
   $selectedStoredSessionId,
   $sessionResumeRequest,
   $sessions,
-  forgetSessionOwnerHintsForSession,
+  forgetSessionOwnerForSession,
   ownerLookupSessionRows,
   requestSessionResume,
   sessionMatchesStoredId,
@@ -1148,7 +1148,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     if (ownerRoute) {
       requestSessionResume(sessionId, ownerRoute)
     } else {
-      forgetSessionOwnerHintsForSession(sessionId)
+      forgetSessionOwnerForSession(sessionId)
       requestSessionResume(sessionId)
     }
 

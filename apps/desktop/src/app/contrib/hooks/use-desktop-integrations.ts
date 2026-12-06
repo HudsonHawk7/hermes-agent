@@ -35,7 +35,7 @@ import { openPluginInstallRequest } from '@/store/plugin-install-request'
 import { openFolderAsProject } from '@/store/projects'
 import {
   $selectedStoredSessionId,
-  forgetSessionOwnerHintsForSession,
+  forgetSessionOwnerForSession,
   getRememberedRoute,
   getRememberedSessionId,
   resolveComposerSessionKey,
@@ -44,7 +44,7 @@ import {
   sessionOwnerRouteFromRow,
   setRememberedRoute,
   setRememberedSessionId,
-  setSessionOwnerHint
+  setSessionOwner
 } from '@/store/session'
 import { $botChatScopes, $sessionTiles, storedSessionIdForRuntimeId } from '@/store/session-states'
 import { onSessionsChanged } from '@/store/session-sync'
@@ -208,9 +208,9 @@ function repairOwnerHintsForRestore(sessions: readonly RememberedSession[], id: 
   const ownerRoute = sessionOwnerRouteFromRow(row)
 
   if (ownerRoute) {
-    setSessionOwnerHint(id, ownerRoute)
+    setSessionOwner(id, ownerRoute)
   } else {
-    forgetSessionOwnerHintsForSession(id)
+    forgetSessionOwnerForSession(id)
   }
 }
 
