@@ -1910,6 +1910,14 @@ DEFAULT_CONFIG = {
         # alone (no silent C: fallback). Set this to keep pytest/Playwright temp
         # off the system drive (example: S:\\ForceAgents\\_tmp).
         "worker_temp_root": None,
+        # Root for card worktrees, laid out <root>/<repo-slug>/<task-id>. None = off:
+        # worktrees stay in <repo>/.worktrees/<task-id>, i.e. inside the checkout they
+        # belong to. A relative path is refused. Set an absolute path on a non-system
+        # drive (example: S:\\ForceAgents\\_tmp\\worktrees) so a card's worktree never
+        # piles up on C:, and so its removal at done/archived cannot be blocked by the
+        # repo being busy. Unpushed commits and uncommitted tracked edits are always
+        # kept; untracked build output is discarded with the tree.
+        "worktree_root": None,
         # Hours a run folder may sit idle under worker_temp_root before the
         # janitor may delete it. Live owners (pid still running) are never removed.
         "worker_temp_max_age_hours": 48,

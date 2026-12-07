@@ -243,6 +243,38 @@ export function ConfigField({
     )
   }
 
+  // kanban.worktree_root: NULL means off — worktrees stay inside each repo, on
+  // whatever drive that repo lives on. Say so plainly instead of implying a default.
+  if (schemaKey === 'kanban.worktree_root') {
+    const unset = value == null || String(value).trim() === ''
+    const pathText = unset ? '' : String(value)
+
+    return wideRow(
+      <div className="flex flex-col gap-1.5">
+        {unset ? (
+          <p className="text-[0.8125rem] font-medium text-red-600 dark:text-red-400">
+            {c.notSet}
+            <span className="ml-2 font-normal text-(--ui-text-tertiary)">
+              Card worktrees stay inside their repo (&lt;repo&gt;/.worktrees/&lt;task-id&gt;)
+              until you set a root (for example S:\ForceAgents\_tmp\worktrees).
+            </span>
+          </p>
+        ) : (
+          <p className={cn('font-mono text-[0.8125rem] text-(--ui-text-secondary)', CONTROL_TEXT)}>{pathText}</p>
+        )}
+        <Input
+          className={cn(CONTROL_TEXT, 'font-mono', unset ? 'border-red-500/50' : undefined)}
+          onChange={(e: ChangeEvent<HTMLInputElement>) =>
+            onChange(e.target.value.trim() === '' ? null : e.target.value)
+          }
+          placeholder={c.notSet}
+          spellCheck={false}
+          value={pathText}
+        />
+      </div>
+    )
+  }
+
   // kanban.worker_temp_root: NULL means off — show "Not set" in red with a
   // plain one-line hint (no silent C: default). When set, show the resolved path.
   if (schemaKey === 'kanban.worker_temp_root') {

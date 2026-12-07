@@ -761,6 +761,7 @@ export const SECTIONS: DesktopConfigSection[] = [
     icon: Monitor,
     keys: [
       'terminal.cwd',
+      'kanban.worktree_root',
       'kanban.worker_temp_root',
       'kanban.worker_temp_max_age_hours',
       'kanban.worker_temp_janitor_minutes',
