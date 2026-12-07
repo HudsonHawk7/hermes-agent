@@ -48,6 +48,7 @@ export {
 /** The main composer's surface pieces, so a plugin composer (Bot Mode rooms) reads as the
  *  same input: the ring, the fill layer behind the editor, and the ghost / primary icon buttons. */
 export { GHOST_ICON_BTN, PRIMARY_ICON_BTN } from '@/app/chat/composer/control-classes'
+export { useChatItemsCopy } from '@/app/chat/items/chat-items-copy'
 /** VH8 listening light — Hub-driven LISTENING indicator + one-click stop. One
  *  canonical component for 1:1 chat header and group-chat header; plugins must
  *  import it from here (never `@/app/chat/listening-light`). */
@@ -110,7 +111,7 @@ export {
   PanelRowMenu,
   PanelSectionLabel
 } from '@/app/overlays/panel'
-
+export { OVERVIEW_STATUS_LABELS, type OverviewStatus } from '@/app/redesign/overview-status'
 export {
   type ProfileGroupHeaderContribution,
   type ProfileGroupRoute,

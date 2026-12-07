@@ -6,14 +6,21 @@
 // This slice: app stores, themes and wire types (`@/store/*`, `@/themes/*`,
 // `@/types/*`). A new re-export from those goes here.
 
+export { $artifactRegistry, artifactPreviewTarget, type ArtifactRecord } from '@/store/artifacts'
 export { gatewayActivationEpoch, useGatewayActivationEpoch } from '@/store/gateway'
 /** A kanban card the HOST asks the board to open — a bot's routine run chip.
  *  One-shot: the board consumes it on arrival and clears it. Plugins reach it
  *  here (never `@/store/*`), the same reason every other host surface is. */
 export { $kanbanFocusTask, focusKanbanCard } from '@/store/kanban-focus'
 export {
+  type OverviewContribution,
+  publishOverviewContribution,
+  unpublishOverviewContribution
+} from '@/store/overview-contributions'
+export {
   defaultAvatarIndexFor, formatOrbShape, parseOrbShape, type PortalAgentAvatarConfig, setPortalAgentAvatar
 } from '@/store/portal-agent-avatar'
+export { openPreview } from '@/store/preview'
 export { setProfileColor } from '@/store/profile'
 /** Bot-mode scope of a chat opened as a bot's canonical forever-chat. A real
  *  canonical Bot Chat is `hidden` and excluded from `$sessions`, so a surface

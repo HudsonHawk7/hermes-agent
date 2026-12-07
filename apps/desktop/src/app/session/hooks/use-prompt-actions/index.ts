@@ -274,7 +274,7 @@ interface PromptActionsOptions {
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   selectedStoredSessionIdRef: MutableRefObject<string | null>
-  startFreshSessionDraft: () => void
+  startFreshSessionDraft: (options?: { title?: string }) => void
   sttEnabled: boolean
   updateSessionState: (
     sessionId: string,

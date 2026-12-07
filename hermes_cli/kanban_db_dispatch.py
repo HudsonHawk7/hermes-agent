@@ -3246,9 +3246,9 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
-    """The profile owner executes; this subprocess only waits for its receipt."""
-    import sys
-    return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    """The profile owner executes; this subprocess only waits for its receipt. ``-P``: cwd is the
+    task workspace, and a Hermes worktree there must not shadow the tree pinned on PYTHONPATH."""
+    return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
@@ -3401,25 +3401,23 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     env.pop("HERMES_TUI", None)
 
     cmd = _worker_argv(task, profile_arg, env.get("HERMES_HOME"))
-    # The worker is `-m hermes_cli.kanban_worker_client` with no console-script bootstrap, and the scrub
-    # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
-    # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
-    # The pin alone cannot win: the worker is launched with cwd=workspace, and CPython's `-m`
-    # prepends that cwd to sys.path AHEAD of every PYTHONPATH entry (and `pm/_venv_entry` inserts
-    # os.getcwd() the same way unless sys.flags.safe_path). A task whose workspace IS a
-    # hermes-agent checkout therefore booted the WORKSPACE's `hermes_cli` + `pm`: repo_root()
-    # resolved to that checkout, which carries no committed dependency environment, and the
-    # worker died before its first turn with "no dependency environment is committed for this
-    # install" (voice-hub card t_4a5ec79e, runs 310/311). Any workspace holding a planted
-    # `hermes_cli/` ran its own code as Hermes the same way. PYTHONSAFEPATH (CPython 3.11+)
-    # stops the cwd from entering the child's sys.path; the pinned PYTHONPATH above is what
-    # keeps this install importable. Set it AFTER build_subprocess_env, which strips inherited
-    # runtime markers from any child env. The marker records whose value this is: a
-    # PYTHONSAFEPATH the operator set deliberately is left alone, and only ours is stripped
-    # back out of the worker's own children (see
-    # tools/environments/local_pythonpath.py::_strip_hermes_owned_pythonpath_and_runtime_markers).
+    # `-m hermes_cli.kanban_worker_client` has no console-script bootstrap and the scrub above strips
+    # our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on `No module named
+    # 'hermes_cli'` (#112729): anchor_pythonpath keeps the install's own interpreter ahead of any
+    # venv, and the pin runs last, after every other env decision.
+    from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
+
+    env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
+    # The pin alone cannot win: the worker runs with cwd=workspace, and `-m` prepends that cwd to
+    # sys.path AHEAD of every PYTHONPATH entry (pm/_venv_entry inserts os.getcwd() the same way
+    # unless sys.flags.safe_path), so a workspace that IS a hermes-agent checkout booted the
+    # WORKSPACE's `hermes_cli` + `pm` and died with "no dependency environment is committed for
+    # this install" (voice-hub card t_4a5ec79e, runs 310/311). PYTHONSAFEPATH (3.11+) stops the cwd
+    # entering the child's sys.path; the pinned PYTHONPATH keeps this install importable. Set it
+    # AFTER build_subprocess_env, which strips inherited runtime markers. The marker records whose
+    # value this is: an operator's PYTHONSAFEPATH is left alone, and only ours is stripped from the
+    # worker's own children (tools/environments/local_pythonpath.py::_strip_hermes_owned_pythonpath
+    # _and_runtime_markers).
     if not env.get("PYTHONSAFEPATH"):
         env["PYTHONSAFEPATH"] = "1"
         env["HERMES_PINNED_PYTHONSAFEPATH"] = "1"

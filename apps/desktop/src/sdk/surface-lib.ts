@@ -75,6 +75,7 @@ export { writeClipboardText } from '@/lib/clipboard'
 /** One short sentence for a request a proxy answered with an HTML error page, else null: show
  *  it instead of the page's markup wherever an error's text is shown inline. */
 export { errorPageText } from '@/lib/error-page-text'
+export { openExternalLink } from '@/lib/external-link'
 /** THE confirm flow for guarded model switches — when a gateway model-switch
  *  RPC answers `confirm_required` (data-policy / expensive-model guard),
  *  route it through this shared applier instead of forking a per-surface
@@ -105,6 +106,7 @@ export { captureGatewayFileDownload } from '@/lib/media'
 /** True when a saved provider id names this `model.options` row: its slug,
  *  display name, or a custom-provider alias (`custom:<key>` vs the bare key). */
 export { catalogProviderMatches } from '@/lib/model-options'
+export type { PixelIconName } from '@/lib/pixel-icon-registry'
 /** The app's deterministic identity color for a name (profiles, assignees,
  *  authors), its translucent tag fill, and the curated picker swatches — so
  *  plugin-rendered identities read the same hue as everywhere else. The

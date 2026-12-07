@@ -263,7 +263,7 @@ def _sitting_in_install(monkeypatch, root: Path) -> None:
 
 def _unattended(monkeypatch) -> None:
     """No CLI/gateway/ask human is present; the gate resolves from policy."""
-    monkeypatch.setattr("tools.approval._presence", lambda callback=None: (callback, False, False, False))
+    monkeypatch.setattr("approval.gate._presence", lambda callback=None: (callback, False, False, False))
 
 
 def test_worker_git_commit_in_a_worktree_is_allowed(monkeypatch, tmp_path):
@@ -271,7 +271,7 @@ def test_worker_git_commit_in_a_worktree_is_allowed(monkeypatch, tmp_path):
     _unattended(monkeypatch)
     _fake_hermes_root(tmp_path, monkeypatch)
     worktree = _worktree(tmp_path)
-    from tools.approval import _floor_block
+    from approval.gate import _floor_block
 
     assert _floor_block(GIT_WRITE, cwd=str(worktree)) is None
     assert check_all_command_guards(GIT_WRITE, "local", cwd=str(worktree))["approved"] is True
@@ -293,7 +293,7 @@ def test_process_cwd_is_never_consulted_when_the_tool_supplied_a_workdir(monkeyp
     root = _fake_hermes_root(tmp_path, monkeypatch)
     worktree = _worktree(tmp_path)
     _sitting_in_install(monkeypatch, root)
-    from tools.approval import _floor_block
+    from approval.gate import _floor_block
 
     assert _floor_block(GIT_WRITE, cwd=str(worktree)) is None
     assert check_all_command_guards(GIT_WRITE, "local", cwd=str(worktree))["approved"] is True
@@ -305,7 +305,7 @@ def test_no_cwd_still_falls_back_to_the_process_cwd(monkeypatch, tmp_path):
     _profile(monkeypatch, WORKER)
     root = _fake_hermes_root(tmp_path, monkeypatch)
     _sitting_in_install(monkeypatch, root)
-    from tools.approval import _floor_block
+    from approval.gate import _floor_block
 
     _assert_refused(_floor_block(GIT_WRITE))
 
@@ -400,7 +400,7 @@ def _prepared_slot(monkeypatch, tmp_path, *, workdir=None, session_cwd=None,
 
 
 def _consume(slot, batch_module, **kwargs):
-    from tools.approval_context import _approval_tool_call_id
+    from approval.context import _approval_tool_call_id
 
     slot_token = batch_module._slot.set(slot)
     call_token = _approval_tool_call_id.set(slot.parsed.ref(slot.batch.task_id).call_id)

@@ -1010,8 +1010,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # IPs / bounded CIDRs of reverse proxies trusted to supply X-Forwarded-Proto/-For. Loopback
         # always trusted; wildcards and /0 rejected (spoofing guard).
         "trusted_proxies": [],
-        # WebSocket keepalive (seconds), NON-loopback binds only: loopback always disables the
-        # protocol ping so an event-loop stall never kills a healthy local connection.
+        # WS keepalive (s), NON-loopback binds only (loopback never pings); fail after TWO missed pongs
+        # under the ~100 s tunnel cap (web_server_keepalive). Remote: 60/40. null or 0 = pings off.
         "ws_ping_interval": 20.0,
         "ws_ping_timeout": 20.0,
         # Grace (seconds) before a WS-orphaned gateway session is interrupted/reaped after its
@@ -1920,6 +1920,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # alone (no silent C: fallback). Set this to keep pytest/Playwright temp
         # off the system drive (example: S:\\ForceAgents\\_tmp).
         "worker_temp_root": None,
+        # Root for card worktrees, laid out <root>/<repo-slug>/<task-id>. None = off:
+        # worktrees stay in <repo>/.worktrees/<task-id>, i.e. inside the checkout they
+        # belong to. A relative path is refused. Set an absolute path on a non-system
+        # drive (example: S:\\ForceAgents\\_tmp\\worktrees) so a card's worktree never
+        # piles up on C:, and so its removal at done/archived cannot be blocked by the
+        # repo being busy. Unpushed commits and uncommitted tracked edits are always
+        # kept; untracked build output is discarded with the tree.
+        "worktree_root": None,
         # Hours a run folder may sit idle under worker_temp_root before the
         # janitor may delete it. Live owners (pid still running) are never removed.
         "worker_temp_max_age_hours": 48,

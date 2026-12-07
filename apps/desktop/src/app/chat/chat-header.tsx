@@ -114,6 +114,7 @@ export function ChatHeader({
           profile={activeStoredSession?.profile}
           sessionId={selectedSessionId || activeSessionId || ''}
           sideOffset={8}
+          surface="tab"
           title={title}
         >
           <ChatHeaderIdentitySlot sessionId={identitySessionId} title={title} />

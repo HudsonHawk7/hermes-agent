@@ -498,6 +498,23 @@ def _run_job_script(
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
+        # A cron script must not inherit the launch shell's Kanban write fence or its worker
+        # identity. The fence (agent.delegation_context) is a cooperative scope for an agent's own
+        # subagents: a delegate child may write only the card it owns, through its tools. A cron
+        # script is operator code running on the board owner's behalf, so the fence belongs to
+        # whoever started the scheduler, not to the script. Inherited, the same watchdog comments
+        # on its card when the gateway was launched from a plain shell and is refused with
+        # "delegate_task child contexts cannot mutate Kanban tasks via the CLI" when the scheduler
+        # (or a `hermes cron run`) was started from an agent/worker shell — a silent difference in
+        # launch history, not in the job. Board/location pins are left alone: they name WHICH board
+        # the script reports to, not what it may do.
+        from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
+        for _inherited in (DELEGATED_CHILD_ENV_MARKER, *KANBAN_ENV_KEYS):
+            if env.pop(_inherited, None) is not None:
+                logger.info(
+                    "Job script %s: dropped inherited worker env %s (cron scripts are not "
+                    "delegate_task children)", path.name, _inherited,
+                )
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.
         # Use the job's workdir as the subprocess cwd when configured, otherwise default to the scripts-dir
         # parent (back-compat). NEVER mutate the Python process cwd — that would leak into concurrent
@@ -557,14 +574,13 @@ def _run_job_script(
 
 def _start_heartbeat_thread(loop_fn, name: str, fail_log) -> Optional[threading.Thread]:
     """Start ``loop_fn`` on a daemon thread inside a copy of the current context (multiplexed
-    profile ContextVars). On failure calls ``fail_log()`` inside the except (traceback intact) and
-    returns None."""
+    profile ContextVars). On failure calls ``fail_log(exc)`` and returns None."""
     thread = threading.Thread(
         target=contextvars.copy_context().run, args=(loop_fn,), name=name, daemon=True)
     try:
         thread.start()
-    except Exception:
-        fail_log()
+    except Exception as exc:  # health: allow BLE001 -- RuntimeError or MemoryError: no heartbeat, so the caller must not run; fail_log logs the traceback
+        fail_log(exc)
         return None
     return thread
 
@@ -599,8 +615,8 @@ def _run_job_script_with_claim_heartbeat(
 
     heartbeat_thread = _start_heartbeat_thread(
         _heartbeat_loop, "cron-script-claim-heartbeat",
-        lambda: logger.debug(
-            "Job '%s': could not start script run_claim heartbeat", job_id, exc_info=True),
+        lambda exc: logger.debug(
+            "Job '%s': could not start script run_claim heartbeat", job_id, exc_info=exc),
     )
     if heartbeat_thread is None:
         return run()

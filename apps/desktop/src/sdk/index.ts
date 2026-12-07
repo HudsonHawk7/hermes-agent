@@ -23,6 +23,7 @@ import { capabilityScoped, getApiRequestConnection } from '@/api/client'
 import { mutateSessionFenced } from '@/api/sessions'
 import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { openSession, type OpenSessionIntent } from '@/app/open-session'
+import { $activeOverviewKey, $overviewPaneVisible, toggleOverviewPane } from '@/app/redesign/developer-tool-panel'
 import { syncWorkspaceRoute } from '@/app/routes'
 import type { ClientSessionState } from '@/app/types'
 import {
@@ -62,6 +63,7 @@ import {
   $profiles,
   ensureGatewayAgent,
   ensureGatewayProfile,
+  freshSessionServed,
   newSessionInAgent,
   newSessionInProfile,
   normalizeProfileKey,
@@ -785,6 +787,10 @@ const hostBase = {
      *  socket, so a pane that names/mutates a bot must read
      *  `focusedSessionOwner` (or `focusedSessionProfile` when only a profile
      *  name is needed) and must never treat this as the chat's bot. */
+    /** Key of the contribution currently displayed in the open Portal Overview pane, else null. */
+    activeOverviewKey: readonlyAtom<null | string>($activeOverviewKey),
+    /** True while the Portal Overview side-panel tab is open and visible. */
+    overviewOpen: readonlyAtom<boolean>($overviewPaneVisible),
     profile: readonlyAtom<string>($activeGatewayProfile),
     /** Window geometry ({ width, height, narrow }). */
     viewport: readonlyAtom<ViewportRect>($viewport),
@@ -1355,6 +1361,11 @@ const hostBase = {
    *  fallback. */
   openWorkspace: (id: string, options: PluginWorkspaceOptions): (() => void) => openPluginWorkspace(id, options),
 
+  /** Toggle the Portal Overview side-panel tab (fronts Overview if closed, behind another tab, or
+   *  switching from another split pane; hides the panel only when Overview is already active for
+   *  `targetPaneId`). */
+  toggleOverviewPane: (targetPaneId?: string): boolean => toggleOverviewPane(targetPaneId),
+
   /** Name a workspace owner on its tabs (a bot's display name). A canonical
    *  chat's STORED title is an identity the backend resolves by name; this is
    *  the caption shown for it. Feature-detect on older desktops. */
@@ -1369,8 +1380,9 @@ const hostBase = {
 
   /** Start a fresh chat draft, optionally pointed at another profile (its
    *  backend spins up in the background — same door the sidebar's per-profile
-   *  "+" uses). */
-  newChat: (profile?: null | string | PluginProfileRoute, options: PluginNewChatOptions = {}): void => {
+   *  "+" uses). Resolves once the draft is on screen: opening it clears
+   *  ordinary notices, so a confirmation shown after that stays up. */
+  newChat: async (profile?: null | string | PluginProfileRoute, options: PluginNewChatOptions = {}): Promise<void> => {
     if (options.workspaceMode === 'bots') {
       if (!profile || typeof profile === 'string' || !options.workspaceOwnerKey) {
         notify({ kind: 'error', message: 'Select a Bot before starting another chat.' })
@@ -1400,6 +1412,7 @@ const hostBase = {
     }
 
     window.location.hash = '#/'
+    await freshSessionServed()
   },
 
   /** Front the tab a Bot Mode owner already has open — the tile that owner's
@@ -1598,6 +1611,7 @@ const hostBase = {
 
     return hermesApi<PaginatedSessions>({
       ...(route ? { connectionId: route.connectionId } : {}),
+      ...(route?.mode === 'remote' ? { passive: true } : {}),
       path: `/api/profiles/sessions?${query.toString()}`,
       timeoutMs: 60_000
     })
