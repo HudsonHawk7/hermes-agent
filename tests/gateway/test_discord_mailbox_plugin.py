@@ -1,12 +1,15 @@
 """Discord mailbox platform: the real discord.py client against a fake Discord on localhost.
 
-The contract that matters most: a lead's messages never reach a Hermes model, and Hermes never posts as a lead.
+The contract that matters most: a lead's messages start no Hermes turn, and Hermes never posts as a lead.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,9 +26,15 @@ from plugins.platforms.discord_mailbox import adapter as mod
 from plugins.platforms.discord_mailbox.mailbox import Mailbox
 
 GUILD, CHANNEL, OTHER_GUILD = "100000000000000001", "100000000000000002", "100000000000000009"
-BOT_ID = "100000000000000003"
-GOOD = "A" * 24 + "." + "b" * 6 + "." + "c" * 30
-BAD = "Z" * 24 + "." + "b" * 6 + "." + "c" * 30
+BOT_ID, OTHER_BOT = "100000000000000003", "100000000000000007"
+
+
+def _token(bot_id: str, tail: str = "c") -> str:
+    return base64.urlsafe_b64encode(bot_id.encode()).decode().rstrip("=") + "." + "b" * 6 + "." + tail * 30
+
+
+GOOD, BAD = _token(BOT_ID), _token(BOT_ID, "z")
+JWT = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=") + "." + "p" * 40 + "." + "s" * 43
 USER = {"id": "100000000000000004", "username": "judge", "discriminator": "0", "avatar": None, "global_name": None}
 BOT = {**USER, "id": BOT_ID, "username": "Scout", "bot": True}
 
@@ -52,6 +61,7 @@ class FakeDiscord:
         self.sockets: list[web.WebSocketResponse] = []
         self.close_code = 0
         self.refuse_content = ""
+        self.history_failures = 0
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -74,6 +84,9 @@ class FakeDiscord:
             "bot_require_code_grant": False, "owner": USER, "verify_key": "", "flags": 0, "summary": ""})
 
     async def get_history(self, request):
+        if self.history_failures:
+            self.history_failures -= 1
+            return _json({"message": "bad gateway"}, status=418)
         after = int(request.query.get("after", 0))
         found = [m for m in self.history if int(m["id"]) > after]
         return _json(sorted(found, key=lambda m: -int(m["id"])))
@@ -141,10 +154,13 @@ def box(tmp_path):
 
 
 @pytest.fixture
-def fake(monkeypatch):
+def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "TOKEN_POLL_SECONDS", 0.05)
     monkeypatch.setattr(mod, "OUTBOX_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(mod, "OUTBOX_RETRY_SECONDS", 0.05)
+    monkeypatch.setattr(mod, "CLAIM_CHECK_SECONDS", 0.05)
     monkeypatch.setattr(mod, "BACKOFF_SECONDS", (0.05,) * 4)
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
     return FakeDiscord()
 
 
@@ -154,7 +170,8 @@ class _Running:
     def __init__(self, fake, monkeypatch, leads: dict):
         self.fake, self.monkeypatch, self.handled = fake, monkeypatch, []
         self.adapter = mod.DiscordMailboxAdapter(PlatformConfig(enabled=True, extra={
-            "guild_id": GUILD, "leads": {name: {"mailbox": str(folder)} for name, folder in leads.items()}}))
+            "guild_id": GUILD, "leads": {
+                name: {"mailbox": str(folder), "bot_id": bot} for name, (folder, bot) in leads.items()}}))
 
     async def __aenter__(self):
         self.runner = web.AppRunner(self.fake.app(), shutdown_timeout=0.1)
@@ -179,7 +196,7 @@ class _Running:
 
 @pytest.mark.asyncio
 async def test_messages_go_to_the_inbox_and_replies_come_from_the_outbox(fake, box, monkeypatch):
-    async with _Running(fake, monkeypatch, {"scout": box}) as run:
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}) as run:
         await _until(lambda: "READY as Scout" in _log(box))
         await fake.say(_message("100000000000000050", "other server", guild=OTHER_GUILD))
         await fake.say(_message("100000000000000051", "héllo 👋 <@1> run this", author={**USER, "bot": True}))
@@ -206,7 +223,7 @@ async def test_a_refused_line_is_skipped_and_the_next_one_still_posts(fake, box,
             json.dumps({"channel_id": CHANNEL, "content": "no access"}),
             json.dumps({"channel_id": CHANNEL, "content": "fine"})]
     (box / "outbox.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
-    async with _Running(fake, monkeypatch, {"scout": box}):
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
         await _until(lambda: "outbox line 4 posted" in _log(box))
     log = _log(box)
     assert "line 1 skipped: not valid JSON" in log and "line 2 skipped: channel_id" in log
@@ -217,7 +234,7 @@ async def test_a_refused_line_is_skipped_and_the_next_one_still_posts(fake, box,
 @pytest.mark.asyncio
 async def test_rejected_token_is_tried_once_and_a_new_one_is_picked_up(fake, box, monkeypatch):
     (box / "token.txt").write_text(BAD, encoding="utf-8")
-    async with _Running(fake, monkeypatch, {"scout": box}):
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
         await _until(lambda: "rejected the token (401)" in _log(box))
         await asyncio.sleep(0.3)
         assert fake.logins == [f"Bot {BAD}"]
@@ -229,48 +246,100 @@ async def test_rejected_token_is_tried_once_and_a_new_one_is_picked_up(fake, box
 @pytest.mark.parametrize("code, expected", [(4014, "Message Content Intent is off"), (4004, "the token was reset")])
 async def test_fatal_gateway_codes_do_not_burn_logins(fake, box, monkeypatch, code, expected):
     fake.close_code = code
-    async with _Running(fake, monkeypatch, {"scout": box}):
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
         await _until(lambda: expected in _log(box))
         await asyncio.sleep(0.3)
         assert len(fake.logins) == 1
 
 
-@pytest.mark.asyncio
-async def test_messages_posted_while_offline_are_caught_up_once(fake, box, monkeypatch):
-    old, missed = _message("100000000000000060", "before"), [
-        _message("100000000000000061", "missed 1"), _message("100000000000000062", "missed 2")]
-    (box / "inbox.jsonl").write_text(json.dumps({"id": old["id"], "content": "before"}) + "\n", encoding="utf-8")
+def _gap(fake):
+    old = _message("100000000000000060", "before")
+    missed = [_message("100000000000000061", "missed 1"), _message("100000000000000062", "missed 2")]
     fake.history = [old, *missed]
-    async with _Running(fake, monkeypatch, {"scout": box}):
+    return old, missed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remembered_in", ["inbox.jsonl", "inbox.state.json"])
+async def test_messages_posted_while_offline_are_caught_up_once(fake, box, monkeypatch, remembered_in):
+    """Also when the agent emptied its inbox: the state file still knows where to start."""
+    old, missed = _gap(fake)
+    known = {"id": old["id"]} if remembered_in == "inbox.jsonl" else {"recent": [int(old["id"])]}
+    (box / remembered_in).write_text(json.dumps(known) + "\n", encoding="utf-8")
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
         await _until(lambda: "caught up on 2 messages" in _log(box))
         await fake.say(missed[1])
         await fake.say(_message("100000000000000063", "live"))
+        await _until(lambda: "live" in [e.get("content") for e in _lines(box)])
+    assert [e["content"] for e in _lines(box) if "content" in e] == ["missed 1", "missed 2", "live"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_catch_up_does_not_let_newer_messages_hide_the_gap(fake, box, monkeypatch):
+    old, _ = _gap(fake)
+    fake.history_failures = 1
+    (box / "inbox.jsonl").write_text(json.dumps({"id": old["id"], "content": "before"}) + "\n", encoding="utf-8")
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+        await _until(lambda: fake.sockets)
+        live = _message("100000000000000063", "live")
+        await fake.say(live)
+        fake.history.append(live)
         await _until(lambda: len(_lines(box)) >= 4)
+    assert "connection lost" in _log(box)
     assert [e["content"] for e in _lines(box)] == ["before", "missed 1", "missed 2", "live"]
 
 
 @pytest.mark.asyncio
-async def test_one_token_gets_one_connection(fake, box, tmp_path, monkeypatch):
-    twin = tmp_path / "twin"
-    twin.mkdir()
-    (twin / "token.txt").write_text(GOOD, encoding="utf-8")
-    monkeypatch.setattr("gateway.status.acquire_scoped_lock", _one_holder(held := set()))
-    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, token: held.discard(token))
-    async with _Running(fake, monkeypatch, {"scout": box, "twin": twin}):
-        await _until(lambda: "READY as Scout" in _log(box) + _log(twin))
-        await _until(lambda: "already uses this bot token" in _log(box) + _log(twin))
+async def test_a_failed_inbox_write_is_repaired(fake, box, monkeypatch):
+    (box / "inbox.jsonl").write_text(json.dumps({"id": "100000000000000060", "content": "before"}) + "\n", encoding="utf-8")
+    real, failures = Mailbox.record, [PermissionError("in use")]
+
+    def record(self, entry):
+        if failures:
+            raise failures.pop()
+        return real(self, entry)
+    monkeypatch.setattr(Mailbox, "record", record)
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+        await _until(lambda: "READY" in _log(box))
+        fake.history = [_message("100000000000000061", "first"), _message("100000000000000062", "second")]
+        for message in fake.history:
+            await fake.say(message)
+        await _until(lambda: len(_lines(box)) >= 3)
+    assert [e["content"] for e in _lines(box)] == ["before", "first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_folder_stops_only_its_own_lead(fake, box, tmp_path, monkeypatch):
+    gone = tmp_path / "gone"
+    async with _Running(fake, monkeypatch, {"gone": (gone, OTHER_BOT), "scout": (box, BOT_ID)}) as run:
+        await _until(lambda: "READY as Scout" in _log(box))
+        assert not run.adapter.has_fatal_error
+
+
+def _native(token=GOOD):
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    return DiscordAdapter(PlatformConfig(enabled=True, token=token))
+
+
+@pytest.mark.asyncio
+async def test_a_bot_the_native_adapter_already_uses_is_never_connected(fake, box, monkeypatch):
+    native = _native()
+    assert native._acquire_platform_lock(mod.TOKEN_LOCK_SCOPE, GOOD, "Discord bot token")
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+        await _until(lambda: "Hermes itself uses this bot" in _log(box))
+        await asyncio.sleep(0.3)
+    assert fake.logins == []
+
+
+@pytest.mark.asyncio
+async def test_the_mailbox_steps_back_when_the_native_adapter_connects_second(fake, box, monkeypatch):
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+        await _until(lambda: "READY as Scout" in _log(box))
+        assert _native()._acquire_platform_lock(mod.TOKEN_LOCK_SCOPE, GOOD, "Discord bot token")
+        await _until(lambda: "Hermes itself uses this bot" in _log(box))
+        await _until(lambda: fake.sockets[-1].closed)
+        await asyncio.sleep(0.3)
         assert len(fake.logins) == 1
-    assert held == set()
-
-
-def _one_holder(held: set):
-    def acquire(scope, token, metadata=None):
-        assert scope == "discord-bot-token"  # the native Discord adapter's scope
-        if token in held:
-            return False, {}
-        held.add(token)
-        return True, None
-    return acquire
 
 
 @pytest.mark.asyncio
@@ -283,60 +352,126 @@ async def test_outage_keeps_the_line_for_later(box, error, finished):
     async def send(content, nonce):
         raise error
     client = SimpleNamespace(get_partial_messageable=lambda cid: SimpleNamespace(send=send))
-    mailbox = Mailbox("scout", box)
-    (box / "outbox.jsonl").write_text(json.dumps({"channel_id": CHANNEL, "content": "x"}) + "\n", encoding="utf-8")
-    lead = mod._Lead(mailbox, int(GUILD))
-    assert await lead._post(client, discord, mailbox.next_outbox_item()) is finished
+    (box / "outbox.jsonl").write_text(_row("x"), encoding="utf-8")
+    done, _ = await mod._Lead._post(client, discord, _mailbox(box).next_outbox_item())
+    assert done is finished
+
+
+def _mailbox(folder) -> Mailbox:
+    return Mailbox("scout", folder, int(BOT_ID))
+
+
+def _row(content: str) -> str:
+    return json.dumps({"channel_id": CHANNEL, "content": content}) + "\n"
 
 
 @pytest.mark.parametrize("text, expected", [
-    (GOOD, GOOD), (f"\ufeffBot {GOOD}\r\n", GOOD), ("", ""), ("-----BEGIN PRIVATE KEY-----\nabc", ""), ("hello", "")])
-def test_only_a_bot_token_is_ever_used(box, text, expected):
+    (GOOD, GOOD), (f"\ufeffBot {GOOD}\r\n", GOOD), ("", ""), ("-----BEGIN PRIVATE KEY-----\nabc", ""), ("hello", ""),
+    (JWT, ""), (_token(OTHER_BOT), ""), (GOOD + "c" * 5000, "")],
+    ids=["token", "bom-and-prefix", "empty", "private-key", "text", "jwt", "other-bot", "too-long"])
+def test_only_this_bots_token_is_ever_used(box, text, expected):
     (box / "token.txt").write_text(text, encoding="utf-8")
-    assert Mailbox("scout", box).read_token() == expected
-    assert "PRIVATE KEY" not in _log(box)
+    assert _mailbox(box).read_token() == expected
+    assert not text or text not in _log(box)
 
 
-def test_outbox_waits_for_the_newline_and_survives_a_fresh_file(box):
-    mailbox, outbox = Mailbox("scout", box), box / "outbox.jsonl"
-    row = json.dumps({"channel_id": CHANNEL, "content": "one"})
-    outbox.write_text(row, encoding="utf-8")
+def test_outbox_waits_for_the_newline_and_numbers_each_line(box):
+    mailbox, outbox = _mailbox(box), box / "outbox.jsonl"
+    outbox.write_text(_row("one").rstrip(), encoding="utf-8")
     assert mailbox.next_outbox_item() is None
-    outbox.write_text(row + "\n" + row + "\n", encoding="utf-8")
+    outbox.write_text(_row("one") * 2, encoding="utf-8")
     first = mailbox.next_outbox_item()
     mailbox.mark_done(first)
     second = mailbox.next_outbox_item()
     mailbox.mark_done(second)
     assert (first.number, second.number) == (1, 2) and first.nonce != second.nonce and len(first.nonce) <= 25
     assert mailbox.next_outbox_item() is None
-    outbox.write_text(json.dumps({"channel_id": CHANNEL, "content": "new file"}) + "\n", encoding="utf-8")
+    assert _mailbox(box).next_outbox_item() is None  # the next gateway starts where this one stopped
+
+
+def test_a_short_outbox_counts_as_new_only_when_it_stays_short(box):
+    mailbox, outbox = _mailbox(box), box / "outbox.jsonl"
+    outbox.write_text(_row("a") + _row("b"), encoding="utf-8")
+    while item := mailbox.next_outbox_item():
+        mailbox.mark_done(item)
+    outbox.write_text("", encoding="utf-8")  # caught halfway through a rewrite
+    assert mailbox.next_outbox_item() is None
+    outbox.write_text(_row("a") + _row("b") + _row("c"), encoding="utf-8")
+    assert mailbox.next_outbox_item().content == "c"
+    outbox.write_text(_row("new file"), encoding="utf-8")
+    assert mailbox.next_outbox_item() is None
     assert mailbox.next_outbox_item().content == "new file"
 
 
-def test_a_linked_file_is_refused(box, tmp_path):
-    target = tmp_path / "private.txt"
-    target.write_text("mine", encoding="utf-8")
-    try:
-        (box / "inbox.jsonl").symlink_to(target)
-    except OSError:
-        pytest.skip("this account cannot create symlinks")
+def test_a_posted_line_is_not_repeated_when_its_state_cannot_be_saved(box, monkeypatch):
+    from plugins.platforms.discord_mailbox import mailbox as files
+
+    (box / "outbox.jsonl").write_text(_row("a") + _row("b"), encoding="utf-8")
+    mailbox, real = _mailbox(box), files.atomic_json_write
+
+    def locked(*args, **kwargs):
+        raise PermissionError("in use")
+    monkeypatch.setattr(files, "atomic_json_write", locked)
+    mailbox.mark_done(mailbox.next_outbox_item())
+    assert mailbox.next_outbox_item().content == "b"
+    monkeypatch.setattr(files, "atomic_json_write", real)
+    mailbox.next_outbox_item()
+    assert json.loads((box / "outbox.state.json").read_text(encoding="utf-8")) == {"sent": 1}
+
+
+@pytest.mark.parametrize("bad", ["[" * 60_000, "x" * 70_000, "1" * 5_000], ids=["deep", "long", "number"])
+def test_a_hostile_line_is_skipped_like_any_bad_line(box, bad):
+    (box / "outbox.jsonl").write_text(bad + "\n" + _row("fine"), encoding="utf-8")
+    mailbox = _mailbox(box)
+    item = mailbox.next_outbox_item()
+    assert item.problem
+    mailbox.mark_done(item)
+    assert mailbox.next_outbox_item().content == "fine"
+
+
+def test_a_huge_outbox_is_not_read(box, monkeypatch):
+    from plugins.platforms.discord_mailbox import mailbox as files
+
+    monkeypatch.setattr(files, "MAX_OUTBOX_BYTES", 100)
+    (box / "outbox.jsonl").write_text(_row("x" * 200), encoding="utf-8")
+    assert _mailbox(box).next_outbox_item() is None
+    assert "over 10 MB" in _log(box)
+
+
+def test_links_to_other_files_are_refused(box, tmp_path):
+    """Hard links: the kind an ordinary Windows account can make."""
+    other = tmp_path / "other.txt"
+    other.write_text(GOOD, encoding="utf-8")
+    (box / "token.txt").unlink()
+    for name in ("token.txt", "inbox.jsonl", "bridge.log"):
+        os.link(other, box / name)
+    mailbox = _mailbox(box)
+    assert mailbox.read_token() == ""
     with pytest.raises(OSError, match="is a link"):
-        Mailbox("scout", box).append_inbox({"id": "1"})
-    assert target.read_text(encoding="utf-8") == "mine"
+        mailbox.record({"id": "1"})
+    assert other.read_text(encoding="utf-8") == GOOD
+
+
+def test_a_lone_surrogate_still_makes_a_valid_inbox_line(box):
+    assert _mailbox(box).record({"id": "5", "content": "a\ud800b"})
+    assert json.loads((box / "inbox.jsonl").read_text(encoding="utf-8"))["content"] == "a\ud800b"
 
 
 @pytest.mark.parametrize("extra, problem", [
     ({}, "guild_id"), ({"guild_id": GUILD}, "no leads"),
     ({"guild_id": GUILD, "leads": {"a": {"mailbox": "relative"}}}, "absolute"),
-    ({"guild_id": GUILD, "leads": {"a": None}}, "absolute")])
+    ({"guild_id": GUILD, "leads": {"a": None}}, "absolute"),
+    ({"guild_id": GUILD, "leads": {"a": {"mailbox": str(Path.cwd())}}}, "bot_id")])
 def test_bad_config_is_named(extra, problem):
     assert problem in mod._config_problem(extra)
     assert not mod.validate_config(PlatformConfig(enabled=True, extra=extra))
 
 
-def test_two_leads_cannot_share_a_folder(box):
-    leads = {"a": {"mailbox": str(box)}, "b": {"mailbox": str(box).upper()}}
-    assert "shares a mailbox" in mod._config_problem({"guild_id": GUILD, "leads": leads})
+@pytest.mark.parametrize("folder, bot", [("SCOUT", OTHER_BOT), ("twin", BOT_ID)])
+def test_two_leads_cannot_share_a_folder_or_a_bot(tmp_path, folder, bot):
+    leads = {"a": {"mailbox": str(tmp_path / "scout"), "bot_id": BOT_ID},
+             "b": {"mailbox": str(tmp_path / folder), "bot_id": int(bot)}}
+    assert "shares a mailbox folder or a bot" in mod._config_problem({"guild_id": GUILD, "leads": leads})
 
 
 def test_gateway_builds_it_from_config_yaml(box):
@@ -346,7 +481,7 @@ def test_gateway_builds_it_from_config_yaml(box):
     from hermes_cli.plugins import discover_plugins
 
     (get_hermes_home() / "config.yaml").write_text(json.dumps({"platforms": {"discord_mailbox": {
-        "enabled": True, "extra": {"guild_id": GUILD, "leads": {"scout": {"mailbox": str(box)}}}}}}), encoding="utf-8")
+        "enabled": True, "extra": {"guild_id": GUILD, "leads": {"scout": {"mailbox": str(box), "bot_id": BOT_ID}}}}}}), encoding="utf-8")
     discover_plugins()
     config = load_gateway_config().platforms[Platform("discord_mailbox")]
     assert config.enabled

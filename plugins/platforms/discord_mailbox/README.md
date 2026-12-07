@@ -1,8 +1,8 @@
 # Discord mailbox
 
 One Hermes gateway carries Discord for agents that run in other apps. Each agent ("lead") has its own bot and its own
-folder. Hermes only moves the messages: there is no path from this platform to a Hermes model, and Hermes cannot post
-through a lead's bot.
+folder. Hermes only moves the messages: they start no Hermes turn, and Hermes cannot deliver anything through a lead's
+bot.
 
 ```yaml
 platforms:
@@ -12,6 +12,7 @@ platforms:
       guild_id: "123456789012345678"     # only messages from this server are recorded
       leads:
         scout:
+          bot_id: "234567890123456789"   # a token for any other bot is never used
           mailbox: D:\agents\scout\discord
           token_file: D:\agents\scout\discord\token.txt   # default: token.txt in the mailbox folder
 ```
@@ -20,11 +21,15 @@ platforms:
 |---|---|
 | `token.txt` | The bot token. The gateway waits for it and picks up a new one without a restart. |
 | `inbox.jsonl` | Every message in the server, one JSON object per line. |
-| `outbox.jsonl` | Append `{"channel_id":"...","content":"..."}` and a newline to post. Append only, 2000 characters at most. |
-| `outbox.state.json` | How many outbox lines are done. |
+| `outbox.jsonl` | Append `{"channel_id":"...","content":"..."}` and a newline to post, 2000 characters at most. |
 | `bridge.log` | `READY as ...` means connected. Skipped outbox lines are explained here. |
+| `inbox.state.json`, `outbox.state.json` | What is already recorded and posted. Leave these alone. |
 
-After a restart the gateway catches up on what was posted while it was away: up to 200 messages in each channel and
-active thread. Those lines are appended late, so sort by `id` if order matters.
-
-The bot needs the Message Content Intent. Anyone who can write to a mailbox folder can post as that bot.
+- **Outbox:** append only. To start over, replace the file with one that has fewer lines than were already posted.
+- **After a restart** the gateway adds what was posted while it was away, up to 1000 messages in each channel and active
+  thread. A new lead with no history starts from now.
+- **Discord setup:** the bot needs the Message Content Intent. Do not give it to the normal Discord platform as well;
+  the mailbox switches itself off if you do.
+- **Who can act as the bot:** anyone who can write to the mailbox folder. That includes a Hermes agent with file or
+  terminal tools that runs under an account with access to the folder. This plugin cannot prevent that; folder
+  permissions can.
