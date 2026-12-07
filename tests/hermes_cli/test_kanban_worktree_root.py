@@ -13,6 +13,9 @@ Behaviour contract:
     untracked output; tracked edits and unpushed commits always win a reprieve,
     and the reprieve is recorded on the card.
   * ``hermes kanban gc`` sweeps the root for trees whose card is gone.
+  * Boards share one root: a sweep on one board never reaps a tree another
+    board's card still owns (the folder name carries no board), and a tree
+    shared by a live card is kept.
 
 Real local git repos only — no network, no git mocks.
 """
@@ -283,3 +286,104 @@ def test_gc_sweep_keeps_a_live_cards_tree(board, repo, tmp_path, monkeypatch):
         removed = kbw.sweep_worktree_root(conn)
     assert removed == 0
     assert Path(path).is_dir()
+
+
+# --------------------------------------------------------------------------
+# Boards share one root: gc on one board must not reap another board's tree
+# --------------------------------------------------------------------------
+
+def _card_with_tree(conn, repo, *, title, board=None):
+    """A live card whose worktree is materialised under the configured root."""
+    tid = kb.create_task(conn, title=title)
+    path, branch = kbw._resolve_worktree_workspace(
+        _task(task_id=tid, repo=repo, branch=f"wt/{tid}"), board=board
+    )
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET workspace_kind='worktree', branch_name=?, workspace_path=? WHERE id=?",
+            (branch, str(path), tid),
+        )
+    return tid, Path(path)
+
+
+@pytest.fixture
+def two_boards(board):
+    kb.create_board("alpha")
+    kb.create_board("beta")
+    return board
+
+
+def test_card_tree_records_its_board_beside_the_checkout(board, repo, tmp_path, monkeypatch):
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        _tid, path = _card_with_tree(conn, repo, title="owner named", board=kb.get_current_board())
+    marker = path.parent / (path.name + ".board")
+    assert marker.read_text(encoding="utf-8").strip() == kb.get_current_board()
+
+
+def test_gc_on_another_board_keeps_a_live_cards_tree(two_boards, repo, tmp_path, monkeypatch):
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing(board="alpha") as conn_a:
+        tid, path = _card_with_tree(conn_a, repo, title="live on alpha", board="alpha")
+    (path / "build.out").write_text("in-flight build output\n")
+    with kbc.connect_closing(board="beta") as conn_b:
+        removed = kbw.sweep_worktree_root(conn_b)
+    assert removed == 0, "gc on board beta reaped a live card's tree owned by board alpha"
+    assert path.is_dir()
+    assert tid in _worktree_list(repo)
+
+
+def test_gc_reaps_its_own_orphan_and_keeps_the_other_boards_live_tree(
+    two_boards, repo, tmp_path, monkeypatch
+):
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing(board="beta") as conn_b:
+        _, live_path = _card_with_tree(conn_b, repo, title="live on beta", board="beta")
+    with kbc.connect_closing(board="alpha") as conn_a:
+        gone_id, gone_path = _card_with_tree(conn_a, repo, title="row will vanish", board="alpha")
+        with kb.write_txn(conn_a):
+            conn_a.execute("DELETE FROM tasks WHERE id=?", (gone_id,))
+    (live_path / "build.out").write_text("in-flight build output\n")
+    with kbc.connect_closing(board="alpha") as conn_a:
+        removed = kbw.sweep_worktree_root(conn_a)
+    assert removed == 1, "its own orphan must still be reaped (and only that one)"
+    assert not gone_path.exists()
+    assert live_path.is_dir(), "board beta's live tree must survive gc on board alpha"
+
+
+def test_gc_honours_the_board_marker_even_with_no_row_on_this_board(
+    two_boards, repo, tmp_path, monkeypatch
+):
+    """The marker speaks for the tree when the other board's rows are not here.
+
+    Covers the case the row scan cannot: board beta's database unreadable or
+    gone. A tree that says beta is never this board's orphan.
+    """
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing(board="alpha") as conn_a:
+        gone_id, path = _card_with_tree(conn_a, repo, title="handed to beta", board="alpha")
+        with kb.write_txn(conn_a):
+            conn_a.execute("DELETE FROM tasks WHERE id=?", (gone_id,))
+    kbw.write_worktree_board_marker(path, "beta")
+    with kbc.connect_closing(board="alpha") as conn_a:
+        removed = kbw.sweep_worktree_root(conn_a)
+    assert removed == 0
+    assert path.is_dir()
+
+
+def test_gc_keeps_a_tree_shared_with_a_live_card(board, repo, tmp_path, monkeypatch):
+    """A child card inherits the parent's worktree path; the parent's end is not the tree's end."""
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        parent, path = _card_with_tree(conn, repo, title="parent", board=kb.get_current_board())
+        child = kb.create_task(conn, title="child", parents=[parent])
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET workspace_kind='worktree', branch_name=?, workspace_path=? WHERE id=?",
+                (f"wt/{parent}", str(path), child),
+            )
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+        removed = kbw.sweep_worktree_root(conn)
+    assert removed == 0
+    assert path.is_dir()
+

@@ -153,6 +153,36 @@ def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
     return found
 
 
+def _board_for_conn(conn: sqlite3.Connection) -> str:
+    """Slug of the board whose database *conn* is, else the active board.
+
+    The worktree sweep must judge ownership by the board it is reading rows
+    from. ``hermes kanban --board X gc`` scopes the DB through a context
+    override while ``kanban current`` (or ``HERMES_KANBAN_BOARD``) can name a
+    different board in the same process, so neither the pointer nor the env
+    pin is authoritative here — the open file is.
+    """
+    try:
+        from hermes_cli.kanban_db_connect import _main_db_file  # late: import cycle
+
+        name = _main_db_file(conn)
+        if name:
+            db_file = Path(name).resolve()
+            home = _kb.kanban_home().resolve()
+            if _path_key(db_file) == _path_key(home / "kanban.db"):
+                return _kb.DEFAULT_BOARD
+            if db_file.name == "kanban.db" and _path_key(db_file.parent.parent) == _path_key(
+                home / "kanban" / "boards"
+            ):
+                return db_file.parent.name
+    except (OSError, sqlite3.Error):
+        pass
+    try:
+        return _kb.get_current_board() or _kb.DEFAULT_BOARD
+    except Exception:
+        return _kb.DEFAULT_BOARD
+
+
 def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
     uri = db_file.as_uri() + "?mode=ro"
     other = sqlite3.connect(uri, uri=True, timeout=1.0)
@@ -479,7 +509,7 @@ def _emit_workspace_event(
 def _prune_worktree_root_parent(path: Path) -> None:
     """Drop the now-empty ``<root>/<repo-slug>`` level after a removal; never the root.
 
-    Only when the marker file is the last thing left, so a sibling card's tree (or the
+    Only when marker files are all that is left, so a sibling card's tree (or the
     marker a rebuild needs) is never taken with it.
     """
     root = configured_worktree_root()
@@ -490,14 +520,14 @@ def _prune_worktree_root_parent(path: Path) -> None:
         root_key = _path_key(root.resolve(strict=False))
         if parent_key == root_key or not parent_key.startswith(root_key + os.sep):
             return
-        marker = path.parent / _WORKTREE_ROOT_MARKER
-        leftovers = [p for p in path.parent.iterdir() if p.name != _WORKTREE_ROOT_MARKER]
-        if leftovers:
+        entries = list(path.parent.iterdir())
+        if any(not _is_worktree_bookkeeping(entry) for entry in entries):
             return
-        try:
-            marker.unlink()
-        except OSError:
-            pass
+        for entry in entries:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
         path.parent.rmdir()
     except (OSError, ValueError):
         pass
@@ -609,6 +639,7 @@ def _cleanup_worktree_workspace(
             )
             return False
         _kb._log.debug("Removed worktree workspace: %s", wp)
+        _remove_worktree_board_marker(worktree_path)
         if untracked:
             _emit_workspace_event(conn, task_id, "workspace_worktree_removed", {
                 "path": str(wp), "discarded_untracked": len(untracked),
@@ -631,16 +662,27 @@ def sweep_worktree_root(conn: sqlite3.Connection) -> int:
     completion — unpushed commits or uncommitted tracked edits keep the tree. A
     directory is only touched when git confirms it is a linked worktree. Returns the
     number of directories removed.
+
+    Ownership is not "a row in this database". Boards share one root and the
+    layout ``<root>/<repo-slug>/<task-id>`` names no board, so another board's
+    live tree looks exactly like an orphan from here. The marker beside each
+    tree names its board: a tree of another board is left whatever the rows say,
+    and a tree with no marker (materialised before the marker existed) is only
+    reaped when no live card on any board points at it.
     """
     root = configured_worktree_root()
     if root is None or not root.is_dir():
         return 0
+    board = _board_for_conn(conn)
     removed = 0
     try:
         for slug_dir in sorted(p for p in root.iterdir() if p.is_dir()):
             for wt in sorted(p for p in slug_dir.iterdir() if p.is_dir()):
                 if not _is_linked_worktree_checkout(wt):
                     continue
+                owner = _read_worktree_board_marker(wt)
+                if owner is not None and owner != board:
+                    continue  # another board's tree: its rows are not in this DB
                 row = conn.execute(_WORKSPACE_ROW_SQL, (wt.name,)).fetchone()
                 finished = row is not None and conn.execute(
                     "SELECT 1 FROM tasks WHERE id = ? AND status IN " + _TERMINAL_STATUSES_SQL,
@@ -648,6 +690,12 @@ def sweep_worktree_root(conn: sqlite3.Connection) -> int:
                 ).fetchone() is not None
                 if row is not None and not finished:
                     continue  # a live or queued card still owns its tree
+                # The folder name names one card, but sibling cards can point at
+                # the same tree (decompose children inherit the parent's path, and
+                # another board may too). Same predicate completion uses: a live
+                # sharer, or a board set we cannot read, keeps the tree.
+                if _defer_shared_worktree_cleanup(conn, wt.name, wt):
+                    continue
                 branch_name = row["branch_name"] if row is not None else None
                 if _cleanup_worktree_workspace(wt.name, str(wt), branch_name, conn=conn):
                     if not wt.exists():
@@ -847,14 +895,18 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
-def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
+def _ensure_git_worktree(
+    repo_root: Path, target: Path, branch_name: str, *, board: Optional[str] = None
+) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
     if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
+        write_worktree_board_marker(target, board)  # adopt a pre-marker tree
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     write_worktree_root_marker(target.parent, repo_root)
+    write_worktree_board_marker(target, board)
     if _git_branch_exists(repo_root, branch_name):
         args = ["worktree", "add", str(target), branch_name]
     else:
@@ -869,6 +921,71 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
 
 _SETTING_WORKTREE_ROOT = "kanban.worktree_root"
 _WORKTREE_ROOT_MARKER = ".repo-path"
+# A root tree's folder name is ``<task-id>``; the layout records no board. The
+# marker beside the tree (the slug folder, next to ``.repo-path``) carries the
+# board that owns it, so a sweep on one board can never read another board's
+# live tree as an orphan.
+_WORKTREE_BOARD_MARKER_SUFFIX = ".board"
+
+
+def _worktree_board_marker(tree_path: Path) -> Path:
+    return Path(tree_path).parent / (Path(tree_path).name + _WORKTREE_BOARD_MARKER_SUFFIX)
+
+
+def write_worktree_board_marker(tree_path: Path, board: Optional[str] = None) -> None:
+    """Record which board owns the tree at *tree_path* (best-effort).
+
+    Written beside the tree rather than inside it, so the checkout stays clean.
+    Only inside the configured root: a repo-local ``.worktrees`` folder is not
+    swept, so it needs no owner.
+    """
+    root = configured_worktree_root()
+    if root is None:
+        return
+    try:
+        target = Path(tree_path).expanduser()
+        if not _path_key(target.parent.resolve(strict=False)).startswith(
+            _path_key(root.resolve(strict=False)) + os.sep
+        ):
+            return
+        slug = (board or _kb.get_current_board() or "").strip()
+        if not slug:
+            return
+        marker = _worktree_board_marker(target)
+        try:
+            if marker.read_text(encoding="utf-8").strip() == slug:
+                return
+        except OSError:
+            pass
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(slug + "\n", encoding="utf-8")
+    except OSError:
+        pass  # best-effort: a live tree is still owned by its row
+
+
+def _read_worktree_board_marker(tree_path: Path) -> Optional[str]:
+    """Board that owns *tree_path*, or ``None`` when no usable marker is there.
+
+    ``None`` covers a tree materialised before this marker existed; the sweep
+    then falls back to asking every board whether a live card points at it.
+    """
+    try:
+        text = _worktree_board_marker(tree_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def _remove_worktree_board_marker(tree_path: Path) -> None:
+    with contextlib.suppress(OSError):
+        _worktree_board_marker(tree_path).unlink()
+
+
+def _is_worktree_bookkeeping(entry: Path) -> bool:
+    """Marker files a ``<root>/<repo-slug>`` folder may hold besides its trees."""
+    return entry.name == _WORKTREE_ROOT_MARKER or (
+        entry.is_file() and entry.name.endswith(_WORKTREE_BOARD_MARKER_SUFFIX)
+    )
 
 
 def write_worktree_root_marker(directory: Path, repo_root: Path) -> None:
@@ -964,10 +1081,12 @@ def worktree_path_for(repo_root: Path, task_id: str) -> Path:
     return root / Path(repo_root).name / task_id
 
 
-def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
+def _anchored_worktree(
+    repo_root: Path, task_id: str, branch_name: str, *, board: Optional[str] = None
+) -> tuple[Path, str]:
     """Materialize the card's worktree (see :func:`worktree_path_for`)."""
     target = worktree_path_for(repo_root, task_id)
-    _ensure_git_worktree(repo_root, target, branch_name)
+    _ensure_git_worktree(repo_root, target, branch_name, board=board)
     return target, branch_name
 
 
@@ -1000,7 +1119,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
                 f"task {task.id} has workspace_kind=worktree but board "
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
-        return _anchored_worktree(repo_root, task.id, branch_name)
+        return _anchored_worktree(repo_root, task.id, branch_name, board=board)
 
     requested = Path(task.workspace_path).expanduser()
     if not requested.is_absolute():
@@ -1025,7 +1144,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         if fallback_root is not None:
             fallback = worktree_path_for(fallback_root, task.id)
             if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
-                _ensure_git_worktree(fallback_root, fallback, branch_name)
+                _ensure_git_worktree(fallback_root, fallback, branch_name, board=board)
                 return fallback.resolve(strict=False), branch_name
         # No repo to anchor a fallback on (or the occupied path IS this task's
         # own canonical worktree): keep the legacy reuse rather than fail dispatch.
@@ -1033,7 +1152,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
-        return _anchored_worktree(repo_root, task.id, branch_name)
+        return _anchored_worktree(repo_root, task.id, branch_name, board=board)
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
     if repo_root is None:
@@ -1045,7 +1164,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
             f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
             "and does not point at a git repo root"
         )
-    _ensure_git_worktree(repo_root, requested, branch_name)
+    _ensure_git_worktree(repo_root, requested, branch_name, board=board)
     return requested, branch_name
 
 
