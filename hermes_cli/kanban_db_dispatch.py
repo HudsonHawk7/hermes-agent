@@ -3246,9 +3246,9 @@ def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
 
 
 def _worker_argv(task: Task, profile_arg: str, hermes_home: Optional[str]) -> list[str]:
-    """The profile owner executes; this subprocess only waits for its receipt."""
-    import sys
-    return [sys.executable, "-m", "hermes_cli.kanban_worker_client"]
+    """The profile owner executes; this subprocess only waits for its receipt. ``-P``: cwd is the
+    task workspace, and a Hermes worktree there must not shadow the tree pinned on PYTHONPATH."""
+    return [sys.executable, "-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def _restart_safe_worker_argv(task: Task, command: list[str]) -> list[str]:
@@ -3404,8 +3404,11 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # The worker is `-m hermes_cli.kanban_worker_client` with no console-script bootstrap, and the scrub
     # above strips our PYTHONPATH entries, so a PYTHONPATH-launched dispatcher's child died on
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
-    from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
-    env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
+    # anchor_pythonpath then keeps the install's OWN interpreter ahead of any venv the
+    # workspace or PATH would otherwise supply, so `-m` always runs this tree's code.
+    from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
+
+    env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
     # The pin alone cannot win: the worker is launched with cwd=workspace, and CPython's `-m`
     # prepends that cwd to sys.path AHEAD of every PYTHONPATH entry (and `pm/_venv_entry` inserts
     # os.getcwd() the same way unless sys.flags.safe_path). A task whose workspace IS a
