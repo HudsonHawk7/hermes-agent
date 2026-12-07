@@ -506,29 +506,100 @@ def _emit_workspace_event(
         pass
 
 
-def _prune_worktree_root_parent(path: Path) -> None:
-    """Drop the now-empty ``<root>/<repo-slug>`` level after a removal; never the root.
+def _live_paths_under(conn: sqlite3.Connection, prefix_key: str) -> bool:
+    """Whether a live card on this board or a sibling board sits inside *prefix_key*.
 
-    Only when marker files are all that is left, so a sibling card's tree (or the
-    marker a rebuild needs) is never taken with it.
+    Every non-terminal card keeps a claim on its ``workspace_path`` even before
+    the tree exists: ``create_task`` records the path (and ``.repo-path``) at
+    create time, and dispatch materialises the tree later. A board set that
+    cannot be read counts as "still needed" — a folder kept for nothing costs
+    a few bytes, a folder taken from a waiting card strands it until someone
+    edits the row by hand.
+    """
+    def _row_inside(connection: sqlite3.Connection) -> bool:
+        for row in connection.execute(_ANY_LIVE_PATHS_SQL).fetchall():
+            raw = row[0]
+            if not raw:
+                continue
+            try:
+                key = _path_key(Path(raw).expanduser().resolve(strict=False))
+            except OSError:
+                return True
+            if key == prefix_key or key.startswith(prefix_key + os.sep):
+                return True
+        return False
+
+    try:
+        if _row_inside(conn):
+            return True
+    except sqlite3.Error:
+        return True
+    try:
+        siblings = _sibling_board_db_files(conn)
+    except OSError:
+        return True
+    for db_file in siblings:
+        try:
+            other = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        except (OSError, sqlite3.Error):
+            return True
+        try:
+            other.row_factory = sqlite3.Row
+            if _row_inside(other):
+                return True
+        except sqlite3.Error:
+            return True
+        finally:
+            other.close()
+    return False
+
+
+def _prune_worktree_root_parent(path: Path, conn: Optional[sqlite3.Connection] = None) -> None:
+    """Clear a removed tree's leftover markers, then drop its folder only if unused.
+
+    ``.repo-path`` names the checkout a ``<root>/<repo-slug>`` folder belongs to,
+    and ``create_task`` writes it when the card is created — the tree itself is
+    not materialised until dispatch. A card waiting on its parents therefore has
+    a ``workspace_path`` in this folder and nothing on disk, so the marker (and
+    the folder) must stand while any live card points inside it, or the next
+    dispatch cannot find the repo to rebuild the tree. A ``<task-id>.board``
+    marker whose tree is gone is a ghost and is cleared; a folder holding
+    anything else, or one that cannot be proven unused, is never removed.
     """
     root = configured_worktree_root()
     if root is None:
         return
     try:
-        parent_key = _path_key(path.parent.resolve(strict=False))
+        folder = path.parent
+        folder_key = _path_key(folder.resolve(strict=False))
         root_key = _path_key(root.resolve(strict=False))
-        if parent_key == root_key or not parent_key.startswith(root_key + os.sep):
+        if folder_key == root_key or not folder_key.startswith(root_key + os.sep):
             return
-        entries = list(path.parent.iterdir())
+        entries = list(folder.iterdir())
+        # Ghost board markers: a ``<task-id>.board`` whose tree is gone. Cleared
+        # even beside a live tree — the marker names an owner that no longer
+        # exists, and the next dispatch writes it again.
+        for entry in entries:
+            if (
+                entry.name == _WORKTREE_ROOT_MARKER
+                or not entry.is_file()
+                or not entry.name.endswith(_WORKTREE_BOARD_MARKER_SUFFIX)
+            ):
+                continue
+            if (folder / entry.name[: -len(_WORKTREE_BOARD_MARKER_SUFFIX)]).exists():
+                continue  # the marker still has its tree
+            with contextlib.suppress(OSError):
+                entry.unlink()
+        # Re-list: a cleared ghost is gone from disk but not from ``entries``,
+        # and the guard below reads live state.
+        entries = list(folder.iterdir())
         if any(not _is_worktree_bookkeeping(entry) for entry in entries):
             return
-        for entry in entries:
-            try:
-                entry.unlink()
-            except OSError:
-                pass
-        path.parent.rmdir()
+        if conn is None or _live_paths_under(conn, folder_key):
+            return
+        with contextlib.suppress(OSError):
+            (folder / _WORKTREE_ROOT_MARKER).unlink()
+        folder.rmdir()  # OSError (and so the except below) when anything remains
     except (OSError, ValueError):
         pass
 
@@ -647,7 +718,7 @@ def _cleanup_worktree_workspace(
         branch = (branch_name or "").strip() or f"wt/{task_id}"
         if branch.startswith("wt/"):
             _git(repo_root, "branch", "-D", branch, timeout=30)
-        _prune_worktree_root_parent(worktree_path)
+        _prune_worktree_root_parent(worktree_path, conn)
         return True
     except Exception:
         return False  # best-effort — never block completion
