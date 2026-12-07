@@ -338,7 +338,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 if wt_path and Path(wt_path).is_dir():
                     if kbw._defer_shared_worktree_cleanup(conn, row["id"], wt_path):
                         continue
-                    kbw._cleanup_worktree_workspace(row["id"], wt_path, row["branch_name"])
+                    kbw._cleanup_worktree_workspace(row["id"], wt_path, row["branch_name"], conn=conn)
                     if not Path(wt_path).is_dir():
                         removed_ws += 1
                 continue
@@ -356,6 +356,11 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             shutil.rmtree(path, ignore_errors=True)
             if not path.exists():
                 removed_ws += 1
+        # Orphans under kanban.worktree_root: a tree whose card row was deleted, or whose
+        # dispatch died before its card reached a terminal status, never crosses the
+        # completion/archive hook. The configured root is Hermes-owned space, so this is
+        # the safe place to reap it (same safety rule: unpushed work is kept).
+        removed_ws += kbw.sweep_worktree_root(conn)
 
     removed_events = 0
     if event_days:

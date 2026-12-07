@@ -146,6 +146,36 @@ def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
     return found
 
 
+def _board_for_conn(conn: sqlite3.Connection) -> str:
+    """Slug of the board whose database *conn* is, else the active board.
+
+    The worktree sweep must judge ownership by the board it is reading rows
+    from. ``hermes kanban --board X gc`` scopes the DB through a context
+    override while ``kanban current`` (or ``HERMES_KANBAN_BOARD``) can name a
+    different board in the same process, so neither the pointer nor the env
+    pin is authoritative here — the open file is.
+    """
+    try:
+        from hermes_cli.kanban_db_connect import _main_db_file  # late: import cycle
+
+        name = _main_db_file(conn)
+        if name:
+            db_file = Path(name).resolve()
+            home = _kb.kanban_home().resolve()
+            if _path_key(db_file) == _path_key(home / "kanban.db"):
+                return _kb.DEFAULT_BOARD
+            if db_file.name == "kanban.db" and _path_key(db_file.parent.parent) == _path_key(
+                home / "kanban" / "boards"
+            ):
+                return db_file.parent.name
+    except (OSError, sqlite3.Error):
+        pass
+    try:
+        return _kb.get_current_board() or _kb.DEFAULT_BOARD
+    except Exception:
+        return _kb.DEFAULT_BOARD
+
+
 def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
     uri = db_file.as_uri() + "?mode=ro"
     other = sqlite3.connect(uri, uri=True, timeout=1.0)
@@ -424,7 +454,7 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         if kind == "worktree":
             _cleanup_worker_tmux(conn, task_id)
             if not _defer_shared_worktree_cleanup(conn, task_id, path):
-                _cleanup_worktree_workspace(task_id, path, row["branch_name"])
+                _cleanup_worktree_workspace(task_id, path, row["branch_name"], conn=conn)
             _try_cleanup_parent_workspaces(conn, task_id)
             return
         wp = Path(path)
@@ -456,35 +486,171 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         pass  # best-effort — never block completion
 
 
-def _cleanup_worktree_workspace(
-    task_id: str, path: str, branch_name: Optional[str] = None
+def _emit_workspace_event(
+    conn: Optional[sqlite3.Connection], task_id: str, kind: str, payload: dict
 ) -> None:
-    """Remove a finished task's linked git worktree when it holds no work.
-    Mirrors the CLI startup pruner (``cli._prune_stale_worktrees``): removal
-    requires a clean tree AND every commit reachable from a remote-tracking
-    ref; any doubt (dirty, unpushed, unresolvable repo, failing git) preserves
-    it. The auto-generated ``wt/<task-id>`` branch is deleted with it; custom
-    branches are kept. Best-effort."""
+    """Record a workspace decision on the card (best-effort, never raises)."""
+    if conn is None:
+        return
     try:
-        from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
+        with _kb.write_txn(conn):
+            _kb._append_event(conn, task_id, kind, payload)
     except Exception:
-        return  # CLI safety predicates unavailable — preserve
+        pass
+
+
+def _live_paths_under(conn: sqlite3.Connection, prefix_key: str) -> bool:
+    """Whether a live card on this board or a sibling board sits inside *prefix_key*.
+
+    Every non-terminal card keeps a claim on its ``workspace_path`` even before
+    the tree exists: ``create_task`` records the path (and ``.repo-path``) at
+    create time, and dispatch materialises the tree later. A board set that
+    cannot be read counts as "still needed" — a folder kept for nothing costs
+    a few bytes, a folder taken from a waiting card strands it until someone
+    edits the row by hand.
+    """
+    def _row_inside(connection: sqlite3.Connection) -> bool:
+        for row in connection.execute(_ANY_LIVE_PATHS_SQL).fetchall():
+            raw = row[0]
+            if not raw:
+                continue
+            try:
+                key = _path_key(Path(raw).expanduser().resolve(strict=False))
+            except OSError:
+                return True
+            if key == prefix_key or key.startswith(prefix_key + os.sep):
+                return True
+        return False
+
+    try:
+        if _row_inside(conn):
+            return True
+    except sqlite3.Error:
+        return True
+    try:
+        siblings = _sibling_board_db_files(conn)
+    except OSError:
+        return True
+    for db_file in siblings:
+        try:
+            other = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        except (OSError, sqlite3.Error):
+            return True
+        try:
+            other.row_factory = sqlite3.Row
+            if _row_inside(other):
+                return True
+        except sqlite3.Error:
+            return True
+        finally:
+            other.close()
+    return False
+
+
+def _prune_worktree_root_parent(path: Path, conn: Optional[sqlite3.Connection] = None) -> None:
+    """Clear a removed tree's leftover markers, then drop its folder only if unused.
+
+    ``.repo-path`` names the checkout a ``<root>/<repo-slug>`` folder belongs to,
+    and ``create_task`` writes it when the card is created — the tree itself is
+    not materialised until dispatch. A card waiting on its parents therefore has
+    a ``workspace_path`` in this folder and nothing on disk, so the marker (and
+    the folder) must stand while any live card points inside it, or the next
+    dispatch cannot find the repo to rebuild the tree. A ``<task-id>.board``
+    marker whose tree is gone is a ghost and is cleared; a folder holding
+    anything else, or one that cannot be proven unused, is never removed.
+    """
+    root = configured_worktree_root()
+    if root is None:
+        return
+    try:
+        folder = path.parent
+        folder_key = _path_key(folder.resolve(strict=False))
+        root_key = _path_key(root.resolve(strict=False))
+        if folder_key == root_key or not folder_key.startswith(root_key + os.sep):
+            return
+        entries = list(folder.iterdir())
+        # Ghost board markers: a ``<task-id>.board`` whose tree is gone. Cleared
+        # even beside a live tree — the marker names an owner that no longer
+        # exists, and the next dispatch writes it again.
+        for entry in entries:
+            if (
+                entry.name == _WORKTREE_ROOT_MARKER
+                or not entry.is_file()
+                or not entry.name.endswith(_WORKTREE_BOARD_MARKER_SUFFIX)
+            ):
+                continue
+            if (folder / entry.name[: -len(_WORKTREE_BOARD_MARKER_SUFFIX)]).exists():
+                continue  # the marker still has its tree
+            with contextlib.suppress(OSError):
+                entry.unlink()
+        # Re-list: a cleared ghost is gone from disk but not from ``entries``,
+        # and the guard below reads live state.
+        entries = list(folder.iterdir())
+        if any(not _is_worktree_bookkeeping(entry) for entry in entries):
+            return
+        if conn is None or _live_paths_under(conn, folder_key):
+            return
+        with contextlib.suppress(OSError):
+            (folder / _WORKTREE_ROOT_MARKER).unlink()
+        folder.rmdir()  # OSError (and so the except below) when anything remains
+    except (OSError, ValueError):
+        pass
+
+
+def _cleanup_worktree_workspace(
+    task_id: str,
+    path: str,
+    branch_name: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> bool:
+    """Remove a finished card's linked git worktree; whether the directory is gone.
+
+    Removal requires every commit reachable from a remote-tracking ref AND no
+    uncommitted edit to a tracked file; either one keeps the tree and the card
+    records why (``workspace_worktree_kept``). Untracked files are not work:
+    counting an agent's build output as "dirty" pinned five finished worktrees
+    inside the C: checkouts for days (2026-12-05), so a tree whose only local
+    state is untracked is removed with ``--force`` and the discard is recorded
+    (``workspace_worktree_removed``). The auto-generated ``wt/<task-id>`` branch
+    is deleted with it; custom branches are kept. Best-effort — never blocks
+    completion.
+    """
+    try:
+        from hermes_cli.worktree_ops import (
+            _worktree_has_unpushed_commits,
+            worktree_change_profile,
+        )
+    except Exception:
+        return False  # CLI safety predicates unavailable — preserve
     try:
         wp = Path(path).expanduser()
         if not wp.is_dir():
-            return
+            return True  # nothing left behind
         common = _git_common_dir(wp)
         if common is None or common.name != ".git":
-            return  # not a linked worktree of a normal repo — never guess
+            return False  # not a linked worktree of a normal repo — never guess
         repo_root = common.parent
         if _path_key(wp.resolve(strict=False)) == _path_key(repo_root.resolve(strict=False)):
-            return  # never remove the main checkout
-        if _worktree_is_dirty(str(wp), str(repo_root)) or _worktree_has_unpushed_commits(str(wp)):
+            return False  # never remove the main checkout
+        has_tracked_changes, untracked = worktree_change_profile(str(wp), str(repo_root))
+        if has_tracked_changes:
             _kb._log.info(
-                "Preserving worktree for task %s: dirty or unpushed work at %s",
+                "Preserving worktree for task %s: uncommitted edits to tracked files at %s",
                 task_id, wp,
             )
-            return
+            _emit_workspace_event(conn, task_id, "workspace_worktree_kept", {
+                "path": str(wp), "reason": "uncommitted tracked changes",
+            })
+            return False
+        if _worktree_has_unpushed_commits(str(wp)):
+            _kb._log.info(
+                "Preserving worktree for task %s: unpushed commits at %s",
+                task_id, wp,
+            )
+            _emit_workspace_event(conn, task_id, "workspace_worktree_kept", {
+                "path": str(wp), "reason": "unpushed commits",
+            })
+            return False
         # Windows cannot delete a directory while this process has its current
         # directory inside it. Completed workers normally run from their own
         # linked worktree, so move this process back to the main checkout
@@ -505,28 +671,102 @@ def _cleanup_worktree_workspace(
                     "Preserving worktree for task %s: cannot leave %s for %s: %s",
                     task_id, cwd or "<deleted cwd>", repo_root, exc,
                 )
-                return
-        # No --force: git's own dirty guard re-verifies at removal time, so if
-        # the tree became dirty since our check (TOCTOU) removal fails safe.
+                return False
         release_lsp_clients(str(worktree_path))
-        result = _git(repo_root, "worktree", "remove", str(wp), timeout=60)
+        # Try git's own guard first. It runs under the user's git config, so it can
+        # refuse a tree whose only "change" is line endings (core.autocrlf on a CRLF
+        # checkout) — the check above already cleared that. If it refuses, look once
+        # more, right before the destructive step, and only then override the guard.
+        remove_args = ["worktree", "remove", str(wp)]
+        result = _git(repo_root, *remove_args, timeout=60)
         if result.returncode != 0:
             # Windows can retain a directory handle briefly after cwd changes.
-            # Retry once without --force; Git still enforces its dirty guard.
             time.sleep(0.1)
-            result = _git(repo_root, "worktree", "remove", str(wp), timeout=60)
+            result = _git(repo_root, *remove_args, timeout=60)
+        if result.returncode != 0 and not has_tracked_changes:
+            recheck_tracked, recheck_untracked = worktree_change_profile(str(wp), str(repo_root))
+            if recheck_tracked:
+                _kb._log.info(
+                    "Preserving worktree for task %s: tracked edits appeared at %s", task_id, wp,
+                )
+                _emit_workspace_event(conn, task_id, "workspace_worktree_kept", {
+                    "path": str(wp), "reason": "uncommitted tracked changes",
+                })
+                return False
+            untracked = untracked or recheck_untracked
+            remove_args.append("--force")
+            result = _git(repo_root, *remove_args, timeout=60)
         if result.returncode != 0:
             _kb._log.warning(
                 "git worktree remove failed for task %s at %s: %s",
                 task_id, wp, (result.stderr or result.stdout or "").strip(),
             )
-            return
+            return False
         _kb._log.debug("Removed worktree workspace: %s", wp)
+        _remove_worktree_board_marker(worktree_path)
+        if untracked:
+            _emit_workspace_event(conn, task_id, "workspace_worktree_removed", {
+                "path": str(wp), "discarded_untracked": len(untracked),
+            })
         branch = (branch_name or "").strip() or f"wt/{task_id}"
         if branch.startswith("wt/"):
             _git(repo_root, "branch", "-D", branch, timeout=30)
+        _prune_worktree_root_parent(worktree_path, conn)
+        return True
     except Exception:
-        pass  # best-effort — never block completion
+        return False  # best-effort — never block completion
+
+
+def sweep_worktree_root(conn: sqlite3.Connection) -> int:
+    """Reap trees under ``kanban.worktree_root`` whose card is gone or already finished.
+
+    The configured root is Hermes-owned space, so this is the backstop for the paths
+    the completion hook never sees: a worktree whose task row was deleted, or whose
+    dispatch died before the card reached a terminal status. Same safety rule as
+    completion — unpushed commits or uncommitted tracked edits keep the tree. A
+    directory is only touched when git confirms it is a linked worktree. Returns the
+    number of directories removed.
+
+    Ownership is not "a row in this database". Boards share one root and the
+    layout ``<root>/<repo-slug>/<task-id>`` names no board, so another board's
+    live tree looks exactly like an orphan from here. The marker beside each
+    tree names its board: a tree of another board is left whatever the rows say,
+    and a tree with no marker (materialised before the marker existed) is only
+    reaped when no live card on any board points at it.
+    """
+    root = configured_worktree_root()
+    if root is None or not root.is_dir():
+        return 0
+    board = _board_for_conn(conn)
+    removed = 0
+    try:
+        for slug_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+            for wt in sorted(p for p in slug_dir.iterdir() if p.is_dir()):
+                if not _is_linked_worktree_checkout(wt):
+                    continue
+                owner = _read_worktree_board_marker(wt)
+                if owner is not None and owner != board:
+                    continue  # another board's tree: its rows are not in this DB
+                row = conn.execute(_WORKSPACE_ROW_SQL, (wt.name,)).fetchone()
+                finished = row is not None and conn.execute(
+                    "SELECT 1 FROM tasks WHERE id = ? AND status IN " + _TERMINAL_STATUSES_SQL,
+                    (wt.name,),
+                ).fetchone() is not None
+                if row is not None and not finished:
+                    continue  # a live or queued card still owns its tree
+                # The folder name names one card, but sibling cards can point at
+                # the same tree (decompose children inherit the parent's path, and
+                # another board may too). Same predicate completion uses: a live
+                # sharer, or a board set we cannot read, keeps the tree.
+                if _defer_shared_worktree_cleanup(conn, wt.name, wt):
+                    continue
+                branch_name = row["branch_name"] if row is not None else None
+                if _cleanup_worktree_workspace(wt.name, str(wt), branch_name, conn=conn):
+                    if not wt.exists():
+                        removed += 1
+    except Exception:
+        pass  # best-effort backstop
+    return removed
 
 
 def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> None:
@@ -555,7 +795,7 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
             if row["workspace_kind"] == "worktree":
                 if _defer_shared_worktree_cleanup(conn, parent_id, ws_path):
                     continue
-                _cleanup_worktree_workspace(parent_id, ws_path, row["branch_name"])
+                _cleanup_worktree_workspace(parent_id, ws_path, row["branch_name"], conn=conn)
                 continue
             wp = Path(ws_path)
             if not wp.is_dir():
@@ -719,13 +959,18 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
-def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
+def _ensure_git_worktree(
+    repo_root: Path, target: Path, branch_name: str, *, board: Optional[str] = None
+) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
     repo_common = _git_common_dir(repo_root)
     if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
+        write_worktree_board_marker(target, board)  # adopt a pre-marker tree
         return
     target.parent.mkdir(parents=True, exist_ok=True)
+    write_worktree_root_marker(target.parent, repo_root)
+    write_worktree_board_marker(target, board)
     if _git_branch_exists(repo_root, branch_name):
         args = ["worktree", "add", str(target), branch_name]
     else:
@@ -738,10 +983,174 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
         )
 
 
-def _anchored_worktree(repo_root: Path, task_id: str, branch_name: str) -> tuple[Path, str]:
-    """Materialize the canonical ``<repo>/.worktrees/<task-id>`` worktree."""
-    target = repo_root / ".worktrees" / task_id
-    _ensure_git_worktree(repo_root, target, branch_name)
+_SETTING_WORKTREE_ROOT = "kanban.worktree_root"
+_WORKTREE_ROOT_MARKER = ".repo-path"
+# A root tree's folder name is ``<task-id>``; the layout records no board. The
+# marker beside the tree (the slug folder, next to ``.repo-path``) carries the
+# board that owns it, so a sweep on one board can never read another board's
+# live tree as an orphan.
+_WORKTREE_BOARD_MARKER_SUFFIX = ".board"
+
+
+def _worktree_board_marker(tree_path: Path) -> Path:
+    return Path(tree_path).parent / (Path(tree_path).name + _WORKTREE_BOARD_MARKER_SUFFIX)
+
+
+def write_worktree_board_marker(tree_path: Path, board: Optional[str] = None) -> None:
+    """Record which board owns the tree at *tree_path* (best-effort).
+
+    Written beside the tree rather than inside it, so the checkout stays clean.
+    Only inside the configured root: a repo-local ``.worktrees`` folder is not
+    swept, so it needs no owner.
+    """
+    root = configured_worktree_root()
+    if root is None:
+        return
+    try:
+        target = Path(tree_path).expanduser()
+        if not _path_key(target.parent.resolve(strict=False)).startswith(
+            _path_key(root.resolve(strict=False)) + os.sep
+        ):
+            return
+        slug = (board or _kb.get_current_board() or "").strip()
+        if not slug:
+            return
+        marker = _worktree_board_marker(target)
+        try:
+            if marker.read_text(encoding="utf-8").strip() == slug:
+                return
+        except OSError:
+            pass
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(slug + "\n", encoding="utf-8")
+    except OSError:
+        pass  # best-effort: a live tree is still owned by its row
+
+
+def _read_worktree_board_marker(tree_path: Path) -> Optional[str]:
+    """Board that owns *tree_path*, or ``None`` when no usable marker is there.
+
+    ``None`` covers a tree materialised before this marker existed; the sweep
+    then falls back to asking every board whether a live card points at it.
+    """
+    try:
+        text = _worktree_board_marker(tree_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def _remove_worktree_board_marker(tree_path: Path) -> None:
+    with contextlib.suppress(OSError):
+        _worktree_board_marker(tree_path).unlink()
+
+
+def _is_worktree_bookkeeping(entry: Path) -> bool:
+    """Marker files a ``<root>/<repo-slug>`` folder may hold besides its trees."""
+    return entry.name == _WORKTREE_ROOT_MARKER or (
+        entry.is_file() and entry.name.endswith(_WORKTREE_BOARD_MARKER_SUFFIX)
+    )
+
+
+def write_worktree_root_marker(directory: Path, repo_root: Path) -> None:
+    """Record which checkout a ``<root>/<repo-slug>`` folder belongs to.
+
+    The folder name says ``Force_2.1`` and nothing else; when a card's tree has been
+    removed and dispatch has to rebuild it, this marker is how the repo is found again
+    (a live tree also answers via its link metadata). Only written inside the
+    configured root, so a repo-local ``.worktrees`` folder is untouched.
+    """
+    root = configured_worktree_root()
+    if root is None:
+        return
+    try:
+        if not _path_key(directory.resolve(strict=False)).startswith(
+            _path_key(root.resolve(strict=False)) + os.sep
+        ):
+            return
+        marker = directory / _WORKTREE_ROOT_MARKER
+        line = str(Path(repo_root).resolve(strict=False))
+        try:
+            if marker.read_text(encoding="utf-8").strip() == line:
+                return
+        except OSError:
+            pass
+        directory.mkdir(parents=True, exist_ok=True)
+        marker.write_text(line + "\n", encoding="utf-8")
+    except OSError:
+        pass  # best-effort: a live tree needs no marker
+
+
+def _repo_anchor_for_root_dir(directory: Path) -> Optional[Path]:
+    """Repo behind a ``<root>/<repo-slug>`` folder, from its marker file.
+
+    ``None`` for anything outside the configured root or without a usable marker.
+    """
+    root = configured_worktree_root()
+    if root is None:
+        return None
+    try:
+        if not _path_key(directory.resolve(strict=False)).startswith(
+            _path_key(root.resolve(strict=False)) + os.sep
+        ):
+            return None
+        text = (directory / _WORKTREE_ROOT_MARKER).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    repo = Path(text)
+    if not repo.is_absolute() or not repo.is_dir():
+        return None
+    return _git_toplevel(repo)
+
+
+def configured_worktree_root() -> Optional[Path]:
+    """``kanban.worktree_root`` as an absolute path, or ``None`` when off.
+
+    NULL/blank means off: card worktrees keep landing in ``<repo>/.worktrees/<task-id>``.
+    A relative value is refused rather than resolved against the dispatcher's CWD —
+    guessing a drive is how card worktrees ended up inside the C: checkouts.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("worktree_root")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    root = Path(text).expanduser()
+    if not root.is_absolute():
+        _kb._log.warning(
+            "%s must be an absolute path; ignoring %r and keeping card worktrees "
+            "inside their repos", _SETTING_WORKTREE_ROOT, text,
+        )
+        return None
+    return root
+
+
+def worktree_path_for(repo_root: Path, task_id: str) -> Path:
+    """Where this card's worktree belongs for *repo_root*.
+
+    ``<kanban.worktree_root>/<repo-slug>/<task-id>`` when the setting is on, else the
+    repo-local ``<repo>/.worktrees/<task-id>`` it has always used.
+    """
+    root = configured_worktree_root()
+    if root is None:
+        return Path(repo_root) / ".worktrees" / task_id
+    return root / Path(repo_root).name / task_id
+
+
+def _anchored_worktree(
+    repo_root: Path, task_id: str, branch_name: str, *, board: Optional[str] = None
+) -> tuple[Path, str]:
+    """Materialize the card's worktree (see :func:`worktree_path_for`)."""
+    target = worktree_path_for(repo_root, task_id)
+    _ensure_git_worktree(repo_root, target, branch_name, board=board)
     return target, branch_name
 
 
@@ -774,7 +1183,7 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
                 f"task {task.id} has workspace_kind=worktree but board "
                 f"{board_slug!r} default_workdir {board_default!r} is not inside a git repo"
             )
-        return _anchored_worktree(repo_root, task.id, branch_name)
+        return _anchored_worktree(repo_root, task.id, branch_name, board=board)
 
     requested = Path(task.workspace_path).expanduser()
     if not requested.is_absolute():
@@ -793,11 +1202,13 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
         # verbatim, so siblings all point here). Reusing it would run this task
         # on the other task's branch — silent cross-task provenance corruption,
         # unsafe under concurrency — so fall back to our own worktree.
-        fallback_root = _repo_root_for_worktree_target(requested.parent)
+        fallback_root = _repo_root_for_worktree_target(requested.parent) or _repo_anchor_for_root_dir(
+            requested.parent
+        )
         if fallback_root is not None:
-            fallback = fallback_root / ".worktrees" / task.id
+            fallback = worktree_path_for(fallback_root, task.id)
             if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
-                _ensure_git_worktree(fallback_root, fallback, branch_name)
+                _ensure_git_worktree(fallback_root, fallback, branch_name, board=board)
                 return fallback.resolve(strict=False), branch_name
         # No repo to anchor a fallback on (or the occupied path IS this task's
         # own canonical worktree): keep the legacy reuse rather than fail dispatch.
@@ -805,15 +1216,19 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
 
     repo_root = _git_toplevel(requested)
     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
-        return _anchored_worktree(repo_root, task.id, branch_name)
+        return _anchored_worktree(repo_root, task.id, branch_name, board=board)
 
     repo_root = _repo_root_for_worktree_target(requested.parent)
+    if repo_root is None:
+        # A path under kanban.worktree_root keeps no repo in its own ancestry; the
+        # slug folder records the checkout it belongs to.
+        repo_root = _repo_anchor_for_root_dir(requested.parent)
     if repo_root is None:
         raise ValueError(
             f"task {task.id} worktree path {task.workspace_path!r} is not inside a git repo "
             "and does not point at a git repo root"
         )
-    _ensure_git_worktree(repo_root, requested, branch_name)
+    _ensure_git_worktree(repo_root, requested, branch_name, board=board)
     return requested, branch_name
 
 
