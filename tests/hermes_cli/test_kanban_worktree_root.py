@@ -76,8 +76,11 @@ def _set_root(monkeypatch, root):
     monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": {"worktree_root": value}})
 
 
-def _task(task_id="t_abc123", repo=None, branch="hera/2.1/fix"):
-    return SimpleNamespace(id=task_id, branch_name=branch, workspace_path=str(repo))
+def _task(task_id="t_abc123", repo=None, branch="hera/2.1/fix", path=None):
+    return SimpleNamespace(
+        id=task_id, branch_name=branch,
+        workspace_path=str(path if path is not None else repo),
+    )
 
 
 def _worktree_list(repo) -> str:
@@ -412,15 +415,119 @@ def test_redispatch_adopts_a_tree_that_has_no_board_marker(board, repo, tmp_path
     assert marker.read_text(encoding="utf-8").strip() == kb.get_current_board()
 
 
-def test_prune_clears_leftover_markers_but_never_the_root(board, repo, tmp_path, monkeypatch):
+def _waiting_card(conn, folder: Path, *, title: str) -> tuple[str, Path]:
+    """A live card created for a project: it has a path and ``.repo-path``, no tree yet."""
+    tid = kb.create_task(conn, title=title)
+    path = folder / tid
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET workspace_kind='worktree', workspace_path=? WHERE id=?",
+            (str(path), tid),
+        )
+    return tid, path
+
+
+def test_prune_clears_the_ghost_marker_and_prunes_a_folder_no_live_card_needs(
+    board, repo, tmp_path, monkeypatch
+):
     _set_root(monkeypatch, tmp_path / "wtroot")
     with kbc.connect_closing() as conn:
-        tid, path = _card_with_tree(conn, repo, title="only tree", board=kb.get_current_board())
+        tid, path = _card_with_tree(conn, repo, title="orphan", board=kb.get_current_board())
         slug_dir = path.parent
         (slug_dir / "t_stale.board").write_text("ghost\n", encoding="utf-8")
+        with kb.write_txn(conn):
+            conn.execute("DELETE FROM tasks WHERE id=?", (tid,))
         assert kbw._cleanup_worktree_workspace(tid, str(path), f"wt/{tid}", conn=conn) is True
     assert not path.exists()
-    assert not slug_dir.exists(), "an empty slug folder with leftover markers is pruned"
+    assert not slug_dir.exists(), "a slug folder no live card needs is still pruned"
+
+
+def test_prune_keeps_the_folder_a_waiting_card_still_needs(board, repo, tmp_path, monkeypatch):
+    """``create_task`` records the path and ``.repo-path`` before the tree exists.
+
+    A sibling's completion used to unlink the marker and the folder, so the
+    waiting card's dispatch could not find the repo to rebuild its tree.
+    """
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        done_tid, path = _card_with_tree(conn, repo, title="finishes first", board=kb.get_current_board())
+        slug_dir = path.parent
+        _waiting_card(conn, slug_dir, title="waiting on parents")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (done_tid,))
+        (slug_dir / "t_stale.board").write_text("ghost\n", encoding="utf-8")
+        assert kbw._cleanup_worktree_workspace(done_tid, str(path), f"wt/{done_tid}", conn=conn) is True
+    assert not path.exists()
+    assert not (slug_dir / "t_stale.board").exists(), "a ghost board marker is still cleared"
+    assert slug_dir.is_dir(), "the folder a waiting card needs must stand"
+    assert (slug_dir / ".repo-path").is_file(), "the marker a rebuild needs must stand"
+
+
+def test_waiting_card_dispatches_into_the_folder_a_sibling_left_behind(
+    board, repo, tmp_path, monkeypatch
+):
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        done_tid, path = _card_with_tree(conn, repo, title="finishes first", board=kb.get_current_board())
+        waiting, waiting_path = _waiting_card(conn, path.parent, title="waiting on parents")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status='done' WHERE id=?", (done_tid,))
+        kbw._cleanup_worktree_workspace(done_tid, str(path), f"wt/{done_tid}", conn=conn)
+        tree, branch = kbw._resolve_worktree_workspace(
+            _task(task_id=waiting, branch=f"wt/{waiting}", path=waiting_path),
+            board=kb.get_current_board(),
+        )
+    assert Path(tree) == waiting_path
+    assert waiting_path.is_dir(), "dispatch must materialise the waiting card's tree"
+    assert branch == f"wt/{waiting}"
+    marker = waiting_path.parent / (waiting + ".board")
+    assert marker.read_text(encoding="utf-8").strip() == kb.get_current_board()
+    assert waiting in _worktree_list(repo)
+
+
+def test_prune_never_removes_a_folder_that_still_holds_a_tree(board, repo, tmp_path, monkeypatch):
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        keep_tid, keep_path = _card_with_tree(conn, repo, title="still running", board=kb.get_current_board())
+        done_tid, done_path = _card_with_tree(conn, repo, title="finishes", board=kb.get_current_board())
+        slug_dir = done_path.parent
+        (slug_dir / "t_ghost.board").write_text("ghost\n", encoding="utf-8")
+        assert kbw._cleanup_worktree_workspace(done_tid, str(done_path), f"wt/{done_tid}", conn=conn) is True
+    assert not done_path.exists()
+    assert keep_path.is_dir(), "a sibling card's tree is never taken with it"
+    assert (slug_dir / (keep_tid + ".board")).is_file(), (
+        "the live sibling's board marker still names its owner"
+    )
+    assert not (slug_dir / "t_ghost.board").exists(), "a ghost beside a live tree is still cleared"
+    assert (slug_dir / ".repo-path").is_file()
+
+
+def test_prune_keeps_the_folder_a_card_on_another_board_still_needs(
+    two_boards, repo, tmp_path, monkeypatch
+):
+    """The claim that keeps the folder lives in the other board's row."""
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing(board="alpha") as conn_a:
+        done_tid, path = _card_with_tree(conn_a, repo, title="finishes on alpha", board="alpha")
+    with kbc.connect_closing(board="beta") as conn_b:
+        _waiting_card(conn_b, path.parent, title="waiting on beta")
+    with kbc.connect_closing(board="alpha") as conn_a:
+        with kb.write_txn(conn_a):
+            conn_a.execute("UPDATE tasks SET status='done' WHERE id=?", (done_tid,))
+        assert kbw._cleanup_worktree_workspace(done_tid, str(path), f"wt/{done_tid}", conn=conn_a) is True
+    assert not path.exists()
+    assert (path.parent / ".repo-path").is_file(), "board beta's waiting card still needs the folder"
+
+
+def test_prune_without_a_connection_keeps_the_folder(board, repo, tmp_path, monkeypatch):
+    """No connection means the folder cannot be proven unused, so it stands."""
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    path, _ = kbw._resolve_worktree_workspace(
+        _task(task_id="t_noconn1", repo=repo, branch="wt/t_noconn1")
+    )
+    assert kbw._cleanup_worktree_workspace("t_noconn1", str(path), "wt/t_noconn1") is True
+    assert not Path(path).exists()
+    assert (Path(path).parent / ".repo-path").is_file()
 
 
 def test_gc_keeps_a_tree_shared_with_a_live_card(board, repo, tmp_path, monkeypatch):
