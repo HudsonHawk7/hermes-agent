@@ -1887,6 +1887,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Running tasks with no heartbeat (last_heartbeat_at) for this many seconds are reclaimed to
         # ready on the next tick; a still-running local worker is terminated first. 0 = off.
         "dispatch_stale_timeout_seconds": 14400,
+        # Root for card worktrees, laid out <root>/<repo-slug>/<task-id>. None = off:
+        # worktrees stay in <repo>/.worktrees/<task-id>, i.e. inside the checkout they
+        # belong to. A relative path is refused. Set an absolute path on a non-system
+        # drive (example: S:\\ForceAgents\\_tmp\\worktrees) so a card's worktree never
+        # piles up on C:, and so its removal at done/archived cannot be blocked by the
+        # repo being busy. Unpushed commits and uncommitted tracked edits are always
+        # kept; untracked build output is discarded with the tree.
+        "worktree_root": None,
         # Each tick, requeue 'running' cards with broken claim bookkeeping (claim_lock or
         # claim_expires NULL with a dead worker) that TTL/crash/stale recovery can't see. False
         # keeps orphans frozen for manual forensics.
