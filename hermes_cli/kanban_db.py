@@ -1217,7 +1217,16 @@ def create_task(
                 # branch, instead of the random ``wt/<id>`` worker fallback.
                 if project_obj is not None and workspace_kind == "worktree":
                     if project_repo and not workspace_path:
-                        workspace_path = os.path.join(project_repo, ".worktrees", task_id)
+                        from hermes_cli.kanban_db_workspace import (
+                            worktree_path_for,
+                            write_worktree_root_marker,
+                        )
+
+                        workspace_path = str(worktree_path_for(Path(project_repo), task_id))
+                        # The tree does not exist yet; if one is configured, the root
+                        # folder must say which checkout it belongs to, or dispatch
+                        # cannot rebuild the tree after it has been removed.
+                        write_worktree_root_marker(Path(workspace_path).parent, Path(project_repo))
                     if not branch_name:
                         branch_name = _project_branch_name(project_obj, task_id, title)
 
