@@ -158,12 +158,34 @@ def test_cleanup_retries_worktree_removal_once(
     assert not wt.exists()
 
 
-def test_dirty_worktree_preserved(repo: Path) -> None:
+def test_tracked_edit_preserved(repo: Path) -> None:
     wt = _make_worktree(repo, "t_bbbb2222")
-    (wt / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+    (wt / "README.md").write_text("uncommitted, tracked\n", encoding="utf-8")
     kbw._cleanup_worktree_workspace("t_bbbb2222", str(wt))
     assert wt.is_dir()
-    assert (wt / "wip.txt").exists()
+    assert (wt / "README.md").exists()
+
+
+def test_untracked_output_only_is_reaped(repo: Path) -> None:
+    """Build output is not work: it must not pin a finished card's tree."""
+    wt = _make_worktree(repo, "t_uuuu0001")
+    (wt / "wip.txt").write_text("untracked junk\n", encoding="utf-8")
+    kbw._cleanup_worktree_workspace("t_uuuu0001", str(wt))
+    assert not wt.exists()
+
+
+def test_line_endings_alone_are_not_work(repo: Path) -> None:
+    """A CRLF working file over an LF index is a checkout artefact, not an edit.
+
+    Reclaimers read the tree under a hermetic git env that drops the user's
+    ``core.autocrlf``, so without ``--ignore-cr-at-eol`` every CRLF checkout reads as
+    edited and is kept forever — the litter this card is about.
+    """
+    wt = _make_worktree(repo, "t_eol00001")
+    readme = wt / "README.md"
+    readme.write_bytes(readme.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    kbw._cleanup_worktree_workspace("t_eol00001", str(wt))
+    assert not wt.exists()
 
 
 def test_unpushed_commits_preserved(repo: Path) -> None:
@@ -201,23 +223,19 @@ def test_tree_dirtied_between_check_and_removal_preserved(
 ) -> None:
     """TOCTOU: a tree that becomes dirty after the pre-check is NOT removed.
 
-    Simulates the race by making the pre-check see a clean tree while the
-    tree is actually dirty when ``git worktree remove`` runs. Without
-    ``--force``, git's own dirty guard re-verifies at removal time and the
-    removal fails safe.
+    Simulates the race with a scripted profile: the pre-check sees a clean tree,
+    then the re-check taken right before the destructive step sees an edit to a
+    tracked file. That second look is what stops the ``--force``.
     """
-    import cli
-
     wt = _make_worktree(repo, "t_gggg7777")
-    (wt / "late-wip.txt").write_text("dirtied after the check\n", encoding="utf-8")
-    # Pre-check lies (as if the file appeared just after it ran) — real git
-    # must still refuse the removal.
+    (wt / "README.md").write_text("dirtied after the check\n", encoding="utf-8")
     from hermes_cli import worktree_ops
 
-    monkeypatch.setattr(worktree_ops, "_worktree_is_dirty", lambda _p, *_a, **_k: False)
+    looks = iter([(False, []), (True, [])])
+    monkeypatch.setattr(worktree_ops, "worktree_change_profile", lambda *_a, **_k: next(looks))
     kbw._cleanup_worktree_workspace("t_gggg7777", str(wt))
     assert wt.is_dir()
-    assert (wt / "late-wip.txt").exists()
+    assert (wt / "README.md").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -251,13 +269,13 @@ def test_complete_task_reaps_clean_worktree(kanban_home: Path, repo: Path) -> No
 def test_complete_task_preserves_dirty_worktree(kanban_home: Path, repo: Path) -> None:
     with kbc.connect_closing() as conn:
         tid, wt = _worktree_task(conn, repo)
-        (wt / "wip.txt").write_text("unsaved\n", encoding="utf-8")
+        (wt / "README.md").write_text("unsaved, tracked\n", encoding="utf-8")
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
         assert kb.claim_task(conn, tid, claimer="worker") is not None
         assert kb.complete_task(conn, tid, summary="done")
     assert wt.is_dir()
-    assert (wt / "wip.txt").exists()
+    assert (wt / "README.md").exists()
 
 
 def test_archive_task_reaps_clean_worktree(kanban_home: Path, repo: Path) -> None:
