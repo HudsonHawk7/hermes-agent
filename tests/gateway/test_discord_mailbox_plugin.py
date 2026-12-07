@@ -65,6 +65,7 @@ class FakeDiscord:
         self.history_failures = 0
         self.dm_history: list[dict] = []
         self.intents = 0
+        self.post_delay = 0.0
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -98,7 +99,8 @@ class FakeDiscord:
         return _json(sorted(found, key=lambda m: -int(m["id"])))
 
     async def open_dm(self, request):
-        assert (await request.json())["recipient_id"] == int(USER["id"])
+        if int((await request.json())["recipient_id"]) != int(USER["id"]):
+            return _json({"message": "Unknown User", "code": 10013}, status=404)
         return _json({"id": DM_CHANNEL, "type": 1, "recipients": [USER], "last_message_id": None})
 
     async def post(self, request):
@@ -106,6 +108,7 @@ class FakeDiscord:
         if self.refuse_content and body["content"] == self.refuse_content:
             return _json({"message": "Missing Access", "code": 50001}, status=403)
         self.posts.append({"channel": request.match_info["id"], **body})
+        await asyncio.sleep(self.post_delay)
         return _json(_message(str(200000000000000000 + len(self.posts)), body["content"], author=BOT))
 
     async def gateway(self, request):
@@ -310,14 +313,15 @@ def _gap(fake):
 async def test_messages_posted_while_offline_are_caught_up_once(fake, box, monkeypatch, remembered_in):
     """Also when the agent emptied its inbox: the state file still knows where to start."""
     old, missed = _gap(fake)
+    fake.history.append(_message("100000000000000059", "late"))  # a lower id that had not arrived before the stop
     known = {"id": old["id"]} if remembered_in == "inbox.jsonl" else {"recent": [int(old["id"])]}
     (box / remembered_in).write_text(json.dumps(known) + "\n", encoding="utf-8")
     async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
-        await _until(lambda: "caught up on 2 messages" in _log(box))
+        await _until(lambda: "caught up on 3 messages" in _log(box))
         await fake.say(missed[1])
         await fake.say(_message("100000000000000063", "live"))
         await _until(lambda: "live" in [e.get("content") for e in _lines(box)])
-    assert [e["content"] for e in _lines(box) if "content" in e] == ["missed 1", "missed 2", "live"]
+    assert [e["content"] for e in _lines(box) if "content" in e] == ["late", "missed 1", "missed 2", "live"]
 
 
 @pytest.mark.asyncio
@@ -362,6 +366,50 @@ async def test_a_missing_folder_stops_only_its_own_lead(fake, box, tmp_path, mon
         assert not run.adapter.has_fatal_error
 
 
+@pytest.mark.asyncio
+async def test_repeating_failures_back_off(fake, box, monkeypatch):
+    monkeypatch.setattr(mod, "BACKOFF_SECONDS", (0.05, 0.05, 30.0))
+    fake.close_code = 4011
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+        await _until(lambda: "next try in 30 s" in _log(box))
+        await asyncio.sleep(0.5)
+        assert len(fake.logins) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_first_message_sent_during_a_restart_is_not_lost(fake, box, monkeypatch):
+    leads = {"scout": (box, BOT_ID)}
+    async with _Running(fake, monkeypatch, leads, dm_user_ids=(USER["id"],)):
+        await _until(lambda: (box / "inbox-dm.state.json").exists())
+    assert not _lines(box) and not _lines(box, "inbox-dm.jsonl")
+    later = str(discord.utils.time_snowflake(discord.utils.utcnow()) + (5_000 << 22))
+    fake.history, fake.dm_history = [_message(later, "team")], [_dm(later, "private")]
+    async with _Running(fake, monkeypatch, leads, dm_user_ids=(USER["id"],)):
+        await _until(lambda: _lines(box) and _lines(box, "inbox-dm.jsonl"))
+    assert [_lines(box)[0]["content"], _lines(box, "inbox-dm.jsonl")[0]["content"]] == ["team", "private"]
+
+
+@pytest.mark.asyncio
+async def test_one_unknown_dm_user_does_not_stop_the_lead(fake, box, monkeypatch):
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}, dm_user_ids=(STRANGER, USER["id"])):
+        await _until(lambda: f"cannot open private messages with user {STRANGER}" in _log(box))
+        await fake.say(_dm("100000000000000051", "private"))
+        await _until(lambda: _lines(box, "inbox-dm.jsonl"))
+        assert len(fake.logins) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_post_in_flight_finishes_before_shutdown(fake, box, monkeypatch):
+    fake.post_delay = 0.6
+    (box / "outbox.jsonl").write_text(_row("once"), encoding="utf-8")
+    for _ in range(2):
+        async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+            await _until(lambda: fake.posts)
+            await asyncio.sleep(0.2)
+    assert [p["content"] for p in fake.posts] == ["once"]
+    assert json.loads((box / "outbox.state.json").read_text(encoding="utf-8")) == {"sent": 1}
+
+
 def _native(token=GOOD):
     from plugins.platforms.discord.adapter import DiscordAdapter
     return DiscordAdapter(PlatformConfig(enabled=True, token=token))
@@ -372,6 +420,10 @@ async def test_a_bot_the_native_adapter_already_uses_is_never_connected(fake, bo
     native = _native()
     assert native._acquire_platform_lock(mod.TOKEN_LOCK_SCOPE, GOOD, "Discord bot token")
     async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+        await _until(lambda: "Hermes itself uses this bot" in _log(box))
+        await asyncio.sleep(0.3)
+    (box / "bridge.log").unlink()
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):  # a config edit rebuilds the adapter
         await _until(lambda: "Hermes itself uses this bot" in _log(box))
         await asyncio.sleep(0.3)
     assert fake.logins == []
@@ -496,6 +548,37 @@ def test_links_to_other_files_are_refused(box, tmp_path):
     with pytest.raises(OSError, match="is a link"):
         mailbox.inbox.record({"id": "1"})
     assert other.read_text(encoding="utf-8") == GOOD
+
+
+def test_a_folder_that_leads_elsewhere_is_refused(box, tmp_path):
+    link = tmp_path / "link"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(box), str(link))
+    else:
+        link.symlink_to(box, target_is_directory=True)
+    assert _mailbox(link).read_token() == ""
+    with pytest.raises(OSError, match="is a link"):
+        _mailbox(link).inbox.record({"id": "1"})
+
+
+def test_a_file_swapped_while_it_is_opened_is_refused(box, tmp_path, monkeypatch):
+    other = tmp_path / "other.jsonl"
+    other.write_text("mine", encoding="utf-8")
+    (box / "inbox.jsonl").write_text("", encoding="utf-8")
+    real = Path.open
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: real(other if self.name == "inbox.jsonl" else self, *a, **k))
+    with pytest.raises(OSError, match="is a link"):
+        _mailbox(box).inbox.record({"id": "1"})
+    monkeypatch.undo()
+    assert other.read_text(encoding="utf-8") == "mine"
+
+
+def test_strange_numbers_in_the_inbox_are_ignored(box):
+    (box / "inbox.jsonl").write_text('{"id": 1e999}\n{"id": "7"}\n', encoding="utf-8")
+    inbox = _mailbox(box).inbox
+    inbox.load_recent()
+    assert inbox.newest() == 7
 
 
 def test_a_lone_surrogate_still_makes_a_valid_inbox_line(box):

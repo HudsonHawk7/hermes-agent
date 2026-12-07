@@ -11,10 +11,11 @@ import logging
 import os
 import re
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import IO, Any, Callable, Iterator, Optional
 
 from utils import atomic_json_write
 
@@ -54,6 +55,16 @@ def _own_file(path: Path) -> Path:
     return path
 
 
+@contextmanager
+def _open_own(path: Path, mode: str) -> Iterator[IO[bytes]]:
+    """Open *path* and check the opened file itself, in case it was swapped for a link after the first look."""
+    with _own_file(path).open(mode) as fh:
+        opened, named = os.fstat(fh.fileno()), os.lstat(_own_file(path))
+        if opened.st_nlink > 1 or not os.path.samestat(opened, named):
+            raise OSError(f"{path.name} is a link")
+        yield fh
+
+
 def _ids(values: Any) -> set[int]:
     return {v for v in values if type(v) is int and v > 0} if isinstance(values, list) else set()
 
@@ -70,14 +81,14 @@ class Inbox:
         """Learn which messages are already recorded, from memory, the state file and the end of the inbox."""
         known = set(self._recent)
         try:
-            with _own_file(self.state).open("rb") as fh:
+            with _open_own(self.state, "rb") as fh:
                 known |= _ids(json.loads(fh.read(MAX_LINE_BYTES))["recent"])
         except FileNotFoundError:
             pass
         except (ValueError, KeyError, TypeError, RecursionError):
             self._log(f"{self.state.name} is damaged; using the end of {self.path.name} instead")
         try:
-            with _own_file(self.path).open("rb") as fh:
+            with _open_own(self.path, "rb") as fh:
                 fh.seek(max(0, fh.seek(0, os.SEEK_END) - TAIL_BYTES))
                 tail = fh.read(TAIL_BYTES).split(b"\n")
         except FileNotFoundError:
@@ -85,12 +96,16 @@ class Inbox:
         for line in tail:
             try:
                 known.add(int(json.loads(line)["id"]))
-            except (ValueError, KeyError, TypeError, RecursionError):
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 continue
         self._recent = sorted(known)[-KEEP_IDS:]
 
     def newest(self) -> int:
         return max(self._recent, default=0)
+
+    def start_from(self, message_id: int) -> None:
+        """Mark where an empty inbox begins, so that a gap before its first message is caught up too."""
+        self._remember(message_id)
 
     def record(self, entry: dict[str, Any]) -> bool:
         """Append one message; False when it is already there. Raises OSError when it could not be written."""
@@ -99,14 +114,17 @@ class Inbox:
             return False
         # backslashreplace turns a lone surrogate into a valid JSON escape
         line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8", errors="backslashreplace")
-        with _own_file(self.path).open("ab") as fh:
+        with _open_own(self.path, "ab") as fh:
             fh.write(line)
+        self._remember(message_id)
+        return True
+
+    def _remember(self, message_id: int) -> None:
         self._recent = [*self._recent, message_id][-KEEP_IDS:]
         try:
             atomic_json_write(_own_file(self.state), {"recent": self._recent}, indent=None)
         except OSError as exc:  # the inbox itself still shows what is recorded
             self._log_once(f"cannot save {self.state.name} ({type(exc).__name__})")
-        return True
 
 
 class Mailbox:
@@ -129,8 +147,8 @@ class Mailbox:
         logger.info("[discord_mailbox:%s] %s", self.name, message)
         stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         try:
-            with _own_file(self.folder / "bridge.log").open("a", encoding="utf-8", errors="replace", newline="\n") as fh:
-                fh.write(f"[{stamp}] {message}\n")
+            with _open_own(self.folder / "bridge.log", "ab") as fh:
+                fh.write(f"[{stamp}] {message}\n".encode("utf-8", errors="replace"))
         except OSError as exc:
             logger.warning("[discord_mailbox:%s] cannot write bridge.log: %s", self.name, exc)
 
@@ -146,7 +164,7 @@ class Mailbox:
         """This lead's bot token, or "" with the reason logged. A Discord token starts with its bot's id, so
         another bot's token or any other secret is recognised here and never sent anywhere."""
         try:
-            with _own_file(self.token_file).open("rb") as fh:
+            with _open_own(self.token_file, "rb") as fh:
                 raw = fh.read(4096).decode("utf-8-sig", errors="replace").strip()
         except OSError as exc:
             self.log_once(f"cannot read the token file ({type(exc).__name__}); waiting")
@@ -178,7 +196,7 @@ class Mailbox:
             if info.st_size > MAX_OUTBOX_BYTES:
                 self.log_once("outbox.jsonl is over 10 MB; nothing is posted until it is started over")
                 return None
-            with path.open("rb") as fh:
+            with _open_own(path, "rb") as fh:
                 lines = fh.read(MAX_OUTBOX_BYTES).split(b"\n")[:-1]
         except FileNotFoundError:
             return None
@@ -211,7 +229,7 @@ class Mailbox:
 
     def _load_done(self) -> int:
         try:
-            with _own_file(self.folder / "outbox.state.json").open("rb") as fh:
+            with _open_own(self.folder / "outbox.state.json", "rb") as fh:
                 sent = json.loads(fh.read(4096))["sent"]
         except FileNotFoundError:
             return 0

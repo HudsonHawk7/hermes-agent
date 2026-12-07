@@ -158,6 +158,8 @@ class _Lead:
         acquired, previous = acquire_scoped_lock(TOKEN_LOCK_SCOPE, token, metadata={"platform": "discord_mailbox"})
         owner = ((previous or {}).get("metadata") or {}).get("platform")
         if acquired and owner not in (None, "discord_mailbox"):
+            # Taking the lock replaced the native adapter's mark; put it back, or the next look would miss it.
+            acquire_scoped_lock(TOKEN_LOCK_SCOPE, token, metadata=previous["metadata"])
             raise _TokenShared
         return acquired
 
@@ -246,7 +248,8 @@ class _Lead:
     async def _watch_claim(self, token: str) -> None:
         while True:
             await asyncio.sleep(CLAIM_CHECK_SECONDS)
-            await asyncio.to_thread(self._claim, token)
+            if not await asyncio.to_thread(self._claim, token):
+                raise ConnectionError("another gateway took this bot")
 
     async def _write_inbox(self, client, discord, arrivals: asyncio.Queue, ready: asyncio.Event) -> None:
         while True:
@@ -267,13 +270,24 @@ class _Lead:
         else:
             await self._fill_gap(discord, self.mailbox.inbox, [
                 *guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads])
-        if self.dm_users and self.mailbox.dms.newest():
-            await self._fill_gap(discord, self.mailbox.dms, [
-                await client.create_dm(discord.Object(user)) for user in sorted(self.dm_users)])
+        if self.dm_users:
+            await self._fill_gap(discord, self.mailbox.dms, await self._dm_channels(client, discord))
+
+    async def _dm_channels(self, client, discord) -> list:
+        channels = []
+        for user in sorted(self.dm_users):
+            try:
+                channels.append(await client.create_dm(discord.Object(user)))
+            except discord.HTTPException as exc:
+                if exc.status in (401, 429) or exc.status >= 500:
+                    raise
+                await self._log(f"cannot open private messages with user {user}: Discord answered {exc.status}")
+        return channels
 
     async def _fill_gap(self, discord, inbox: Inbox, channels: list) -> None:
-        if not inbox.newest():
-            return  # a new lead starts from now
+        if not inbox.newest():  # a new inbox starts from now
+            await asyncio.to_thread(inbox.start_from, discord.utils.time_snowflake(discord.utils.utcnow()))
+            return
         after = max(inbox.newest() - CATCH_UP_OVERLAP, 0)
         missed = []
         for channel in channels:
@@ -282,8 +296,9 @@ class _Lead:
             try:
                 found = [m async for m in channel.history(
                     after=discord.Object(after), limit=CATCH_UP_LIMIT, oldest_first=True)]
-            except (discord.Forbidden, discord.NotFound):
-                continue  # not readable for this bot; any other failure drops the connection and tries again
+            except (discord.Forbidden, discord.NotFound):  # any other failure drops the connection and tries again
+                await self._log(f"cannot read missed messages in channel {channel.id}; the bot needs Read Message History")
+                continue
             if len(found) == CATCH_UP_LIMIT:
                 await self._log(f"channel {channel.id} had more than {CATCH_UP_LIMIT} missed messages; some are left out")
             missed += found
@@ -307,9 +322,9 @@ class _Lead:
                 if finished:
                     await asyncio.to_thread(self.mailbox.mark_done, item)
                 await self._log(f"outbox line {item.number} {note}")
-                if finished:
+                if finished and not item.problem:
                     continue
-                wait = OUTBOX_RETRY_SECONDS
+                wait = OUTBOX_POLL_SECONDS if finished else OUTBOX_RETRY_SECONDS
             try:
                 await asyncio.wait_for(stop.wait(), wait)
             except TimeoutError:
