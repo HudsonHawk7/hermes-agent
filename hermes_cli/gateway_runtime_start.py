@@ -9,7 +9,6 @@ import sys
 
 from hermes_cli._subprocess_compat import (
     _WINDOWS_GATEWAY_BREAKAWAY_ENV,
-    reap_in_background,
     windows_detach_flags_without_breakaway,
     windows_detach_popen_kwargs,
 )
@@ -217,7 +216,7 @@ def spawn_unmanaged_gateway(profile_home: Path, *, deadline: float, idle_exit: b
             popen_kwargs: dict = (
                 {"creationflags": windows_detach_flags_without_breakaway()}
                 if e2e_sandbox and sys.platform == "win32"
-                else windows_detach_popen_kwargs()
+                else windows_detach_popen_kwargs()  # detached-spawn: ok — a gateway daemon launch must outlive its launcher
             )
             child = subprocess.Popen(command, cwd=root, env=env, close_fds=True,
                                      stdin=subprocess.DEVNULL, stdout=output, stderr=output,

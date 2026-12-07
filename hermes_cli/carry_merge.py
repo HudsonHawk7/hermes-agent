@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from hermes_cli.carry_sync.cli import add_sync_parser
+from hermes_cli._startup_fast import project_root_str
 
 _log = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ class CarryMergeError(Exception):
 
 def install_root() -> Path:
     """The checkout that contains this module. Not the process cwd."""
-    return Path(__file__).resolve().parents[1]
+    return Path(project_root_str())
 
 
 def _redact(text: str) -> str:

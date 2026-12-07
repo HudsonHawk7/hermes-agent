@@ -10,6 +10,7 @@ import importlib.util
 from pathlib import Path
 
 from gateway.kanban_watchers_common import logger
+from hermes_cli._startup_fast import project_root_str
 
 _MOD = None
 
@@ -18,7 +19,7 @@ def _pass():
     """Load scripts/kanban_wake_pass.py once. Tests patch the returned module."""
     global _MOD
     if _MOD is None:
-        path = Path(__file__).resolve().parents[1] / "scripts" / "kanban_wake_pass.py"
+        path = Path(project_root_str()) / "scripts" / "kanban_wake_pass.py"
         spec = importlib.util.spec_from_file_location("kanban_wake_pass_timer", path)
         if spec is None or spec.loader is None:
             raise ImportError(str(path))

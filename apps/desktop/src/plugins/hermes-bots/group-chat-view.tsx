@@ -1238,7 +1238,6 @@ function LegacyGroupChatWorkspace({ group, members, onBack, visible = true }: Gr
       window.clearInterval(timer)
     }
     // The scan must not restart just because the composer callback identity changed.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible, pictureSettings.shareFolders, pictureDirs, group])
 
   useEffect(() => {

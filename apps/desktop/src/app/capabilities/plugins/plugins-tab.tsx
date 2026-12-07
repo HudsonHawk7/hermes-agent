@@ -249,6 +249,17 @@ function ProvenancePill({ pkg }: { pkg: PluginPackage }) {
   return null
 }
 
+/** On only when every half the switch actuates is on: a package whose desktop half is off (pane
+ *  missing) must not read On just because its agent half is. On an agent's own Plugins column the
+ *  switch reads only that agent's half. */
+function packageSwitchIsOn(pkg: PluginPackage, perAgent: boolean): boolean {
+  const { agent, desktop } = pkg
+  if (perAgent) {
+    return agent ? agent.status === 'enabled' : desktop?.status !== 'disabled'
+  }
+  return (!agent || agent.status === 'enabled') && (!desktop || desktop.status !== 'disabled')
+}
+
 /** Controls for one installed plugin half in the detail pane. */
 function HalfCell({ label, labelContent, children }: { label: string; labelContent?: ReactNode; children: ReactNode }) {
   return (
@@ -1129,13 +1140,7 @@ export const PluginsTab = memo(function PluginsTab({
         }
       }
 
-      // On only when every half it actuates is on: a package whose desktop half
-      // is off (pane missing) must not read On just because its agent half is.
-      const on = perAgent
-        ? agent
-          ? agent.status === 'enabled'
-          : desktop?.status !== 'disabled'
-        : (!agent || agent.status === 'enabled') && (!desktop || desktop.status !== 'disabled')
+      const on = packageSwitchIsOn(pkg, perAgent)
 
       if (perAgent && !agent && !desktopOnly) {
         return null

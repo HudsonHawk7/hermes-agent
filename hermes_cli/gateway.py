@@ -1101,7 +1101,7 @@ def _spawn_gateway_restart_watcher(old_pid: int, run_argv: list[str], *, host: b
     watcher_detach: dict = (
         {"creationflags": windows_detach_flags_without_breakaway()}
         if e2e_sandbox and sys.platform == "win32"
-        else windows_detach_popen_kwargs()
+        else windows_detach_popen_kwargs()  # detached-spawn: ok — restart watcher, must outlive the process that asked for the restart
     )
     try:
         subprocess.Popen(watcher_argv, **devnull, **popen_env, **watcher_detach)  # detached-spawn: ok — restart watcher, must outlive the process that asked for the restart

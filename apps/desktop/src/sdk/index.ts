@@ -1764,6 +1764,7 @@ export {
 /** The main composer's surface pieces, so a plugin composer (Bot Mode rooms) reads as the
  *  same input: the ring, the fill layer behind the editor, and the ghost / primary icon buttons. */
 export { GHOST_ICON_BTN, PRIMARY_ICON_BTN } from '@/app/chat/composer/control-classes'
+export { useChatItemsCopy } from '@/app/chat/items/chat-items-copy'
 /** VH8 listening light — Hub-driven LISTENING indicator + one-click stop. One
  *  canonical component for 1:1 chat header and group-chat header; plugins must
  *  import it from here (never `@/app/chat/listening-light`). */
@@ -1784,7 +1785,6 @@ export {
  *  unread / draft / idle) and the project color. Never hand-roll a status
  *  circle beside it — a plugin's own dot inverts core's color vocabulary the
  *  moment either side moves. */
-export { useChatItemsCopy } from '@/app/chat/items/chat-items-copy'
 export { SessionStatusDot, type SessionStatusDotProps } from '@/app/chat/session-status-dot'
 /** The sidebar row's leading cell — the fixed box a dot, icon or handle sits in.
  *  Reserve it and your label starts on the same left edge as every session row
