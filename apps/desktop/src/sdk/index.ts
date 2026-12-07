@@ -24,6 +24,7 @@ import { capabilityScoped, getApiRequestConnection } from '@/api/client'
 import { mutateSessionFenced } from '@/api/sessions'
 import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { openSession, type OpenSessionIntent } from '@/app/open-session'
+import { $activeOverviewKey, $overviewPaneVisible, toggleOverviewPane } from '@/app/redesign/developer-tool-panel'
 import { syncWorkspaceRoute } from '@/app/routes'
 import type { ClientSessionState } from '@/app/types'
 import {
@@ -63,6 +64,7 @@ import {
   $profiles,
   ensureGatewayAgent,
   ensureGatewayProfile,
+  freshSessionServed,
   newSessionInAgent,
   newSessionInProfile,
   normalizeProfileKey,
@@ -778,6 +780,10 @@ const hostBase = {
      *  socket, so a pane that names/mutates a bot must read
      *  `focusedSessionOwner` (or `focusedSessionProfile` when only a profile
      *  name is needed) and must never treat this as the chat's bot. */
+    /** Key of the contribution currently displayed in the open Portal Overview pane, else null. */
+    activeOverviewKey: readonlyAtom<null | string>($activeOverviewKey),
+    /** True while the Portal Overview side-panel tab is open and visible. */
+    overviewOpen: readonlyAtom<boolean>($overviewPaneVisible),
     profile: readonlyAtom<string>($activeGatewayProfile),
     /** Window geometry ({ width, height, narrow }). */
     viewport: readonlyAtom<ViewportRect>($viewport),
@@ -1348,6 +1354,11 @@ const hostBase = {
    *  fallback. */
   openWorkspace: (id: string, options: PluginWorkspaceOptions): (() => void) => openPluginWorkspace(id, options),
 
+  /** Toggle the Portal Overview side-panel tab (fronts Overview if closed, behind another tab, or
+   *  switching from another split pane; hides the panel only when Overview is already active for
+   *  `targetPaneId`). */
+  toggleOverviewPane: (targetPaneId?: string): boolean => toggleOverviewPane(targetPaneId),
+
   /** Name a workspace owner on its tabs (a bot's display name). A canonical
    *  chat's STORED title is an identity the backend resolves by name; this is
    *  the caption shown for it. Feature-detect on older desktops. */
@@ -1362,8 +1373,9 @@ const hostBase = {
 
   /** Start a fresh chat draft, optionally pointed at another profile (its
    *  backend spins up in the background — same door the sidebar's per-profile
-   *  "+" uses). */
-  newChat: (profile?: null | string | PluginProfileRoute, options: PluginNewChatOptions = {}): void => {
+   *  "+" uses). Resolves once the draft is on screen: opening it clears
+   *  ordinary notices, so a confirmation shown after that stays up. */
+  newChat: async (profile?: null | string | PluginProfileRoute, options: PluginNewChatOptions = {}): Promise<void> => {
     if (options.workspaceMode === 'bots') {
       if (!profile || typeof profile === 'string' || !options.workspaceOwnerKey) {
         notify({ kind: 'error', message: 'Select a Bot before starting another chat.' })
@@ -1393,6 +1405,7 @@ const hostBase = {
     }
 
     window.location.hash = '#/'
+    await freshSessionServed()
   },
 
   /** Front the tab a Bot Mode owner already has open — the tile that owner's
@@ -1591,6 +1604,7 @@ const hostBase = {
 
     return hermesApi<PaginatedSessions>({
       ...(route ? { connectionId: route.connectionId } : {}),
+      ...(route?.mode === 'remote' ? { passive: true } : {}),
       path: `/api/profiles/sessions?${query.toString()}`,
       timeoutMs: 60_000
     })
@@ -1750,6 +1764,7 @@ export {
 /** The main composer's surface pieces, so a plugin composer (Bot Mode rooms) reads as the
  *  same input: the ring, the fill layer behind the editor, and the ghost / primary icon buttons. */
 export { GHOST_ICON_BTN, PRIMARY_ICON_BTN } from '@/app/chat/composer/control-classes'
+export { useChatItemsCopy } from '@/app/chat/items/chat-items-copy'
 /** VH8 listening light — Hub-driven LISTENING indicator + one-click stop. One
  *  canonical component for 1:1 chat header and group-chat header; plugins must
  *  import it from here (never `@/app/chat/listening-light`). */
@@ -1812,7 +1827,7 @@ export {
   PanelRowMenu,
   PanelSectionLabel
 } from '@/app/overlays/panel'
-
+export { OVERVIEW_STATUS_LABELS, type OverviewStatus } from '@/app/redesign/overview-status'
 export {
   type ProfileGroupHeaderContribution,
   type ProfileGroupRoute,
@@ -1938,6 +1953,7 @@ export { Kbd, KbdGroup } from '@/components/ui/kbd'
  *  page loads) — the same one every core page uses. */
 export { Loader, type LoaderType } from '@/components/ui/loader'
 export { LogView } from '@/components/ui/log-view'
+export { PixelIcon } from '@/components/ui/pixel-icon'
 export { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 /** Full-row / region click target. Imposes NO styling — the caller keeps its own
  *  layout classes — it just bakes in `type="button"` and a stable `data-slot`.
@@ -2026,6 +2042,7 @@ export { writeClipboardText } from '@/lib/clipboard'
 /** One short sentence for a request a proxy answered with an HTML error page, else null: show
  *  it instead of the page's markup wherever an error's text is shown inline. */
 export { errorPageText } from '@/lib/error-page-text'
+export { openExternalLink } from '@/lib/external-link'
 /** THE confirm flow for guarded model switches — when a gateway model-switch
  *  RPC answers `confirm_required` (data-policy / expensive-model guard),
  *  route it through this shared applier instead of forking a per-surface
@@ -2056,6 +2073,7 @@ export { captureGatewayFileDownload } from '@/lib/media'
 /** True when a saved provider id names this `model.options` row: its slug,
  *  display name, or a custom-provider alias (`custom:<key>` vs the bare key). */
 export { catalogProviderMatches } from '@/lib/model-options'
+export type { PixelIconName } from '@/lib/pixel-icon-registry'
 /** The app's deterministic identity color for a name (profiles, assignees,
  *  authors), its translucent tag fill, and the curated picker swatches — so
  *  plugin-rendered identities read the same hue as everywhere else. The
@@ -2098,14 +2116,21 @@ export {
   type TranscriptDirectiveProps
 } from '@/lib/transcript-directives'
 export { cn } from '@/lib/utils'
+export { $artifactRegistry, artifactPreviewTarget, type ArtifactRecord } from '@/store/artifacts'
 export { gatewayActivationEpoch, useGatewayActivationEpoch } from '@/store/gateway'
 /** A kanban card the HOST asks the board to open — a bot's routine run chip.
  *  One-shot: the board consumes it on arrival and clears it. Plugins reach it
  *  here (never `@/store/*`), the same reason every other host surface is. */
 export { $kanbanFocusTask, focusKanbanCard } from '@/store/kanban-focus'
 export {
+  type OverviewContribution,
+  publishOverviewContribution,
+  unpublishOverviewContribution
+} from '@/store/overview-contributions'
+export {
   defaultAvatarIndexFor, formatOrbShape, parseOrbShape, type PortalAgentAvatarConfig, setPortalAgentAvatar
 } from '@/store/portal-agent-avatar'
+export { openPreview } from '@/store/preview'
 export { setProfileColor } from '@/store/profile'
 /** Bot-mode scope of a chat opened as a bot's canonical forever-chat. A real
  *  canonical Bot Chat is `hidden` and excluded from `$sessions`, so a surface
