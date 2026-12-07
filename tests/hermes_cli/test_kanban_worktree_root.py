@@ -371,6 +371,58 @@ def test_gc_honours_the_board_marker_even_with_no_row_on_this_board(
     assert path.is_dir()
 
 
+def test_gc_keeps_a_markerless_tree_a_live_card_on_another_board_points_at(
+    two_boards, repo, tmp_path, monkeypatch
+):
+    """A tree materialised before the marker existed is judged by the sibling boards."""
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing(board="beta") as conn_b:
+        _tid, path = _card_with_tree(conn_b, repo, title="live on beta", board="beta")
+    (path.parent / (path.name + ".board")).unlink()  # pre-marker tree
+    with kbc.connect_closing(board="alpha") as conn_a:
+        removed = kbw.sweep_worktree_root(conn_a)
+    assert removed == 0, "board alpha reaped a tree with no marker that board beta still owns"
+    assert path.is_dir()
+
+
+def test_removing_a_card_tree_removes_its_board_marker(board, repo, tmp_path, monkeypatch):
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        tid, path = _card_with_tree(conn, repo, title="marker dies with its tree",
+                                    board=kb.get_current_board())
+        marker = path.parent / (path.name + ".board")
+        assert marker.is_file()
+        assert kbw._cleanup_worktree_workspace(tid, str(path), f"wt/{tid}", conn=conn) is True
+    assert not path.exists()
+    assert not marker.exists(), "a marker outliving its tree keeps an orphan looking owned"
+
+
+def test_redispatch_adopts_a_tree_that_has_no_board_marker(board, repo, tmp_path, monkeypatch):
+    """A tree materialised before the marker existed is claimed by the next dispatch."""
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        tid, path = _card_with_tree(conn, repo, title="adopt me", board=kb.get_current_board())
+    marker = path.parent / (path.name + ".board")
+    marker.unlink()
+    with kbc.connect_closing() as conn:
+        again, _branch = kbw._resolve_worktree_workspace(
+            _task(task_id=tid, repo=repo, branch=f"wt/{tid}"), board=kb.get_current_board()
+        )
+    assert Path(again) == path
+    assert marker.read_text(encoding="utf-8").strip() == kb.get_current_board()
+
+
+def test_prune_clears_leftover_markers_but_never_the_root(board, repo, tmp_path, monkeypatch):
+    _set_root(monkeypatch, tmp_path / "wtroot")
+    with kbc.connect_closing() as conn:
+        tid, path = _card_with_tree(conn, repo, title="only tree", board=kb.get_current_board())
+        slug_dir = path.parent
+        (slug_dir / "t_stale.board").write_text("ghost\n", encoding="utf-8")
+        assert kbw._cleanup_worktree_workspace(tid, str(path), f"wt/{tid}", conn=conn) is True
+    assert not path.exists()
+    assert not slug_dir.exists(), "an empty slug folder with leftover markers is pruned"
+
+
 def test_gc_keeps_a_tree_shared_with_a_live_card(board, repo, tmp_path, monkeypatch):
     """A child card inherits the parent's worktree path; the parent's end is not the tree's end."""
     _set_root(monkeypatch, tmp_path / "wtroot")
