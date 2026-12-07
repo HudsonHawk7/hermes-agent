@@ -517,6 +517,45 @@ def _include_symlink_paths(worktree_path: str, repo_root) -> set:
     return paths
 
 
+def worktree_change_profile(worktree_path: str, repo_root, timeout: int = 10) -> tuple[bool, list[str]]:
+    """``(has_tracked_changes, untracked_paths)`` for a worktree. Fails SAFE toward ``(True, [])``.
+
+    Tracked changes are read as ``git diff HEAD`` and untracked ones as
+    ``git ls-files --others``, so a reclaimer can tell "an agent left build output
+    behind" (untracked only — safe to discard for a finished card) from "somebody
+    edited tracked files" (never discard). ``--ignore-cr-at-eol`` keeps a checkout's
+    line endings from reading as an edit: reclaimers run under a hermetic git env that
+    drops the user's ``core.autocrlf``, and without it every CRLF checkout looks edited
+    and is kept forever. Untracked ``.worktreeinclude`` symlinks back to *repo_root* and
+    hidden index edits (skip-worktree / assume-unchanged files whose bytes differ) count
+    as tracked changes, exactly as in :func:`_worktree_is_dirty`.
+    """
+    from hermes_cli._subprocess_compat import noninteractive_repo_git_env
+    try:
+        env = noninteractive_repo_git_env(worktree_path)
+        if env is None:
+            return True, []
+        tracked = _git(["diff", "--numstat", "-z", "--ignore-cr-at-eol", "HEAD"], worktree_path,
+                       timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        if tracked.returncode != 0:
+            return True, []
+        if tracked.stdout.strip("\0"):
+            return True, []
+        listing = _git(["ls-files", "--others", "--exclude-standard", "-z"], worktree_path,
+                       timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        if listing.returncode != 0:
+            return True, []
+        entries = [e for e in listing.stdout.split("\0") if e]
+        if not entries:
+            from hermes_cli.worktree_retention import hidden_index_edits
+            return bool(hidden_index_edits(worktree_path)), []
+        include_links = _include_symlink_paths(worktree_path, repo_root)
+        untracked = [e.rstrip("/") for e in entries if e.rstrip("/") not in include_links]
+        return False, untracked
+    except Exception:
+        return True, []
+
+
 def _worktree_is_dirty(worktree_path: str, repo_root, timeout: int = 10) -> bool:
     """Whether a worktree has staged/unstaged/untracked changes. Fails SAFE toward True.
 
@@ -526,26 +565,10 @@ def _worktree_is_dirty(worktree_path: str, repo_root, timeout: int = 10) -> bool
     skip-worktree / assume-unchanged files whose bytes differ from the index count as changes
     (``git status`` trusts both flags).
     """
-    from hermes_cli._subprocess_compat import noninteractive_repo_git_env
-    try:
-        # Reclaimers run this unattended; status reads the index (core.fsmonitor, clean filters).
-        env = noninteractive_repo_git_env(worktree_path)
-        if env is None:
-            return True
-        result = _git(["status", "--porcelain", "-z", "--untracked-files=normal"], worktree_path,
-                      timeout=timeout, stdin=subprocess.DEVNULL, env=env)
-        if result.returncode != 0:
-            return True
-        entries = [e for e in result.stdout.split("\0") if e]
-        if not entries:
-            from hermes_cli.worktree_retention import hidden_index_edits
-            return bool(hidden_index_edits(worktree_path))
-        if any(not e.startswith("?? ") for e in entries):
-            return True
-        include_links = _include_symlink_paths(worktree_path, repo_root)
-        return any(e[3:].rstrip("/") not in include_links for e in entries)
-    except Exception:
-        return True
+    has_tracked_changes, untracked = worktree_change_profile(
+        worktree_path, repo_root, timeout=timeout
+    )
+    return has_tracked_changes or bool(untracked)
 
 
 def _repo_is_shallow(repo_path: str, timeout: int = 5) -> bool:

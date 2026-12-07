@@ -1,0 +1,285 @@
+"""Card worktrees land under ``kanban.worktree_root`` and are reaped when the card ends.
+
+Defect (2026-12-05): project-linked and repo-anchored kanban cards materialised
+their worktree at ``<repo>/.worktrees/<task-id>`` — inside the C: primary
+checkout — and completion preserved them forever, because an agent's untracked
+build output counted as "work" (``_worktree_is_dirty``). Five such trees
+(835 MB, idle 67-199 h, code long merged) had to be removed by hand.
+
+Behaviour contract:
+  * ``kanban.worktree_root`` set  -> ``<root>/<repo-slug>/<task-id>``;
+    unset (NULL) -> today's ``<repo>/.worktrees/<task-id>`` (no hidden default).
+  * A finished card's worktree is removed when the only local state is
+    untracked output; tracked edits and unpushed commits always win a reprieve,
+    and the reprieve is recorded on the card.
+  * ``hermes kanban gc`` sweeps the root for trees whose card is gone.
+
+Real local git repos only — no network, no git mocks.
+"""
+
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_workspace as kbw
+
+
+def _git(args, cwd):
+    return subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True,
+        encoding="utf-8", check=False,
+    )
+
+
+def _commit(repo, name: str, text: str) -> None:
+    (repo / name).write_text(text)
+    _git(["add", name], repo)
+    _git(["commit", "-m", f"add {name}"], repo)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A real repo (named like a Force checkout) whose origin is a bare sibling."""
+    bare = tmp_path / "origin.git"
+    bare.mkdir()
+    _git(["init", "--bare", "--initial-branch=main"], bare)
+    r = tmp_path / "Force_2.1"
+    r.mkdir()
+    _git(["init", "--initial-branch=main"], r)
+    _git(["config", "user.email", "test@test.com"], r)
+    _git(["config", "user.name", "Test"], r)
+    _commit(r, "README.md", "# repo\n")
+    _git(["remote", "add", "origin", str(bare)], r)
+    _git(["push", "-u", "origin", "main"], r)
+    _git(["fetch", "origin"], r)
+    return r
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    return tmp_path
+
+
+def _set_root(monkeypatch, root):
+    import hermes_cli.config as cfg
+
+    value = None if root is None else str(root)
+    monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": {"worktree_root": value}})
+
+
+def _task(task_id="t_abc123", repo=None, branch="hera/2.1/fix"):
+    return SimpleNamespace(id=task_id, branch_name=branch, workspace_path=str(repo))
+
+
+def _worktree_list(repo) -> str:
+    return _git(["worktree", "list", "--porcelain"], repo).stdout
+
+
+# --------------------------------------------------------------------------
+# The setting: explicit, absolute, NULL = off
+# --------------------------------------------------------------------------
+
+def test_worktree_root_unset_means_off(monkeypatch):
+    _set_root(monkeypatch, None)
+    assert kbw.configured_worktree_root() is None
+
+
+def test_worktree_root_blank_means_off(monkeypatch):
+    import hermes_cli.config as cfg
+
+    monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": {"worktree_root": "  "}})
+    assert kbw.configured_worktree_root() is None
+
+
+def test_worktree_root_relative_is_refused(monkeypatch):
+    _set_root(monkeypatch, "relative/worktrees")
+    assert kbw.configured_worktree_root() is None
+
+
+def test_worktree_root_absolute_is_honoured(monkeypatch, tmp_path):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    assert kbw.configured_worktree_root() == root
+
+
+# --- the same three answers, through the real config file (no monkeypatched loader) ---
+
+@pytest.fixture
+def config_home(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes-config"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    return home
+
+
+def _write_config(home, body: str) -> None:
+    (home / "config.yaml").write_text(body, encoding="utf-8")
+
+
+def test_configured_root_round_trips_from_the_config_file(config_home, tmp_path):
+    root = tmp_path / "wtroot"
+    _write_config(config_home, f"kanban:\n  worktree_root: {root.as_posix()}\n")
+    assert kbw.configured_worktree_root() == root
+
+
+def test_relative_root_is_refused_from_the_config_file(config_home):
+    _write_config(config_home, "kanban:\n  worktree_root: rel/at/ive\n")
+    assert kbw.configured_worktree_root() is None
+
+
+def test_null_root_in_the_config_file_means_off(config_home):
+    _write_config(config_home, "kanban:\n  worktree_root:\n")
+    assert kbw.configured_worktree_root() is None
+
+
+# --------------------------------------------------------------------------
+# AC 1: the card's worktree is created under the configured root, not on C:
+# --------------------------------------------------------------------------
+
+def test_repo_anchored_card_lands_under_the_root(repo, tmp_path, monkeypatch):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    path, branch = kbw._resolve_worktree_workspace(_task(repo=repo))
+    assert Path(path) == root / repo.name / "t_abc123"
+    assert Path(path).is_dir()
+    assert branch == "hera/2.1/fix"
+    assert not (repo / ".worktrees").exists()
+
+
+def test_repo_anchored_card_keeps_the_old_layout_when_the_root_is_off(repo, monkeypatch):
+    _set_root(monkeypatch, None)
+    path, _ = kbw._resolve_worktree_workspace(_task(repo=repo))
+    assert Path(path) == repo / ".worktrees" / "t_abc123"
+
+
+def test_child_of_an_off_repo_worktree_keeps_its_project(repo, tmp_path, monkeypatch):
+    """A child card filed from a tree under the root still learns its repo.
+
+    ``<repo>/.worktrees/<id>`` gave the repo away by position; a tree under the root
+    does not, so the link is read from the worktree's git metadata instead.
+    """
+    from hermes_cli import kanban_db_project_link as link
+
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    source = root / repo.name / "t_parent01"
+    assert _git(["worktree", "add", "-b", "wt/t_parent01", str(source)], repo).returncode == 0
+
+    class _Pdb:
+        Project = SimpleNamespace
+
+        @staticmethod
+        def normalize_slug(value):
+            return value
+
+    source_task = SimpleNamespace(
+        id="t_parent01", project_id="proj-1", workspace_kind="worktree",
+        workspace_path=str(source), branch_name="wt/t_parent01",
+    )
+    project, project_repo = link.project_from_source_task(
+        source_task, _Pdb, "proj-1", "worktree", None,
+    )
+    assert project_repo == str(repo)
+    assert project.primary_path == str(repo)
+
+
+def test_project_linked_card_records_its_path_under_the_root(board, repo, tmp_path, monkeypatch):
+    from hermes_cli import projects_db as pdb
+
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    with pdb.connect_closing() as pconn:
+        project_id = pdb.create_project(pconn, name="force", primary_path=str(repo))
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="linked", project_id=project_id, workspace_kind="worktree")
+        row = conn.execute("SELECT workspace_path FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert Path(row["workspace_path"]) == root / repo.name / tid
+    assert not (repo / ".worktrees").exists()
+
+
+# --------------------------------------------------------------------------
+# AC 2: a finished card leaves no worktree behind
+# --------------------------------------------------------------------------
+
+def test_untracked_output_does_not_pin_a_finished_worktree(repo, tmp_path, monkeypatch):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    path, _ = kbw._resolve_worktree_workspace(_task(task_id="t_done001", repo=repo, branch="wt/t_done001"))
+    (Path(path) / "build.out").write_text("artifact\n")
+    kbw._cleanup_worktree_workspace("t_done001", str(path), "wt/t_done001")
+    assert not Path(path).exists(), "untracked build output must not pin the worktree"
+    assert "t_done001" not in _worktree_list(repo)
+
+
+def test_tracked_edit_still_pins_a_finished_worktree(repo, tmp_path, monkeypatch):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    path, _ = kbw._resolve_worktree_workspace(_task(task_id="t_done002", repo=repo, branch="wt/t_done002"))
+    (Path(path) / "README.md").write_text("edited, uncommitted\n")
+    kbw._cleanup_worktree_workspace("t_done002", str(path), "wt/t_done002")
+    assert Path(path).is_dir(), "uncommitted tracked edits must never be deleted"
+
+
+def test_unpushed_commit_still_pins_a_finished_worktree(repo, tmp_path, monkeypatch):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    path, _ = kbw._resolve_worktree_workspace(_task(task_id="t_done003", repo=repo, branch="wt/t_done003"))
+    _commit(Path(path), "work.txt", "unpushed\n")
+    kbw._cleanup_worktree_workspace("t_done003", str(path), "wt/t_done003")
+    assert Path(path).is_dir(), "unpushed commits must never be deleted"
+
+
+def test_preserved_worktree_says_why_on_the_board(board, repo, tmp_path, monkeypatch):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="stuck tree")
+        path, _ = kbw._resolve_worktree_workspace(_task(task_id=tid, repo=repo, branch=f"wt/{tid}"))
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET workspace_kind='worktree', branch_name=?, workspace_path=? WHERE id=?",
+                (f"wt/{tid}", str(path), tid),
+            )
+        (Path(path) / "README.md").write_text("edited\n")
+        kbw._cleanup_worktree_workspace(tid, str(path), f"wt/{tid}", conn=conn)
+        kinds = {r["kind"] for r in conn.execute("SELECT kind FROM task_events WHERE task_id=?", (tid,))}
+    assert Path(path).is_dir()
+    assert "workspace_worktree_kept" in kinds
+
+
+# --------------------------------------------------------------------------
+# Orphans: a worktree whose card row is gone must not linger under the root
+# --------------------------------------------------------------------------
+
+def test_gc_sweep_reaps_an_orphaned_tree_under_the_root(board, repo, tmp_path, monkeypatch):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    path, _ = kbw._resolve_worktree_workspace(_task(task_id="t_gone001", repo=repo, branch="wt/t_gone001"))
+    (Path(path) / "leftover.out").write_text("junk\n")
+    with kbc.connect_closing() as conn:
+        removed = kbw.sweep_worktree_root(conn)
+    assert removed == 1
+    assert not Path(path).exists()
+
+
+def test_gc_sweep_keeps_a_live_cards_tree(board, repo, tmp_path, monkeypatch):
+    root = tmp_path / "wtroot"
+    _set_root(monkeypatch, root)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="still running")
+        path, _ = kbw._resolve_worktree_workspace(_task(task_id=tid, repo=repo, branch=f"wt/{tid}"))
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET workspace_kind='worktree', branch_name=?, workspace_path=? WHERE id=?",
+                (f"wt/{tid}", str(path), tid),
+            )
+        removed = kbw.sweep_worktree_root(conn)
+    assert removed == 0
+    assert Path(path).is_dir()
