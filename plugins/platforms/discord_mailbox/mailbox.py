@@ -1,4 +1,4 @@
-"""One outside agent's mailbox folder: token.txt, inbox.jsonl, outbox.jsonl, their state files and bridge.log.
+"""One outside agent's mailbox folder: token.txt, the inbox files, outbox.jsonl, their state files and bridge.log.
 
 Plain blocking file work with no Discord in it; the adapter calls it off the event loop. The agent's own, less
 trusted account can write to this folder, so links are refused and every read has a size limit.
@@ -14,7 +14,7 @@ import stat
 from dataclasses import dataclass
 from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from utils import atomic_json_write
 
@@ -58,6 +58,57 @@ def _ids(values: Any) -> set[int]:
     return {v for v in values if type(v) is int and v > 0} if isinstance(values, list) else set()
 
 
+class Inbox:
+    """An append-only message file, and a state file that remembers what is in it if the agent empties it."""
+
+    def __init__(self, folder: Path, name: str, log: Callable[[str], None], log_once: Callable[[str], None]):
+        self.path, self.state = folder / f"{name}.jsonl", folder / f"{name}.state.json"
+        self._log, self._log_once = log, log_once
+        self._recent: list[int] = []
+
+    def load_recent(self) -> None:
+        """Learn which messages are already recorded, from memory, the state file and the end of the inbox."""
+        known = set(self._recent)
+        try:
+            with _own_file(self.state).open("rb") as fh:
+                known |= _ids(json.loads(fh.read(MAX_LINE_BYTES))["recent"])
+        except FileNotFoundError:
+            pass
+        except (ValueError, KeyError, TypeError, RecursionError):
+            self._log(f"{self.state.name} is damaged; using the end of {self.path.name} instead")
+        try:
+            with _own_file(self.path).open("rb") as fh:
+                fh.seek(max(0, fh.seek(0, os.SEEK_END) - TAIL_BYTES))
+                tail = fh.read(TAIL_BYTES).split(b"\n")
+        except FileNotFoundError:
+            tail = []
+        for line in tail:
+            try:
+                known.add(int(json.loads(line)["id"]))
+            except (ValueError, KeyError, TypeError, RecursionError):
+                continue
+        self._recent = sorted(known)[-KEEP_IDS:]
+
+    def newest(self) -> int:
+        return max(self._recent, default=0)
+
+    def record(self, entry: dict[str, Any]) -> bool:
+        """Append one message; False when it is already there. Raises OSError when it could not be written."""
+        message_id = int(entry["id"])
+        if message_id in self._recent:
+            return False
+        # backslashreplace turns a lone surrogate into a valid JSON escape
+        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8", errors="backslashreplace")
+        with _own_file(self.path).open("ab") as fh:
+            fh.write(line)
+        self._recent = [*self._recent, message_id][-KEEP_IDS:]
+        try:
+            atomic_json_write(_own_file(self.state), {"recent": self._recent}, indent=None)
+        except OSError as exc:  # the inbox itself still shows what is recorded
+            self._log_once(f"cannot save {self.state.name} ({type(exc).__name__})")
+        return True
+
+
 class Mailbox:
     def __init__(self, name: str, folder: Path, bot_id: int, token_file: Optional[Path] = None):
         self.name = name
@@ -65,7 +116,8 @@ class Mailbox:
         self.token_file = token_file or folder / "token.txt"
         self._token_start = base64.urlsafe_b64encode(str(bot_id).encode()).decode().rstrip("=")
         self._last_note = ""
-        self._recent: list[int] = []
+        self.inbox = Inbox(folder, "inbox", self.log, self.log_once)
+        self.dms = Inbox(folder, "inbox-dm", self.log, self.log_once)
         self._done: Optional[int] = None
         self._done_unsaved = False
         self._drained: Optional[tuple[int, int]] = None  # outbox size and mtime when nothing was left to send
@@ -108,50 +160,6 @@ class Mailbox:
             self.log_once("the token file does not hold this bot's token; nothing was sent; waiting for a new one")
             return ""
         return token
-
-    # -- inbox ----------------------------------------------------------------
-
-    def load_recent(self) -> None:
-        """Learn which messages are already recorded, from memory, the state file and the end of the inbox."""
-        known = set(self._recent)
-        try:
-            with _own_file(self.folder / "inbox.state.json").open("rb") as fh:
-                known |= _ids(json.loads(fh.read(MAX_LINE_BYTES))["recent"])
-        except FileNotFoundError:
-            pass
-        except (ValueError, KeyError, TypeError, RecursionError):
-            self.log("inbox.state.json is damaged; using the end of inbox.jsonl instead")
-        try:
-            with _own_file(self.folder / "inbox.jsonl").open("rb") as fh:
-                fh.seek(max(0, fh.seek(0, os.SEEK_END) - TAIL_BYTES))
-                tail = fh.read(TAIL_BYTES).split(b"\n")
-        except FileNotFoundError:
-            tail = []
-        for line in tail:
-            try:
-                known.add(int(json.loads(line)["id"]))
-            except (ValueError, KeyError, TypeError, RecursionError):
-                continue
-        self._recent = sorted(known)[-KEEP_IDS:]
-
-    def newest(self) -> int:
-        return max(self._recent, default=0)
-
-    def record(self, entry: dict[str, Any]) -> bool:
-        """Append one message; False when it is already there. Raises OSError when it could not be written."""
-        message_id = int(entry["id"])
-        if message_id in self._recent:
-            return False
-        # backslashreplace turns a lone surrogate into a valid JSON escape
-        line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8", errors="backslashreplace")
-        with _own_file(self.folder / "inbox.jsonl").open("ab") as fh:
-            fh.write(line)
-        self._recent = [*self._recent, message_id][-KEEP_IDS:]
-        try:
-            atomic_json_write(_own_file(self.folder / "inbox.state.json"), {"recent": self._recent}, indent=None)
-        except OSError as exc:  # the inbox itself still shows what is recorded
-            self.log_once(f"cannot save inbox.state.json ({type(exc).__name__})")
-        return True
 
     # -- outbox ---------------------------------------------------------------
 

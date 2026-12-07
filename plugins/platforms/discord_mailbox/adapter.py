@@ -16,7 +16,7 @@ import aiohttp
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 
-from .mailbox import Mailbox, OutboxItem
+from .mailbox import Inbox, Mailbox, OutboxItem
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,9 @@ def _config_problem(extra: Optional[dict[str, Any]]) -> str:
             return f"lead '{name}' needs an absolute mailbox path"
         if not bot.isdecimal():
             return f"lead '{name}' needs its bot_id"
+        dm_users = lead.get("dm_user_ids") or []
+        if not isinstance(dm_users, list) or not all(str(user).isdecimal() for user in dm_users):
+            return f"lead '{name}': dm_user_ids must be a list of user ids"
         if str(Path(folder)).casefold() in folders or bot in bots:
             return f"lead '{name}' shares a mailbox folder or a bot with another lead"
         folders.add(str(Path(folder)).casefold())
@@ -107,6 +110,11 @@ def _inbox_entry(message) -> dict[str, Any]:
     }
 
 
+def _dm_channel_type() -> type:
+    import discord
+    return discord.DMChannel
+
+
 class _Lead:
     """Keeps one lead's bot connected for as long as the adapter runs.
 
@@ -114,9 +122,10 @@ class _Lead:
     catches up from what is really in the inbox, so a message is never skipped because a later one was written first.
     """
 
-    def __init__(self, mailbox: Mailbox, guild_id: int):
+    def __init__(self, mailbox: Mailbox, guild_id: int, dm_users: frozenset[int] = frozenset()):
         self.mailbox = mailbox
         self.guild_id = guild_id
+        self.dm_users = dm_users
         self._rejected = ""
 
     async def run(self) -> None:
@@ -160,7 +169,8 @@ class _Lead:
             if not await asyncio.to_thread(self._claim, token):
                 await asyncio.to_thread(self.mailbox.log_once, "another Hermes gateway uses this bot; waiting")
                 return BACKOFF_SECONDS[2]
-            await asyncio.to_thread(self.mailbox.load_recent)
+            await asyncio.to_thread(self.mailbox.inbox.load_recent)
+            await asyncio.to_thread(self.mailbox.dms.load_recent)
             await self._run_client(discord, token)
             return BACKOFF_SECONDS[0]
         except _TokenShared:
@@ -203,6 +213,7 @@ class _Lead:
     def _build_client(self, discord, arrivals: asyncio.Queue, ready: asyncio.Event):
         intents = discord.Intents.none()
         intents.guilds = intents.guild_messages = intents.message_content = True
+        intents.dm_messages = bool(self.dm_users)
         client = discord.Client(
             intents=intents, max_messages=None,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True))
@@ -215,7 +226,7 @@ class _Lead:
 
         @client.event
         async def on_message(message):
-            if message.guild is not None and message.guild.id == self.guild_id:
+            if self._inbox_for(message, client.user) is not None:
                 arrivals.put_nowait(message)
 
         @client.event
@@ -224,6 +235,13 @@ class _Lead:
             await self._log(f"READY as {client.user.name} ({client.user.id}) through Hermes")
 
         return client
+
+    def _inbox_for(self, message, me) -> Optional[Inbox]:
+        """Server messages and private ones go to different files; anything else is not recorded."""
+        if message.guild is not None:
+            return self.mailbox.inbox if message.guild.id == self.guild_id else None
+        private = isinstance(message.channel, _dm_channel_type())
+        return self.mailbox.dms if private and message.author.id in {*self.dm_users, me.id} and self.dm_users else None
 
     async def _watch_claim(self, token: str) -> None:
         while True:
@@ -237,23 +255,29 @@ class _Lead:
                 await ready.wait()
                 await self._catch_up(client, discord)
             else:
-                await asyncio.to_thread(self.mailbox.record, _inbox_entry(message))
+                await asyncio.to_thread(self._inbox_for(message, client.user).record, _inbox_entry(message))
 
     async def _catch_up(self, client, discord) -> None:
         """Record what was posted while this bot was offline, oldest first."""
         guild = client.get_guild(self.guild_id)
         if guild is None:
             await self._log("this bot is not in the configured server")
-            return
-        if guild.unavailable:
+        elif guild.unavailable:
             raise ConnectionError("the server is unavailable")
-        newest = await asyncio.to_thread(self.mailbox.newest)
-        if not newest:
+        else:
+            await self._fill_gap(discord, self.mailbox.inbox, [
+                *guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads])
+        if self.dm_users and self.mailbox.dms.newest():
+            await self._fill_gap(discord, self.mailbox.dms, [
+                await client.create_dm(discord.Object(user)) for user in sorted(self.dm_users)])
+
+    async def _fill_gap(self, discord, inbox: Inbox, channels: list) -> None:
+        if not inbox.newest():
             return  # a new lead starts from now
-        after = max(newest - CATCH_UP_OVERLAP, 0)
+        after = max(inbox.newest() - CATCH_UP_OVERLAP, 0)
         missed = []
-        for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads]:
-            if (channel.last_message_id or 0) <= after:
+        for channel in channels:
+            if getattr(channel, "last_message_id", None) is not None and channel.last_message_id <= after:
                 continue
             try:
                 found = [m async for m in channel.history(
@@ -265,9 +289,9 @@ class _Lead:
             missed += found
         written = 0
         for message in sorted(missed, key=lambda m: m.id):
-            written += await asyncio.to_thread(self.mailbox.record, _inbox_entry(message))
+            written += await asyncio.to_thread(inbox.record, _inbox_entry(message))
         if written:
-            await self._log(f"caught up on {written} messages posted while offline")
+            await self._log(f"caught up on {written} messages posted while offline ({inbox.path.name})")
 
     async def _send_outbox(self, client, discord, ready: asyncio.Event, stop: asyncio.Event) -> None:
         await ready.wait()
@@ -321,7 +345,8 @@ class DiscordMailboxAdapter(BasePlatformAdapter):
         for name, lead in _leads(extra).items():
             token_file = Path(lead["token_file"]) if lead.get("token_file") else None
             mailbox = Mailbox(str(name), Path(lead["mailbox"]), int(lead["bot_id"]), token_file)
-            runner = _Lead(mailbox, int(extra["guild_id"]))
+            dm_users = frozenset(int(user) for user in lead.get("dm_user_ids") or [])
+            runner = _Lead(mailbox, int(extra["guild_id"]), dm_users)
             self._tasks.append(asyncio.create_task(runner.run(), name=f"discord_mailbox:{name}"))
         self._mark_connected()
         self._wire_plugin_handlers(None)

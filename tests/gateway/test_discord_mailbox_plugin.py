@@ -23,9 +23,10 @@ from aiohttp import web
 
 from gateway.config import Platform, PlatformConfig
 from plugins.platforms.discord_mailbox import adapter as mod
-from plugins.platforms.discord_mailbox.mailbox import Mailbox
+from plugins.platforms.discord_mailbox.mailbox import Inbox, Mailbox
 
 GUILD, CHANNEL, OTHER_GUILD = "100000000000000001", "100000000000000002", "100000000000000009"
+DM_CHANNEL, STRANGER = "100000000000000005", "100000000000000006"
 BOT_ID, OTHER_BOT = "100000000000000003", "100000000000000007"
 
 
@@ -62,6 +63,8 @@ class FakeDiscord:
         self.close_code = 0
         self.refuse_content = ""
         self.history_failures = 0
+        self.dm_history: list[dict] = []
+        self.intents = 0
 
     def app(self) -> web.Application:
         app = web.Application()
@@ -69,6 +72,7 @@ class FakeDiscord:
         app.router.add_get("/api/oauth2/applications/@me", self.application)
         app.router.add_get("/api/channels/{id}/messages", self.get_history)
         app.router.add_post("/api/channels/{id}/messages", self.post)
+        app.router.add_post("/api/users/@me/channels", self.open_dm)
         app.router.add_get("/ws/", self.gateway)
         return app
 
@@ -87,9 +91,15 @@ class FakeDiscord:
         if self.history_failures:
             self.history_failures -= 1
             return _json({"message": "bad gateway"}, status=418)
-        after = int(request.query.get("after", 0))
-        found = [m for m in self.history if int(m["id"]) > after]
+        after, source = int(request.query.get("after", 0)), self.history
+        if request.match_info["id"] == DM_CHANNEL:
+            source = self.dm_history
+        found = [m for m in source if int(m["id"]) > after]
         return _json(sorted(found, key=lambda m: -int(m["id"])))
+
+    async def open_dm(self, request):
+        assert (await request.json())["recipient_id"] == int(USER["id"])
+        return _json({"id": DM_CHANNEL, "type": 1, "recipients": [USER], "last_message_id": None})
 
     async def post(self, request):
         body = await request.json()
@@ -106,6 +116,7 @@ class FakeDiscord:
             data = json.loads(frame.data)
             if data["op"] != 2:
                 continue
+            self.intents = data["d"]["intents"]
             if self.close_code:
                 await ws.close(code=self.close_code)
                 break
@@ -167,11 +178,12 @@ def fake(monkeypatch, tmp_path):
 class _Running:
     """The adapter, connected, with a trap on the one call that would hand a message to a model."""
 
-    def __init__(self, fake, monkeypatch, leads: dict):
+    def __init__(self, fake, monkeypatch, leads: dict, dm_user_ids: tuple = ()):
         self.fake, self.monkeypatch, self.handled = fake, monkeypatch, []
         self.adapter = mod.DiscordMailboxAdapter(PlatformConfig(enabled=True, extra={
             "guild_id": GUILD, "leads": {
-                name: {"mailbox": str(folder), "bot_id": bot} for name, (folder, bot) in leads.items()}}))
+                name: {"mailbox": str(folder), "bot_id": bot, "dm_user_ids": list(dm_user_ids)}
+                for name, (folder, bot) in leads.items()}}))
 
     async def __aenter__(self):
         self.runner = web.AppRunner(self.fake.app(), shutdown_timeout=0.1)
@@ -214,6 +226,40 @@ async def test_messages_go_to_the_inbox_and_replies_come_from_the_outbox(fake, b
         refused = await run.adapter.send(CHANNEL, "from a Hermes agent")
         assert not refused.success and len(fake.posts) == 1
     assert GOOD not in _log(box)
+
+
+def _dm(mid: str, content: str, author: dict = USER) -> dict:
+    message = {**_message(mid, content, author=author), "channel_id": DM_CHANNEL, "channel_type": 1}
+    del message["guild_id"]
+    return message
+
+
+@pytest.mark.asyncio
+async def test_private_messages_stay_out_of_the_team_inbox(fake, box, monkeypatch):
+    (box / "inbox-dm.jsonl").write_text(json.dumps({"id": "100000000000000040", "content": "old"}) + "\n", encoding="utf-8")
+    fake.dm_history = [_dm("100000000000000041", "missed")]
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}, dm_user_ids=(USER["id"],)) as run:
+        await _until(lambda: "caught up on 1 messages" in _log(box))
+        await fake.say(_dm("100000000000000050", "let me in", author={**USER, "id": STRANGER}))
+        await fake.say(_dm("100000000000000051", "private"))
+        await fake.say(_dm("100000000000000052", "my answer", author=BOT))
+        await fake.say(_message("100000000000000053", "team"))
+        await _until(lambda: _lines(box))
+        assert run.handled == []
+    assert [e["content"] for e in _lines(box, "inbox-dm.jsonl")] == ["old", "missed", "private", "my answer"]
+    assert [e["content"] for e in _lines(box)] == ["team"]
+    assert "private" not in _log(box)
+
+
+@pytest.mark.asyncio
+async def test_private_messages_are_off_by_default(fake, box, monkeypatch):
+    async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
+        await _until(lambda: "READY" in _log(box))
+        assert not discord.Intents._from_value(fake.intents).dm_messages
+        await fake.say(_dm("100000000000000051", "private"))
+        await fake.say(_message("100000000000000053", "team"))
+        await _until(lambda: _lines(box))
+    assert not (box / "inbox-dm.jsonl").exists()
 
 
 @pytest.mark.asyncio
@@ -292,13 +338,13 @@ async def test_a_failed_catch_up_does_not_let_newer_messages_hide_the_gap(fake, 
 @pytest.mark.asyncio
 async def test_a_failed_inbox_write_is_repaired(fake, box, monkeypatch):
     (box / "inbox.jsonl").write_text(json.dumps({"id": "100000000000000060", "content": "before"}) + "\n", encoding="utf-8")
-    real, failures = Mailbox.record, [PermissionError("in use")]
+    real, failures = Inbox.record, [PermissionError("in use")]
 
     def record(self, entry):
         if failures:
             raise failures.pop()
         return real(self, entry)
-    monkeypatch.setattr(Mailbox, "record", record)
+    monkeypatch.setattr(Inbox, "record", record)
     async with _Running(fake, monkeypatch, {"scout": (box, BOT_ID)}):
         await _until(lambda: "READY" in _log(box))
         fake.history = [_message("100000000000000061", "first"), _message("100000000000000062", "second")]
@@ -448,12 +494,12 @@ def test_links_to_other_files_are_refused(box, tmp_path):
     mailbox = _mailbox(box)
     assert mailbox.read_token() == ""
     with pytest.raises(OSError, match="is a link"):
-        mailbox.record({"id": "1"})
+        mailbox.inbox.record({"id": "1"})
     assert other.read_text(encoding="utf-8") == GOOD
 
 
 def test_a_lone_surrogate_still_makes_a_valid_inbox_line(box):
-    assert _mailbox(box).record({"id": "5", "content": "a\ud800b"})
+    assert _mailbox(box).inbox.record({"id": "5", "content": "a\ud800b"})
     assert json.loads((box / "inbox.jsonl").read_text(encoding="utf-8"))["content"] == "a\ud800b"
 
 
@@ -461,7 +507,8 @@ def test_a_lone_surrogate_still_makes_a_valid_inbox_line(box):
     ({}, "guild_id"), ({"guild_id": GUILD}, "no leads"),
     ({"guild_id": GUILD, "leads": {"a": {"mailbox": "relative"}}}, "absolute"),
     ({"guild_id": GUILD, "leads": {"a": None}}, "absolute"),
-    ({"guild_id": GUILD, "leads": {"a": {"mailbox": str(Path.cwd())}}}, "bot_id")])
+    ({"guild_id": GUILD, "leads": {"a": {"mailbox": str(Path.cwd())}}}, "bot_id"),
+    ({"guild_id": GUILD, "leads": {"a": {"mailbox": str(Path.cwd()), "bot_id": 1, "dm_user_ids": "all"}}}, "dm_user_ids")])
 def test_bad_config_is_named(extra, problem):
     assert problem in mod._config_problem(extra)
     assert not mod.validate_config(PlatformConfig(enabled=True, extra=extra))
