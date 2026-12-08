@@ -423,6 +423,7 @@ def test_fast_path_catches_windows_footgun_and_detached_spawn(tmp_path, capsys):
     repo = _init_repo(tmp_path)
     shutil.copytree(REPO / "hermes_agent", repo / "hermes_agent", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(REPO / "scripts/check-windows-footguns.py", repo / "scripts/check-windows-footguns.py")
+    shutil.copy2(REPO / "scripts/check_baseline.py", repo / "scripts/check_baseline.py")
     shutil.copy2(REPO / "scripts/check_detached_spawns.py", repo / "scripts/check_detached_spawns.py")
     _git(repo, "add", "--all")
     _git(repo, "commit", "-q", "-m", "add footguns and detached-spawns scripts")

@@ -1024,8 +1024,8 @@ def _format_findings(
         return rc, "\n".join(out_lines)
     beyond = sum(now - allowed for _, _, now, allowed in regressed)
     out_lines.append(
-        f"\n✗ {len(regressed)} file/rule pair(s) over the baseline: {beyond} finding(s) beyond "
-        f"what {baseline_label} grandfathers.\n")
+        f"\n✗ {beyond} Windows footgun(s) beyond the baseline across "
+        f"{len(regressed)} file/rule pair(s): {baseline_label} grandfathers less than the tree has.\n")
     for rel, rule, now, allowed in regressed:
         out_lines.append(f"  {rel} [{rule}]: {now} finding(s), baseline {allowed}")
         for lineno, line, fg in findings[(rel, rule)]:
