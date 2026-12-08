@@ -28,7 +28,7 @@ import {
   setActiveSessionId,
   setConnection,
   setSelectedStoredSessionId,
-  setSessionOwnerHint,
+  setSessionOwner,
   setSessions
 } from '@/store/session'
 import { $sessionTiles } from '@/store/session-states'
@@ -315,7 +315,7 @@ describe('generic new session default routing', () => {
   it.each(['/new', '/new Quarterly planning'])("starts %s typed in a chat with that chat's agent ahead of the saved default", async command => {
     const { result } = mountActions()
     await act(() => setDefaultProfile({ connectionId: 'lab', profile: 'research' }))
-    setSessionOwnerHint('open-chat', { connectionId: 'previous', profile: 'chosen' })
+    setSessionOwner('open-chat', { connectionId: 'previous', profile: 'chosen' })
     const slash = mountSlashCommand(result.current.startFreshSessionDraft, 'open-chat')
 
     await act(() => slash.result.current(command))

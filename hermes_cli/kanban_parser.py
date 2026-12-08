@@ -351,12 +351,14 @@ _SPECS = [
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
+        _arg("--until", metavar="ISO8601",
+             help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
+                  "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
         _bulk_ids("schedule"),
         _arg("--wait-on", action="append", default=None,
              help="Task id this park waits on. Adds a parent link when that task is on this board."),
         _arg("--until-pr", action="append", default=None,
              help="Wake when this PR is merged or closed. Form: owner/repo#number"),
-        _arg("--until", default=None, help="Wake at this ISO time"),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),

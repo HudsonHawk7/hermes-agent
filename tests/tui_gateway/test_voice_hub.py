@@ -1,6 +1,6 @@
 """VH1 — the Voice Hub is the one owner of the microphone (design t_e850e163).
 
-These tests drive the real gateway dispatch path and the real ``tools.wake_word`` detector. Only
+These tests drive the real gateway dispatch path and the real ``speech.wake_word.listener`` detector. Only
 the audio backend (``_import_audio``), the device-diagnostic probe and the wake engine are faked;
 the fake backend records every ``InputStream`` it is asked to open, so "the microphone opened
 once" is a count, not an inference.
@@ -22,7 +22,7 @@ import types
 import pytest
 from pydantic import ValidationError
 
-from tools import wake_word
+from speech.wake_word import listener as wake_word
 from tui_gateway import server, voice_hub
 from tui_gateway.contracts import prompt_voice
 from tui_gateway.transport import bind_transport, reset_transport
@@ -309,7 +309,7 @@ def test_second_gateway_on_a_scratch_hermes_home_is_refused_with_one_device_open
     child = textwrap.dedent(
         """
         import json, types
-        import tools.wake_word as ww
+        import speech.wake_word.listener as ww
 
         opens = []
 

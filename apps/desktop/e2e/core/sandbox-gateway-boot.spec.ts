@@ -73,7 +73,6 @@ test('a sandbox Desktop boots its own gateway beside the live one and reaches re
     const launchMs = Date.now() - started
 
     ready = true
-    // eslint-disable-next-line no-console
     console.log(
       `[e2e] sandbox gateway ready ${boot.elapsedMs === null ? '?' : (boot.elapsedMs / 1000).toFixed(1)} s after runtime resolve `
       + `(${(launchMs / 1000).toFixed(1)} s after launch, live gateway up before: ${liveBefore})`
@@ -98,13 +97,11 @@ test('a sandbox Desktop boots its own gateway beside the live one and reaches re
 
     const logs = keepGatewayLogs(sandbox.root, sandbox.hermesHome)
 
-    // eslint-disable-next-line no-console
     console.log(`[e2e] sandbox gateway logs: ${logs ?? '(none)'}`)
 
     if (backendProcesses(sandbox).length > 0) {
       const stopped = stopSandboxGateway(sandbox, { interrupt: true })
 
-      // eslint-disable-next-line no-console
       console.log(`[e2e] sandbox gateway stop exit ${stopped.code}: ${stopped.output.trim()}`)
     }
 

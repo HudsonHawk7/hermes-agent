@@ -2,14 +2,14 @@
 
 Every surface arms through the Hub: the TUI, the desktop, and — because one gateway serves
 every profile — a second profile's session inside this same process. The Hub is not a second
-detector. It is the lease and the state machine in front of ``tools.wake_word``, so "who holds
+detector. It is the lease and the state machine in front of ``speech.wake_word.listener``, so "who holds
 the mic" has exactly one answer per box; the detector's own machine-wide file lock answers the
 same question across processes.
 
 Two rules it enforces (design t_e850e163, ratified after the 10/25 listening incident):
 
 * **One owner.** A second surface asking for the mic while it is armed is refused with the
-  detector's typed :class:`tools.wake_word.WakeWordInUse`, and the first owner keeps the
+  detector's typed :class:`speech.wake_word.listener.WakeWordInUse`, and the first owner keeps the
   device open exactly once.
 * **A restart is not a person.** A Hub is born ``idle``, and nothing here reads
   ``wake_word.enabled`` to arm itself. Arming is a call from a surface, never a value replayed
@@ -88,7 +88,7 @@ class VoiceHub:
 
     def claim(self, surface: str, transport: object) -> None:
         """Take the mic for ``surface``. Raises ``WakeWordInUse`` when another caller holds it."""
-        from tools.wake_word import WakeWordInUse
+        from speech.wake_word.listener import WakeWordInUse
 
         with self._lock:
             if self._transport is not None and self._transport is not transport:

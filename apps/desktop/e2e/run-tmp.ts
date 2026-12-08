@@ -27,9 +27,9 @@ import { reapAbandonedRuns, reapRunBackends, recordRunOwner } from './run-tmp-re
 
 function resolveRunTmpParent(): string {
   const named = process.env.HERMES_E2E_CORE_ROOT
-  if (named) return named
+  if (named) {return named}
   const local = process.env.LOCALAPPDATA
-  if (local) return path.join(local, 'Temp', 'hermes-e2e')
+  if (local) {return path.join(local, 'Temp', 'hermes-e2e')}
   return process.env.TMP || process.env.TEMP || os.tmpdir()
 }
 

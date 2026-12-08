@@ -800,7 +800,7 @@ def _(rid, params: dict) -> dict:
     """
     hub = _wake_hub()
     try:
-        from tools.wake_word import is_listening, owns_listener
+        from speech.wake_word.listener import is_listening, owns_listener
 
         owner, surface = hub.snapshot()
         st = hub.state()
