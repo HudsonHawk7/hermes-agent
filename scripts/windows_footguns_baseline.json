@@ -1,0 +1,190 @@
+{
+  "version": 1,
+  "generated_by": "scripts/check-windows-footguns.py --all --write-baseline",
+  "grandfathered": {
+    "hermes_cli/force_live_update.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 4
+    },
+    "hermes_cli/jump.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "hermes_cli/jump_io.py": {
+      "os.kill(pid, 0)": 1,
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 6
+    },
+    "hermes_cli/kanban_db_workspace.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 4
+    },
+    "hermes_cli/kanban_worker_temp.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "hermes_cli/plugin_audit.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "hermes_cli/timecaps_watch.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/avatar-map/build.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 3
+    },
+    "plugins/avatar-map/chips.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 3
+    },
+    "plugins/avatar-map/commands.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/avatar-map/desktop/e2e/seed-bootstrap.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/desktop/e2e/strip-home-pending-moves.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/force_media_core/cast_roster.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/force_media_core/cast_who.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/force_media_core/credentials.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/force_media_core/film_provider.py": {
+      "subprocess text=True without explicit encoding=": 1
+    },
+    "plugins/avatar-map/force_media_core/jobs.py": {
+      "bare os.killpg": 1,
+      "bare signal.SIGKILL": 1,
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/force_media_core/sent_recipe.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/force_media_core/styles.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/library_kind.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/avatar-map/manifest.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/avatar-map/packs.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/plan.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/avatar-map/review.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 4
+    },
+    "plugins/avatar-map/routes.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/confirms.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/cup/rules.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/kalshi_desk/cup/runner.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 5
+    },
+    "plugins/kalshi_desk/force_media_core/cast_roster.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/force_media_core/cast_who.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/force_media_core/credentials.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/force_media_core/film_provider.py": {
+      "subprocess text=True without explicit encoding=": 1
+    },
+    "plugins/kalshi_desk/force_media_core/jobs.py": {
+      "bare os.killpg": 1,
+      "bare signal.SIGKILL": 1,
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/force_media_core/sent_recipe.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/force_media_core/styles.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/journal.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/keystore.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/paper.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/kalshi_desk/seal.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/scene-builder/force_media_core/cast_roster.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/force_media_core/cast_who.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/force_media_core/credentials.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/force_media_core/film_provider.py": {
+      "subprocess text=True without explicit encoding=": 1
+    },
+    "plugins/scene-builder/force_media_core/jobs.py": {
+      "bare os.killpg": 1,
+      "bare signal.SIGKILL": 1,
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/force_media_core/sent_recipe.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/force_media_core/styles.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/library_kind.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/scene-builder/options.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/scene-builder/recipes.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/scene-builder/refine.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/style_draft.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/scene-builder/style_http.py": {
+      "subprocess text=True without explicit encoding=": 1
+    },
+    "plugins/scene-builder/swatches.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/temple_guard/audit.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "plugins/temple_guard/sensors.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/temple_guard/service.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "plugins/temple_guard/settings.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 1
+    },
+    "scripts/kanban_wake_pass.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    },
+    "scripts/rebuild_carry_ledger.py": {
+      "read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')": 2
+    }
+  }
+}

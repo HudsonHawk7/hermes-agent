@@ -32,6 +32,7 @@ Usage: python3 scripts/check_config_yaml_readers.py [paths...]
 """
 from __future__ import annotations
 
+import argparse
 import ast
 import re
 import sys
@@ -41,6 +42,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT))
 from hermes_agent.compat.paths import current_path, original_path
+
+from scripts import check_baseline
+
+BASELINE_PATH = ROOT / "scripts" / "config_yaml_readers_baseline.json"
+Finding = tuple[str, int, str, str]  # (repo-relative path, line, rule, message)
 DEFAULT_TREES = (
     "hermes_cli", "agent", "gateway", "tui_gateway", "cron", "plugins", "tools", "browser", "speech", "approval", "bots", "terminal_backends", "acp_adapter", "pm",
     "cli.py", "utils", "hermes_constants.py", "hermes_logging.py", "hermes_time.py", "run_agent.py",
@@ -127,6 +133,7 @@ class _Scanner:
         self._any_prefix = any_prefix
         self.rel = path.relative_to(ROOT).as_posix()
         self.problems: list[str] = []
+        self.hits: list[Finding] = []
 
     def _bline(self, idx: int) -> bytes:
         b = self._blines.get(idx)
@@ -216,13 +223,15 @@ class _Scanner:
         if isinstance(target, (ast.Name, ast.Attribute)) and self.is_config_path(value, names):
             names.add(self.seg(target))
 
-    def flag(self, node: ast.Call, why: str) -> None:
+    def flag(self, node: ast.Call, why: str, rule: str) -> None:
         line = self.lines[node.lineno - 1]
         if SUPPRESS_RE.search(line):
             return
         if SUPPRESS in line:
             why = f"{why}; the escape needs a reason (`{SUPPRESS} — <why>`)"
-        self.problems.append(f"{self.rel}:{node.lineno}: {why} — go through hermes_cli.config_backend")
+        message = f"{self.rel}:{node.lineno}: {why} — go through hermes_cli.config_backend"
+        self.problems.append(message)
+        self.hits.append((self.rel, node.lineno, rule, message))
 
     def check_call(self, node: ast.Call, names: set[str]) -> None:
         name = _func_name(node.func)
@@ -233,15 +242,15 @@ class _Scanner:
         first = node.args[0] if node.args else next(
             (k.value for k in node.keywords if k.arg in PATH_KEYWORDS), None)
         if name in BYPASS_WRITERS and first is not None and self.is_config_path(first, names):
-            self.flag(node, f"bypass write of a config path ({self.seg(first)})")
+            self.flag(node, f"bypass write of a config path ({self.seg(first)})", "bypass-write")
             return
         if name in PATH_METHOD_READS and receiver is not None and self.is_config_path(receiver, names):
-            self.flag(node, f"direct {name}() of a config path ({self.seg(receiver)})")
+            self.flag(node, f"direct {name}() of a config path ({self.seg(receiver)})", name)
             return
         # Unbound form: ``Path.read_text(p)`` / ``Path.exists(p)``.
         if (name in PATH_METHOD_READS and isinstance(receiver, ast.Name) and receiver.id == "Path"
                 and first is not None and self.is_config_path(first, names)):
-            self.flag(node, f"direct Path.{name}() of a config path ({self.seg(first)})")
+            self.flag(node, f"direct Path.{name}() of a config path ({self.seg(first)})", f"Path.{name}")
             return
         is_reader = name in FUNC_READS or YAML_HELPER_RE.search(name) is not None
         if name == "load" and receiver is not None and "yaml" in self.seg(receiver).lower():
@@ -250,7 +259,7 @@ class _Scanner:
         qualified_builtin = isinstance(receiver, ast.Name) and receiver.id in {"io", "builtins", "os"}
         if (is_reader and first is not None and (receiver is None or name != "open" or qualified_builtin)
                 and self.is_config_path(first, names)):
-            self.flag(node, f"direct {name}() of a config path ({self.seg(first)[:60]})")
+            self.flag(node, f"direct {name}() of a config path ({self.seg(first)[:60]})", name)
 
     def scan(self) -> list[str]:
         if self._tree is not None:
@@ -291,12 +300,8 @@ def scan_file(path: Path, *, src: str | None = None, tree: ast.Module | None = N
     return _Scanner(path, src=src, tree=tree).scan()
 
 
-def run_check(
-    argv: list[str] | None = None,
-    *,
-    read_text=None,
-    parse_ast=None,
-) -> tuple[int, str]:
+def _scan_targets(argv: list[str] | None) -> tuple[list[Path], str | None]:
+    """(files to scan, error). A target that moved is an error, never a silent skip."""
     targets = [ROOT / a for a in (argv or [])] or [ROOT / current_path(t) for t in DEFAULT_TREES]
     files: list[Path] = []
     for t in targets:
@@ -305,8 +310,12 @@ def run_check(
         elif t.suffix == ".py" and t.exists():
             files.append(t)
         elif not t.exists():
-            return 2, f"{t} does not exist: a scan target that moved would be skipped in silence"
-    problems: list[str] = []
+            return [], f"{t} does not exist: a scan target that moved would be skipped in silence"
+    return files, None
+
+
+def _scanners(files: list[Path], *, read_text=None, parse_ast=None) -> list[_Scanner]:
+    scanners: list[_Scanner] = []
     for f in sorted(set(files)):
         resolved = f.resolve()
         if resolved in ALLOWED_FILES:
@@ -319,15 +328,84 @@ def run_check(
         if not _has_config_needle(src):
             continue
         tree = parse_ast(f) if parse_ast is not None else None
-        problems.extend(_Scanner(f, src=src, tree=tree).scan())
-    if problems:
-        lines = ["config.yaml must only be read through hermes_cli.config_backend:", *(f"  {p}" for p in problems)]
-        return 1, "\n".join(lines)
-    return 0, f"check_config_yaml_readers: OK ({len(files)} files)"
+        scanners.append(_Scanner(f, src=src, tree=tree))
+    return scanners
+
+
+def run_check(
+    argv: list[str] | None = None,
+    *,
+    read_text=None,
+    parse_ast=None,
+    baseline: dict[tuple[str, str], int] | None = None,
+    strict_baseline: bool = False,
+) -> tuple[int, str]:
+    files, error = _scan_targets(argv)
+    if error:
+        return 2, error
+    if baseline is None:
+        try:
+            # A tree without a list judges every finding; a list that exists must be readable.
+            baseline = check_baseline.read(BASELINE_PATH) if BASELINE_PATH.is_file() else {}
+        except check_baseline.BaselineError as exc:
+            return 2, f"check_config_yaml_readers: {exc}"
+    scanners = _scanners(files, read_text=read_text, parse_ast=parse_ast)
+    hits: list[Finding] = []
+    for scanner in scanners:
+        scanner.scan()
+        hits.extend(scanner.hits)
+    counts = check_baseline.tally((rel, rule) for rel, _, rule, _ in hits)
+    rc, regressed, advisories = check_baseline.judge(
+        counts, baseline, strict_baseline=strict_baseline, tool="check_config_yaml_readers")
+    grandfathered = sum(min(count, baseline.get(key, 0)) for key, count in counts.items())
+    if not regressed:
+        suffix = f"; {grandfathered} grandfathered by {BASELINE_PATH.name}" if grandfathered else ""
+        return rc, "\n".join([*advisories, f"check_config_yaml_readers: OK ({len(files)} files{suffix})"])
+    beyond = sum(now - allowed for _, _, now, allowed in regressed)
+    over = {(rel, rule) for rel, rule, _, _ in regressed}
+    lines = [*advisories, "config.yaml must only be read through hermes_cli.config_backend:"]
+    lines.extend(f"  {message}" for rel, _, rule, message in hits if (rel, rule) in over)
+    lines.append(f"\n✗ {beyond} finding(s) beyond {BASELINE_PATH.name} ({grandfathered} grandfathered).")
+    return 1, "\n".join(lines)
+
+
+def write_baseline(path: Path) -> int:
+    """Regenerate *path* from the whole tree; the only supported way to change the list."""
+    files, error = _scan_targets(None)
+    if error:
+        print(f"check_config_yaml_readers: {error}", file=sys.stderr)
+        return 2
+    hits: list[Finding] = []
+    for scanner in _scanners(files):
+        scanner.scan()
+        hits.extend(scanner.hits)
+    counts = check_baseline.tally((rel, rule) for rel, _, rule, _ in hits)
+    written = check_baseline.write(
+        path, command="scripts/check_config_yaml_readers.py --write-baseline", counts=counts)
+    print(f"check_config_yaml_readers: wrote {path} — {written} finding(s) grandfathered across "
+          f"{len(counts)} file/rule pair(s) in {len(files)} file(s) scanned.")
+    return 0
 
 
 def main(argv: list[str]) -> int:
-    rc, output = run_check(argv)
+    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    ap.add_argument("paths", nargs="*", help="files or directories to scan (default: the production trees)")
+    check_baseline.add_arguments(ap, default_path=BASELINE_PATH)
+    args = ap.parse_args(argv)
+    if args.write_baseline:
+        return write_baseline(args.baseline or BASELINE_PATH)
+    baseline_path = args.baseline or BASELINE_PATH
+    if args.no_baseline:
+        baseline: dict[tuple[str, str], int] = {}
+    elif baseline_path.is_file() or args.baseline:
+        try:
+            baseline = check_baseline.read(baseline_path)
+        except check_baseline.BaselineError as exc:
+            print(f"check_config_yaml_readers: {exc}", file=sys.stderr)
+            return 2
+    else:
+        baseline = {}
+    rc, output = run_check(args.paths, baseline=baseline, strict_baseline=args.strict_baseline)
     print(output, file=sys.stderr if rc != 0 else sys.stdout)
     return rc
 

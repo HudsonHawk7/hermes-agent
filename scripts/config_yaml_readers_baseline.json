@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "generated_by": "scripts/check_config_yaml_readers.py --write-baseline",
+  "grandfathered": {
+    "hermes_cli/force_live_update.py": {
+      "copy2": 2,
+      "is_file": 2
+    },
+    "hermes_cli/gm_gated_models.py": {
+      "is_file": 1,
+      "open": 1,
+      "stat": 1
+    },
+    "hermes_cli/kanban_worker_temp.py": {
+      "is_file": 1
+    },
+    "hermes_cli/plugin_audit.py": {
+      "is_file": 2
+    },
+    "plugins/avatar-map/desktop/e2e/seed-bootstrap.py": {
+      "is_file": 1,
+      "read_text": 1
+    },
+    "plugins/avatar-map/force_media_core/render.py": {
+      "is_file": 1
+    },
+    "plugins/avatar-map/library_kind.py": {
+      "is_file": 1,
+      "read_yaml": 2
+    },
+    "plugins/kalshi_desk/force_media_core/render.py": {
+      "is_file": 1
+    },
+    "plugins/scene-builder/force_media_core/render.py": {
+      "is_file": 1
+    },
+    "plugins/scene-builder/library_kind.py": {
+      "is_file": 1,
+      "read_yaml": 2
+    }
+  }
+}

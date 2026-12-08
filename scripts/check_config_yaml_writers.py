@@ -19,10 +19,17 @@ Flags, in the scanned trees:
 
 Suppress a true false positive with ``# config-writer: ok — <why>`` on the call's line.
 
-Usage: python3 scripts/check_config_yaml_writers.py [paths...]
+``scripts/config_yaml_writers_baseline.json`` grandfathers the findings the tree already has,
+counted per file and per rule, so a whole-tree run (which is what the pre-push hook escalates
+to on a large merge) fails only on new ones. Regenerate it with ``--write-baseline``; never
+hand-edit. ``--no-baseline`` reports every finding, ``--strict-baseline`` also fails when the
+list overstates the tree.
+
+Usage: python3 scripts/check_config_yaml_writers.py [paths...] [--write-baseline] [--no-baseline]
 """
 from __future__ import annotations
 
+import argparse
 import ast
 import re
 import sys
@@ -32,6 +39,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT))
 from hermes_agent.compat.paths import current_path, original_path
+
+from scripts import check_baseline
+
+BASELINE_PATH = ROOT / "scripts" / "config_yaml_writers_baseline.json"
 DEFAULT_TREES = ("hermes_cli", "agent", "gateway", "tui_gateway", "cron", "plugins", "tools", "browser", "speech", "approval", "bots", "terminal_backends", "cli.py", "utils")
 # The config writer module and the on-disk primitive it wraps.
 ALLOWED_FILES = {ROOT / current_path("utils/files.py")}
@@ -69,7 +80,10 @@ def _is_yaml_dump(call: ast.Call, src: str) -> bool:
     return False
 
 
-def scan_file(path: Path, *, src: str | None = None, tree: ast.Module | None = None) -> list[str]:
+Finding = tuple[str, int, str, str]  # (repo-relative path, line, rule, message)
+
+
+def scan_file(path: Path, *, src: str | None = None, tree: ast.Module | None = None) -> list[Finding]:
     if src is None:
         src = path.read_text(encoding="utf-8-sig")
     rel = path.relative_to(ROOT).as_posix()
@@ -82,39 +96,36 @@ def scan_file(path: Path, *, src: str | None = None, tree: ast.Module | None = N
         except SyntaxError:
             return []
     lines = src.splitlines()
-    problems: list[str] = []
+    findings: list[Finding] = []
 
-    def flag(node: ast.Call, why: str) -> None:
+    def flag(node: ast.Call, why: str, rule: str) -> None:
         line = lines[node.lineno - 1]
         if SUPPRESS in line:
             return
-        problems.append(
-            f"{rel}:{node.lineno}: {why} — route it through the hermes_cli.config writer seam")
+        findings.append(
+            (rel, node.lineno, rule,
+             f"{rel}:{node.lineno}: {why} — route it through the hermes_cli.config writer seam"))
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         if _is_yaml_dump(node, src):
             if in_config_module:
-                flag(node, "PyYAML dump inside the config system")
+                flag(node, "PyYAML dump inside the config system", "config-module-dump")
                 continue
             first = ast.get_source_segment(src, node.args[0]) if node.args else ""
             if first and CONFIG_PATH_RE.search(first):
-                flag(node, f"PyYAML dump of a config path ({first})")
+                flag(node, f"PyYAML dump of a config path ({first})", "dump-of-config-path")
         elif _func_name(node.func) == "write_text" and isinstance(node.func, ast.Attribute):
             receiver = ast.get_source_segment(src, node.func.value) or ""
             body = ast.get_source_segment(src, node) or ""
             if CONFIG_PATH_RE.search(receiver) and "dump(" in body:
-                flag(node, f"write_text of a YAML dump onto a config path ({receiver})")
-    return problems
+                flag(node, f"write_text of a YAML dump onto a config path ({receiver})", "write_text-of-dump")
+    return findings
 
 
-def run_check(
-    argv: list[str] | None = None,
-    *,
-    read_text=None,
-    parse_ast=None,
-) -> tuple[int, str]:
+def _scan_targets(argv: list[str] | None) -> tuple[list[Path], str | None]:
+    """(files to scan, error). A target that moved is an error, never a silent skip."""
     targets = [ROOT / a for a in (argv or [])] or [ROOT / current_path(t) for t in DEFAULT_TREES]
     files: list[Path] = []
     for t in targets:
@@ -123,8 +134,12 @@ def run_check(
         elif t.suffix == ".py" and t.exists():
             files.append(t)
         elif not t.exists():
-            return 2, f"{t} does not exist: a scan target that moved would be skipped in silence"
-    problems: list[str] = []
+            return [], f"{t} does not exist: a scan target that moved would be skipped in silence"
+    return files, None
+
+
+def _findings(files: list[Path], *, read_text=None, parse_ast=None) -> list[Finding]:
+    findings: list[Finding] = []
     for f in sorted(set(files)):
         if f.resolve() in ALLOWED_FILES:
             continue
@@ -134,15 +149,77 @@ def run_check(
         if not _may_contain_config_write(src, in_config_module):
             continue
         tree = parse_ast(f) if parse_ast is not None else None
-        problems.extend(scan_file(f, src=src, tree=tree))
-    if problems:
-        lines = ["config.yaml must only be written through the comment-preserving writer:", *(f"  {p}" for p in problems)]
-        return 1, "\n".join(lines)
-    return 0, f"check_config_yaml_writers: OK ({len(files)} files)"
+        findings.extend(scan_file(f, src=src, tree=tree))
+    return findings
+
+
+def run_check(
+    argv: list[str] | None = None,
+    *,
+    read_text=None,
+    parse_ast=None,
+    baseline: dict[tuple[str, str], int] | None = None,
+    strict_baseline: bool = False,
+) -> tuple[int, str]:
+    files, error = _scan_targets(argv)
+    if error:
+        return 2, error
+    if baseline is None:
+        try:
+            # A tree without a list judges every finding; a list that exists must be readable.
+            baseline = check_baseline.read(BASELINE_PATH) if BASELINE_PATH.is_file() else {}
+        except check_baseline.BaselineError as exc:
+            return 2, f"check_config_yaml_writers: {exc}"
+    findings = _findings(files, read_text=read_text, parse_ast=parse_ast)
+    counts = check_baseline.tally((rel, rule) for rel, _, rule, _ in findings)
+    rc, regressed, advisories = check_baseline.judge(
+        counts, baseline, strict_baseline=strict_baseline, tool="check_config_yaml_writers")
+    grandfathered = sum(min(count, baseline.get(key, 0)) for key, count in counts.items())
+    if not regressed:
+        suffix = f"; {grandfathered} grandfathered by {BASELINE_PATH.name}" if grandfathered else ""
+        return rc, "\n".join([*advisories, f"check_config_yaml_writers: OK ({len(files)} files{suffix})"])
+    beyond = sum(now - allowed for _, _, now, allowed in regressed)
+    over = {(rel, rule) for rel, rule, _, _ in regressed}
+    lines = [*advisories, "config.yaml must only be written through the comment-preserving writer:"]
+    lines.extend(f"  {text}" for rel, _, rule, text in findings if (rel, rule) in over)
+    lines.append(f"\n✗ {beyond} finding(s) beyond {BASELINE_PATH.name} ({grandfathered} grandfathered).")
+    return 1, "\n".join(lines)
+
+
+def write_baseline(path: Path) -> int:
+    """Regenerate *path* from the whole tree; the only supported way to change the list."""
+    files, error = _scan_targets(None)
+    if error:
+        print(f"check_config_yaml_writers: {error}", file=sys.stderr)
+        return 2
+    findings = _findings(files)
+    counts = check_baseline.tally((rel, rule) for rel, _, rule, _ in findings)
+    written = check_baseline.write(
+        path, command="scripts/check_config_yaml_writers.py --write-baseline", counts=counts)
+    print(f"check_config_yaml_writers: wrote {path} — {written} finding(s) grandfathered across "
+          f"{len(counts)} file/rule pair(s) in {len(files)} file(s) scanned.")
+    return 0
 
 
 def main(argv: list[str]) -> int:
-    rc, output = run_check(argv)
+    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    ap.add_argument("paths", nargs="*", help="files or directories to scan (default: the production trees)")
+    check_baseline.add_arguments(ap, default_path=BASELINE_PATH)
+    args = ap.parse_args(argv)
+    if args.write_baseline:
+        return write_baseline(args.baseline or BASELINE_PATH)
+    baseline_path = args.baseline or BASELINE_PATH
+    if args.no_baseline:
+        baseline: dict[tuple[str, str], int] = {}
+    elif baseline_path.is_file() or args.baseline:
+        try:
+            baseline = check_baseline.read(baseline_path)
+        except check_baseline.BaselineError as exc:
+            print(f"check_config_yaml_writers: {exc}", file=sys.stderr)
+            return 2
+    else:
+        baseline = {}
+    rc, output = run_check(args.paths, baseline=baseline, strict_baseline=args.strict_baseline)
     print(output, file=sys.stderr if rc != 0 else sys.stdout)
     return rc
 

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "generated_by": "scripts/check_config_yaml_writers.py --write-baseline",
+  "grandfathered": {
+    "plugins/kalshi_desk/dashboard/e2e/seed-phone-home.py": {
+      "write_text-of-dump": 1
+    }
+  }
+}

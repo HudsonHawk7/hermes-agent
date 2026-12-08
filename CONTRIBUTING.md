@@ -788,6 +788,17 @@ that touches the OS, assume *any* platform can hit your code path.
 > **Before you PR:** run `scripts/check-windows-footguns.py` to catch the
 > common Windows-unsafe patterns in your diff. It's grep-based and cheap;
 > CI runs it on every PR too.
+>
+> A whole-tree run (`--all`, which the pre-push hook switches to when a push
+> touches more than 500 Python files — a release catch-up merge always does)
+> judges against `scripts/windows_footguns_baseline.json`, the findings the
+> tree already carries. Only new findings fail, so a big merge does not have
+> to be `--no-verify`. Regenerate the list with
+> `python scripts/check-windows-footguns.py --all --write-baseline`; never
+> hand-edit it. The same ratchet covers `check_config_yaml_writers.py` and
+> `check_config_yaml_readers.py` (each has its own `--write-baseline`), and
+> `check_detached_spawns.py` keeps its `# detached-spawn: ok — <why>` markers,
+> with `--strict-baseline` when the list should be exact.
 
 ### Critical rules
 

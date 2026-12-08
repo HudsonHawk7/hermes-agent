@@ -18,9 +18,20 @@ Usage:
     # Scan only modified files vs. main
     python scripts/check-windows-footguns.py --diff main
 
+    # Regenerate the grandfather list after fixing findings (never hand-edit it)
+    python scripts/check-windows-footguns.py --all --write-baseline
+
 Exit status:
-    0 — no Windows footguns found (or all matches suppressed)
-    1 — at least one unsuppressed match
+    0 — no Windows footguns found beyond the grandfather list (or all matches
+        individually suppressed)
+    1 — at least one match the grandfather list does not cover
+    2 — the grandfather list is unreadable (it fails closed, not open)
+
+The grandfather list (``scripts/windows_footguns_baseline.json``) records the findings the
+tree already has, per file and per rule, so a whole-tree run — which is what the pre-push
+hook escalates to on a large merge — fails only on NEW findings instead of on history the
+tree inherited. ``--no-baseline`` reports every finding; ``--strict-baseline`` also fails
+when the list overstates the tree (fixes that were never recorded).
 
 Encoding policy: READS pass encoding='utf-8-sig' (Windows tooling —
 PowerShell Set-Content/Out-File, some editors — BOM-prefixes files it
@@ -45,6 +56,11 @@ from typing import Any, Callable, Iterable
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(REPO_ROOT))
 from hermes_agent.compat.paths import current_path, original_path
+
+from scripts import check_baseline
+
+# The findings the tree already has, per file and per rule (regenerated, never hand-edited).
+BASELINE_PATH = REPO_ROOT / "scripts" / "windows_footguns_baseline.json"
 
 SUPPRESS_MARKER = re.compile(r"#\s*windows-footgun\s*:\s*ok\b", re.IGNORECASE)
 
@@ -951,6 +967,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="List all known footgun rules and exit.",
     )
+    check_baseline.add_arguments(p, default_path=BASELINE_PATH)
     return p.parse_args(argv)
 
 
@@ -963,39 +980,79 @@ def print_rules() -> None:
         print()
 
 
+def _scan(
+    roots: Iterable[Path],
+    *,
+    root: Path = REPO_ROOT,
+    read_text=None,
+) -> tuple[int, dict[tuple[str, str], list[tuple[int, str, Footgun]]]]:
+    """(files scanned, findings), findings keyed by (original path, rule) so they can be counted."""
+    files_scanned = 0
+    findings: dict[tuple[str, str], list[tuple[int, str, Footgun]]] = {}
+    for path in iter_files(roots):
+        files_scanned += 1
+        text = read_text(path) if read_text is not None else None
+        matches = scan_file(path, FOOTGUNS, text=text)
+        if not matches:
+            continue
+        rel = original_path(path.relative_to(root).as_posix())
+        for lineno, line, fg in matches:
+            findings.setdefault((rel, fg.name), []).append((lineno, line, fg))
+    return files_scanned, findings
+
+
+def _format_findings(
+    findings: dict[tuple[str, str], list[tuple[int, str, Footgun]]],
+    baseline: dict[tuple[str, str], int],
+    baseline_label: str,
+    *,
+    files_scanned: int,
+    strict_baseline: bool,
+) -> tuple[int, str]:
+    counts = {key: len(items) for key, items in findings.items()}
+    rc, regressed, advisories = check_baseline.judge(
+        counts, baseline, strict_baseline=strict_baseline, tool="check-windows-footguns")
+    out_lines = list(advisories)
+    if not regressed:
+        grandfathered = sum(min(count, baseline.get(key, 0)) for key, count in counts.items())
+        if grandfathered:
+            out_lines.append(
+                f"✓ No new Windows footguns ({files_scanned} file(s) scanned; {grandfathered} "
+                f"grandfathered by {baseline_label}).")
+        else:
+            out_lines.append(f"✓ No Windows footguns found ({files_scanned} file(s) scanned).")
+        return rc, "\n".join(out_lines)
+    beyond = sum(now - allowed for _, _, now, allowed in regressed)
+    out_lines.append(
+        f"\n✗ {len(regressed)} file/rule pair(s) over the baseline: {beyond} finding(s) beyond "
+        f"what {baseline_label} grandfathers.\n")
+    for rel, rule, now, allowed in regressed:
+        out_lines.append(f"  {rel} [{rule}]: {now} finding(s), baseline {allowed}")
+        for lineno, line, fg in findings[(rel, rule)]:
+            out_lines.append(f"    {rel}:{lineno}: {line.strip()}")
+            out_lines.append(f"        — {fg.message}")
+            out_lines.append(f"        Fix: {fg.fix.splitlines()[0]}")
+        out_lines.append("")
+    out_lines.append(
+        "  If an individual match is a false positive or intentionally platform-gated, suppress "
+        "it with `# windows-footgun: ok` on the same line. Run with --list to see all rules.")
+    return 1, "\n".join(out_lines)
+
+
 def _scan_and_format(
     roots: Iterable[Path],
     *,
     root: Path = REPO_ROOT,
     read_text=None,
+    baseline: dict[tuple[str, str], int] | None = None,
+    baseline_label: str = "",
+    strict_baseline: bool = False,
 ) -> tuple[int, str]:
-    out_lines: list[str] = []
-    total_matches = 0
-    files_scanned = 0
-    for path in iter_files(roots):
-        files_scanned += 1
-        text = read_text(path) if read_text is not None else None
-        matches = scan_file(path, FOOTGUNS, text=text)
-        for lineno, line, fg in matches:
-            rel = path.relative_to(root).as_posix()
-            out_lines.append(f"{rel}:{lineno}: [{fg.name}]")
-            out_lines.append(f"    {line.strip()}")
-            out_lines.append(f"    — {fg.message}")
-            out_lines.append(f"    Fix: {fg.fix.splitlines()[0]}")
-            out_lines.append("")
-            total_matches += 1
-    if total_matches:
-        out_lines.append(
-            f"\n✗ {total_matches} Windows footgun(s) found across "
-            f"{files_scanned} file(s) scanned."
-        )
-        out_lines.append(
-            "  If an individual match is a false positive or intentionally "
-            "platform-gated, suppress it with `# windows-footgun: ok` on "
-            "the same line.\n  Run with --list to see all rules."
-        )
-        return 1, "\n".join(out_lines)
-    return 0, f"✓ No Windows footguns found ({files_scanned} file(s) scanned)."
+    files_scanned, findings = _scan(roots, root=root, read_text=read_text)
+    return _format_findings(
+        findings, {} if baseline is None else baseline, baseline_label or BASELINE_PATH.name,
+        files_scanned=files_scanned, strict_baseline=strict_baseline,
+    )
 
 
 ALL_ROOTS = (
@@ -1004,9 +1061,35 @@ ALL_ROOTS = (
 )
 
 
-def run_all(root: Path = REPO_ROOT, *, read_text=None) -> tuple[int, str]:
+def run_all(
+    root: Path = REPO_ROOT,
+    *,
+    read_text=None,
+    baseline: dict[tuple[str, str], int] | None = None,
+    strict_baseline: bool = False,
+) -> tuple[int, str]:
     roots = [root / current_path(top) for top in ALL_ROOTS]
-    return _scan_and_format([r for r in roots if r.exists()], root=root, read_text=read_text)
+    path = root / "scripts" / "windows_footguns_baseline.json"
+    if baseline is None:
+        try:
+            # A tree without a list judges every finding; a list that exists must be readable.
+            baseline = check_baseline.read(path) if path.is_file() else {}
+        except check_baseline.BaselineError as exc:
+            return 2, f"check-windows-footguns: {exc}"
+    return _scan_and_format([r for r in roots if r.exists()], root=root, read_text=read_text,
+                            baseline=baseline, baseline_label=path.name, strict_baseline=strict_baseline)
+
+
+def write_baseline(path: Path, *, root: Path = REPO_ROOT) -> int:
+    """Regenerate *path* from the whole tree; the only supported way to change the list."""
+    roots = [root / current_path(top) for top in ALL_ROOTS]
+    files_scanned, findings = _scan([r for r in roots if r.exists()], root=root)
+    counts = {key: len(items) for key, items in findings.items()}
+    written = check_baseline.write(
+        path, command="scripts/check-windows-footguns.py --all --write-baseline", counts=counts)
+    print(f"check-windows-footguns: wrote {path} — {written} finding(s) grandfathered across "
+          f"{len(counts)} file/rule pair(s) in {files_scanned} file(s) scanned.")
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -1024,8 +1107,23 @@ def main(argv: list[str]) -> int:
         print_rules()
         return 0
 
+    if args.write_baseline:
+        return write_baseline(args.baseline or BASELINE_PATH)
+
+    baseline_path = args.baseline or BASELINE_PATH
+    if args.no_baseline:
+        baseline: dict[tuple[str, str], int] = {}
+    elif baseline_path.is_file() or args.baseline:
+        try:
+            baseline = check_baseline.read(baseline_path)
+        except check_baseline.BaselineError as exc:
+            print(f"check-windows-footguns: {exc}", file=sys.stderr)
+            return 2
+    else:
+        baseline = {}
+
     if args.all:
-        rc, output = run_all(REPO_ROOT)
+        rc, output = run_all(REPO_ROOT, baseline=baseline, strict_baseline=args.strict_baseline)
     else:
         if args.diff:
             roots = get_diff_files(args.diff)
@@ -1040,7 +1138,9 @@ def main(argv: list[str]) -> int:
                     file=sys.stderr,
                 )
                 return 0
-        rc, output = _scan_and_format(roots, root=REPO_ROOT)
+        rc, output = _scan_and_format(
+            roots, root=REPO_ROOT, baseline=baseline, baseline_label=baseline_path.name,
+            strict_baseline=args.strict_baseline)
 
     print(output, file=sys.stderr if rc != 0 else sys.stdout)
     return rc
