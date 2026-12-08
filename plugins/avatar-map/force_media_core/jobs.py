@@ -33,7 +33,7 @@ class ChildTimeout(TimeoutError):
 def _kill_tree(process):
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                       stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW, check=False)
     else:
         os.killpg(process.pid, signal.SIGKILL)
 
@@ -44,6 +44,7 @@ def run_child(argv, base_env, timeout_s):
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NO_WINDOW
     else:
+        # detached-spawn: ok — the child is awaited with a hard timeout that kills its group
         options["start_new_session"] = True
     process = subprocess.Popen(list(argv), **options)
     try:
