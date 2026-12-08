@@ -5,6 +5,7 @@ import type { TranslucencyState } from '@hermes/shared/translucency'
 import type { ChallengeOutcome } from '../electron/challenge-window'
 import type { CloudMachinesBridge } from '../electron/cloud-machines-types'
 import type { ScreenshotApi } from '../electron/command-screenshot-types'
+import type { GatewayServiceBridge } from '../electron/gateway-service-types'
 import type { HudModifierApi } from '../electron/hud-modifier-types'
 import type { JumpRequest, JumpResult } from '../electron/hyperdrive-jump-types'
 import type { MachineProfile } from '../electron/machine-profile'
@@ -316,7 +317,10 @@ declare global {
         setDefault: (route: DesktopProfileRoute) => Promise<DesktopProfileRoute>
         clearDefault: () => Promise<null>
         startupChoices: () => Promise<{ choices: string[]; saved: string | null }>
-        onDefaultChanged: (callback: (route: DesktopProfileRoute | null) => void) => () => void
+        // `change` says whether a user chose a new default, or a rename/delete rewrote the saved one.
+        onDefaultChanged: (
+          callback: (route: DesktopProfileRoute | null, change?: DesktopDefaultProfileChange) => void
+        ) => () => void
         get: () => Promise<DesktopActiveProfile>
         // Remembers last use without interrupting a live workspace switch or
         // replacing an explicit default route.
@@ -494,6 +498,7 @@ declare global {
         set: (on: boolean) => Promise<{ enabled: boolean; available: boolean }>
         onChanged: (callback: (status: { enabled: boolean; available: boolean }) => void) => () => void
       }
+      gatewayService?: GatewayServiceBridge
       setDisableF12?: (blocked: boolean) => void
       setF12ShortcutActive?: (active: boolean) => void
       onF12Shortcut?: (
@@ -738,6 +743,9 @@ declare global {
         callback: (payload: { kind: string; name: string; params: Record<string, string> }) => void
       ) => () => void
       signalDeepLinkReady?: () => Promise<{ ok: boolean }>
+      /** A pop-out's Sign in to Nous: the main window runs it. */
+      requestCloudSignIn?: () => void
+      onCloudSignInRequested?: (callback: () => void) => () => void
       probePluginRepo?: (payload: {
         identifier?: string
         repo?: string
@@ -1304,6 +1312,9 @@ export interface DesktopProfileRoute {
   profile: string
 }
 
+/** Why the saved default route changed: a user chose it, or a profile rename/delete rewrote it. */
+export type DesktopDefaultProfileChange = 'chosen' | 'removed' | 'renamed'
+
 export interface DesktopActiveProfile {
   // The desktop's stored profile preference, or null when unset (legacy launch
   // that defers to the sticky active_profile / default).
@@ -1739,6 +1750,7 @@ export interface DesktopBootProgress {
 }
 
 /** What holds the install while the boot is blocked: one definition, shared with the main process. */
+export type { GatewayServiceBridge, GatewayServiceStatus } from '../electron/gateway-service-types'
 export type { UpdateHoldWire } from '../electron/update-hold-types'
 
 // First-launch install ("bootstrap") event types -- emitted by
