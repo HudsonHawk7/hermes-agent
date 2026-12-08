@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
 
-import { isSandboxHome, defaultSandboxReapRoots, reapOrphanSandboxProcesses } from './process-census'
+import { defaultSandboxReapRoots, isSandboxHome, reapOrphanSandboxProcesses } from './process-census'
 import { pathUnder } from './process-environment'
 import { rememberSandboxRoot, rootContainsProtectedHome } from './sandbox-lifetime'
 

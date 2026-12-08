@@ -655,22 +655,82 @@ def plan_checks(
     return jobs, notes
 
 
+# Windows caps a whole command line near 32k characters (CreateProcess fails with
+# WinError 206 past it), and a catch-up merge touches thousands of files, so a job whose
+# file list alone is longer than this runs once per shard instead of once overall.
+_ARGV_CHAR_LIMIT = 24_000
+
+
+def _argv_char_len(argv: tuple[str, ...]) -> int:
+    return sum(len(part) + 1 for part in argv)
+
+
+def _looks_like_path(part: str) -> bool:
+    return "/" in part or "\\" in part or ("." in part and not part.startswith("-"))
+
+
+def _file_suffix_start(argv: tuple[str, ...]) -> int:
+    """Index where the trailing file list begins (after the tool, its flags and their values)."""
+    index = len(argv)
+    while index > 1 and _looks_like_path(argv[index - 1]):
+        index -= 1
+    # Always keep the tool (and its subcommand or script path); otherwise a one-file shard
+    # would drop the very thing it runs.
+    index = max(index, 2)
+    index = min(index, len(argv))
+    while index < len(argv) and index > 0 and argv[index - 1].startswith("-") and "=" not in argv[index - 1]:
+        index += 1
+    return index
+
+
+def _shard_argv(argv: tuple[str, ...]) -> list[tuple[str, ...]]:
+    """Split a job's file list so no shard crosses the command-line limit."""
+    if _argv_char_len(argv) <= _ARGV_CHAR_LIMIT:
+        return [argv]
+    split = _file_suffix_start(argv)
+    head, tail = argv[:split], argv[split:]
+    if not tail:
+        return [argv]
+    budget = max(_ARGV_CHAR_LIMIT - _argv_char_len(head), 2_000)
+    shards: list[tuple[str, ...]] = []
+    current: list[str] = []
+    size = 0
+    for part in tail:
+        part_len = len(part) + 1
+        if current and size + part_len > budget:
+            shards.append(head + tuple(current))
+            current, size = [], 0
+        current.append(part)
+        size += part_len
+    if current:
+        shards.append(head + tuple(current))
+    return shards
+
+
 def _run_job(job: CheckJob, env: dict[str, str] | None = None) -> tuple[CheckJob, int, str, float]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        list(job.argv),
-        cwd=job.cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        timeout=300,
-        check=False,
-    )
+    shards = _shard_argv(job.argv)
+    rc = 0
+    output = ""
+    for shard in shards:
+        proc = subprocess.run(
+            list(shard),
+            cwd=job.cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            timeout=300,
+            check=False,
+        )
+        if proc.returncode != 0 and rc == 0:
+            rc = proc.returncode
+        output += (proc.stdout + proc.stderr).strip()
+        output += "\n"
     elapsed = time.monotonic() - t0
-    return job, proc.returncode, (proc.stdout + proc.stderr).strip(), elapsed
+    return job, rc, output.strip(), elapsed
 
 
 def _execute_jobs(

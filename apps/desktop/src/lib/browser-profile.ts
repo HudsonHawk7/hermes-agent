@@ -1,7 +1,15 @@
-import type { DesktopProfileRoute } from '@/global'
+import { LOCAL_CONNECTION_ID } from '@hermes/shared'
+
+import type { DesktopDefaultProfileChange, DesktopProfileRoute } from '@/global'
 
 import { requireBrowserConnection } from './browser-connection'
-import { browserStartupProfileKey, readBrowserStartupProfile, requireProfileRoute } from './browser-startup-profile'
+import type { BrowserSavedConnections } from './browser-saved-connections'
+import {
+  browserStartupProfileKey,
+  parseProfileRoute,
+  readBrowserStartupProfile,
+  requireProfileRoute
+} from './browser-startup-profile'
 import { type BrowserBootstrap, browserFetchBlobResponse } from './browser-transport'
 import { downloadBlob } from './download'
 
@@ -22,6 +30,7 @@ interface BrowserProfileOptions {
   openWindow: (target: URL) => Promise<{ ok: true }>
   /** The profiles this gateway serves, for the settings picker. Omitted: only the saved one. */
   listProfiles?: () => Promise<string[]>
+  relays?: BrowserSavedConnections | null
 }
 
 function parseDispositionFilename(header: null | string, fallback: string): string {
@@ -57,17 +66,29 @@ function setUrlProfile(url: URL, profile: string | null): void {
   }
 }
 
+// Another tab's write reaches this one only as the stored value, so a rename
+// marks the record it rewrites (browser-startup-profile.ts); any other write is
+// a default someone chose.
+function storedDefaultChange(value: null | string): DesktopDefaultProfileChange {
+  try {
+    return (JSON.parse(value ?? 'null') as null | { change?: unknown })?.change === 'renamed' ? 'renamed' : 'chosen'
+  } catch {
+    return 'chosen'
+  }
+}
+
 export function createBrowserProfileBridge({
   basePath,
   bootstrap,
   bootstrapFor,
   currentProfile,
   openWindow,
-  listProfiles
+  listProfiles,
+  relays
 }: BrowserProfileOptions): Pick<Window['hermesDesktop'], 'openWindow' | 'profile'> {
   // localStorage supplies origin isolation; the base path separates colocated servers.
   const storageKey = browserStartupProfileKey(basePath)
-  const listeners = new Set<(route: DesktopProfileRoute | null) => void>()
+  const listeners = new Set<(route: DesktopProfileRoute | null, change?: DesktopDefaultProfileChange) => void>()
 
   const readDefault = (): DesktopProfileRoute | null => readBrowserStartupProfile(basePath)
 
@@ -131,9 +152,52 @@ export function createBrowserProfileBridge({
   return {
     openWindow: async options => {
       const url = new URL(window.location.href)
-      setUrlProfile(url, options === undefined ? currentProfile() : requireProfileRoute(options).profile)
 
+      if (options === undefined) {
+        setUrlProfile(url, currentProfile())
+        url.searchParams.delete('connectionId')
+        url.searchParams.delete('peer')
+        url.searchParams.delete('profileWindow')
+        url.searchParams.delete('win')
+        url.searchParams.delete('watch')
+        url.hash = '/'
+
+        return openWindow(url)
+      }
+
+      const route = parseProfileRoute(options)
+      const connectionId = route.connectionId?.trim() || ''
+
+      if (connectionId && connectionId !== LOCAL_CONNECTION_ID) {
+        if (!relays) {
+          throw new Error(`No connection with id "${connectionId}"`)
+        }
+
+        // Check the cached registry synchronously first so a warm click keeps
+        // user activation before window.open; fall back to a read when cold.
+        if (!relays.gateway(connectionId)) {
+          await relays.gateways()
+        }
+
+        if (!relays.gateway(connectionId)) {
+          throw new Error(`No connection with id "${connectionId}"`)
+        }
+
+        setUrlProfile(url, route.profile)
+        url.searchParams.set('connectionId', connectionId)
+        url.searchParams.set('peer', '1')
+        url.searchParams.set('profileWindow', '1')
+        url.searchParams.delete('win')
+        url.searchParams.delete('watch')
+        url.hash = '/'
+
+        return openWindow(url)
+      }
+
+      setUrlProfile(url, route.profile)
       url.searchParams.delete('connectionId')
+      url.searchParams.delete('peer')
+      url.searchParams.delete('profileWindow')
       url.searchParams.delete('win')
       url.searchParams.delete('watch')
       url.hash = '/'
@@ -147,7 +211,7 @@ export function createBrowserProfileBridge({
       setDefault: async value => {
         const route = requireProfileRoute(value)
         window.localStorage.setItem(storageKey, JSON.stringify(route))
-        listeners.forEach(listener => listener(route))
+        listeners.forEach(listener => listener(route, 'chosen'))
 
         return route
       },
@@ -176,7 +240,8 @@ export function createBrowserProfileBridge({
 
         const onStorage = (event: StorageEvent) => {
           if (event.storageArea === window.localStorage && (event.key === storageKey || event.key === null)) {
-            callback(readDefault())
+            const route = readDefault()
+            callback(route, route ? storedDefaultChange(event.newValue) : 'removed')
           }
         }
 

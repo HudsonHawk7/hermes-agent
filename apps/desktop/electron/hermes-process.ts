@@ -20,18 +20,18 @@ const SHELL_SEPARATORS = new Set(['|', '||', '&&', ';', '&'])
  * match.
  */
 export function commandLineIsHermesRuntime(commandLine: string): boolean {
-  if (!commandLine) return false
+  if (!commandLine) {return false}
   const tokens = commandLine.trim().split(/\s+/)
   // Only the command position names a runtime: an argument that happens to be
   // called `hermes` (grep hermes, a log path) is not the process we run.
   let inCommandPosition = true
   for (const token of tokens) {
     if (!inCommandPosition) {
-      if (SHELL_SEPARATORS.has(token)) inCommandPosition = true
+      if (SHELL_SEPARATORS.has(token)) {inCommandPosition = true}
       continue
     }
 
-    if (SHELL_SEPARATORS.has(token)) continue
+    if (SHELL_SEPARATORS.has(token)) {continue}
 
     const base = token.split(/[/\\]/).pop()?.toLowerCase() ?? ''
 
@@ -49,8 +49,8 @@ export function hermesProcessProbe(
   platform: NodeJS.Platform,
   pid: number
 ): { command: string; args: string[] } | null {
-  if (!Number.isInteger(pid) || pid <= 0) return null
-  if (platform !== 'win32') return null
+  if (!Number.isInteger(pid) || pid <= 0) {return null}
+  if (platform !== 'win32') {return null}
   return {
     command: 'powershell.exe',
     args: [
@@ -71,7 +71,7 @@ export function isHermesProcess(pid: number): boolean {
 
   if (process.platform === 'win32') {
     const spec = hermesProcessProbe('win32', pid)
-    if (!spec) return false
+    if (!spec) {return false}
     try {
       const out = execFileSync(spec.command, spec.args, {
         encoding: 'utf8',

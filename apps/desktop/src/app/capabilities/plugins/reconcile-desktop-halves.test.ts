@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $pluginDecisions, $pluginRecords } from '@/contrib/plugins-store'
+import type * as PluginsStore from '@/contrib/plugins-store'
 import { discoverRuntimePlugins } from '@/contrib/runtime-loader'
 import type { HermesReadDirResult } from '@/global'
 import type * as HermesModule from '@/hermes'
@@ -23,7 +24,7 @@ vi.mock('@/hermes', async importActual => ({
 }))
 
 vi.mock('@/contrib/plugins-store', async importActual => {
-  const actual = await importActual<typeof import('@/contrib/plugins-store')>()
+  const actual = await importActual<typeof PluginsStore>()
 
   enablePackageDesktopHalf.mockImplementation(
     (packageName, opts) => actual.enablePackageDesktopHalf(packageName, opts)
@@ -124,7 +125,7 @@ beforeEach(() => {
   enablePackageDesktopHalf.mockClear()
 
   enablePackageDesktopHalf.mockImplementation(async (packageName, opts) => {
-    const actual = await vi.importActual<typeof import('@/contrib/plugins-store')>('@/contrib/plugins-store')
+    const actual = await vi.importActual<typeof PluginsStore>('@/contrib/plugins-store')
 
     return actual.enablePackageDesktopHalf(packageName, opts)
   })
@@ -316,7 +317,7 @@ describe('reconcileAgentEnabledDesktopHalves', () => {
     expect($pluginRecords.get()['broken-pane']).toMatchObject({ packageName: 'broken-half', status: 'disabled' })
     expect($pluginRecords.get()['good-pane']).toMatchObject({ packageName: 'good-half', status: 'disabled' })
 
-    const real = (await vi.importActual<typeof import('@/contrib/plugins-store')>('@/contrib/plugins-store')).enablePackageDesktopHalf
+    const real = (await vi.importActual<typeof PluginsStore>('@/contrib/plugins-store')).enablePackageDesktopHalf
 
     enablePackageDesktopHalf.mockImplementation(async (packageName, opts) => {
       if (packageName === 'broken-half') {

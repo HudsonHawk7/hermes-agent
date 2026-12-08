@@ -73,7 +73,6 @@ async function setupSeededMockBackend(): Promise<MockBackendFixture> {
   }
 }
 
-// eslint-disable-next-line no-empty-pattern -- Playwright requires fixture-object destructuring
 test('resume hides real context-compaction handoffs', async ({}, testInfo) => {
   const fixture = await setupSeededMockBackend()
 
@@ -99,7 +98,6 @@ test('resume hides real context-compaction handoffs', async ({}, testInfo) => {
   }
 })
 
-// eslint-disable-next-line no-empty-pattern -- Playwright requires fixture-object destructuring
 test('live verify-on-stop continuations stay out of the transcript', async ({}, testInfo) => {
   // Boot + scripted verify-on-stop tool round needs more than the suite's 90s default.
   test.setTimeout(240_000)

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+
 import { commandLineIsHermesRuntime, hermesProcessProbe } from './hermes-process'
 
 test('commandLineIsHermesRuntime matches only the hermes executable token', () => {
