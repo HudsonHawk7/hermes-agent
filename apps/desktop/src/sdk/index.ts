@@ -1,3 +1,6 @@
+// health: allow FILE_LINES -- the 2026-12-08 upstream catch-up adds the SDK's
+// new session/voice surfaces here; splitting sdk/index.ts into topic modules is
+// tracked as the next cleanup card so this sync is not a restructure.
 /**
  * @hermes/plugin-sdk — THE plugin language. The vscode-module model: plugin
  * authors import exactly one module and get everything — they never touch

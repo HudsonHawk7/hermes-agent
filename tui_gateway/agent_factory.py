@@ -702,15 +702,11 @@ def _make_agent(
     # Load hooks alongside the same profile config used to construct this agent.
     from agent.shell_hooks import register_from_config
     register_from_config(cfg)
-    system_prompt = _startup_system_prompt(cfg, session_id or key)
-    model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
+    _model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
     fallback_notice = runtime.pop("_fallback_notice", None)
     from agent.primary_auth_fallback import RUNTIME_KEY, attach_primary_auth_failure
     primary_auth_failure = runtime.pop(RUNTIME_KEY, None)
     resolution_pick = runtime.pop(_RESOLUTION_PICK_KEY, None)
-    _pr = _load_provider_routing()
-    platform = _resolve_agent_platform(platform_override)
-    ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
     with _sessions_lock:
         session = _sessions.get(sid)
         with user_device_sidecar.build_scope():

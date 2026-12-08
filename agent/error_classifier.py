@@ -24,11 +24,10 @@ logger = logging.getLogger(__name__)
 # before any completion chunk arrives; distinct from generic JSON parse errors.
 PROVIDER_STREAM_NON_JSON_ERROR_CODE = "provider_stream_non_json_data"
 
-# Same rejection with an EMPTY payload: the frame carried no ``data`` at all (``data:`` /
-# ``event: ping`` / ``id:`` with no content). Per the SSE spec those are legal keepalives /
-# no-ops, not malformed payloads — a degraded gateway answers every streaming request with
-# them, so the session switches to non-streaming instead of re-streaming into the same
-# window. See ``chat_completion_helpers._maybe_disable_streaming``.
+# Same rejection with an EMPTY payload (``data:`` / ``event: ping`` / ``id:``, no content):
+# legal SSE keepalives per spec, not malformed payloads; a degraded gateway answers every
+# streaming request with them, so the session goes non-streaming. See
+# ``chat_completion_helpers._maybe_disable_streaming``.
 PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE = "provider_stream_empty_frame"
 
 
@@ -139,11 +138,8 @@ _LONG_QUOTA_WINDOW_PATTERNS = (
     "reached your session usage limit",
 )
 _QUOTA_WINDOW_PATTERNS = _LONG_QUOTA_WINDOW_PATTERNS + ("quota exceeded", "quota_exceeded", "upgrade for higher limits")
-# A gateway's per-key cap, in the gateway's own sentence: ForceRoute/OmniRoute answers "This API key
-# reached its daily usage quota (8%). Resets in 12m. Choose another allowed model after reset." (also
-# "weekly", and "daily USD usage quota ($50.00 of $50.00, 100%)"). It rides HTTP 400 on the Anthropic
-# Messages route, where every unknown 400 would otherwise read as a malformed request. Anchored on
-# "reached its" so a 400 that merely mentions a "quota" parameter stays a request-shape error.
+# A gateway's per-key cap in its own sentence ("This API key reached its daily usage quota (8%)"),
+# also daily/weekly USD quotas; it rides HTTP 400, so anchor on "reached its" to keep a shape error.
 _KEY_USAGE_QUOTA_RE = re.compile(r"\breached its (?:daily|weekly|monthly)\s+(?:usd\s+)?usage quota\b")
 # An account wall on a 403, 404, 429 or status-less body; bare "billing" is not one.
 _ACCOUNT_WALL_PATTERNS = _BILLING_PATTERNS + _QUOTA_WINDOW_PATTERNS + (
