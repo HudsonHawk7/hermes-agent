@@ -1,0 +1,9 @@
+name: discord_mailbox-platform
+label: Discord mailbox
+kind: platform
+version: 1.0.0
+description: >
+  Holds Discord bots for agents that run outside Hermes. Messages go into an
+  inbox file and replies come from an outbox file, so the outside agent answers
+  under its own name and no Hermes model ever sees or answers the messages.
+  Configured in config.yaml under platforms.discord_mailbox (see README.md).
