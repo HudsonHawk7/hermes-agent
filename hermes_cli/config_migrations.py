@@ -835,14 +835,36 @@ def _migrate_to_56(results: dict[str, Any], quiet: bool) -> None:
     # credentials match an existing one into that named provider; different URLs or credentials
     # are different endpoints and stay.
     config = read_raw_config()
-    from hermes_cli.endpoint_dedupe import fold_duplicate_providers
+    from hermes_cli.endpoint_dedupe import (
+        fold_duplicate_providers, planned_folds, retarget_cron_job_pins,
+    )
 
+    providers = config.get("providers")
+    pairs = planned_folds(providers) if isinstance(providers, dict) else []
     folded = fold_duplicate_providers(config)
     if not folded:
         return
-    added = "; ".join(folded)
-    _commit(config, results, quiet, added,
-            "  ✓ Folded duplicate endpoint provider(s):\n" + "\n".join(f"    - {line}" for line in folded))
+    # A cron job's own provider pin lives in the profile's `cron/jobs.json`, which this step must
+    # move too, or the job names the key that no longer exists and the next run stops with
+    # `AuthError: Unknown provider`. Local files are skipped in a config-only pass (a remote
+    # backend's read or write check must not touch a sibling profile's store).
+    job_lines: list[str] = []
+    if pairs and _local_files_allowed():
+        from hermes_constants import get_hermes_home
+
+        try:
+            job_lines = retarget_cron_job_pins(pairs, get_hermes_home())
+        except Exception as exc:  # a corrupt store must not block the config fold
+            warning = f"Cron job provider pins were not retargeted: {exc}"
+            results["warnings"].append(warning)
+            if not quiet:
+                print(f"  ⚠ {warning}")
+    added = "; ".join(folded + job_lines)
+    message = "  ✓ Folded duplicate endpoint provider(s):\n" + "\n".join(f"    - {line}" for line in folded)
+    if job_lines:
+        message += "\n  ✓ Retargeted cron job provider pin(s):\n" + "\n".join(
+            f"    - {line}" for line in job_lines)
+    _commit(config, results, quiet, added, message)
 
 
 def disable_suspicious_mcp_servers(results: dict[str, Any], quiet: bool) -> None:

@@ -12,6 +12,7 @@ hand-written header block is a different endpoint and is never merged.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -106,6 +107,19 @@ def endpoint_survivor(keys: Iterable[str]) -> str:
     return ordered[0]
 
 
+def planned_folds(providers: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """``(donor, survivor)`` pairs a fold of *providers* applies, in fold order.
+
+    The callers that own a cron store need the mapping too: the per-job provider pin lives in
+    ``<home>/cron/jobs.json``, not in the config document this fold rewrites.
+    """
+    pairs: list[tuple[str, str]] = []
+    for keys in duplicate_endpoint_groups(providers):
+        survivor = endpoint_survivor(keys)
+        pairs.extend((key, survivor) for key in keys if key != survivor)
+    return pairs
+
+
 def _route_names(provider_key: str, entry: Mapping[str, Any]) -> set[str]:
     """The spellings ``model.provider`` may use for this entry (bare key, lowercased name)."""
     names = {provider_key.strip().lower()}
@@ -181,6 +195,20 @@ def _retarget_route_provider(cfg: dict[str, Any], donor_key: str, donor_entry: M
             if isinstance(option, dict) and "provider" in option:
                 option["provider"] = rewrite(option["provider"])
 
+    cron = cfg.get("cron")
+    if isinstance(cron, dict):
+        # ``cron.model_provider`` and a job's own ``provider`` pin an inference provider by key, so
+        # they follow the fold. ``cron.provider`` names the SCHEDULER plugin (the built-in ticker,
+        # ``chronos``), never an endpoint; rewriting it would hand cron to another scheduler.
+        # A job list here has no reader (``cron.jobs.load_jobs()`` reads the profile's
+        # ``cron/jobs.json``), so this loop only keeps the document self-consistent; the store the
+        # scheduler reads is rewritten by ``retarget_cron_job_pins`` from the fold's callers.
+        if "model_provider" in cron:
+            cron["model_provider"] = rewrite(cron["model_provider"])
+        for job in (cron.get("jobs") or []):
+            if isinstance(job, dict) and "provider" in job:
+                job["provider"] = rewrite(job["provider"])
+
 
 def _normalized_models(models: Any) -> tuple[dict[str, Any], bool]:
     """A provider's ``models`` as ``(id -> row)`` plus whether the catalogue was discovered.
@@ -209,6 +237,49 @@ def _merge_provider(target: dict[str, Any], donor: Mapping[str, Any]) -> None:
             target[key] = donor[key]
 
 
+def retarget_cron_job_pins(
+    pairs: Iterable[tuple[str, str]],
+    home: str | Path,
+    *,
+    log: Optional[Callable[[str], None]] = None,
+) -> list[str]:
+    """Point every cron job in *home*'s job store that pins a folded provider at its survivor.
+
+    A job's ``provider`` pin is stored in ``<home>/cron/jobs.json`` by ``cron.jobs`` -- the file the
+    Desktop cron editor and ``hermes cron`` write -- and ``load_jobs()`` has no config-side fallback,
+    so folding only the config document would leave the pin naming a key no provider serves and the
+    next run would stop with ``AuthError: Unknown provider``.
+
+    ``update_job`` is the writer: it takes the store's cross-process lock, so a concurrently ticking
+    scheduler rewriting the same file is not clobbered. Only ``provider`` moves. ``model`` is the
+    user's own choice and stays, and ``pinned`` is not passed because that would recompute the pair
+    from the main model; the survivor serves the same models by the fold's own identity rule (same
+    normalized URL, same credentials).
+    """
+    mapping = {donor: survivor for donor, survivor in pairs if donor != survivor}
+    if not mapping:
+        return []
+    jobs_file = Path(home).expanduser().resolve() / "cron" / "jobs.json"
+    if not jobs_file.exists():
+        return []
+    from cron.jobs import load_jobs, update_job, use_cron_store
+
+    emit = log or logger.info
+    lines: list[str] = []
+    with use_cron_store(jobs_file.parent.parent):
+        for job in load_jobs():
+            job_id = str(job.get("id") or "").strip()
+            pin = str(job.get("provider") or "").strip()
+            survivor = mapping.get(pin)
+            if not job_id or not survivor:
+                continue
+            update_job(job_id, {"provider": survivor})
+            line = f"cron job {job_id}: provider {pin} -> {survivor}"
+            lines.append(line)
+            emit(f"provider fold: {line}")
+    return lines
+
+
 def fold_duplicate_providers(
     cfg: dict[str, Any],
     *,
@@ -218,27 +289,25 @@ def fold_duplicate_providers(
 
     Mutates *cfg* in place. Each fold names both keys in the log line, so the change is traceable
     from ``hermes doctor`` or the boot migration output. A config with no duplicates is untouched
-    and returns an empty list (safe to run on every start).
+    and returns an empty list (safe to run on every start). The per-job cron pins live outside the
+    config document: a caller that knows the home follows up with :func:`retarget_cron_job_pins`
+    using :func:`planned_folds` computed before this call.
     """
     providers = cfg.get("providers")
     if not isinstance(providers, dict):
         return []
     emit = log or logger.info
     lines: list[str] = []
-    for keys in duplicate_endpoint_groups(providers):
-        survivor = endpoint_survivor(keys)
-        target = providers[survivor]
+    for donor_key, survivor_key in planned_folds(providers):
+        target = providers[survivor_key]
+        donor = providers[donor_key]
         url = normalized_endpoint_url(entry_endpoint_url(target))
-        for key in keys:
-            if key == survivor:
-                continue
-            donor = providers[key]
-            _merge_provider(target, donor)
-            _retarget_route_provider(cfg, key, donor, survivor)
-            del providers[key]
-            line = f"folded providers.{key} into providers.{survivor} (same endpoint {url}, same credentials)"
-            lines.append(line)
-            emit(f"provider fold: {line}")
+        _merge_provider(target, donor)
+        _retarget_route_provider(cfg, donor_key, donor, survivor_key)
+        del providers[donor_key]
+        line = f"folded providers.{donor_key} into providers.{survivor_key} (same endpoint {url}, same credentials)"
+        lines.append(line)
+        emit(f"provider fold: {line}")
     if lines:
         cfg["providers"] = providers
     return lines

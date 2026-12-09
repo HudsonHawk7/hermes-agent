@@ -561,6 +561,7 @@ def _drift_duplicate_endpoints(f: Finding, should_fix: bool, config_path) -> Non
     from hermes_cli.config import atomic_config_replace, read_user_config_raw
     from hermes_cli.endpoint_dedupe import (
         duplicate_endpoint_groups, entry_endpoint_url, fold_duplicate_providers, normalized_endpoint_url,
+        planned_folds, retarget_cron_job_pins,
     )
 
     raw_config = read_user_config_raw(config_path)
@@ -577,9 +578,18 @@ def _drift_duplicate_endpoints(f: Finding, should_fix: bool, config_path) -> Non
     if not should_fix:
         f.issues.append("Duplicate endpoint providers in config.yaml — run 'hermes doctor --fix'")
         return
+    pairs = planned_folds(providers)
     folded = fold_duplicate_providers(raw_config)
     if not folded:
         return
+    # The per-job provider pin lives in this home's `cron/jobs.json`, not in config.yaml, so a fold
+    # that rewrites only the config leaves the job naming a key no provider serves. Move the pins
+    # first: the survivor key already exists, so a failure after this point leaves nothing broken.
+    try:
+        for line in retarget_cron_job_pins(pairs, config_path.parent):
+            check_ok("Retargeted a cron job provider pin", f"({line})")
+    except Exception as exc:
+        check_warn("Cron job provider pins not retargeted", f"({exc})")
     atomic_config_replace(config_path, raw_config)
     check_ok("Folded the duplicate endpoint provider(s)")
     f.fixed += 1
