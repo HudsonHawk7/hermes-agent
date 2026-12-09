@@ -1,13 +1,11 @@
 /**
  * Minting a bot's forever-chat.
  *
- * `session.create` is lazy: the stored row does not exist until something
- * writes to it. Creation therefore materializes and TITLES the row eagerly,
- * before it opens or prompts — until the row carries "Bot Chat" the registry
- * has no entry for this bot, and a second click during that window mints a
- * duplicate forever-chat. Older gateways that reject the eager title keep a
- * narrow compat kickoff, else the pruner reaps the empty lazy session and the
- * chat never survives its own creation.
+ * A roster click is VIEW-ONLY (GM 12/1): `session.create` is lazy, so the click
+ * writes nothing at all — no `session.title`, no intro turn — and the pane is an
+ * empty chat. The stored row is born on the user's FIRST SEND, already carrying
+ * the deferred `title: 'Bot Chat'` and `hidden: true` from the create. A
+ * title-uniqueness rejection adopts the winner instead of forking.
  *
  * The other half of the contract is navigation: a create still completes
  * registry-side when the user has already moved on, but it must not steal the
@@ -107,8 +105,8 @@ async function kickoffTextSent(): Promise<string> {
   return sent
 }
 
-describe('the lazy row is materialized before anything else touches it', () => {
-  it('titles the created row, then opens it, and sends no intro', async () => {
+describe('a click opens an empty chat and writes nothing', () => {
+  it('opens the lazy chat with no title write and no intro turn', async () => {
     respondWith((method, params) => {
       events.push(method)
 
@@ -117,8 +115,8 @@ describe('the lazy row is materialized before anything else touches it', () => {
       }
 
       if (method === 'session.title') {
-        // A throw here is NOT inert: createCanonicalChat reads it as "eager
-        // title unsupported" and falls back to the compat kickoff.
+        // The GM's ruling: a click must not materialize the row. A title write
+        // here would create it and the click would have started the chat.
         expect(params).toEqual({ session_id: 'runtime-1', title: 'Bot Chat' })
       }
 
@@ -127,10 +125,10 @@ describe('the lazy row is materialized before anything else touches it', () => {
 
     const { createCanonicalChat } = await loadModule()
 
-    // No kickoff option: the click-path mint. The eager title write persists
-    // the row, so NO intro turn fires — the user speaks first (ScottFive).
+    // No kickoff option: the click-path mint. Nothing is written — the row is
+    // born on the user's first send — and no intro turn fires.
     expect(await createCanonicalChat('ops')).toBe('stored-1')
-    expect(events).toEqual(['session.list', 'session.create', 'session.title', 'open:stored-1'])
+    expect(events).toEqual(['session.list', 'session.create', 'open:stored-1'])
   })
 
   it('always creates hidden — Bot Mode sessions have no visibility pref', async () => {
@@ -181,7 +179,7 @@ describe('the lazy row is materialized before anything else touches it', () => {
     const { createCanonicalChat } = await loadModule()
 
     expect(await createCanonicalChat('ops', { kickoff: true })).toBe('stored-1')
-    expect(events).toEqual(['session.list', 'session.create', 'session.title', 'open:stored-1', 'prompt.submit'])
+    expect(events).toEqual(['session.list', 'session.create', 'open:stored-1', 'prompt.submit'])
   })
 
   it('scopes the open to the bots workspace even with no staleness probe', async () => {
@@ -220,7 +218,7 @@ describe('the lazy row is materialized before anything else touches it', () => {
     expect(text).not.toContain('bot.kickoff')
   })
 
-  it('retries navigation after the compat kickoff when the eager title is unsupported', async () => {
+  it('retries navigation after the kickoff when the row is not persisted yet', async () => {
     let attempts = 0
 
     hostMock.openSession.mockImplementation(async (id: string) => {
@@ -236,10 +234,6 @@ describe('the lazy row is materialized before anything else touches it', () => {
         return { session_id: 'runtime-1', stored_session_id: 'stored-1' }
       }
 
-      if (method === 'session.title') {
-        throw new Error('unknown method')
-      }
-
       if (method === 'prompt.submit') {
         events.push('kickoff:persisted')
       }
@@ -249,7 +243,7 @@ describe('the lazy row is materialized before anything else touches it', () => {
 
     const { createCanonicalChat } = await loadModule()
 
-    expect(await createCanonicalChat('ops')).toBe('stored-1')
+    expect(await createCanonicalChat('ops', { kickoff: true })).toBe('stored-1')
     expect(events).toEqual(['open:stored-1', 'kickoff:persisted', 'open:stored-1'])
   })
 

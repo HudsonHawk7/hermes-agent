@@ -204,11 +204,14 @@ describe('the registry row wins, always', () => {
   })
 })
 
-describe('no registry row → create', () => {
-  it('mints a hidden "Bot Chat" WITHOUT an intro kickoff', async () => {
-    // Click-path resolution mints silently. The intro turn fires only from New
-    // Bot creation (kickoff: true) — re-firing it on a resolution miss burned a
-    // model turn and stamped a user-attributed prompt into the chat.
+describe('no registry row → open an empty chat, mint nothing', () => {
+  it('mints a hidden "Bot Chat" lazily: no title write, no intro turn', async () => {
+    // A click is view-only (GM 12/1): it must not start the chat. `session.create`
+    // is lazy, so nothing is written — no `session.title`, no intro turn — and the
+    // stored row is born on the user's first send, already titled and hidden by
+    // the deferred params below. The intro turn is reserved for New Bot creation
+    // (kickoff: true): re-firing it on a resolution miss burned a model turn and
+    // stamped a user-attributed prompt into the chat.
     const calls = respondWith(method => {
       if (method === 'session.list') {
         return { sessions: [] }
@@ -229,13 +232,13 @@ describe('no registry row → create', () => {
       hidden: true,
       title: 'Bot Chat'
     })
-    // Same click gesture as the lookup: the create dials foreground too, while
-    // the follow-up title write stays untagged (the socket is already open).
+    // Same click gesture as the lookup: the create dials foreground.
     expect(calls.find(call => call.method === 'session.create')?.options).toEqual({ spawnPriority: 'foreground' })
-    expect(calls.find(call => call.method === 'session.title')?.options).toBeUndefined()
-    // The eager title write persists the row; no user-attributed intro.
-    expect(calls.find(call => call.method === 'session.title')?.params).toMatchObject({ session_id: 'rt-1' })
-    expect(calls.find(call => call.method === 'prompt.submit')).toBeUndefined()
+    // Nothing else is written: the click opened an empty chat.
+    expect(calls.some(call => call.method === 'session.title')).toBe(false)
+    expect(calls.some(call => call.method === 'prompt.submit')).toBe(false)
+    expect(calls.filter(call => call.method === 'session.create')).toHaveLength(1)
+    expect(hostMock.openSession).toHaveBeenCalledWith('fresh-1', expect.anything())
   })
 
   it('never claims an ordinary titled session', async () => {
@@ -495,18 +498,14 @@ describe('a legacy short page is not proof the Bot Chat is absent', () => {
     expect(calls.some(call => call.method === 'session.create')).toBe(false)
   })
 
-  it('never greets a fresh row when neither the listing nor the title write proves absence', async () => {
+  it('opens the lazy chat and writes nothing when the listing cannot prove absence', async () => {
     const calls = respondWith(method => {
       if (method === 'session.list') {
         return { sessions: [unrelated] }
       }
 
       if (method === 'session.create') {
-        return { session_id: 'rt-stray', stored_session_id: 'stray-1' }
-      }
-
-      if (method === 'session.title') {
-        throw new Error('method not found: session.title')
+        return { session_id: 'rt-new', stored_session_id: 'new-1' }
       }
 
       return {}
@@ -514,9 +513,17 @@ describe('a legacy short page is not proof the Bot Chat is absent', () => {
 
     const { openBotCanonicalChat } = await loadModule()
 
-    await expect(openBotCanonicalChat({ name: 'ops' } as RosterRow)).rejects.toThrow(/Bot Chat registry/)
+    // A short page can no longer be turned into proof by a title write, and it
+    // does not need to be: the click writes nothing, so there is nothing for a
+    // hidden row to collide with. The first send carries the deferred title and
+    // an eager create validation is handled by adopt-on-conflict.
+    await expect(openBotCanonicalChat({ name: 'ops' } as RosterRow)).resolves.toEqual({
+      openedId: 'new-1',
+      registryId: 'new-1'
+    })
+    expect(calls.some(call => call.method === 'session.title')).toBe(false)
     expect(calls.some(call => call.method === 'prompt.submit')).toBe(false)
-    expect(hostMock.openSession).not.toHaveBeenCalled()
+    expect(calls.filter(call => call.method === 'session.create')).toHaveLength(1)
   })
 
   it('opens the roster Bot Chat when the full legacy scan is capped', async () => {
@@ -548,23 +555,19 @@ describe('a legacy short page is not proof the Bot Chat is absent', () => {
 })
 
 describe('creation that lands on an existing or empty row opens it as it is', () => {
-  it('keeps the tip and the tab intent when a title race hands the click an existing chat', async () => {
+  it('keeps the tip and the tab intent when an eager create reports the title taken', async () => {
     let lists = 0
 
     respondWith(method => {
       if (method === 'session.list') {
         lists += 1
 
-        return lists <= 2
+        return lists <= 1
           ? { sessions: [] }
           : { sessions: [{ id: 'root', message_count: 3, resolved_id: 'tip', title: 'Bot Chat' }] }
       }
 
       if (method === 'session.create') {
-        return { session_id: 'rt-stray', stored_session_id: 'stray-1' }
-      }
-
-      if (method === 'session.title') {
         throw new Error("Title 'Bot Chat' is already in use by session root")
       }
 
