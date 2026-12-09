@@ -133,6 +133,9 @@ class SessionCreateParams(ProfileParams):
     close_on_disconnect: bool = False
     hidden: bool = False
     room_plumbing: bool = False
+    # A view-only click's create (the Desktop's Bot Chat mint): store nothing now; the first
+    # prompt writes the row, carrying ``title`` and ``hidden``. Handled like ``hidden``.
+    defer_row: bool = False
     follow_profile_config: bool = False
     # #65410: stable caller-chosen key so a retried create (response lost in
     # transit) returns the SAME session instead of a duplicate child.

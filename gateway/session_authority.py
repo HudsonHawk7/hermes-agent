@@ -353,6 +353,10 @@ class SessionAuthority:
     def _handle(self, ref):
         row = authority_persistence(self).sessions.get(ref.session_id)
         if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
+            from gateway.session_deferred_row import deferred_handle
+            deferred = deferred_handle(self, ref)
+            if deferred is not None:
+                return deferred
             raise AuthorityRefusal('not_found')
         pending = self._pending_rows(ref)
         state = 'unknown' if any(r['status'] == 'unknown' for r in pending) else (

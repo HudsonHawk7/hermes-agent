@@ -38,6 +38,12 @@ def _new_receipt(binding: NewSessionBinding) -> dict:
     receipt = {"profile_id": binding.profile_id, "principal_id": binding.principal_id, "request_id": binding.request_id,
                "session_id": binding.session_id, "route": binding.route, "entry": dict(binding.entry),
                "policy": dict(binding.policy)}
+    if binding.defer_row:
+        receipt["defer_row"] = True
+        if binding.deferred_title is not None:
+            receipt["deferred_title"] = binding.deferred_title
+        if binding.deferred_hidden:
+            receipt["deferred_hidden"] = True
     if binding.legacy_session_id is not None:
         receipt["legacy_session_id"] = binding.legacy_session_id
     if binding.lineage is not None:
@@ -61,6 +67,10 @@ class SQLiteSessionBindingRepository:
                 client_request=None if client_request is None else dict(client_request),
                 created_source=binding.created_source, owner=owner)
             return ReservedBinding(binding=_local.binding_record(receipt), created=created)
+
+    def insert_deferred_row(self, *, binding: SessionBinding, created_source: str | None = None) -> bool:
+        with refused():
+            return _local.insert_deferred_row(self._store.holder(), binding=binding, created_source=created_source)
 
     def adopt_untracked_compression(self, *, epoch: int, session_id: SessionId, expected: SessionBinding) -> None:
         with refused():

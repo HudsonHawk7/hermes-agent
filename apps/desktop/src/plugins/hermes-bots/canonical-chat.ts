@@ -629,81 +629,70 @@ function ensureCanonicalChat(
     }
 
     // Same click gesture as the foreground lookup above: a first-ever open
-    // has no row to find and mints one, still on the user's dial.
-    const res = await requestForBot<{ session_id?: string; stored_session_id?: string }>(
-      bot,
-      'session.create',
-      {
-        profile: backendTargetProfile(route, name),
-        title: CANONICAL_CHAT_TITLE,
-        // Always born hidden from the global sidebar — Bot Mode sessions are
-        // plugin-owned. Core applies this via the generic `hidden` flag
-        // (deferred as pending_hidden until the row exists); older gateways
-        // ignore the unknown param and it stays visible.
-        hidden: true,
-        // Explicit contract (PR #97008): this session's runtime always follows
-        // the member profile's CURRENT config. Resume must NOT restore the
-        // stored model/provider pin from an old row — that left bot DMs stuck
-        // on a stale/dead provider after a profile switch. Older gateways
-        // ignore the unknown param; the server's exact-title backfill then
-        // covers the legacy path.
-        follow_profile_config: true
-      },
-      { spawnPriority: 'foreground' }
-    )
+    // has no row to find and mints a lazy runtime, still on the user's dial.
+    let res: { session_id?: string; stored_session_id?: string } | undefined
+
+    try {
+      res = await requestForBot<{ session_id?: string; stored_session_id?: string }>(
+        bot,
+        'session.create',
+        {
+          profile: backendTargetProfile(route, name),
+          title: CANONICAL_CHAT_TITLE,
+          // Always born hidden from the global sidebar — Bot Mode sessions are
+          // plugin-owned. Core applies this via the generic `hidden` flag
+          // (deferred as pending_hidden until the row exists); older gateways
+          // ignore the unknown param and it stays visible.
+          hidden: true,
+          // The row itself waits for the user's first send (GM 12/1): a click
+          // that sends nothing stores no conversation at all, so the sidebar
+          // cannot gain an empty "Bot Chat" from browsing the roster. Core
+          // keeps this click's title and hidden flag on the create receipt and
+          // writes the row on the first prompt. Older gateways ignore the
+          // unknown param and store the row now, as before.
+          defer_row: true,
+          // Explicit contract (PR #97008): this session's runtime always follows
+          // the member profile's CURRENT config. Resume must NOT restore the
+          // stored model/provider pin from an old row — that left bot DMs stuck
+          // on a stale/dead provider after a profile switch. Older gateways
+          // ignore the unknown param; the server's exact-title backfill then
+          // covers the legacy path.
+          follow_profile_config: true
+        },
+        { spawnPriority: 'foreground' }
+      )
+    } catch (error) {
+      // ADOPT-BEFORE-MINT: a title-uniqueness rejection means another writer
+      // took the canonical title between our registry miss and this create (a
+      // peer dm minting server-side, a second machine, cross-connection sync),
+      // or the listing never showed it. Minting anyway would fork the forever
+      // chat, so re-consult the registry and adopt the winner instead.
+      if (/already in use/i.test(String((error as RpcErrorLike)?.message || ''))) {
+        return adopt(await findTitleWinner(owner, error))
+      }
+
+      throw error
+    }
 
     const sid = res?.stored_session_id
     const runtime = res?.session_id
 
-    // session.create is intentionally lazy: its stored row does not exist until
-    // the first prompt. Mounting `sid` immediately therefore emits a noisy REST
-    // 404 ("Session not found"), and the turn-start auto-titler can win the race
-    // against the deferred `title: 'Bot Chat'` — under name-identity that is an
-    // identity outage: until the row is titled, the registry has no "Bot Chat"
-    // entry, so a second click during the intro turn mints a duplicate.
-    // session.title materializes the row now and records a user-authority title
-    // before either the open or kickoff, closing both the 404 race and the
-    // untitled window. Older gateways may not support the eager write; retain
-    // the kickoff-and-retry fallback below.
-    let titled = false
-
-    if (runtime) {
-      try {
-        await requestForBot(bot, 'session.title', {
-          session_id: runtime,
-          title: CANONICAL_CHAT_TITLE
-        })
-        titled = true
-      } catch (error) {
-        // ADOPT-BEFORE-MINT: a title-uniqueness rejection is not an old
-        // gateway — it means another writer took the canonical title between
-        // our registry miss and this write (peer dm minting server-side, a
-        // second machine, cross-connection sync), or the listing never showed
-        // it. Falling through to the compat path would prompt into OUR stray
-        // session and fork the forever chat. Re-consult the registry and adopt
-        // the winner; the stray lazy session holds zero messages and is simply
-        // abandoned (the gateway prunes it).
-        if (/already in use/i.test(String((error as RpcErrorLike)?.message || ''))) {
-          return adopt(await findTitleWinner(owner, error))
-        }
-        /* compatibility fallback: prompt.submit will persist the lazy row */
-      }
-    }
-
-    // A listing that could not show the whole registry leaves the UNIQUE
-    // title write as the only proof the Bot Chat is absent. Without it, the
-    // compat kickoff below would greet a row that may be a fork beside the
-    // real chat: refuse, and the zero-message lazy row is pruned.
-    if (!titled && !lookup.absenceProven) {
-      throw confirmRegistryError(name)
-    }
-
-    // Intro turn: only on genuine New Agent creation (`kickoff`), or as the
-    // COMPAT persistence write when the eager title failed — an old gateway
-    // prunes the zero-message lazy session, so without some first prompt
-    // the chat never survives its own creation. A titled row needs neither:
-    // the user speaks first.
-    const submitIntro = kickoff || !titled
+    // A bot click is VIEW-ONLY (GM 12/1: "I can't have switching the bots
+    // actually start the chat or instantiate the model! We can wait for the
+    // user to send"). `session.create` is lazy — it hands back a runtime id and
+    // stores nothing — so NOTHING is written here: no `session.title`, no
+    // intro turn, no model load/warm. The stored row is born on the user's
+    // FIRST SEND, already carrying the deferred `title: 'Bot Chat'` and
+    // `hidden: true` from the create above. Until that send the pane is an
+    // empty chat view, which is exactly what the click should show.
+    //
+    // What this trades away, deliberately: mounting a runtime id the store does
+    // not know yet costs one "Session not found" read that the view renders as
+    // an empty chat, and the turn-start auto-titler now races the deferred
+    // title on that first send. Both are cheaper than the alternative the GM
+    // rejected (a row and a chat on every roster click). The registry's
+    // exact-title lookup still backfills a title the auto-titler wins.
+    const submitIntro = kickoff
 
     if (sid) {
       await mountFreshCanonical(sid, runtime, submitIntro, {

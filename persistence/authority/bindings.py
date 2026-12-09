@@ -128,6 +128,12 @@ class NewSessionBinding:
     created_source: Optional[str]
     legacy_session_id: Optional[str] = None
     lineage: Optional[tuple[SessionId, ...]] = None
+    # A view-only click's create (the Desktop's Bot Chat mint): reserve the route and the receipt,
+    # but leave the sessions row to the first prompt (``insert_deferred_row``), which then applies
+    # the title and hidden flag the create's own row would have carried.
+    defer_row: bool = False
+    deferred_title: Optional[str] = None
+    deferred_hidden: bool = False
 
     def __post_init__(self) -> None:
         _require_text(self, ("profile_id", "principal_id", "request_id", "session_id", "route"))
@@ -169,6 +175,11 @@ class SessionBinding:
     policy: Mapping[str, JsonValue]
     lineage: tuple[SessionId, ...]
     legacy_session_id: Optional[str] = None
+    # A ``defer_row`` create: its sessions row waits for the first prompt (``insert_deferred_row``),
+    # which then applies ``deferred_title`` and ``deferred_hidden``.
+    defer_row: bool = False
+    deferred_title: Optional[str] = None
+    deferred_hidden: bool = False
 
     @property
     def current_target(self) -> SessionId:
@@ -267,6 +278,10 @@ class SessionBindingRepository(Protocol):
 
     def adopt_untracked_compression(self, *, epoch: int, session_id: SessionId, expected: SessionBinding) -> None:
         """Append compression steps an older writer published past the receipt's tip, once: one write; nothing happens when the stored receipt is no longer ``expected`` or nothing is adoptable (every step must carry the receipt's route, owner and principal, and the route must still target the tip); otherwise the receipt, its routing entry and the logical revision move to the last step, validated first."""
+        ...
+
+    def insert_deferred_row(self, *, binding: SessionBinding, created_source: Optional[str] = None) -> bool:
+        """Write the sessions row a ``defer_row`` create held back: one write, idempotent (a row already there stays), returns whether this call inserted it. Called as the session's first prompt is admitted, so a click that sends nothing stores no conversation."""
         ...
 
     def reset_target(self, *, epoch: int, parent_session_id: SessionId, entry: Mapping[str, JsonValue]) -> None:

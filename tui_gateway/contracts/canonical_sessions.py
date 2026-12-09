@@ -47,6 +47,9 @@ class CanonicalCreateParams(ProfileParams):
     # Desktop group-member plumbing: re-read the profile route each turn (same as Bot Chat).
     # Handled like ``hidden`` — popped before ``build_policy`` / CREATE_FIELDS staging.
     room_plumbing: bool = False
+    # A view-only click's create (the Desktop's Bot Chat mint): store nothing now; the first
+    # prompt writes the row, carrying ``title`` and ``hidden``. Handled like ``hidden``.
+    defer_row: bool = False
     follow_profile_config: bool | None = None
     service_tier: str | None = None
     cwd_explicit: bool | None = None
